@@ -485,11 +485,19 @@ fn action_from_id(id: &str) -> Option<Action> {
     })
 }
 
-/// Tray icon: the site favicon (`public/favicon.ico`, 32×32 entry)
-/// decoded to raw RGBA and embedded. See `resources/icons/README.md`
-/// for how to regenerate or swap it. Color is preserved on every
-/// platform (never template-flattened).
+/// Tray icon. macOS uses a monochrome template glyph (opaque document
+/// with transparent person/lines) so the system recolors it for the
+/// light or dark menu bar; every other platform keeps the site favicon
+/// in full color (`public/favicon.ico`, 32×32 entry). See
+/// `resources/icons/README.md` for regeneration.
+#[cfg(target_os = "macos")]
+const TRAY_ICON_RGBA: &[u8] = include_bytes!("../../resources/icons/tray-mac-64.rgba");
+#[cfg(target_os = "macos")]
+const TRAY_ICON_SIZE: u32 = 64;
+#[cfg(not(target_os = "macos"))]
 const TRAY_ICON_RGBA: &[u8] = include_bytes!("../../resources/icons/tray-32.rgba");
+#[cfg(not(target_os = "macos"))]
+const TRAY_ICON_SIZE: u32 = 32;
 
 enum NativeItem {
     Normal(muda::MenuItem),
@@ -553,11 +561,15 @@ impl NativeTray {
             }
         }
 
-        let icon = tray_icon::Icon::from_rgba(TRAY_ICON_RGBA.to_vec(), 32, 32).map_err(|_| ())?;
+        let icon =
+            tray_icon::Icon::from_rgba(TRAY_ICON_RGBA.to_vec(), TRAY_ICON_SIZE, TRAY_ICON_SIZE).map_err(|_| ())?;
         let builder = tray_icon::TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip(model.status_text())
-            .with_icon(icon);
+            .with_tooltip(model.status_text());
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_icon_templated(icon);
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.with_icon(icon);
         let tray = builder.build().map_err(|_| ())?;
 
         Ok(Self {
@@ -654,5 +666,18 @@ pub fn run(actions: Sender<Action>, status: Receiver<RuntimeStatus>) -> ExitCode
             eprintln!("system tray unavailable; web controls remain available");
             block_until_closed(status)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_icon_matches_declared_dimensions_and_has_alpha_shape() {
+        assert_eq!(TRAY_ICON_RGBA.len(), (TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4) as usize);
+        let alphas: Vec<u8> = TRAY_ICON_RGBA.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
+        assert!(alphas.contains(&255), "icon needs opaque pixels");
+        assert!(alphas.contains(&0), "icon needs transparent cutouts");
     }
 }

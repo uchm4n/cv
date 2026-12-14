@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!--
+    macOS menu-bar template glyph: the favicon document mark redrawn as a
+    monochrome cutout (opaque glyph, transparent person/lines). macOS draws
+    template images from the alpha channel only and recolors them for the
+    light or dark menu bar (see resources/icons/README.md).
+  -->
+  <defs>
+    <mask id="cut" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+      <rect width="64" height="64" fill="#fff"/>
+      <circle cx="22.261" cy="22.261" r="6.696"/>
+      <path d="M10.696 41.739 c0 -6.574 5.235 -11.565 11.565 -11.565 s11.565 4.991 11.565 11.565 z"/>
+      <rect x="36.870" y="16.174" width="12.174" height="4.261" rx="2.130"/>
+      <rect x="36.870" y="24.696" width="12.174" height="4.261" rx="2.130"/>
+      <rect x="36.870" y="33.217" width="8.522" height="4.261" rx="2.130"/>
+      <rect x="16.174" y="49.043" width="31.652" height="4.261" rx="2.130"/>
+    </mask>
+  </defs>
+  <rect x="8.870" y="4.000" width="46.261" height="56.000" rx="4.870" fill="#000" mask="url(#cut)"/>
+</svg>

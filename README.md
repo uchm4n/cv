@@ -20,7 +20,7 @@ Grab the latest release from the [Releases page](releases/latest) — one self-c
 | Linux (x64) | `cv-linux-x64` |
 | Linux (ARM64) | `cv-linux-arm64` |
 
-Verify your download against `SHA256SUMS` in the same release. Binaries are unsigned (macOS is ad-hoc signed, not notarized), so your OS may warn on first launch. On Linux the tray needs GTK 3 and an AppIndicator library; without an indicator host the app still runs headless with full browser controls.
+Verify your download against `SHA256SUMS` in the same release. Binaries are unsigned (macOS is ad-hoc signed, not notarized), so your OS may warn on first launch — see [INSTALL.md](INSTALL.md) for the exact macOS “Open Anyway”/`xattr` steps and per-platform notes. On Linux the tray needs GTK 3 and an AppIndicator library; without an indicator host the app still runs headless with full browser controls.
 
 ## Features
 

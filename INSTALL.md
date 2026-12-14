@@ -18,10 +18,27 @@ Do not install a binary whose digest does not match.
 
 1. Unzip `cv-macos-<arch>.zip`.
 2. Move `CV.app` to `/Applications`.
-3. The app is ad-hoc signed but **not notarized**. On first launch macOS
-   may block it: right-click the app and choose **Open**, or allow it under
-   **System Settings → Privacy & Security**. Do not disable Gatekeeper
-   globally.
+3. The app is ad-hoc signed but **not notarized by Apple** (CV is an
+   independent open-source project without an Apple Developer Program
+   subscription). On first launch macOS will block it with *“Apple could
+   not verify CV is free of malware that may harm your Mac or compromise
+   your privacy.”* Only after verifying the SHA-256 digest above, allow it:
+
+   - **System Settings:** open **System Settings → Privacy & Security**,
+     scroll to the Security section, click **Open Anyway** next to the
+     blocked CV message, and confirm. (On macOS 15 Sequoia and newer,
+     launch the app once, dismiss the warning, then use Open Anyway within
+     an hour.)
+   - **Terminal (alternative):** remove the quarantine flag macOS attached
+     to the download, then open the app normally:
+     ```bash
+     xattr -dr com.apple.quarantine /Applications/CV.app
+     ```
+
+   Verify the ad-hoc signature itself if you want:
+   `codesign --verify --deep --strict /Applications/CV.app` (expected to
+   print nothing and exit 0). Do not disable Gatekeeper globally, and do
+   not bypass the block if the digest in step 1 did not match.
 
 ### Windows x64
 
