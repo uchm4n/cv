@@ -83,6 +83,11 @@ jobs:
               run: npm run types:check
 
             - name: Test frontend
+              env:
+                  # Vitest loads vite.config.ts, whose Laravel plugin
+                  # refuses HMR-style runs in CI; unit tests never start
+                  # a dev server, so bypass its environment check.
+                  LARAVEL_BYPASS_ENV_CHECK: '1'
               run: npm test -- --run
 
             - name: Test packaging scripts
