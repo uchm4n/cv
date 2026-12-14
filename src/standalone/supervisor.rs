@@ -4746,8 +4746,26 @@ grep -q "\"role\":\"queue:restart\",\"pid\":$$," pids.json
             .map(|(_, pid, _, _)| *pid)
             .expect("http spawned");
         sigterm(http_pid);
-        let degraded = supervisor.monitor_children().expect("monitor");
-        assert!(degraded.is_empty(), "http respawned within budget");
+        // Drive the monitor like the supervision loop does: the child's
+        // exit becomes visible to try_wait only once it is scheduled, so
+        // poll until the respawn is actually recorded.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let degraded = supervisor.monitor_children().expect("monitor");
+            assert!(degraded.is_empty(), "http respawned within budget");
+            let http_spawns = shared
+                .lock()
+                .expect("lock")
+                .spawned
+                .iter()
+                .filter(|(role, _, _, _)| *role == Role::Http)
+                .count();
+            if http_spawns > 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "http respawned after exit");
+            std::thread::sleep(Duration::from_millis(25));
+        }
         let new_pid = shared
             .lock()
             .expect("lock")
