@@ -3151,8 +3151,11 @@ fn sigterm(_pid: u32) -> bool {
 /// positive evidence that framework descendants of a finished
 /// generation have actually exited, not merely been signalled.
 fn descendants_gone(started_after: u64, exclude: &[u32]) -> bool {
+    // without_tasks: on Linux, everything() also lists every thread as a
+    // process entry (same exe, tid as pid), which would count this
+    // process's own threads as descendants that never exit.
     let Ok(system) = sysinfo::System::new_with_specifics(
-        sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+        sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything().without_tasks()),
     ) else {
         return false;
     };
