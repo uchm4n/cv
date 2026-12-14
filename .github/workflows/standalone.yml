@@ -103,6 +103,10 @@ jobs:
               run: cargo test --locked
 
             - name: Test standalone Rust
+              # Suite itself runs ~2 minutes (measured in Docker Linux,
+              # cold compile dominates the rest); 20 minutes leaves
+              # generous headroom while bounding any future hang.
+              timeout-minutes: 20
               run: cargo test --locked --features standalone
 
             - name: Stage release collateral
