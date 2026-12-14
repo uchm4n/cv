@@ -386,6 +386,7 @@ pub struct Supervisor {
     /// protection on and whether any valid owner session exists.
     password_enabled: bool,
     locked: bool,
+    last_scan_checked_at: Option<i64>,
     /// At most one update check (background or manual) runs at a time.
     update_check_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -728,12 +729,14 @@ impl Supervisor {
             loaded_revision: settings.revision,
             password_enabled: false,
             locked: false,
+            last_scan_checked_at: None,
             update_check_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             generation_liveness: att_handles,
             generation_liveness_fd: Some(att_liveness),
         };
         let mut supervisor = supervisor;
         supervisor.poll_lock_state();
+        supervisor.poll_scan_activity();
         supervisor.write_pids().map_err(|_| StandaloneError::BootFailed)?;
         supervisor.write_status().map_err(|_| StandaloneError::BootFailed)?;
         append_log(&supervisor.paths.logs, &supervisor.secrets, "serving generation ready");
@@ -764,6 +767,7 @@ impl Supervisor {
             login_startup: prefs.login_startup,
             update_version: super::updates::visible_notice(&super::updates::load_state(&self.paths.config))
                 .map(|notice| notice.version),
+            last_scan_checked_at: self.last_scan_checked_at,
         }
     }
 
@@ -791,6 +795,10 @@ impl Supervisor {
                 self.locked = true;
             }
         }
+    }
+
+    fn poll_scan_activity(&mut self) {
+        self.last_scan_checked_at = tray::read_last_scan_checked_at(&self.paths.database);
     }
 
     fn revision(&self) -> u64 {
@@ -3252,6 +3260,7 @@ fn supervise(
         tick = tick.wrapping_add(1);
         if tick.is_multiple_of(5) {
             supervisor.poll_lock_state();
+            supervisor.poll_scan_activity();
         }
         // ~30 s cadence for the file-only background gate; the check
         // itself runs on a side thread and never blocks this loop.
@@ -3638,9 +3647,32 @@ mod tests {
              password_enabled INTEGER NOT NULL, session_epoch INTEGER NOT NULL); \
              CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, \
              last_activity INTEGER NOT NULL, payload TEXT NOT NULL DEFAULT '{}'); \
+             CREATE TABLE scan_sources (enabled INTEGER NOT NULL, last_fetched_at TEXT); \
              INSERT INTO local_workspaces VALUES (1, 7, 0, 0);",
         )
         .expect("schema");
+    }
+
+    #[test]
+    fn status_polls_last_checked_scan_from_enabled_sources() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        create_unlocked_workspace_db(&roots);
+        let mut supervisor = start_fake(roots, FakeLauncher::new()).expect("fake start");
+        assert_eq!(supervisor.status().last_scan_checked_at, None);
+        let db = rusqlite::Connection::open(&supervisor.paths.database).expect("db");
+        db.execute("INSERT INTO scan_sources VALUES (1, '2026-12-15 02:00:00')", [])
+            .expect("source");
+        let expected: i64 = db
+            .query_row(
+                "SELECT CAST(strftime('%s', '2026-12-15 02:00:00') AS INTEGER)",
+                [],
+                |row| row.get(0),
+            )
+            .expect("expected");
+        supervisor.poll_scan_activity();
+        assert_eq!(supervisor.status().last_scan_checked_at, Some(expected));
+        supervisor.shutdown().expect("shutdown");
     }
 
     #[test]

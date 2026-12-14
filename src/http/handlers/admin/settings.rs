@@ -444,6 +444,7 @@ fn runtime_status(settings: &Settings, runtime: &RuntimePaths) -> RuntimeStatus 
         scheduled_scans: settings.scheduled_scans,
         login_startup: settings.login_startup,
         update_version: None,
+        last_scan_checked_at: None,
     }
 }
 

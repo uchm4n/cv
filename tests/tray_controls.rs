@@ -30,6 +30,7 @@ fn status(locked: bool) -> RuntimeStatus {
         scheduled_scans: true,
         login_startup: false,
         update_version: None,
+        last_scan_checked_at: None,
     }
 }
 
@@ -277,6 +278,84 @@ fn menu_reflects_status_preferences_and_port() {
     let mut stopped = status(false);
     stopped.services.clear();
     assert_eq!(tray::MenuModel::new(stopped).health(), tray::TrayHealth::Error);
+}
+
+#[test]
+fn scheduled_scan_last_checked_line_is_muted_and_conditional() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("now")
+        .as_secs() as i64;
+    let mut recent = status(false);
+    recent.last_scan_checked_at = Some(now - 50);
+    let model = tray::MenuModel::new(recent);
+    let items = model.items();
+    let scheduled_index = items
+        .iter()
+        .position(|item| item.action == Some(Action::ToggleScheduled))
+        .expect("scheduled item");
+    let info = &items[scheduled_index + 1];
+    assert!(info.label.starts_with("Last checked "), "{}", info.label);
+    assert!(info.label.ends_with(" ago"), "{}", info.label);
+    assert!(info.action.is_none() && !info.enabled && !info.separator);
+
+    let mut disabled = status(false);
+    disabled.scheduled_scans = false;
+    disabled.last_scan_checked_at = Some(now - 50);
+    assert!(
+        !tray::MenuModel::new(disabled)
+            .items()
+            .iter()
+            .any(|item| item.label.starts_with("Last checked ")),
+        "paused scheduled scans hide the counter"
+    );
+    assert!(
+        !tray::MenuModel::new(status(false))
+            .items()
+            .iter()
+            .any(|item| item.label.starts_with("Last checked ")),
+        "no fetched source hides the counter"
+    );
+}
+
+#[test]
+fn relative_time_matches_web_ui() {
+    assert_eq!(tray::format_elapsed(0), "0s ago");
+    assert_eq!(tray::format_elapsed(-5), "0s ago");
+    assert_eq!(tray::format_elapsed(30), "30s ago");
+    assert_eq!(tray::format_elapsed(5 * 60), "5m ago");
+    assert_eq!(tray::format_elapsed(2 * 3600), "2h ago");
+    assert_eq!(tray::format_elapsed(24 * 3600), "1d ago");
+    assert_eq!(tray::format_elapsed(45 * 24 * 3600), "1mo ago");
+    assert_eq!(tray::format_elapsed(400 * 24 * 3600), "1y ago");
+}
+
+#[test]
+fn last_checked_scan_time_uses_enabled_sources() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = dir.path().join("database.sqlite");
+    let db = rusqlite::Connection::open(&database).expect("db");
+    db.execute_batch(
+        "CREATE TABLE scan_sources (enabled INTEGER NOT NULL, last_fetched_at TEXT); \
+         INSERT INTO scan_sources VALUES (1, '2026-12-15 02:00:00'), \
+         (1, '2026-12-15 03:00:00'), (0, '2026-12-15 04:00:00'), (1, NULL);",
+    )
+    .expect("schema");
+    let expected: i64 = db
+        .query_row(
+            "SELECT CAST(strftime('%s', '2026-12-15 03:00:00') AS INTEGER)",
+            [],
+            |row| row.get(0),
+        )
+        .expect("expected");
+    assert_eq!(tray::read_last_scan_checked_at(&database), Some(expected));
+
+    db.execute("DELETE FROM scan_sources", []).expect("clear");
+    assert_eq!(tray::read_last_scan_checked_at(&database), None);
+    assert_eq!(
+        tray::read_last_scan_checked_at(&dir.path().join("missing.sqlite")),
+        None
+    );
 }
 
 #[test]

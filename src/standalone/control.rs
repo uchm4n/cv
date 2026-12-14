@@ -123,6 +123,9 @@ pub struct RuntimeStatus {
     /// Version string only: no URLs or titles reach the tray surface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_version: Option<String>,
+    /// Unix seconds of the newest fetch across enabled scan sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scan_checked_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -80,6 +80,14 @@ impl MenuModel {
         format!("Version {}", env!("CARGO_PKG_VERSION"))
     }
 
+    pub fn last_checked_text(&self) -> Option<String> {
+        if !self.status.scheduled_scans {
+            return None;
+        }
+        let checked = self.status.last_scan_checked_at?;
+        Some(format!("Last checked {}", format_elapsed(unix_now_secs() - checked)))
+    }
+
     pub fn allowed(&self, action: Action) -> bool {
         !self.status.locked || action.allowed_when_locked()
     }
@@ -109,7 +117,7 @@ impl MenuModel {
         let mut force_quit = item(Action::ForceQuit, "Force Quit");
         force_quit.enabled = self.status.busy && self.allowed(Action::ForceQuit);
 
-        vec![
+        let mut entries = vec![
             MenuItemModel {
                 action: None,
                 label: self.status_text(),
@@ -128,6 +136,17 @@ impl MenuModel {
             item(Action::OpenDashboard, "Dashboard"),
             item(Action::OpenCv, "Open CV"),
             scheduled,
+        ];
+        if let Some(label) = self.last_checked_text() {
+            entries.push(MenuItemModel {
+                action: None,
+                label,
+                checked: false,
+                enabled: false,
+                separator: false,
+            });
+        }
+        entries.extend([
             separator(),
             item(Action::OpenData, "Open Data Folder"),
             item(Action::OpenLogs, "View Logs"),
@@ -142,8 +161,33 @@ impl MenuModel {
             item(Action::Restart, "Restart"),
             item(Action::Quit, "Quit"),
             force_quit,
-        ]
+        ]);
+        entries
     }
+}
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+pub fn format_elapsed(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    for (size, unit) in [
+        (365 * 86_400, "y"),
+        (30 * 86_400, "mo"),
+        (86_400, "d"),
+        (3_600, "h"),
+        (60, "m"),
+        (1, "s"),
+    ] {
+        if seconds >= size {
+            return format!("{}{} ago", seconds / size, unit);
+        }
+    }
+    "0s ago".to_string()
 }
 
 /// Manual launches open the browser when the preference allows; a
@@ -235,6 +279,24 @@ pub fn read_lock_state(database: &Path) -> Option<LockState> {
         session_epoch,
         valid_owner_sessions,
     })
+}
+
+/// Unix seconds of the newest fetch across enabled scan sources, if
+/// any source has been fetched. Missing tables or databases simply
+/// report no timestamp (the tray hides the line).
+pub fn read_last_scan_checked_at(database: &Path) -> Option<i64> {
+    let connection =
+        rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    connection.busy_timeout(Duration::from_millis(200)).ok()?;
+    connection
+        .query_row(
+            "SELECT MAX(CAST(strftime('%s', last_fetched_at) AS INTEGER)) \
+             FROM scan_sources WHERE enabled != 0 AND last_fetched_at IS NOT NULL",
+            [],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
 }
 
 /// The URL an Open action hands to the OS: a one-use ticket URL for
@@ -528,7 +590,10 @@ struct NativeTray {
     initial: RuntimeStatus,
     event_loop: tao::event_loop::EventLoop<Wake>,
     tray: tray_icon::TrayIcon,
+    menu: muda::Menu,
     status_item: muda::MenuItem,
+    last_checked_item: Option<muda::MenuItem>,
+    last_checked_position: usize,
     items: Vec<(Action, NativeItem)>,
 }
 
@@ -551,12 +616,17 @@ impl NativeTray {
         menu.append(&muda::PredefinedMenuItem::separator()).map_err(|_| ())?;
 
         let mut items = Vec::new();
+        let mut next_position = 3usize;
+        let mut last_checked_position = 6usize;
         for entry in model.items().into_iter().skip(3) {
             if entry.separator {
                 menu.append(&muda::PredefinedMenuItem::separator()).map_err(|_| ())?;
+                next_position += 1;
                 continue;
             }
-            let action = entry.action.expect("non-separator item carries an action");
+            let Some(action) = entry.action else {
+                continue;
+            };
             let id = muda::MenuId::new(action_id(action));
             if matches!(action, Action::ToggleScheduled | Action::ToggleStartup) {
                 let check = muda::CheckMenuItem::with_id(id, entry.label, entry.enabled, entry.checked, None);
@@ -567,12 +637,24 @@ impl NativeTray {
                 menu.append(&normal).map_err(|_| ())?;
                 items.push((action, NativeItem::Normal(normal)));
             }
+            next_position += 1;
+            if action == Action::ToggleScheduled {
+                last_checked_position = next_position;
+            }
         }
+        let last_checked_item = match model.last_checked_text() {
+            Some(label) => {
+                let item = muda::MenuItem::with_id(muda::MenuId::new("last_checked"), label, false, None);
+                menu.insert(&item, last_checked_position).map_err(|_| ())?;
+                Some(item)
+            }
+            None => None,
+        };
 
         let icon =
             tray_icon::Icon::from_rgba(TRAY_ICON_RGBA.to_vec(), TRAY_ICON_SIZE, TRAY_ICON_SIZE).map_err(|_| ())?;
         let builder = tray_icon::TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
+            .with_menu(Box::new(menu.clone()))
             .with_tooltip(model.status_text());
         #[cfg(target_os = "macos")]
         let builder = builder.with_icon_templated(icon);
@@ -584,19 +666,37 @@ impl NativeTray {
             initial: model.status.clone(),
             event_loop,
             tray,
+            menu,
             status_item,
+            last_checked_item,
+            last_checked_position,
             items,
         })
     }
 
     fn apply(
+        menu: &muda::Menu,
         tray: &tray_icon::TrayIcon,
         status_item: &muda::MenuItem,
+        last_checked_item: &mut Option<muda::MenuItem>,
+        last_checked_position: usize,
         items: &[(Action, NativeItem)],
         model: &MenuModel,
     ) {
         status_item.set_text(model.status_text());
         let _ = tray.set_tooltip(Some(model.status_text()));
+        if let Some(label) = model.last_checked_text() {
+            if let Some(item) = last_checked_item.as_ref() {
+                item.set_text(label);
+            } else {
+                let item = muda::MenuItem::with_id(muda::MenuId::new("last_checked"), label, false, None);
+                if menu.insert(&item, last_checked_position).is_ok() {
+                    *last_checked_item = Some(item);
+                }
+            }
+        } else if let Some(item) = last_checked_item.take() {
+            let _ = menu.remove(&item);
+        }
         let entries = model.items();
         for (action, item) in items {
             let Some(entry) = entries.iter().find(|entry| entry.action == Some(*action)) else {
@@ -622,7 +722,10 @@ impl NativeTray {
             initial,
             mut event_loop,
             tray,
+            menu,
             status_item,
+            mut last_checked_item,
+            last_checked_position,
             items,
         } = self;
         let mut model = MenuModel::new(initial);
@@ -641,7 +744,15 @@ impl NativeTray {
                 tao::event::Event::MainEventsCleared => match status.try_recv() {
                     Ok(next) => {
                         model = MenuModel::new(next);
-                        Self::apply(&tray, &status_item, &items, &model);
+                        Self::apply(
+                            &menu,
+                            &tray,
+                            &status_item,
+                            &mut last_checked_item,
+                            last_checked_position,
+                            &items,
+                            &model,
+                        );
                     }
                     Err(TryRecvError::Disconnected) => {
                         *control_flow = tao::event_loop::ControlFlow::Exit;
