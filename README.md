@@ -13,7 +13,7 @@ You always press the final submit button.
 
 ## Download
 
-Grab the latest release from the [Releases page](releases/latest) — one self-contained
+Grab the latest release from the [Releases page](releases) — one self-contained
 app per platform, no runtime, database server, or installer to manage:
 
 | Platform | Download |
@@ -129,26 +129,11 @@ protocol (replace the placeholders; never commit a real key):
 ```bash
 # Examples: 
 
-# Chat Completions (OpenRouter default; mistral/groq/deepseek/xai/custom work too)
+# Major AI providers, mistral/groq/deepseek/xai/ and custom works too
 AI_PROVIDER=openrouter
 AI_MODEL=openai/gpt-4o-mini
 AI_API_KEY=<openrouter-key>
 
-# Messages (direct Anthropic, Anthropic key and bare Anthropic model id)
-AI_PROVIDER=anthropic
-AI_MODEL=<anthropic-model-id>
-AI_API_KEY=<anthropic-key>
-
-# Gemini (bare model id, no models/ prefix)
-AI_PROVIDER=gemini
-AI_MODEL=<gemini-model-id>
-AI_API_KEY=<google-key>
-
-# Custom OpenAI-compatible endpoint (explicit base required)
-AI_PROVIDER=custom
-AI_BASE_URL=https://example.com/v1
-AI_MODEL=<model-id>
-AI_API_KEY=<provider-key>
 ```
 
 ## Realtime locally
