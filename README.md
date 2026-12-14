@@ -1,6 +1,8 @@
 # CV
 
-**Your job search, in one desktop or web app.** Keep your CV in one place, scan job sites for
+**Your CV and job-search command center** 
+==
+Keep your CV in one place, scan job sites for
 new openings, let AI score them against your experience, generate a tailored CV and
 cover letter for the jobs worth pursuing, and have AI fill out the application form for you.
 You always press the final submit button.
