@@ -1,26 +1,24 @@
 name: Standalone
 
-# Build/verification jobs run on branches, tags, and pull requests and
-# never publish. The `publish` job runs only on a strict vX.Y.Z tag push,
-# behind the protected `release` environment, and creates a draft release
-# in this same public repository (see docs/releasing.md).
+# The workflow runs only on a strict vX.Y.Z release tag push, never on
+# branch pushes, pull requests, or manual dispatch. Build/verification
+# jobs never publish; the `publish` job runs behind the protected
+# `release` environment and creates a draft release in this same public
+# repository (see docs/releasing.md).
 # No signing is claimed beyond the ad-hoc macOS re-sign at packaging.
 # Per-target runtime reports remain required before a target is
 # advertised as supported.
 
 on:
-    workflow_dispatch:
     push:
-        branches: [main, master, 0.x]
         tags: ['v*.*.*']
-    pull_request:
 
 permissions:
     contents: read
 
 concurrency:
     group: ${{ github.workflow }}-${{ github.ref }}
-    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    cancel-in-progress: false
 
 jobs:
     verify:
@@ -203,8 +201,7 @@ jobs:
                   cargo build --release --locked --features standalone --target ${{ matrix.triple }}
                   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            - name: Materialize private canaries (trusted runs only)
-              if: github.event_name != 'pull_request'
+            - name: Materialize private canaries
               shell: bash
               env:
                   CV_PRIVATE_CANARIES: ${{ secrets.CV_PRIVATE_CANARIES }}
@@ -279,10 +276,9 @@ jobs:
         # Publication ONLY from a tag push. The `release` environment
         # (manual approval, tag-restricted deployments; see
         # docs/releasing.md) gates execution, and this job needs the
-        # verified build artifacts from this same run. It never runs
-        # for pull requests, branch pushes, or workflow_dispatch, and
-        # it performs no private checkout: inputs are the exact-name
-        # build artifacts plus the verify-job collateral only.
+        # verified build artifacts from this same run. It performs no
+        # private checkout: inputs are the exact-name build artifacts
+        # plus the verify-job collateral only.
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         needs: [verify, build]
         runs-on: ubuntu-latest
