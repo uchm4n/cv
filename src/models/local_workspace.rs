@@ -113,7 +113,7 @@ impl LocalWorkspace {
     /// revoke the owner's sessions and outstanding launch tickets in one
     /// transaction, then broadcast a non-sensitive lock instruction on
     /// the owner's private channels so live tabs disconnect and clear.
-    /// Shared by the web lock endpoint and the tray action path.
+    /// Used by sign-out and password transitions.
     pub async fn lock_owner() -> laravel::Result<()> {
         let workspace = Self::owner().await?;
         workspace.rotate_epoch(None, None).await?;

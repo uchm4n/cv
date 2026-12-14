@@ -76,6 +76,10 @@ impl MenuModel {
         )
     }
 
+    pub fn version_text(&self) -> String {
+        format!("Version {}", env!("CARGO_PKG_VERSION"))
+    }
+
     pub fn allowed(&self, action: Action) -> bool {
         !self.status.locked || action.allowed_when_locked()
     }
@@ -113,13 +117,18 @@ impl MenuModel {
                 enabled: false,
                 separator: false,
             },
+            MenuItemModel {
+                action: None,
+                label: self.version_text(),
+                checked: false,
+                enabled: false,
+                separator: false,
+            },
             separator(),
-            item(Action::OpenDashboard, "Open Dashboard"),
+            item(Action::OpenDashboard, "Dashboard"),
             item(Action::OpenCv, "Open CV"),
-            item(Action::OpenSettings, "Settings"),
             scheduled,
-            item(Action::OpenBrowser, "Open Automation Browser"),
-            item(Action::Lock, "Lock"),
+            separator(),
             item(Action::OpenData, "Open Data Folder"),
             item(Action::OpenLogs, "View Logs"),
             startup,
@@ -128,6 +137,7 @@ impl MenuModel {
                 None => item(Action::ShowUpdate, "Updates"),
             },
             separator(),
+            item(Action::OpenSettings, "Settings"),
             retry,
             item(Action::Restart, "Restart"),
             item(Action::Quit, "Quit"),
@@ -442,9 +452,7 @@ fn action_id(action: Action) -> &'static str {
         Action::OpenCv => "open_cv",
         Action::OpenSettings => "open_settings",
         Action::ToggleScheduled => "toggle_scheduled",
-        Action::OpenBrowser => "open_browser",
         Action::Restart => "restart",
-        Action::Lock => "lock",
         Action::OpenData => "open_data",
         Action::OpenLogs => "open_logs",
         Action::OpenStorage(_)
@@ -471,9 +479,7 @@ fn action_from_id(id: &str) -> Option<Action> {
         "open_cv" => Action::OpenCv,
         "open_settings" => Action::OpenSettings,
         "toggle_scheduled" => Action::ToggleScheduled,
-        "open_browser" => Action::OpenBrowser,
         "restart" => Action::Restart,
-        "lock" => Action::Lock,
         "open_data" => Action::OpenData,
         "open_logs" => Action::OpenLogs,
         "toggle_startup" => Action::ToggleStartup,
@@ -539,11 +545,13 @@ impl NativeTray {
         })));
         let menu = muda::Menu::new();
         let status_item = muda::MenuItem::with_id(muda::MenuId::new("status"), model.status_text(), false, None);
+        let version_item = muda::MenuItem::with_id(muda::MenuId::new("version"), model.version_text(), false, None);
         menu.append(&status_item).map_err(|_| ())?;
+        menu.append(&version_item).map_err(|_| ())?;
         menu.append(&muda::PredefinedMenuItem::separator()).map_err(|_| ())?;
 
         let mut items = Vec::new();
-        for entry in model.items().into_iter().skip(2) {
+        for entry in model.items().into_iter().skip(3) {
             if entry.separator {
                 menu.append(&muda::PredefinedMenuItem::separator()).map_err(|_| ())?;
                 continue;

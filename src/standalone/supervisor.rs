@@ -13,8 +13,6 @@ use super::StandaloneError;
 use super::assets;
 use super::child::{self, ChildConfig, Liveness};
 use super::control::{self, Action, RuntimeStatus, ServiceStatus};
-use crate::services::browser::{BrowserHandle, BrowserSettings, BrowserWindow};
-
 use super::credentials::{self, CredentialStore};
 use super::database;
 use super::handoff::Destination;
@@ -385,9 +383,8 @@ pub struct Supervisor {
     /// next restart reloads settings fresh.
     loaded_revision: u64,
     /// Last polled lock facts (see `poll_lock_state`): password
-    /// protection on, and whether a lock revoked every session since.
+    /// protection on and whether any valid owner session exists.
     password_enabled: bool,
-    lock_revoked: bool,
     locked: bool,
     /// At most one update check (background or manual) runs at a time.
     update_check_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -730,7 +727,6 @@ impl Supervisor {
             gen_started: process_started(std::process::id()),
             loaded_revision: settings.revision,
             password_enabled: false,
-            lock_revoked: false,
             locked: false,
             update_check_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             generation_liveness: att_handles,
@@ -778,18 +774,13 @@ impl Supervisor {
     }
 
     /// Refresh lock facts from the workspace DB: locked means no
-    /// owner session exists while password protection is on, or a
-    /// lock revoked every session and none has been minted since
-    /// (ticket exchange unprotected, password login protected). A
-    /// failed read keeps the last known state.
+    /// owner session exists while password protection is on. A failed
+    /// read keeps the last known state.
     fn poll_lock_state(&mut self) {
         match tray::read_lock_state(&self.paths.database) {
             Some(state) => {
                 self.password_enabled = state.password_enabled;
-                if state.valid_owner_sessions > 0 {
-                    self.lock_revoked = false;
-                }
-                self.locked = state.valid_owner_sessions == 0 && (state.password_enabled || self.lock_revoked);
+                self.locked = state.valid_owner_sessions == 0 && state.password_enabled;
             }
             // Fail closed: any unreadable workspace database —
             // missing included — means the lock state is unknown, so
@@ -834,7 +825,8 @@ impl Supervisor {
                 let destination = match action {
                     Action::OpenDashboard => Destination::Dashboard,
                     Action::OpenCv => Destination::Cv,
-                    _ => Destination::Settings,
+                    Action::OpenSettings => Destination::Settings,
+                    _ => unreachable!("handled open action"),
                 };
                 self.opener.open_destination(
                     &self.paths.config,
@@ -856,23 +848,6 @@ impl Supervisor {
                         &format!("scheduled scans toggle failed: {error}"),
                     ),
                 }
-                Ok(())
-            }
-            Action::OpenBrowser => {
-                self.open_automation_browser();
-                Ok(())
-            }
-            // Lock drops every live Reverb socket by restarting that
-            // one role; sessions/epochs are revoked by the web lock
-            // path (`LocalWorkspace::lock_owner`), which also sends
-            // this action. The tray path runs the same revocation
-            // alongside it via `dispatch_tray_action`.
-            Action::Lock => {
-                self.pending_storage = None;
-                self.pending_restore = false;
-                self.lock_revoked = true;
-                self.locked = true;
-                self.restart_reverb();
                 Ok(())
             }
             Action::OpenData => {
@@ -999,45 +974,6 @@ impl Supervisor {
         }
     }
 
-    /// Tray-channel entry point. A tray Lock must revoke sessions and
-    /// tickets (`LocalWorkspace::lock_owner`: epoch bump + session and
-    /// ticket deletion) alongside the supervisor `Lock` action, exactly
-    /// as the web lock path does before sending `Action::Lock`. All
-    /// other actions dispatch identically to inbox messages.
-    pub fn dispatch_tray_action(&mut self, action: Action) -> Result<(), StandaloneError> {
-        self.dispatch_tray_action_with(action, &Self::lock_owner_via_app)
-    }
-
-    /// Tray-channel dispatch with an injectable revocation step (tests
-    /// substitute success/failure without a framework app). A failed
-    /// revocation fails closed: Reverb still restarts so no private
-    /// frame can be delivered, the workspace is **not** marked locked,
-    /// and the error propagates so supervision surfaces it and exits
-    /// nonzero instead of serving on with valid sessions.
-    pub(crate) fn dispatch_tray_action_with(
-        &mut self,
-        action: Action,
-        revoker: &dyn Fn(&Supervisor) -> Result<(), StandaloneError>,
-    ) -> Result<(), StandaloneError> {
-        if action == Action::Lock {
-            match revoker(self) {
-                Ok(()) => {
-                    self.lock_revoked = true;
-                }
-                Err(error) => {
-                    append_log(
-                        &self.paths.logs,
-                        &self.secrets,
-                        &format!("tray lock revocation failed: {error}"),
-                    );
-                    self.restart_reverb();
-                    return Err(StandaloneError::BootFailed);
-                }
-            }
-        }
-        self.dispatch(action)
-    }
-
     /// Poll the background update gate (file reads only, no network).
     /// A due check is handed to [`Self::start_update_check`] on a side
     /// thread so supervision and startup are never blocked by it.
@@ -1113,38 +1049,6 @@ impl Supervisor {
             }
         });
         true
-    }
-
-    /// Run the web lock revocation in a short-lived framework scope
-    /// built from the serving web child's own environment, so the tray
-    /// and the browser share one lock implementation. The target
-    /// database is verified byte-for-byte against the supervisor's own
-    /// resolved database path first: a child config pointing anywhere
-    /// else (hosted layout, stale attempt) refuses to run at all.
-    fn lock_owner_via_app(&self) -> Result<(), StandaloneError> {
-        let http_config = self
-            .role_configs
-            .iter()
-            .find(|(role, _)| *role == Role::Http)
-            .map(|(_, config)| config.clone())
-            .ok_or(StandaloneError::BootFailed)?;
-        if !lock_target_ok(&http_config.overrides, &self.paths.database) {
-            return Err(StandaloneError::BootFailed);
-        }
-        let env = http_config.overrides.iter().cloned().collect();
-        let app = crate::configure()
-            .replace_env(env)
-            .with_env("APP_BASE_PATH", http_config.runtime.to_string_lossy().into_owned())
-            .create();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| StandaloneError::BootFailed)?;
-        runtime
-            .block_on(app.scope(async || crate::models::LocalWorkspace::lock_owner().await))
-            .map_err(|_| StandaloneError::BootFailed)?;
-        let _ = super::handoff::revoke_all_at(&self.paths.config, &self.generation);
-        Ok(())
     }
 
     /// Respawn every service that is not running (deliberate user
@@ -1384,43 +1288,6 @@ impl Supervisor {
         u64::try_from(user_id).ok()
     }
 
-    /// Open the dedicated automation browser on a side thread (the
-    /// supervision loop must stay responsive): the shared profile
-    /// browser on the effective Chrome debug port, attachable later
-    /// by the web child exactly like the web "open-browser" action.
-    fn open_automation_browser(&mut self) {
-        let settings = self.loaded_settings();
-        let executable = settings
-            .browser_executable
-            .clone()
-            .filter(|path| path.is_absolute())
-            .or_else(|| chromiumoxide::detection::default_executable(Default::default()).ok());
-        let Some(executable) = executable else {
-            append_log(&self.paths.logs, &self.secrets, "automation browser was not found");
-            return;
-        };
-        let window = match BrowserWindow::parse(settings.browser_window.as_str()) {
-            Ok(window) => window,
-            Err(_) => return,
-        };
-        let browser = BrowserSettings {
-            window,
-            profile_dir: self.paths.browser_profile.clone(),
-            executable: Some(executable),
-            ws_url: None,
-            debug_port: self.ports.chrome,
-            timeout: Duration::from_secs(settings.browser_timeout_seconds.max(1) as u64),
-            settle: Duration::from_millis(settings.browser_settle_ms as u64),
-            no_sandbox: false,
-            user_agent: None,
-        };
-        std::thread::spawn(move || {
-            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                let _ = runtime.block_on(async move { BrowserHandle::open(&browser).await });
-            }
-        });
-    }
-
     /// Consume every pending control message (including ones queued by a
     /// second launch during startup) in arrival order and dispatch them
     /// sequentially. Later messages apply to the state earlier ones
@@ -1527,31 +1394,6 @@ impl Supervisor {
             let _ = self.write_status();
         }
         Ok(degraded)
-    }
-
-    /// Restart only Reverb, disconnecting every live socket so no
-    /// frame can reach a tab that stayed subscribed through a lock.
-    fn restart_reverb(&mut self) {
-        if self.stopped || self.drain.is_some() {
-            return;
-        }
-        let Some(position) = self.services.iter().position(|(role, _)| *role == Role::Reverb) else {
-            return;
-        };
-        let (_, mut child) = self.services.remove(position);
-        terminate_child(&mut *self.launcher, Role::Reverb, &mut child, self.opts.teardown_grace);
-        match self.respawn(Role::Reverb) {
-            Ok(()) => {
-                append_log(&self.paths.logs, &self.secrets, "service reverb restarted for lock");
-                let _ = self.write_pids();
-                let _ = self.write_status();
-            }
-            Err(_) => append_log(
-                &self.paths.logs,
-                &self.secrets,
-                "service reverb could not be restarted for lock",
-            ),
-        }
     }
 
     fn respawn(&mut self, role: Role) -> Result<(), StandaloneError> {
@@ -2351,17 +2193,6 @@ fn run_update_check_via_app(
     Some(runtime.block_on(
         app.scope(async move || super::updates::check(&config_dir, manual, super::updates::now_secs()).await),
     ))
-}
-
-/// Whether a child config's `DATABASE_URL` targets exactly the
-/// supervisor-resolved standalone database. Anything else (missing,
-/// relative, or a hosted-layout path) refuses the tray lock path.
-fn lock_target_ok(overrides: &[(String, String)], database: &Path) -> bool {
-    let expected = database::url(database, false);
-    match (expected, overrides.iter().find(|(name, _)| name == "DATABASE_URL")) {
-        (Ok(expected), Some((_, actual))) => *actual == expected,
-        _ => false,
-    }
 }
 
 fn load_settings(config: &Path) -> Result<Settings, StandaloneError> {
@@ -3356,26 +3187,17 @@ fn supervise(
     let mut degraded_notified = false;
     loop {
         while let Ok(action) = actions.try_recv() {
-            let is_lock = action == Action::Lock;
-            match supervisor.dispatch_tray_action(action) {
-                Ok(()) => {
-                    if is_lock {
-                        tray::notify_with(
-                            &tray::SystemNotifier,
-                            &supervisor.loaded_settings(),
-                            tray::NotificationKind::Locked,
-                        );
-                    }
-                }
+            match supervisor.dispatch(action) {
+                Ok(()) => {}
                 Err(error) => {
                     append_log(
                         &supervisor.paths.logs,
                         &supervisor.secrets,
                         &format!("control action {action:?} failed: {error}"),
                     );
-                    // Surface failures beyond the log (e.g. a failed
-                    // lock revocation) with generic attention copy;
-                    // never a success claim for the failed action.
+                    // Surface failures beyond the log with generic
+                    // attention copy; never a success claim for the
+                    // failed action.
                     tray::notify_with(
                         &tray::SystemNotifier,
                         &supervisor.loaded_settings(),
@@ -3822,47 +3644,6 @@ mod tests {
     }
 
     #[test]
-    fn tray_lock_revocation_failure_fails_closed_without_claiming_locked() {
-        let _guard = unit_guard();
-        let (_dir, roots) = temp_roots();
-        create_unlocked_workspace_db(&roots);
-        let launcher = FakeLauncher::new();
-        let shared = launcher.shared_handle();
-        let mut supervisor =
-            Supervisor::start_inner(roots, Box::new(launcher), Box::new(NoopOpener), fast_opts()).expect("fake start");
-        let reverb_before = shared
-            .lock()
-            .expect("lock")
-            .spawned
-            .iter()
-            .filter(|(role, _, _, _)| *role == Role::Reverb)
-            .count();
-
-        let result = supervisor.dispatch_tray_action_with(Action::Lock, &|_| Err(StandaloneError::BootFailed));
-        assert!(result.is_err(), "failed revocation surfaces as an error");
-        assert!(
-            !supervisor.locked,
-            "failed revocation never claims the workspace is locked"
-        );
-        assert!(
-            shared.lock().expect("lock").terminated.contains(&Role::Reverb),
-            "private frames are still blocked by the Reverb restart"
-        );
-        assert_eq!(
-            shared
-                .lock()
-                .expect("lock")
-                .spawned
-                .iter()
-                .filter(|(role, _, _, _)| *role == Role::Reverb)
-                .count(),
-            reverb_before + 1,
-            "replacement Reverb serves no pre-lock sockets"
-        );
-        supervisor.shutdown().expect("shutdown");
-    }
-
-    #[test]
     fn missing_database_fails_closed_but_dashboard_reauth_stays_open() {
         let _guard = unit_guard();
         let (_dir, roots) = temp_roots();
@@ -3885,33 +3666,6 @@ mod tests {
             "dashboard reopen allowed"
         );
         supervisor.shutdown().expect("shutdown");
-    }
-
-    #[test]
-    fn tray_lock_revocation_success_locks() {
-        let _guard = unit_guard();
-        let (_dir, roots) = temp_roots();
-        create_unlocked_workspace_db(&roots);
-        let mut supervisor = start_fake(roots, FakeLauncher::new()).expect("fake start");
-        assert!(!supervisor.locked, "readable unlocked baseline before lock");
-        supervisor
-            .dispatch_tray_action_with(Action::Lock, &|_| Ok(()))
-            .expect("revoked lock dispatches");
-        assert!(supervisor.locked);
-        supervisor.shutdown().expect("shutdown");
-    }
-
-    #[test]
-    fn lock_target_must_match_supervisor_database() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let database = dir.path().join("data").join("database.sqlite");
-        let expected = database::url(&database, false).expect("db url");
-        assert!(lock_target_ok(&[("DATABASE_URL".to_string(), expected)], &database));
-        assert!(!lock_target_ok(
-            &[("DATABASE_URL".to_string(), "sqlite:/elsewhere/hosted.db".to_string())],
-            &database
-        ));
-        assert!(!lock_target_ok(&[], &database));
     }
 
     fn start_fake_opts(

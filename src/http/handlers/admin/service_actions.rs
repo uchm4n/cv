@@ -308,7 +308,6 @@ pub async fn store(
         "check-updates" => Some(Action::CheckUpdates),
         "quit" => Some(Action::Quit),
         "open-dashboard" => Some(Action::OpenDashboard),
-        "lock" => Some(Action::Lock),
         "open-logs" => Some(Action::OpenLogs),
         "export-workspace" => Some(Action::ExportWorkspace),
         "inspect-workspace" => Some(Action::InspectWorkspace),
@@ -348,10 +347,6 @@ pub async fn store(
         errors.add("action", "Unknown service action.");
         return Err(errors.into());
     };
-
-    if action == "lock" {
-        LocalWorkspace::lock_owner().await?;
-    }
 
     let Some(config) = config else {
         laravel::abort!(404);

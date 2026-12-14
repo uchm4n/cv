@@ -36,7 +36,6 @@ fn status(locked: bool) -> RuntimeStatus {
 #[test]
 fn locked_menu_blocks_sensitive_actions() {
     let locked = tray::MenuModel::new(status(true));
-    assert!(!locked.allowed(Action::OpenBrowser));
     assert!(locked.allowed(Action::Quit));
     for action in [
         Action::OpenCv,
@@ -53,12 +52,12 @@ fn locked_menu_blocks_sensitive_actions() {
     // while locked; privileged gates lift only once a valid session exists.
     assert!(locked.allowed(Action::OpenDashboard));
     // Recovery and exit stay available so a locked workspace is never a trap.
-    for action in [Action::Restart, Action::Retry, Action::Lock, Action::ForceQuit] {
+    for action in [Action::Restart, Action::Retry, Action::ForceQuit] {
         assert!(locked.allowed(action), "{action:?} stays available while locked");
     }
 
     let open = tray::MenuModel::new(status(false));
-    for action in [Action::OpenBrowser, Action::OpenDashboard, Action::ToggleStartup] {
+    for action in [Action::OpenDashboard, Action::ToggleStartup] {
         assert!(open.allowed(action), "{action:?} allowed while unlocked");
     }
 }
@@ -210,23 +209,32 @@ fn menu_reflects_status_preferences_and_port() {
     assert_eq!(model.health(), tray::TrayHealth::Running);
     assert!(model.status_text().contains("7123"), "{}", model.status_text());
 
-    let actions: Vec<Option<Action>> = model.items().iter().map(|item| item.action).collect();
+    let items = model.items();
+    assert_eq!(
+        items[1].label,
+        format!("Version {}", env!("CARGO_PKG_VERSION")),
+        "version line reflects the crate version"
+    );
+    assert!(!items[1].enabled);
+    assert!(items.iter().any(|item| item.label == "Dashboard"));
+    assert!(!items.iter().any(|item| item.label.contains("Automation Browser")));
+    let actions: Vec<Option<Action>> = items.iter().map(|item| item.action).collect();
     assert_eq!(
         actions,
         [
             None,
             None,
+            None,
             Some(Action::OpenDashboard),
             Some(Action::OpenCv),
-            Some(Action::OpenSettings),
             Some(Action::ToggleScheduled),
-            Some(Action::OpenBrowser),
-            Some(Action::Lock),
+            None,
             Some(Action::OpenData),
             Some(Action::OpenLogs),
             Some(Action::ToggleStartup),
             Some(Action::ShowUpdate),
             None,
+            Some(Action::OpenSettings),
             Some(Action::Retry),
             Some(Action::Restart),
             Some(Action::Quit),

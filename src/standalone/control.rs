@@ -33,14 +33,7 @@ pub enum Action {
     /// Flip the scheduled-scans preference through the settings
     /// revision API (tray check item; the scheduler reads the file).
     ToggleScheduled,
-    /// Open the dedicated automation browser profile.
-    OpenBrowser,
     Restart,
-    /// Lock the workspace: the supervisor restarts Reverb so every
-    /// live socket drops. The web lock path revokes sessions before
-    /// sending this; the tray path runs the same `lock_owner()`
-    /// revocation alongside it (see `dispatch_tray_action`).
-    Lock,
     OpenData,
     OpenLogs,
     OpenStorage(super::storage::StorageKind),
@@ -81,13 +74,13 @@ impl Action {
     /// Whether the action stays available while the workspace is
     /// locked. Dashboard reopen is the reauthentication path (ticket
     /// exchange or the login page mints the replacement session), so
-    /// it — plus Lock, lifecycle recovery, and exit — stays reachable;
-    /// every other destination, OS-open, and preference action is
-    /// privileged and blocked until a valid session exists again.
+    /// it — plus lifecycle recovery and exit — stays reachable; every
+    /// other destination, OS-open, and preference action is privileged
+    /// and blocked until a valid session exists again.
     pub fn allowed_when_locked(self) -> bool {
         matches!(
             self,
-            Action::OpenDashboard | Action::Lock | Action::Retry | Action::Restart | Action::Quit | Action::ForceQuit
+            Action::OpenDashboard | Action::Retry | Action::Restart | Action::Quit | Action::ForceQuit
         )
     }
 }
@@ -113,9 +106,8 @@ pub struct RuntimeStatus {
     pub ports: Ports,
     pub services: Vec<ServiceStatus>,
     pub revision: u64,
-    /// The workspace is locked (password on with no owner session, or
-    /// a tray/web lock since revoked every session). Drives tray menu
-    /// gating; never carries credential material.
+    /// The workspace is locked (password on with no owner session).
+    /// Drives tray menu gating; never carries credential material.
     #[serde(default)]
     pub locked: bool,
     /// A drain (quit/restart in progress) is in flight.

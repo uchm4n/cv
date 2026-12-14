@@ -108,8 +108,6 @@ pub fn routes(route: &mut Router) {
             #[cfg(feature = "standalone")]
             route.delete("/settings/password", admin::local_password::destroy);
             #[cfg(feature = "standalone")]
-            route.post("/lock", admin::local_lock::store);
-            #[cfg(feature = "standalone")]
             route.post("/settings/ai-tests", admin::ai_tests::store);
             #[cfg(feature = "standalone")]
             route.get("/settings", admin::settings::index);

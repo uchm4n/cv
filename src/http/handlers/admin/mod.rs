@@ -9,8 +9,6 @@ pub mod cv_exports;
 pub mod cv_imports;
 pub mod dashboard;
 #[cfg(feature = "standalone")]
-pub mod local_lock;
-#[cfg(feature = "standalone")]
 pub mod local_password;
 #[cfg(feature = "standalone")]
 pub mod local_sessions;

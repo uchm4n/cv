@@ -1,6 +1,6 @@
 import { useEcho } from '@laravel/echo-react';
 import { Link, usePage } from '@inertiajs/react';
-import { CalendarClock, FilePenLine, FileText, LayoutDashboard, Lock, LogOut, Settings } from 'lucide-react';
+import { CalendarClock, FilePenLine, FileText, LayoutDashboard, LogOut, Settings } from 'lucide-react';
 import type { ReactNode } from 'react';
 
 import { Badge } from '@/components/ui/badge';
@@ -57,7 +57,7 @@ function initials(name: string) {
 }
 
 export default function AdminLayout({ active, children }: AdminLayoutProps) {
-    const { auth, status, local_password, local_standalone, update_version } = usePage<SharedData>().props;
+    const { auth, status, local_standalone, update_version } = usePage<SharedData>().props;
     const user = auth.user;
     const navItems = local_standalone ? [...baseNavItems, settingsNavItem] : baseNavItems;
 
@@ -128,18 +128,6 @@ export default function AdminLayout({ active, children }: AdminLayoutProps) {
                                 <Badge variant="secondary" className="capitalize">
                                     {user.role}
                                 </Badge>
-                                {local_password && (
-                                    <Link
-                                        href="/admin/lock"
-                                        method="post"
-                                        as="button"
-                                        onSuccess={broadcastLock}
-                                        className="inline-flex items-center gap-2 rounded-md px-3 py-2 text-sm font-medium text-sidebar-foreground/80 transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
-                                    >
-                                        <Lock className="size-4" />
-                                        Lock
-                                    </Link>
-                                )}
                                 <Link
                                     href="/admin/logout"
                                     method="post"

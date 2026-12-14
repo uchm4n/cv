@@ -232,7 +232,7 @@ async fn old_websocket_stops_receiving(app: Application) -> laravel::Result<()> 
         .await
         .assert_ok();
 
-    app.post("/admin/lock")
+    app.post("/admin/logout")
         .header("origin", "http://127.0.0.1:7000")
         .with_cookies_from(&logged_in)
         .await

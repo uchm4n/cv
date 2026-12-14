@@ -1,5 +1,4 @@
-import { router, useForm } from '@inertiajs/react';
-import { useState } from 'react';
+import { useForm } from '@inertiajs/react';
 
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -12,7 +11,6 @@ interface SecurityPanelProps {
 export default function SecurityPanel({ passwordEnabled }: SecurityPanelProps) {
     const setForm = useForm({ current_password: '', password: '', password_confirmation: '' });
     const disableForm = useForm({ current_password: '' });
-    const [locking, setLocking] = useState(false);
 
     return (
         <div className="space-y-6">
@@ -145,28 +143,6 @@ export default function SecurityPanel({ passwordEnabled }: SecurityPanelProps) {
                             </Button>
                         </form>
                     )}
-                </CardContent>
-            </Card>
-
-            <Card>
-                <CardHeader>
-                    <CardTitle>Lock</CardTitle>
-                    <CardDescription>
-                        Locking signs out every tab, revokes outstanding launch tickets, and drops live connections.
-                    </CardDescription>
-                </CardHeader>
-                <CardContent>
-                    <Button
-                        type="button"
-                        variant="outline"
-                        disabled={locking}
-                        onClick={() => {
-                            setLocking(true);
-                            router.post('/admin/lock', {}, { onFinish: () => setLocking(false) });
-                        }}
-                    >
-                        {locking ? 'Locking…' : 'Lock workspace'}
-                    </Button>
                 </CardContent>
             </Card>
         </div>

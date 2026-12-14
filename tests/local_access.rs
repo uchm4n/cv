@@ -740,7 +740,7 @@ async fn password_must_be_6_to_72_bytes_and_confirmed(app: Application) -> larav
 }
 
 #[laravel::test(app = local_app)]
-async fn lock_revokes_all_tabs(app: Application) -> laravel::Result<()> {
+async fn logout_revokes_all_tabs_and_tickets(app: Application) -> laravel::Result<()> {
     let owner = owner(true).await?;
     let old_epoch = current_epoch().await;
 
@@ -750,7 +750,7 @@ async fn lock_revokes_all_tabs(app: Application) -> laravel::Result<()> {
     tab_two.assert_redirect_to("/admin");
     app.get("/admin").with_cookies_from(&tab_two).await.assert_ok();
 
-    app.post("/admin/lock")
+    app.post("/admin/logout")
         .header("origin", ORIGIN)
         .with_cookies_from(&tab_one)
         .await
@@ -759,7 +759,7 @@ async fn lock_revokes_all_tabs(app: Application) -> laravel::Result<()> {
     let new_epoch = current_epoch().await;
     assert!(new_epoch > old_epoch);
 
-    // Both the locking tab and the sleeping second tab lose access.
+    // Both the signing-out tab and the sleeping second tab lose access.
     app.get("/admin")
         .with_cookies_from(&tab_one)
         .await
@@ -773,19 +773,18 @@ async fn lock_revokes_all_tabs(app: Application) -> laravel::Result<()> {
         .await
         .assert_redirect_to("/admin/login");
 
-    // Guests and non-owners cannot lock or change the password.
+    // The removed manual lock endpoint stays gone; guests still cannot sign out.
     app.post("/admin/lock")
+        .header("origin", ORIGIN)
+        .with_cookies_from(&tab_one)
+        .await
+        .assert_status(404);
+    app.post("/admin/logout")
         .header("origin", ORIGIN)
         .await
         .assert_redirect_to("/admin/login");
-    let other = User::factory().create().await?;
-    app.post("/admin/lock")
-        .header("origin", ORIGIN)
-        .acting_as(&other)
-        .await
-        .assert_status(403);
 
-    // With protection off, lock still revokes tabs and outstanding tickets,
+    // With protection off, logout still revokes tabs and outstanding tickets,
     // and a fresh ticket (a relaunch) is the way back in.
     let disabled = false;
     let zero: i64 = 0;
@@ -798,7 +797,7 @@ async fn lock_revokes_all_tabs(app: Application) -> laravel::Result<()> {
     tab_two.assert_ok();
     let outstanding = ticket_for(Destination::Cv);
 
-    app.post("/admin/lock")
+    app.post("/admin/logout")
         .header("origin", ORIGIN)
         .with_cookies_from(&tab_one)
         .await
