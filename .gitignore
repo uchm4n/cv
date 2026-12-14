@@ -35,3 +35,4 @@ docs/
 .agents/
 __pycache__/
 scripts
+packaging/
