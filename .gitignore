@@ -31,3 +31,5 @@ opencode.json
 .DS_Store
 /private/
 docs/
+.agents/
+__pycache__/

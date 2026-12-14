@@ -36,6 +36,8 @@ This is a full-stack Laravel for Rust application with an Inertia + React + Type
 
 ## Skills
 
+(Note: These skills are not publicly available. They are only accessible to the owner of this repository.)
+
 Load the relevant skill under `.agents/skills/` when working on these areas:
 
 - `writing-laravel-rust-apps` — Locating version-matched framework docs, application structure, resource handlers, action functions, and Rust style.
