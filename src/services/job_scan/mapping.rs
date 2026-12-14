@@ -140,7 +140,7 @@ pub fn ground_description(mapping: &mut SourceMapping, raw: &str) -> Option<Stri
                     Node::Text(text) => Some(text.as_ref()),
                     _ => None,
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<&str>>()
                 .join(" ");
             let len = text.split_whitespace().count();
             let collapsed_len = text.split_whitespace().map(str::len).sum::<usize>() + len.saturating_sub(1);
