@@ -1,8 +1,9 @@
 # CV
 
-**Your CV and job-search command center — a self-hosted app you own.**
-
-Your CV shouldn't be a file you keep re-exporting and reformatting for every application. CV keeps it as structured data in a workspace you control, then renders the public page, the PDF, and job-tailored versions from that same source. Run it as a local desktop app (system tray, everything on your machine) or self-host the web edition. Bring your own AI provider key for the optional AI features — scanning, tailoring and application help — and you always press the final submit.
+**Your job search, in one desktop app.** Keep your CV in one place, scan job sites for
+new openings, let AI score them against your experience, generate a tailored CV and
+cover letter for the jobs worth pursuing, and have AI fill out the application form for
+you — you always press the final submit button.
 
 ## Demo
 
@@ -10,9 +11,10 @@ Your CV shouldn't be a file you keep re-exporting and reformatting for every app
 
 ## Download
 
-Grab the latest release from the [Releases page](releases/latest) — one self-contained binary per platform, no runtime or database server to install:
+Grab the latest release from the [Releases page](releases/latest) — one self-contained
+app per platform, no runtime, database server, or installer to manage:
 
-| Platform | Asset |
+| Platform | Download |
 |---|---|
 | macOS (Apple silicon) | `cv-macos-arm64.zip` |
 | macOS (Intel) | `cv-macos-x64.zip` |
@@ -20,36 +22,86 @@ Grab the latest release from the [Releases page](releases/latest) — one self-c
 | Linux (x64) | `cv-linux-x64` |
 | Linux (ARM64) | `cv-linux-arm64` |
 
-Verify your download against `SHA256SUMS` in the same release. Binaries are unsigned (macOS is ad-hoc signed, not notarized), so your OS may warn on first launch — see [INSTALL.md](INSTALL.md) for the exact macOS “Open Anyway”/`xattr` steps and per-platform notes. On Linux the tray needs GTK 3 and an AppIndicator library; without an indicator host the app still runs headless with full browser controls.
+Verify your download against `SHA256SUMS` in the same release. The binaries are not
+signed by Apple or Microsoft (macOS builds are ad-hoc signed, not notarized), so your
+system will warn on first launch — [INSTALL.md](INSTALL.md) has the exact steps per
+platform, including the macOS “Open Anyway” and terminal options.
 
-## Features
+**What to expect on first launch**
 
-- **A resume site built from your own data.** One page rendered from a database you control; change the data and the page follows.
-- **One-click PDF.** A print-ready A4 CV generated on the server, from the same data.
-- **More than one CV.** Keep separate profiles (full-stack, AI-focused) plus tailored variants with explicit lineage, and choose which one the site shows.
-- **Intro audio and video.** Optional media on the public page, hidden until a visitor asks for it.
-- **Start from anywhere.** Onboarding wizard with manual entry, JSON import/export, and consent-gated AI extraction from a text PDF — your data is only ever sent to the provider you configured, after you approve the exact destination.
-- **Tailor your CV to a job with AI.** Pasted job descriptions become tailored versions that speak to the role, strictly from your real experience.
-- **Know if a job is worth your time.** The scanner fetches postings and scores them against your profile before you apply.
-- **Apply with AI — you press submit.** It fills the form in a visible Chrome window, pauses for logins/CAPTCHAs, then stops before the final button.
-- **Track every application.** Pipelines hold postings, tailored CVs, cover letters and apply runs in one place.
-- **Local-first desktop app.** SQLite-backed workspace with tray controls, optional password lock, scheduled scans, and portable ZIP backup/restore to move between machines.
+- Everything runs locally on your computer; your CV data and workspace stay on your
+  machine. You need internet access only for features you turn on: job-site scanning,
+  AI features you configure, and the optional daily update check.
+- The onboarding wizard helps you start: type your CV in manually, import a JSON
+  export, or import a text PDF (with your consent, AI can read it into a draft).
+- AI features are optional and bring-your-own-key: choose one of 11 provider presets
+  (OpenRouter, OpenAI, OpenCode, OpenCode Go, Anthropic, Gemini, Mistral, Groq,
+  DeepSeek, xAI, or a custom OpenAI-compatible endpoint) and paste your API key in
+  Settings. The key is stored in your operating system's credential store.
+- Job scanning and application filling drive a real Chrome window, so Google Chrome
+  must be installed on the machine where you run them.
+
+## What CV does
+
+**1. Keep your CV in one place.**
+Your CV is structured data in your own local workspace instead of a document you
+re-export for every application. CV renders a clean public CV page and a print-ready
+PDF from that data. Keep multiple profiles (for example a general CV and a more
+focused one) and tailored variants with clear lineage, and pick which profile is
+active. You can also add optional intro audio/video to your public page.
+
+**2. Scan job listing sites on a schedule.**
+Add the job sites you follow and let CV check them for new openings on a schedule you
+control, or scan on demand. A built-in **picker** lets you click the exact elements on
+a site you want to track — title, company, description, location, and so on — so CV
+works with arbitrary job boards and career pages. For sites that need a login, sign in
+once in the dedicated Chrome window and later scans reuse that session. Found jobs
+land in your pipeline and on a scan timeline.
+
+**3. See which jobs are worth your time.**
+AI reads each job description and evaluates it against your actual CV data, assigning
+a score and fit summary so you can prioritize the strong matches. Everything stays in
+your pipeline, where you can review, filter, and manage postings.
+
+**4. Tailor your CV and cover letter for a job.**
+For an evaluated job, generate a version of your CV tailored to the role and a matching
+cover letter — strictly from your real experience, without inventing anything. Each
+tailored document is saved with its job, so you can review or edit it before sending.
+
+**5. Let AI fill out the application — you press submit.**
+Click Apply on an evaluated job and CV opens the application page in a visible Chrome
+window, fills in the form, and attaches your tailored CV and cover letter (generating
+them first if needed). If it hits a login, CAPTCHA, or two-factor prompt, it pauses and
+waits for you to finish that step, then continues in the same tab. Consent, terms, and
+EEO questions are left for you. **It always stops before the final Submit button** so
+you can review the application and submit it yourself.
+
+**6. Track everything, privately.**
+A local workspace backed by SQLite keeps your profiles, pipelines, scans, tailored
+documents, and application runs together. An optional password lock protects access,
+the system tray gives quick controls (open dashboard, lock, pause scheduled scans,
+quit), and portable ZIP backup/restore moves your workspace between machines. Your
+data is yours — no account, no subscription, no cloud lock-in.
 
 ## Why it's useful
 
-- **You own it.** Self-hosted or local, your data in your database, no subscription, no lock-in.
-- **AI on your side of the table.** It reads, scores and drafts. You decide, and you send.
-- **One source of truth.** The page, the PDF and every tailored version come from the same data.
+- **You own it.** Local-first desktop app, your data on your machine, no subscription.
+- **AI on your side of the table.** It reads, scores, tailors, and fills forms. You
+  decide, and you send.
+- **One source of truth.** Your public page, PDF, tailored CVs, and cover letters all
+  come from the same CV data.
 
 ## Tech stack
 
 - **Rust** on **Laravel for Rust** — routing, ORM, migrations, queues
 - **Jinja templates and plain CSS** for the public CV page
 - **ironpress** for HTML to PDF, in-process, no headless browser
-- **SQLite** locally (standalone app), Postgres hosted
+- **SQLite** locally (desktop app), Postgres for hosted deployments
 - **React, Inertia and Tailwind** for the admin/editor UI
 
-## Run it
+## Build and run from source
+
+### Hosted / development setup
 
 ```bash
 cp .env.example .env
@@ -59,7 +111,7 @@ npm install
 cargo run -- migrate
 cargo run -- db:seed
 cargo run
-# or just run
+# or run everything together
 npm run dev
 ```
 
@@ -82,7 +134,7 @@ update only the port and host lines to match `.env.example` — `APP_URL`,
 leave every secret (`APP_KEY`, `REVERB_APP_SECRET`, API keys) exactly as is.
 Explicit values already in your `.env` always win over these defaults.
 
-## Standalone desktop app (optional)
+### Desktop app build
 
 ```bash
 npm run build
@@ -96,11 +148,11 @@ build from `npm run build:standalone` runs the same way from
 `target/standalone-isolated/release/cv-rust` (or `npm run run:standalone`).
 Prefixing `HOME=<scratch-dir>` is only for throwaway test instances that
 must not touch your real workspace data. When password protection is
-enabled, the standalone sign-in asks for the workspace password only —
-no email. A first launch with setup incomplete opens the onboarding
-wizard; with an active profile it opens the dashboard.
+enabled, the desktop sign-in asks for the workspace password only — no
+email. A first launch with setup incomplete opens the onboarding wizard;
+with an active profile it opens the dashboard.
 
-The standalone build runs one supervised local workspace (web, queue,
+The desktop build runs one supervised local workspace (web, queue,
 scheduler, Reverb) bound to loopback, with a system tray as its control
 surface: status with the effective port, Open Dashboard/CV/Settings,
 scheduled scans and launch-at-startup toggles (the same revision-guarded
@@ -143,24 +195,10 @@ macOS assets contain only `CV.app` (executable, `Info.plist`, icon,
 `LICENSE.md`, and third-party notices generated from `LICENSE.md`, the
 font licenses in `public/fonts/`, and the `Cargo.lock` inventory).
 `verify_release.py` fails closed on a missing, extra, or canary-bearing
-artifact (including UTF-16LE) without printing matched content; an
-optional private canary list can be supplied with `--canary-file` or
-`CV_PRIVATE_CANARY_FILE` by a trusted verification job only.
-`package.py` also rewrites the few toolchain home-path segments that
-rustc path remapping cannot reach (`env!`/proc-macro strings) with
-same-length placeholder bytes and ad-hoc re-signs a real macOS bundle
-after that rewrite (`_CodeSignature/CodeResources`); this is not
+artifact. `package.py` rewrites the few toolchain home-path segments that
+rustc path remapping cannot reach with same-length placeholder bytes and
+ad-hoc re-signs a real macOS bundle after that rewrite; this is not
 Developer ID or Gatekeeper signing.
-
-Verification status: the macOS arm64 artifact was packaged and verified
-locally on plan 06 task 5. The other targets are exercised by synthetic
-fixtures and the `.github/workflows/standalone.yml` native build matrix;
-cross-built macOS x64 and the Ubuntu 24.04-based Linux arm64 build do
-not by themselves qualify those targets (native Intel launch and the
-Ubuntu 22.04 glibc floor still need evidence). Per-target runtime
-reports (clean-home launches, dependency inspection, tray/Gatekeeper
-and related checks) are required before advertising a target, and no
-code signing is claimed.
 
 ## AI providers
 
@@ -223,7 +261,7 @@ record secrets, prompts, or real model output.
 ## Realtime locally
 
 Redis and the bundled Reverb server power the dashboard's live scan progress
-(and later the assistant). Start Redis, fill `REVERB_APP_ID`,
+(and the assistant). Start Redis, fill `REVERB_APP_ID`,
 `REVERB_APP_KEY`, and `REVERB_APP_SECRET` in `.env` (generate the latter two
 with `openssl rand -hex 32`), and keep `BROADCAST_CONNECTION=reverb`,
 `QUEUE_CONNECTION=redis`, `CACHE_STORE=redis`, and
