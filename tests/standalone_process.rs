@@ -196,6 +196,13 @@ fn hostile_health_response_cannot_open_browser() {
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // Accepted streams inherit the listener's
+                        // nonblocking mode on macOS but are blocking on
+                        // Linux; bound the read explicitly either way so
+                        // a silent client can never wedge the handler
+                        // (mirrors credentials::serve).
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                         let mut request = [0u8; 1024];
                         let _ = stream.read(&mut request);
                         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nhostile");
@@ -220,6 +227,15 @@ fn hostile_health_response_cannot_open_browser() {
 
     supervisor.quit_via_control(&fixture);
     let mut probe = TcpStream::connect(("127.0.0.1", hostile_port)).expect("hostile still serving");
+    // Send a real request (a silent probe leaves the handler blocked in
+    // its read on Linux) and bound the read so a handler regression
+    // fails this test instead of hanging the suite.
+    probe
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("probe read timeout");
+    probe
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("probe request");
     let mut body = [0u8; 128];
     let read = probe.read(&mut body).expect("hostile response");
     assert!(String::from_utf8_lossy(&body[..read]).contains("hostile"));
