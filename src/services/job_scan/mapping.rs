@@ -1,0 +1,907 @@
+use std::collections::BTreeMap;
+
+use ego_tree::NodeRef;
+use quick_xml::events::Event;
+use quick_xml::{Reader, XmlVersion};
+use scraper::{Html, Node, Selector};
+use serde_json::Value;
+use url::Url;
+
+use crate::models::{FieldMapping, MappingField, SourceKind, SourceMapping};
+use crate::services::job_scan::ai::ExtractedJob;
+use crate::support::rich_text::sanitize_description_html;
+
+const VOID_ELEMENTS: [&str; 14] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+];
+
+pub fn detect_kind(content_type: &str, body: &str) -> SourceKind {
+    let content_type = content_type.to_ascii_lowercase();
+    if content_type.contains("json") {
+        return SourceKind::Json;
+    }
+    if content_type.contains("xml") {
+        return SourceKind::Xml;
+    }
+
+    let trimmed = body.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return SourceKind::Json;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let starts_xml_decl = bytes.get(..5).is_some_and(|head| head.eq_ignore_ascii_case(b"<?xml"));
+    if starts_xml_decl || contains_ci(bytes, b"<rss") || contains_ci(bytes, b"<feed") {
+        return SourceKind::Xml;
+    }
+
+    SourceKind::Html
+}
+
+fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+pub fn replay(mapping: &SourceMapping, raw: &str, base_url: &Url) -> Vec<ExtractedJob> {
+    let mut jobs = match mapping.kind {
+        SourceKind::Json => replay_json(mapping, raw),
+        SourceKind::Html => replay_html(mapping, raw),
+        SourceKind::Xml => replay_xml(mapping, raw),
+    };
+
+    for job in &mut jobs {
+        resolve_url(job, base_url);
+    }
+
+    jobs
+}
+
+/// Promote `description`/`salary` accidentally placed in `metadata` into the
+/// standard fields, where consumers (cards, guardrail checks) look for them.
+pub fn normalize_mapping(mapping: &mut SourceMapping) {
+    for (field, key) in [
+        (MappingField::Description, "description"),
+        (MappingField::Salary, "salary"),
+    ] {
+        if !mapping.fields.contains_key(&field)
+            && let Some(field_mapping) = mapping.metadata.remove(key)
+        {
+            mapping.fields.insert(field, field_mapping);
+        }
+    }
+}
+
+const DESCRIPTION_MIN_CHARS: usize = 120;
+const DESCRIPTION_HINTS: [&str; 5] = ["clamp", "desc", "snippet", "body", "detail"];
+
+/// Deterministically ground the `description` field in the actual DOM: find
+/// the element carrying each item's descriptive text (longest block, hints
+/// like `clamp`/`desc` class names preferred), derive a stable selector from
+/// it (data-test attribute, else tag + classes), and verify the selector
+/// extracts substantial text from most items. Replaces a missing or
+/// non-matching description selector. HTML mappings only.
+pub fn ground_description(mapping: &mut SourceMapping, raw: &str) -> Option<String> {
+    if mapping.kind != SourceKind::Html {
+        return None;
+    }
+
+    let list_selector = Selector::parse(&mapping.list).ok()?;
+    let document = Html::parse_document(raw);
+    let items: Vec<_> = document.select(&list_selector).take(10).collect();
+    if items.is_empty() {
+        return None;
+    }
+
+    let title_selector = mapping
+        .fields
+        .get(&MappingField::Title)
+        .and_then(|fm| Selector::parse(&fm.select).ok());
+
+    let mut selectors: Vec<String> = Vec::new();
+    for item in &items {
+        // Exclude the title element, its subtree, and its ancestors (layout
+        // wrappers that merely contain the title) from candidacy.
+        let mut excluded: std::collections::HashSet<ego_tree::NodeId> = std::collections::HashSet::new();
+        if let Some(selector) = &title_selector {
+            let titles: Vec<_> = if selector.matches(item) {
+                vec![*item]
+            } else {
+                item.select(selector).collect()
+            };
+            for title in titles {
+                for node in title.descendants() {
+                    excluded.insert(node.id());
+                }
+                for ancestor in title.ancestors() {
+                    excluded.insert(ancestor.id());
+                    if ancestor.id() == item.id() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut best: Option<(bool, usize, NodeRef<'_, Node>)> = None;
+        let mut stack: Vec<NodeRef<'_, Node>> = item.children().rev().collect();
+        while let Some(node) = stack.pop() {
+            stack.extend(node.children().rev());
+            let Node::Element(element) = node.value() else {
+                continue;
+            };
+            if excluded.contains(&node.id()) {
+                continue;
+            }
+
+            let text: String = node
+                .descendants()
+                .filter_map(|child| match child.value() {
+                    Node::Text(text) => Some(text.as_ref()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let len = text.split_whitespace().count();
+            let collapsed_len = text.split_whitespace().map(str::len).sum::<usize>() + len.saturating_sub(1);
+            if collapsed_len < DESCRIPTION_MIN_CHARS {
+                continue;
+            }
+
+            let hint = DESCRIPTION_HINTS.iter().any(|hint| {
+                element
+                    .attr("class")
+                    .is_some_and(|class| class.to_ascii_lowercase().contains(hint))
+                    || element
+                        .attr("data-test")
+                        .is_some_and(|test| test.to_ascii_lowercase().contains(hint))
+            });
+
+            if best.is_none_or(|(best_hint, best_len, _)| (hint, collapsed_len) > (best_hint, best_len)) {
+                best = Some((hint, collapsed_len, node));
+            }
+        }
+
+        if let Some((_, _, element)) = best
+            && let Some(selector) = selector_for_element(element)
+        {
+            selectors.push(selector);
+        }
+    }
+
+    if selectors.len() * 2 < items.len() {
+        return None;
+    }
+
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for selector in &selectors {
+        *counts.entry(selector.as_str()).or_default() += 1;
+    }
+    let (selector, _) = counts.into_iter().max_by_key(|(_, count)| *count)?;
+    let selector = selector.to_string();
+
+    mapping.fields.insert(
+        MappingField::Description,
+        FieldMapping {
+            select: selector.clone(),
+            attr: None,
+            many: false,
+            index: 0,
+        },
+    );
+
+    Some(selector)
+}
+
+fn selector_for_element(element: NodeRef<'_, Node>) -> Option<String> {
+    let Node::Element(element) = element.value() else {
+        return None;
+    };
+
+    if let Some(test) = element.attr("data-test") {
+        let safe: String = test
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if !safe.is_empty() {
+            return Some(format!("[data-test=\"{safe}\"]"));
+        }
+    }
+
+    let classes: Vec<&str> = element
+        .attr("class")
+        .map(|class| class.split_whitespace().collect())
+        .unwrap_or_default();
+    if classes.is_empty() {
+        return None;
+    }
+
+    Some(format!("{}.{}", element.name(), classes.join(".")))
+}
+
+// Change detection only, not security.
+pub fn body_hash(body: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in body.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    format!("{hash:016x}")
+}
+
+fn clean(value: Option<String>) -> Option<String> {
+    let value = value?.trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+fn empty_job() -> ExtractedJob {
+    ExtractedJob {
+        url: None,
+        title: None,
+        company: None,
+        location: None,
+        description: None,
+        employment_type: None,
+        salary: None,
+        posted_at: None,
+        apply_url: None,
+        metadata: BTreeMap::new(),
+        description_html: None,
+    }
+}
+
+fn assign_metadata(job: &mut ExtractedJob, key: &str, value: Option<String>) {
+    if let Some(value) = clean(value) {
+        job.metadata.insert(key.to_string(), value);
+    }
+}
+
+fn assign(job: &mut ExtractedJob, field: MappingField, value: Option<String>) {
+    let value = clean(value);
+    match field {
+        MappingField::Title => job.title = value,
+        MappingField::Url => job.url = value,
+        MappingField::Company => job.company = value,
+        MappingField::Location => job.location = value,
+        MappingField::Description => job.description = value,
+        MappingField::EmploymentType => job.employment_type = value,
+        MappingField::Salary => job.salary = value,
+        MappingField::PostedAt => job.posted_at = value,
+        MappingField::ApplyUrl => job.apply_url = value,
+    }
+}
+
+fn resolve_url(job: &mut ExtractedJob, base_url: &Url) {
+    resolve_against(&mut job.url, base_url);
+    resolve_against(&mut job.apply_url, base_url);
+}
+
+fn resolve_against(value: &mut Option<String>, base_url: &Url) {
+    if let Some(url) = value.clone()
+        && let Ok(resolved) = base_url.join(&url)
+    {
+        *value = Some(resolved.to_string());
+    }
+}
+
+// --- JSON ---
+
+fn pointer_get<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> {
+    if pointer.is_empty() {
+        return Some(root);
+    }
+    if !pointer.starts_with('/') {
+        return None;
+    }
+
+    let mut current = root;
+    for segment in pointer.split('/').skip(1) {
+        let key = segment.replace("~1", "/").replace("~0", "~");
+        current = match current {
+            Value::Object(object) => object.get(&key)?,
+            Value::Array(array) => array.get(key.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+
+    Some(current)
+}
+
+fn json_string(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Number(number)) => Some(number.to_string()),
+        Some(Value::Bool(flag)) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+fn json_many(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::Array(items)) => {
+            let parts: Vec<String> = items.iter().filter_map(|item| json_string(Some(item))).collect();
+            (!parts.is_empty()).then(|| parts.join(", "))
+        }
+        other => json_string(other),
+    }
+}
+
+fn replay_json(mapping: &SourceMapping, raw: &str) -> Vec<ExtractedJob> {
+    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+        return vec![];
+    };
+    let Some(Value::Array(items)) = pointer_get(&root, &mapping.list) else {
+        return vec![];
+    };
+
+    items
+        .iter()
+        .map(|item| {
+            let mut job = empty_job();
+            for (field, field_mapping) in &mapping.fields {
+                let value = if field_mapping.many {
+                    json_many(pointer_get(item, &field_mapping.select))
+                } else {
+                    json_string(pointer_get(item, &field_mapping.select))
+                };
+                assign(&mut job, *field, value);
+            }
+            for (key, field_mapping) in &mapping.metadata {
+                let value = if field_mapping.many {
+                    json_many(pointer_get(item, &field_mapping.select))
+                } else {
+                    json_string(pointer_get(item, &field_mapping.select))
+                };
+                assign_metadata(&mut job, key, value);
+            }
+
+            job
+        })
+        .collect()
+}
+
+// --- HTML ---
+
+fn replay_html(mapping: &SourceMapping, raw: &str) -> Vec<ExtractedJob> {
+    let Ok(list_selector) = Selector::parse(&mapping.list) else {
+        return vec![];
+    };
+    let document = Html::parse_document(raw);
+
+    document
+        .select(&list_selector)
+        .map(|item| {
+            let mut job = empty_job();
+            for (field, field_mapping) in &mapping.fields {
+                assign(&mut job, *field, html_field(item, *field, field_mapping));
+                if *field == MappingField::Description && field_mapping.attr.is_none() {
+                    job.description_html = html_field_markup(item, field_mapping);
+                }
+            }
+            for (key, field_mapping) in &mapping.metadata {
+                assign_metadata(&mut job, key, html_field(item, MappingField::Title, field_mapping));
+            }
+
+            job
+        })
+        .collect()
+}
+
+const BLOCK_TAGS: [&str; 16] = [
+    "p",
+    "div",
+    "li",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "section",
+    "article",
+    "ul",
+    "ol",
+    "blockquote",
+    "pre",
+    "header",
+];
+
+/// Plain text that keeps the paragraph/list structure readable: block
+/// boundaries become line breaks, list items get bullets.
+fn formatted_text_of(element: scraper::ElementRef<'_>) -> String {
+    enum Work<'a> {
+        Node(NodeRef<'a, Node>),
+        Break,
+    }
+
+    let mut out = String::new();
+    let mut stack = vec![Work::Node(*element)];
+    while let Some(work) = stack.pop() {
+        match work {
+            Work::Break => out.push('\n'),
+            Work::Node(node) => match node.value() {
+                Node::Text(text) => {
+                    out.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+                    out.push(' ');
+                }
+                Node::Element(el) => {
+                    let name = el.name();
+                    if ["script", "style", "noscript", "template", "svg"].contains(&name) {
+                        continue;
+                    }
+                    if name == "br" {
+                        out.push('\n');
+                    } else {
+                        let block = BLOCK_TAGS.contains(&name);
+                        if block {
+                            out.push('\n');
+                            stack.push(Work::Break);
+                        }
+                        if name == "li" {
+                            out.push_str("\n• ");
+                        }
+                        stack.extend(node.children().rev().map(Work::Node));
+                    }
+                }
+                _ => stack.extend(node.children().rev().map(Work::Node)),
+            },
+        }
+    }
+
+    out.split('\n')
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn html_element_value(
+    element: scraper::ElementRef<'_>,
+    field: MappingField,
+    field_mapping: &FieldMapping,
+) -> Option<String> {
+    if let Some(attr) = &field_mapping.attr {
+        element.attr(attr.strip_prefix('@').unwrap_or(attr)).map(str::to_string)
+    } else if field == MappingField::Description {
+        Some(formatted_text_of(element))
+    } else {
+        let text: String = element.text().collect();
+        Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+}
+
+/// Inner HTML of the element a field resolves to (index-aware), for capturing
+/// the description's own markup alongside its text.
+fn html_field_markup<'a>(item: scraper::ElementRef<'a>, field_mapping: &FieldMapping) -> Option<String> {
+    let selector = Selector::parse(&field_mapping.select).ok()?;
+    let element: scraper::ElementRef<'a> = if selector.matches(&item) {
+        item
+    } else {
+        item.select(&selector).nth(field_mapping.index)?
+    };
+
+    let html = sanitize_description_html(&element.inner_html());
+    (!html.trim().is_empty()).then_some(html)
+}
+
+fn html_field<'a>(item: scraper::ElementRef<'a>, field: MappingField, field_mapping: &FieldMapping) -> Option<String> {
+    let selector = Selector::parse(&field_mapping.select).ok()?;
+
+    let elements: Vec<scraper::ElementRef<'a>> = if selector.matches(&item) {
+        vec![item]
+    } else {
+        item.select(&selector).collect()
+    };
+
+    if field_mapping.many {
+        let parts: Vec<String> = elements
+            .iter()
+            .filter_map(|element| clean(html_element_value(*element, field, field_mapping)))
+            .collect();
+
+        return (!parts.is_empty()).then(|| parts.join(", "));
+    }
+
+    let element = elements.get(field_mapping.index).copied()?;
+
+    html_element_value(element, field, field_mapping)
+}
+
+// --- XML ---
+
+fn path_segments(path: &str) -> Vec<String> {
+    path.split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| segment.rsplit(':').next().unwrap_or(segment).to_string())
+        .collect()
+}
+
+fn attr_name(attr: &str) -> &str {
+    attr.strip_prefix('@').unwrap_or(attr)
+}
+
+fn attr_value<'a>(event: &quick_xml::events::BytesStart<'a>, name: &str) -> Option<String> {
+    event.attributes().flatten().find_map(|attr| {
+        (attr.key.local_name().into_inner() == name).then(|| {
+            attr.normalized_value(XmlVersion::Implicit1_0)
+                .map(|value| value.into_owned())
+                .unwrap_or_else(|_| attr.value.into_owned())
+        })
+    })
+}
+
+fn entity_text(reference: &str) -> Option<String> {
+    match reference {
+        "amp" => Some("&".into()),
+        "lt" => Some("<".into()),
+        "gt" => Some(">".into()),
+        "quot" => Some("\"".into()),
+        "apos" => Some("'".into()),
+        _ => {
+            let code = reference
+                .strip_prefix("#x")
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok());
+            let code = code.or_else(|| reference.strip_prefix('#').and_then(|dec| dec.parse().ok()));
+            code.and_then(char::from_u32).map(|c| c.to_string())
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum XmlKey {
+    Field(MappingField),
+    Meta(String),
+}
+
+fn xml_commit(item: &mut BTreeMap<XmlKey, String>, key: XmlKey, many: bool, value: String) {
+    match item.entry(key) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(value);
+        }
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            if many {
+                entry.get_mut().push_str(", ");
+            }
+            entry.get_mut().push_str(&value);
+        }
+    }
+}
+
+fn replay_xml(mapping: &SourceMapping, raw: &str) -> Vec<ExtractedJob> {
+    let list_path = path_segments(&mapping.list);
+    if list_path.is_empty() {
+        return vec![];
+    }
+    let mut specs: Vec<(XmlKey, Vec<String>, Option<String>, bool)> = mapping
+        .fields
+        .iter()
+        .map(|(field, fm)| {
+            (
+                XmlKey::Field(*field),
+                path_segments(&fm.select),
+                fm.attr.as_deref().map(|attr| attr_name(attr).to_string()),
+                fm.many,
+            )
+        })
+        .collect();
+    specs.extend(mapping.metadata.iter().map(|(key, fm)| {
+        (
+            XmlKey::Meta(key.clone()),
+            path_segments(&fm.select),
+            fm.attr.as_deref().map(|attr| attr_name(attr).to_string()),
+            fm.many,
+        )
+    }));
+
+    let mut reader = Reader::from_str(raw);
+    let mut stack: Vec<String> = Vec::new();
+    let mut current: Option<BTreeMap<XmlKey, String>> = None;
+    // Text buffers for open field elements: (key, element path, text so far).
+    let mut buffers: Vec<(XmlKey, Vec<String>, String)> = Vec::new();
+    let mut jobs: Vec<ExtractedJob> = Vec::new();
+
+    loop {
+        let event = match reader.read_event() {
+            Ok(event) => event,
+            Err(_) => return vec![],
+        };
+
+        match event {
+            Event::Start(e) => {
+                stack.push(e.name().local_name().into_inner().to_string());
+                if current.is_none() && stack == list_path {
+                    current = Some(BTreeMap::new());
+                } else if current.is_some() {
+                    // Buffer text of matching field elements; flush on their End.
+                    let mut new_buffers = Vec::new();
+                    for (key, segments, attr, many) in &specs {
+                        if stack.len() < list_path.len() || stack[list_path.len()..] != segments[..] {
+                            continue;
+                        }
+                        match attr {
+                            Some(attr) => {
+                                if let Some(value) = attr_value(&e, attr) {
+                                    let item = current.as_mut().expect("checked above");
+                                    if *many {
+                                        xml_commit(item, key.clone(), true, value);
+                                    } else {
+                                        item.insert(key.clone(), value);
+                                    }
+                                }
+                            }
+                            None => new_buffers.push((key.clone(), stack.clone(), String::new())),
+                        }
+                    }
+                    buffers.extend(new_buffers);
+                }
+            }
+            Event::Empty(e) => {
+                let mut path = stack.clone();
+                path.push(e.name().local_name().into_inner().to_string());
+                if current.is_none() && path == list_path {
+                    jobs.push(empty_job());
+                } else if let Some(item) = &mut current {
+                    for (key, segments, attr, many) in &specs {
+                        if let Some(attr) = attr
+                            && path.len() >= list_path.len()
+                            && path[list_path.len()..] == segments[..]
+                            && let Some(value) = attr_value(&e, attr)
+                        {
+                            if *many {
+                                xml_commit(item, key.clone(), true, value);
+                            } else {
+                                item.insert(key.clone(), value);
+                            }
+                        }
+                    }
+                }
+            }
+            Event::Text(e) => {
+                if current.is_some() {
+                    let text = e.xml_content(XmlVersion::Implicit1_0).into_owned();
+                    for (_, path, buffer) in &mut buffers {
+                        if *path == stack {
+                            buffer.push_str(&text);
+                        }
+                    }
+                }
+            }
+            Event::CData(e) => {
+                if current.is_some() {
+                    let text = e.xml_content(XmlVersion::Implicit1_0).into_owned();
+                    for (_, path, buffer) in &mut buffers {
+                        if *path == stack {
+                            buffer.push_str(&text);
+                        }
+                    }
+                }
+            }
+            Event::GeneralRef(e) => {
+                if current.is_some()
+                    && let Some(text) = entity_text(e.as_ref())
+                {
+                    for (_, path, buffer) in &mut buffers {
+                        if *path == stack {
+                            buffer.push_str(&text);
+                        }
+                    }
+                }
+            }
+            Event::End(_) => {
+                // Flush buffers of the element being closed (innermost first).
+                while let Some((_key, path, _)) = buffers.last() {
+                    if *path != stack {
+                        break;
+                    }
+                    let (key, _, text) = buffers.pop().expect("last checked");
+                    let many = specs
+                        .iter()
+                        .find(|(spec_key, _, _, _)| spec_key == &key)
+                        .is_some_and(|(_, _, _, many)| *many);
+                    if let Some(item) = &mut current {
+                        xml_commit(item, key, many, text);
+                    }
+                }
+
+                if stack == list_path
+                    && let Some(item) = current.take()
+                {
+                    let mut job = empty_job();
+                    for (key, value) in &item {
+                        match key {
+                            XmlKey::Field(field) => assign(&mut job, *field, Some(value.clone())),
+                            XmlKey::Meta(name) => assign_metadata(&mut job, name, Some(value.clone())),
+                        }
+                    }
+                    jobs.push(job);
+                }
+                stack.pop();
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    jobs
+}
+
+// --- HTML sample serialization ---
+
+fn escape_text(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn escape_attr(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+const PICKER_SCRIPT: &str = include_str!("picker.js");
+
+const SNAPSHOT_SKIP: [&str; 4] = ["script", "iframe", "object", "embed"];
+const REWRITE_ATTRS: [&str; 6] = ["href", "src", "action", "poster", "cite", "data-src"];
+
+/// Render a fetched page as a static snapshot for the visual field picker:
+/// page scripts and handler attributes stripped, relative URLs absolutized
+/// against the final URL, and the picker script injected before `</body>`.
+/// The caller serves this inside a sandboxed iframe.
+pub fn picker_html_snapshot(raw: &str, final_url: &Url) -> String {
+    let document = Html::parse_document(raw);
+    let mut out = String::from("<!DOCTYPE html>\n");
+    serialize_snapshot_node(*document.root_element(), final_url, &mut out);
+
+    let script = format!("<script>{PICKER_SCRIPT}</script>");
+    match out.rfind("</body>") {
+        Some(pos) => out.insert_str(pos, &script),
+        None => out.push_str(&script),
+    }
+
+    out
+}
+
+fn rewrite_snapshot_url(value: &str, base: &Url) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return value.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const KEEP: [&str; 9] = [
+        "http://",
+        "https://",
+        "//",
+        "mailto:",
+        "tel:",
+        "data:",
+        "javascript:",
+        "about:",
+        "blob:",
+    ];
+    if KEEP.iter().any(|prefix| lower.starts_with(prefix)) {
+        return value.to_string();
+    }
+
+    base.join(trimmed)
+        .map(|url| url.to_string())
+        .unwrap_or_else(|_| value.to_string())
+}
+
+fn serialize_snapshot_node(root: NodeRef<'_, Node>, base: &Url, out: &mut String) {
+    enum Work<'a> {
+        Node(NodeRef<'a, Node>),
+        Close(&'a str),
+    }
+
+    let mut stack = vec![Work::Node(root)];
+    while let Some(work) = stack.pop() {
+        match work {
+            Work::Close(name) => {
+                out.push_str("</");
+                out.push_str(name);
+                out.push('>');
+            }
+            Work::Node(node) => match node.value() {
+                Node::Text(text) => escape_text(text, out),
+                Node::Element(element) => {
+                    if SNAPSHOT_SKIP.contains(&element.name()) {
+                        continue;
+                    }
+
+                    out.push('<');
+                    out.push_str(element.name());
+                    for (name, value) in element.attrs() {
+                        let attr_name: &str = name;
+                        if attr_name.starts_with("on") || attr_name == "srcdoc" {
+                            continue;
+                        }
+                        let value = if REWRITE_ATTRS.contains(&attr_name) {
+                            rewrite_snapshot_url(value, base)
+                        } else {
+                            value.to_string()
+                        };
+                        out.push(' ');
+                        out.push_str(attr_name);
+                        out.push_str("=\"");
+                        escape_attr(&value, out);
+                        out.push('"');
+                    }
+                    out.push('>');
+
+                    if !VOID_ELEMENTS.contains(&element.name()) {
+                        stack.push(Work::Close(element.name()));
+                        let children: Vec<_> = node.children().collect();
+                        for child in children.into_iter().rev() {
+                            stack.push(Work::Node(child));
+                        }
+                    }
+                }
+                _ => {
+                    let children: Vec<_> = node.children().collect();
+                    for child in children.into_iter().rev() {
+                        stack.push(Work::Node(child));
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Split a captured description into (plain formatted text, sanitized HTML).
+/// HTML-replay captures carry `description_html` already sanitized; JSON/XML
+/// descriptions that embed markup get sanitized and text-extracted here.
+pub fn split_description_html(
+    description: Option<String>,
+    description_html: Option<String>,
+) -> (Option<String>, Option<String>) {
+    if let Some(html) = description_html.filter(|html| !html.trim().is_empty()) {
+        return (description, Some(html));
+    }
+
+    let Some(text) = description else {
+        return (None, None);
+    };
+
+    if looks_like_html(&text) {
+        let html = sanitize_description_html(&text);
+        let formatted = html_to_formatted_text(&text);
+
+        return (
+            (!formatted.trim().is_empty()).then_some(formatted),
+            (!html.trim().is_empty()).then_some(html),
+        );
+    }
+
+    (Some(text), None)
+}
+
+fn looks_like_html(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes
+        .windows(2)
+        .any(|pair| pair[0] == b'<' && (pair[1].is_ascii_alphabetic() || pair[1] == b'/'))
+}
+
+fn html_to_formatted_text(html: &str) -> String {
+    let document = Html::parse_document(&format!("<html><body>{html}</body></html>"));
+    let Some(body) = Selector::parse("body")
+        .ok()
+        .and_then(|selector| document.select(&selector).next())
+    else {
+        return String::new();
+    };
+
+    formatted_text_of(body)
+}

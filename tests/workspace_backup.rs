@@ -1,0 +1,439 @@
+#![cfg(feature = "standalone")]
+
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use app::standalone::backup::{self, Manifest, Records};
+use app::standalone::settings::{AiPreferences, InstallationSecrets, Settings};
+use app::standalone::{Paths, Roots};
+use sha2::{Digest as _, Sha256};
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    paths: Paths,
+    canaries: Vec<String>,
+    destination: PathBuf,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("ünïcode home #1");
+    let roots = Roots {
+        config: home.join("config"),
+        data: home.join("data"),
+        cache: home.join("cache"),
+        logs: home.join("logs"),
+    };
+    let paths = Paths::resolve(&roots, &Settings::default()).expect("resolve paths");
+    for folder in [
+        &paths.data,
+        &paths.documents,
+        &paths.media,
+        &paths.config,
+        &paths.backups,
+    ] {
+        std::fs::create_dir_all(folder).expect("fixture dirs");
+    }
+
+    // Installation secrets + identity + AI preference canaries: none of
+    // these may ever reach the archive.
+    let secrets = InstallationSecrets::generate().expect("secrets");
+    secrets.write(&paths.config).expect("write secrets");
+    let installation_id = "installation-canary-id-1234".to_string();
+    std::fs::write(
+        paths.config.join("installation.json"),
+        serde_json::json!({ "version": 1, "installation_id": installation_id, "state": "ready" }).to_string(),
+    )
+    .expect("marker");
+    let settings = Settings {
+        browser_executable: Some(PathBuf::from("/canary/browser/Chrome-canary")),
+        ai: Some(AiPreferences {
+            provider: app::config::services::AiProvider::OpenRouter,
+            model: "canary-model".to_string(),
+            endpoint: Some("https://custom-endpoint-canary.example/v1".to_string()),
+            effort: Some("high".to_string()),
+            session_id: Some("ai-session-canary".to_string()),
+            credential_ref: Some("credential-ref-canary".to_string()),
+        }),
+        ..Settings::default()
+    };
+    settings.write(&paths.config, 0).expect("write settings");
+
+    let mut canaries = vec![
+        secrets.app_key.clone(),
+        secrets.reverb_app_id.clone(),
+        secrets.reverb_app_key.clone(),
+        secrets.reverb_app_secret.clone(),
+        installation_id,
+        "custom-endpoint-canary.example".to_string(),
+        "ai-session-canary".to_string(),
+        "credential-ref-canary".to_string(),
+        "/canary/browser/Chrome-canary".to_string(),
+        "job-payload-canary".to_string(),
+        "session-cookie-canary".to_string(),
+        "reasoning-canary".to_string(),
+        "workflow-run-canary".to_string(),
+        "target-id-canary".to_string(),
+        "apply-current-url-canary".to_string(),
+        "symlink-target-canary".to_string(),
+    ];
+    for path in [
+        &paths.data,
+        &paths.config,
+        &paths.documents,
+        &paths.media,
+        &paths.database,
+        &paths.cache,
+        &paths.browser_profile,
+    ] {
+        canaries.push(path.to_string_lossy().into_owned());
+    }
+
+    // ---- database (only the tables the export reads, plus decoy
+    // executable-work tables that must never be exported) ----
+    let conn = rusqlite::Connection::open(&paths.database).expect("open db");
+    conn.execute_batch(
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, phone TEXT, role TEXT, password TEXT, remember_token TEXT, email_verified_at TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE local_workspaces (id INTEGER PRIMARY KEY, user_id INTEGER, password_enabled INTEGER, session_epoch INTEGER, onboarding_step TEXT, contact_name TEXT, contact_email TEXT, contact_phone TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE cvs (id INTEGER PRIMARY KEY, cv_type TEXT, profile_name TEXT, base_cv_id INTEGER, full_name TEXT, role TEXT, location TEXT, linkedin_url TEXT, github_url TEXT, summary TEXT, work_history TEXT, skills TEXT, projects TEXT, education TEXT, certificates TEXT, status INTEGER, pipeline_id INTEGER, created_at TEXT, updated_at TEXT);
+         CREATE TABLE cover_letters (id INTEGER PRIMARY KEY, pipeline_id INTEGER, cv_id INTEGER, full_name TEXT, role TEXT, location TEXT, linkedin_url TEXT, github_url TEXT, content TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE pipelines (id INTEGER PRIMARY KEY, url TEXT, original_url TEXT, source_url TEXT, status TEXT, payload TEXT, error TEXT, applied_at TEXT, fetched_at TEXT, evaluated_at TEXT, evaluation_started_at TEXT, source_id INTEGER, created_at TEXT, updated_at TEXT);
+         CREATE TABLE scans (id INTEGER PRIMARY KEY, pipeline_id INTEGER, cv_id INTEGER, score REAL, decision TEXT, archetype TEXT, confidence TEXT, summary TEXT, evaluation TEXT, model TEXT, evaluated_at TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE scan_runs (id INTEGER PRIMARY KEY, user_id INTEGER, cv_id INTEGER, status TEXT, input TEXT, force INTEGER, max_jobs INTEGER, evaluated INTEGER, skipped INTEGER, failed INTEGER, duplicates INTEGER, error TEXT, started_at TEXT, finished_at TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE scan_sources (id INTEGER PRIMARY KEY, user_id INTEGER, url TEXT, enabled INTEGER, kind TEXT, needs_browser INTEGER, mapping TEXT, body_hash TEXT, favicon_path TEXT, favicon_type TEXT, favicon_attempted_at TEXT, last_fetched_at TEXT, last_error TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE scan_source_settings (id INTEGER PRIMARY KEY, scan_source_id INTEGER, start_folded INTEGER, tags TEXT, pinned_at TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE assistant_messages (id INTEGER PRIMARY KEY, user_id INTEGER, role TEXT, status TEXT, content TEXT, reasoning TEXT, activities TEXT, results TEXT, model TEXT, error TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE apply_runs (id INTEGER PRIMARY KEY, user_id INTEGER, pipeline_id INTEGER, workflow_run_id TEXT, status TEXT, phase INTEGER, current_url TEXT, target_id TEXT, application_started INTEGER, message TEXT, error TEXT, steps TEXT, finished_at TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE jobs (id INTEGER PRIMARY KEY, queue TEXT, payload TEXT);
+         CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id INTEGER, ip_address TEXT, user_agent TEXT, payload TEXT, last_activity TEXT);
+         CREATE TABLE cache (key TEXT PRIMARY KEY, value TEXT);",
+    )
+    .expect("schema");
+
+    let work = serde_json::json!([{ "company": "Acme", "company_url": "", "position": "Dev", "tagline": "", "location": "Remote", "start_date": "2020-01", "end_date": null, "bullets": ["Shipped things"] }]).to_string();
+    let empty_list = "[]";
+    conn.execute(
+        "INSERT INTO users VALUES (1, 'Login Name', 'owner@local.invalid', '', 'admin', 'password-hash-canary', NULL, NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [],
+    )
+    .expect("user");
+    conn.execute(
+        "INSERT INTO local_workspaces VALUES (1, 1, 1, 3, 'complete', 'Real Applicant', 'real@example.com', '+995 555 000 000', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [],
+    )
+    .expect("workspace");
+    conn.execute(
+        "INSERT INTO cvs VALUES (1, 'full_stack_developer', 'Main profile', NULL, 'Real Applicant', 'Developer', 'Tbilisi', '', '', 'Summary text', ?1, '[]', '[]', '[]', '[]', 1, NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        rusqlite::params![work],
+    )
+    .expect("base cv");
+    conn.execute(
+        "INSERT INTO cvs VALUES (2, 'full_stack_developer', 'Tailored for Acme', 1, 'Real Applicant', 'Developer', 'Tbilisi', '', '', 'Tailored summary', ?1, '[]', '[]', '[]', '[]', 0, 10, '2026-01-02 00:00:00', '2026-01-02 00:00:00')",
+        rusqlite::params![empty_list],
+    )
+    .expect("tailored cv");
+    conn.execute(
+        "INSERT INTO scan_sources VALUES (5, 1, 'https://jobs.example/feed', 0, 'json', 0, NULL, 'body-hash-canary', '/canary/favicon.ico', 'image/png', NULL, '2026-01-03 00:00:00', NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [],
+    )
+    .expect("paused source");
+    conn.execute(
+        "INSERT INTO scan_source_settings VALUES (7, 5, 1, '[\"remote\"]', '2026-01-04 00:00:00', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [],
+    )
+    .expect("source settings");
+    let payload = serde_json::json!({ "title": "Backend Engineer", "company": "Acme", "url": "https://jobs.example/10", "raw_text": "Posting text" }).to_string();
+    conn.execute(
+        "INSERT INTO pipelines VALUES (10, 'https://jobs.example/10', 'https://jobs.example/10', NULL, 'fetched', ?1, NULL, NULL, '2026-01-05 00:00:00', NULL, '2026-01-05 00:00:00', 5, '2026-01-05 00:00:00', '2026-01-05 00:00:00')",
+        rusqlite::params![payload],
+    )
+    .expect("pipeline evaluated");
+    conn.execute(
+        "INSERT INTO pipelines VALUES (11, 'https://jobs.example/11', 'https://jobs.example/11', NULL, 'fetched', NULL, NULL, NULL, '2026-01-06 00:00:00', NULL, NULL, 5, '2026-01-06 00:00:00', '2026-01-06 00:00:00')",
+        [],
+    )
+    .expect("pipeline pending evaluation");
+    let evaluation = serde_json::json!({
+        "score": 82.0, "decision": "apply", "archetype": "backend", "confidence": "high",
+        "summary": "Strong match", "dimensions": [], "strengths": ["Rust"], "gaps": [],
+        "red_flags": [], "requirements": [], "next_action": "Apply"
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO scans VALUES (20, 10, 2, 82.0, 'apply', 'backend', 'high', 'Strong match', ?1, 'canary-model', '2026-01-05 01:00:00', '2026-01-05 01:00:00', '2026-01-05 01:00:00')",
+        rusqlite::params![evaluation],
+    )
+    .expect("scan");
+    let letter = serde_json::json!({ "greeting": "Hello", "opening": "I saw the role", "highlights": [], "body": ["Body paragraph"], "closing": "Regards" }).to_string();
+    conn.execute(
+        "INSERT INTO cover_letters VALUES (30, 10, 2, 'Real Applicant', 'Developer', 'Tbilisi', '', '', ?1, '2026-01-05 02:00:00', '2026-01-05 02:00:00')",
+        rusqlite::params![letter],
+    )
+    .expect("cover letter");
+    conn.execute(
+        "INSERT INTO scan_runs VALUES (40, 1, 1, 'running', '[\"https://jobs.example/10\"]', 0, 20, 3, 1, 0, 0, NULL, '2026-01-06 00:00:00', NULL, '2026-01-06 00:00:00', '2026-01-06 00:00:00')",
+        [],
+    )
+    .expect("running scan run");
+    let activities =
+        serde_json::json!([{ "tool": "search_jobs", "input": { "q": "rust" }, "output": null, "error": null }])
+            .to_string();
+    conn.execute(
+        "INSERT INTO assistant_messages VALUES (50, 1, 'assistant', 'streaming', 'Here is what I found.', 'reasoning-canary', ?1, '[]', 'canary-model', 'provider-error-canary', '2026-01-06 01:00:00', '2026-01-06 01:00:00')",
+        rusqlite::params![activities],
+    )
+    .expect("assistant message");
+    conn.execute(
+        "INSERT INTO assistant_messages VALUES (51, 1, 'user', 'complete', 'Find remote Rust roles', NULL, '[]', '[]', NULL, NULL, '2026-01-06 00:59:00', '2026-01-06 00:59:00')",
+        [],
+    )
+    .expect("user message");
+    let steps =
+        serde_json::json!([{ "step": "opened", "at": 1767225600, "url": "https://jobs.example/10" }]).to_string();
+    conn.execute(
+        "INSERT INTO apply_runs VALUES (60, 1, 10, 'workflow-run-canary', 'running', 2, 'https://apply-current-url-canary.example/', 'target-id-canary', 1, 'Filling the form', 'apply-error-canary', ?1, NULL, '2026-01-06 02:00:00', '2026-01-06 02:00:00')",
+        rusqlite::params![steps],
+    )
+    .expect("running apply run");
+    conn.execute("INSERT INTO jobs VALUES (1, 'apply', 'job-payload-canary')", [])
+        .expect("pending job");
+    conn.execute(
+        "INSERT INTO sessions VALUES ('s1', 1, '127.0.0.1', 'UA', 'session-cookie-canary', '2026-01-06 00:00:00')",
+        [],
+    )
+    .expect("session");
+    conn.execute("INSERT INTO cache VALUES ('k', 'cache-canary')", [])
+        .expect("cache");
+    drop(conn);
+
+    // ---- user files ----
+    std::fs::write(paths.documents.join("resume.txt"), b"persistent resume bytes").expect("doc");
+    std::fs::create_dir_all(paths.documents.join("sub")).expect("doc subdir");
+    std::fs::write(paths.documents.join("sub/notes.txt"), b"notes bytes").expect("doc sub");
+    #[cfg(unix)]
+    {
+        let outside = home.join("outside.txt");
+        std::fs::write(&outside, b"symlink-target-canary").expect("outside");
+        std::os::unix::fs::symlink(&outside, paths.documents.join("evil-link.txt")).expect("symlink");
+    }
+    std::fs::write(paths.media.join("intro.mp3"), b"mp3-bytes").expect("intro mp3");
+    std::fs::write(paths.media.join("intro.mp4"), b"mp4-bytes").expect("intro mp4");
+    std::fs::write(paths.media.join("other.txt"), b"not exported").expect("other media");
+
+    let destination = home.join("exports").join("cv-workspace-2026-12-14.zip");
+    std::fs::create_dir_all(destination.parent().expect("parent")).expect("export dir");
+
+    Fixture {
+        _dir: dir,
+        paths,
+        canaries,
+        destination,
+    }
+}
+
+fn read_archive(destination: &Path) -> (Vec<String>, Vec<u8>, Manifest, Records) {
+    let file = std::fs::File::open(destination).expect("archive file");
+    let mut zip = zip::ZipArchive::new(file).expect("zip archive");
+    let mut names = Vec::new();
+    let mut all = Vec::new();
+    let mut manifest_bytes = Vec::new();
+    let mut records_bytes = Vec::new();
+    for index in 0..zip.len() {
+        let mut entry = zip.by_index(index).expect("zip entry");
+        let name = entry.name().to_string();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).expect("entry bytes");
+        match name.as_str() {
+            "manifest.json" => manifest_bytes = bytes.clone(),
+            "records.json" => records_bytes = bytes.clone(),
+            _ => {}
+        }
+        all.extend_from_slice(&bytes);
+        names.push(name);
+    }
+    let manifest: Manifest = serde_json::from_slice(&manifest_bytes).expect("manifest parses");
+    let records: Records = serde_json::from_slice(&records_bytes).expect("records parse");
+    (names, all, manifest, records)
+}
+
+#[test]
+fn workspace_archive_is_logical_and_secret_free() {
+    let fixture = fixture();
+    let summary = backup::export(&fixture.paths, &fixture.destination).expect("export");
+
+    assert_eq!(summary.profiles, 2);
+    assert_eq!(summary.pipelines, 2);
+    assert_eq!(summary.documents, 2);
+    assert_eq!(
+        summary.bytes,
+        std::fs::metadata(&fixture.destination).expect("metadata").len()
+    );
+
+    // The real export must pass restore inspection unchanged (Task 2
+    // contract): recomputed digest/counts, profiles == 2.
+    let inspected = app::standalone::restore::inspect(&fixture.destination).expect("export inspects");
+    assert_eq!(inspected.summary.profiles, 2);
+    assert_eq!(inspected.summary.documents, 2);
+    assert_eq!(inspected.digest.len(), 64);
+
+    let (entries, all_bytes, manifest, exported) = read_archive(&fixture.destination);
+    assert_eq!(manifest.format, "cv.workspace");
+    assert_eq!(manifest.version, 1);
+    assert!(entries.contains(&"records.json".to_string()));
+    assert!(!entries.contains(&"database.sqlite".to_string()));
+    for canary in &fixture.canaries {
+        assert!(
+            !all_bytes
+                .windows(canary.len())
+                .any(|window| window == canary.as_bytes()),
+            "secret/path canary leaked into archive: {canary}"
+        );
+        assert!(
+            !entries.iter().any(|name| name.contains(canary)),
+            "canary leaked into an entry name: {canary}"
+        );
+    }
+    assert_eq!(exported.source_settings[0].tags, ["remote"]);
+
+    // Manifest digests recompute from the archived bytes.
+    let file = std::fs::File::open(&fixture.destination).expect("archive file");
+    let mut zip = zip::ZipArchive::new(file).expect("zip archive");
+    for member in &manifest.members {
+        let mut entry = zip.by_name(&member.name).expect("member entry");
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).expect("member bytes");
+        assert_eq!(sha256_hex(&bytes), member.sha256, "digest mismatch for {}", member.name);
+        assert_eq!(bytes.len() as u64, member.bytes);
+    }
+    assert_eq!(
+        manifest.uncompressed_size,
+        manifest.members.iter().map(|member| member.bytes).sum::<u64>()
+    );
+
+    // No snapshot or sibling temp is left behind, and nothing executable
+    // (queued/running work) is present in any form.
+    let backups: Vec<_> = std::fs::read_dir(&fixture.paths.backups)
+        .expect("backups dir")
+        .filter_map(Result::ok)
+        .collect();
+    assert!(backups.is_empty(), "snapshot temp leaked: {backups:?}");
+    let exports: Vec<_> = std::fs::read_dir(fixture.destination.parent().expect("parent"))
+        .expect("export dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(exports, ["cv-workspace-2026-12-14.zip"]);
+}
+
+/// The internal CLI role: a marked one-shot child with a read-only
+/// snapshot URL and supervisor-handed paths writes the same archive.
+/// (An unmarked invocation never reaches the command in standalone
+/// builds — `main` launches the supervisor instead, Plan 03 rules.)
+#[test]
+fn workspace_export_child_writes_archive() {
+    let fixture = fixture();
+    let runtime = app::standalone::assets::prepare(&fixture.paths.data).expect("prepare runtime");
+    let secrets = InstallationSecrets::load(&fixture.paths.config).expect("secrets");
+    let pair = |key: &str, value: &Path| (key.to_string(), value.to_string_lossy().into_owned());
+    let config = app::standalone::ChildConfig {
+        executable: PathBuf::from(env!("CARGO_BIN_EXE_cv-rust")),
+        runtime,
+        config_file: fixture.paths.data.join("export-child.json"),
+        overrides: vec![
+            ("APP_KEY".to_string(), secrets.app_key.clone()),
+            (
+                "DATABASE_URL".to_string(),
+                app::standalone::database::read_only_url(&fixture.paths.database).expect("ro url"),
+            ),
+            pair("STANDALONE_CONFIG_DIR", &fixture.paths.config),
+            pair("STANDALONE_DATA_DIR", &fixture.paths.data),
+            pair("STANDALONE_CACHE_DIR", &fixture.paths.cache),
+            pair("STANDALONE_LOGS_DIR", &fixture.paths.logs),
+            pair("STANDALONE_DATABASE_PATH", &fixture.paths.database),
+            pair("STANDALONE_BACKUPS_DIR", &fixture.paths.backups),
+            pair("STANDALONE_DOCUMENTS_DIR", &fixture.paths.documents),
+            pair("BROWSER_PROFILE_DIR", &fixture.paths.browser_profile),
+            pair("CV_MEDIA_PATH", &fixture.paths.media),
+        ],
+    };
+    let destination = fixture.destination.to_string_lossy().into_owned();
+    let mut child = app::standalone::child::run("workspace:export", &["--destination", &destination], &config)
+        .expect("spawn export child");
+    let status = child.wait().expect("export child exits");
+    assert!(status.success(), "export child failed: {status}");
+    let (_entries, _all, manifest, exported) = read_archive(&fixture.destination);
+    assert_eq!(manifest.format, "cv.workspace");
+    assert_eq!(exported.profiles.len(), 2);
+}
+
+#[test]
+fn archive_includes_reviewable_history() {
+    let fixture = fixture();
+    backup::export(&fixture.paths, &fixture.destination).expect("export");
+    let (entries, _all, _manifest, exported) = read_archive(&fixture.destination);
+
+    // Profiles keep editable content plus logical links.
+    let base = exported
+        .profiles
+        .iter()
+        .find(|profile| profile.id == 1)
+        .expect("base profile");
+    assert!(base.active);
+    assert_eq!(base.profile.full_name, "Real Applicant");
+    assert_eq!(base.profile.work_history[0].company, "Acme");
+    let tailored = exported
+        .profiles
+        .iter()
+        .find(|profile| profile.id == 2)
+        .expect("tailored profile");
+    assert_eq!(tailored.base_cv_id, Some(1));
+    assert_eq!(tailored.pipeline_id, Some(10));
+
+    // History: scans, runs, sources, conversation, apply timeline, letter.
+    assert_eq!(exported.scans[0].summary, "Strong match");
+    assert_eq!(exported.scans[0].evaluation.strengths, ["Rust"]);
+    assert_eq!(exported.scan_runs[0].status, "interrupted");
+    assert_eq!(exported.scan_runs[0].evaluated, 3);
+    assert_eq!(exported.cover_letters[0].content.body, ["Body paragraph"]);
+    assert_eq!(exported.pipelines.len(), 2);
+    assert!(
+        exported
+            .pipelines
+            .iter()
+            .any(|pipeline| pipeline.id == 11 && pipeline.evaluated_at.is_none())
+    );
+    assert_eq!(exported.assistant_messages[0].status, "interrupted");
+    assert_eq!(exported.assistant_messages[0].content, "Here is what I found.");
+    assert!(
+        !serde_json::to_string(&exported.assistant_messages[0])
+            .expect("assistant record serializes")
+            .contains("reasoning")
+    );
+    assert_eq!(exported.apply_runs[0].status, "interrupted");
+    assert_eq!(exported.apply_runs[0].steps[0].step, "opened");
+
+    // The paused source stays reviewable with its original enabled state.
+    assert!(!exported.sources[0].enabled);
+    assert!(exported.source_settings[0].start_folded);
+    assert!(exported.source_settings[0].pinned_at.is_some());
+
+    // Contact is the real applicant contact; preferences carry only the
+    // provider slug and model (no endpoint, session, or credential ref).
+    assert_eq!(exported.contact.name.as_deref(), Some("Real Applicant"));
+    assert_eq!(exported.contact.email.as_deref(), Some("real@example.com"));
+    let preferences = exported.preferences.expect("preferences");
+    assert_eq!(preferences.ai_provider.as_deref(), Some("openrouter"));
+    assert_eq!(preferences.ai_model.as_deref(), Some("canary-model"));
+
+    // User files: persistent documents and intro media only.
+    assert!(entries.contains(&"files/documents/resume.txt".to_string()));
+    assert!(entries.contains(&"files/documents/sub/notes.txt".to_string()));
+    assert!(entries.contains(&"files/intro_media/intro.mp3".to_string()));
+    assert!(entries.contains(&"files/intro_media/intro.mp4".to_string()));
+    assert!(!entries.iter().any(|name| name.contains("evil-link")));
+    assert!(!entries.iter().any(|name| name.contains("other.txt")));
+}

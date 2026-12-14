@@ -1,0 +1,4939 @@
+use std::any::Any;
+use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ExitCode};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use super::StandaloneError;
+use super::assets;
+use super::child::{self, ChildConfig, Liveness};
+use super::control::{self, Action, RuntimeStatus, ServiceStatus};
+use crate::services::browser::{BrowserHandle, BrowserSettings, BrowserWindow};
+
+use super::credentials::{self, CredentialStore};
+use super::database;
+use super::handoff::Destination;
+use super::paths::Paths;
+use super::ports::Ports;
+use super::settings::{self, InstallationSecrets};
+use super::{Control, Roots, Settings, startup, storage, tray};
+
+const ACCOUNT_LOCK_FILE: &str = "supervisor.lock";
+const LOG_FILE: &str = "supervisor.log";
+const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_GENERATION_ATTEMPTS: usize = 3;
+const READINESS_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Role {
+    Reverb,
+    Http,
+    Queue,
+    Scheduler,
+}
+
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Reverb => "reverb",
+            Role::Http => "http",
+            Role::Queue => "queue",
+            Role::Scheduler => "scheduler",
+        }
+    }
+
+    fn command(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Role::Reverb => ("reverb:start", &[]),
+            Role::Http => ("serve", &[]),
+            Role::Queue => (
+                "queue:work",
+                &["--queue=default,scans,assistant,apply", "--concurrency=2"],
+            ),
+            Role::Scheduler => ("schedule:work", &[]),
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Role::Reverb => 0,
+            Role::Http => 1,
+            Role::Queue => 2,
+            Role::Scheduler => 3,
+        }
+    }
+}
+
+const SPAWN_ORDER: [Role; 4] = [Role::Reverb, Role::Http, Role::Queue, Role::Scheduler];
+const DRAIN_ORDER: [Role; 4] = [Role::Scheduler, Role::Queue, Role::Http, Role::Reverb];
+
+/// Bounded restart policy for a failed long-running child: at most three
+/// restarts per rolling 60 seconds, backing off 1s, 2s, then 4s.
+#[derive(Debug, Default)]
+pub struct RestartBudget {
+    failures: Vec<Instant>,
+}
+
+impl RestartBudget {
+    pub fn next_delay(&mut self, now: Instant) -> Option<Duration> {
+        self.failures
+            .retain(|failed| now.duration_since(*failed) < Duration::from_secs(60));
+        if self.failures.len() >= 3 {
+            return None;
+        }
+        let delay = Duration::from_secs([1, 2, 4][self.failures.len()]);
+        self.failures.push(now);
+        Some(delay)
+    }
+}
+
+pub(crate) trait Launcher: Send + Any {
+    fn spawn(
+        &mut self,
+        role: Role,
+        config: &ChildConfig,
+        liveness: Option<&Liveness>,
+        register: &child::RegisterFn,
+    ) -> Result<Child, StandaloneError>;
+    /// Request cooperative termination. Returns whether the request
+    /// was delivered; false means the drain waits in its observable
+    /// waiting state until grace expiry or explicit force.
+    fn terminate(&mut self, role: Role, child: &mut Child) -> bool {
+        let _ = role;
+        sigterm(child.id())
+    }
+    fn kill(&mut self, role: Role, child: &mut Child) {
+        let _ = role;
+        let _ = child.kill();
+    }
+    /// Reconcile interrupted work before new admissions. Generation
+    /// spawns run this before opening the attempt; queue respawns run
+    /// it before the replacement worker. The helper needs no queue
+    /// child of its own.
+    fn recover(
+        &mut self,
+        _config: &ChildConfig,
+        _liveness: Option<&Liveness>,
+        _register: &child::RegisterFn,
+    ) -> Result<(), StandaloneError> {
+        Ok(())
+    }
+}
+
+/// Browser-open hook: destinations are fixed enum values, issued as
+/// one-use tickets for the serving generation's effective origin (or
+/// the login page while password protection is on). No browser is
+/// ever launched by readiness or a hostile health response — only by
+/// an explicit Open action after validated boot.
+pub(crate) trait BrowserOpener: Send + Any {
+    fn open_destination(
+        &mut self,
+        config: &Path,
+        generation: &str,
+        ports: &Ports,
+        database: &Path,
+        destination: Destination,
+    );
+}
+
+struct HandoffOpener;
+
+impl BrowserOpener for HandoffOpener {
+    fn open_destination(
+        &mut self,
+        config: &Path,
+        generation: &str,
+        ports: &Ports,
+        database: &Path,
+        destination: Destination,
+    ) {
+        // Test seam: spawned test supervisors set this so dispatching
+        // Open never launches a real browser on the developer's machine.
+        if std::env::var_os("CV_SUPPRESS_BROWSER_OPEN").is_some() {
+            return;
+        }
+        // Only the private redirect document's local path reaches OS
+        // dispatch; the bearer ticket URL never leaves that file.
+        let _ = tray::open_destination_file(config, generation, ports, database, destination, &tray::open_path);
+    }
+}
+
+struct RealLauncher;
+
+impl Launcher for RealLauncher {
+    fn spawn(
+        &mut self,
+        role: Role,
+        config: &ChildConfig,
+        liveness: Option<&Liveness>,
+        register: &child::RegisterFn,
+    ) -> Result<Child, StandaloneError> {
+        let (command, args): (&str, Vec<String>) = if role == Role::Queue {
+            let concurrency = config
+                .overrides
+                .iter()
+                .find(|(name, _)| name == "STANDALONE_WORKER_CONCURRENCY")
+                .and_then(|(_, value)| value.parse::<u32>().ok())
+                .unwrap_or(settings::DEFAULT_WORKER_CONCURRENCY)
+                .clamp(1, 8);
+            (
+                "queue:work",
+                vec![
+                    "--queue=default,scans,assistant,apply".to_string(),
+                    format!("--concurrency={concurrency}"),
+                ],
+            )
+        } else {
+            let (command, args) = role.command();
+            (command, args.iter().map(|arg| (*arg).to_string()).collect())
+        };
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        child::run_with_liveness_registered(command, &args, config, liveness, register)
+    }
+
+    fn recover(
+        &mut self,
+        config: &ChildConfig,
+        liveness: Option<&Liveness>,
+        register: &child::RegisterFn,
+    ) -> Result<(), StandaloneError> {
+        let liveness = liveness.ok_or(StandaloneError::BootFailed)?;
+        let helper = child::run_with_liveness_registered("standalone:recover", &[], config, Some(liveness), register)?;
+        if helper_succeeded(helper) {
+            Ok(())
+        } else {
+            Err(StandaloneError::BootFailed)
+        }
+    }
+}
+
+/// Wait for the export child with the same 35-minute ceiling as the
+/// worker drain grace: large media archives are slow, a hung child is not.
+fn wait_for_export(mut child: Child) -> Result<(), ()> {
+    let deadline = Instant::now() + Duration::from_secs(35 * 60);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => return Err(()),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(());
+            }
+        }
+    }
+}
+
+fn helper_succeeded(mut helper: Child) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match helper.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = helper.kill();
+                let _ = helper.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SupervisorOpts {
+    readiness_timeout: Duration,
+    poll_interval: Duration,
+    drain: [Duration; 4],
+    teardown_grace: Duration,
+    descendant_grace: Duration,
+    skip_network_readiness: bool,
+    skip_database_initialize: bool,
+    generation_attempts: usize,
+    old_children_timeout: Duration,
+}
+
+impl Default for SupervisorOpts {
+    fn default() -> Self {
+        Self {
+            readiness_timeout: READINESS_TIMEOUT,
+            poll_interval: Duration::from_millis(100),
+            // Indexed by Role: Reverb, Http, Queue, Scheduler. The worker
+            // grace covers the longest application job (30 minutes) plus
+            // its failed-hook window; force-quit stays a deliberate act.
+            drain: [
+                Duration::from_secs(5),
+                Duration::from_secs(25),
+                Duration::from_secs(35 * 60),
+                Duration::from_secs(10),
+            ],
+            teardown_grace: Duration::from_secs(5),
+            descendant_grace: Duration::from_secs(2),
+            skip_network_readiness: false,
+            skip_database_initialize: false,
+            generation_attempts: MAX_GENERATION_ATTEMPTS,
+            old_children_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) struct LivenessHandles {
+    _pair: Option<(io::PipeReader, io::PipeWriter)>,
+}
+
+#[cfg(windows)]
+pub(crate) struct LivenessHandles {
+    lease: Option<File>,
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) struct LivenessHandles {}
+
+/// Create one generation's liveness channel. Failure is a startup
+/// failure: a supervisor that cannot watch its children must not run
+/// them unwatched.
+#[cfg(unix)]
+fn new_liveness(_generation_dir: &Path) -> Result<(Liveness, LivenessHandles), StandaloneError> {
+    let (reader, writer) = io::pipe().map_err(|_| StandaloneError::BootFailed)?;
+    use std::os::fd::AsFd as _;
+    use std::os::fd::AsRawFd as _;
+    let fd = reader.as_fd().as_raw_fd();
+    Ok((
+        Liveness { fd },
+        LivenessHandles {
+            _pair: Some((reader, writer)),
+        },
+    ))
+}
+
+#[cfg(windows)]
+fn new_liveness(generation_dir: &Path) -> Result<(Liveness, LivenessHandles), StandaloneError> {
+    let lease_path = generation_dir.join("lease.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lease_path)
+        .map_err(|_| StandaloneError::BootFailed)?;
+    file.try_lock().map_err(|_| StandaloneError::BootFailed)?;
+    Ok((child::lease_liveness(lease_path), LivenessHandles { lease: Some(file) }))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn new_liveness(_generation_dir: &Path) -> Result<(Liveness, LivenessHandles), StandaloneError> {
+    Err(StandaloneError::BootFailed)
+}
+
+fn empty_liveness_handles() -> LivenessHandles {
+    #[cfg(unix)]
+    {
+        LivenessHandles { _pair: None }
+    }
+    #[cfg(windows)]
+    {
+        LivenessHandles { lease: None }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        LivenessHandles {}
+    }
+}
+
+/// Owns the single serving generation for this account: the account lock,
+/// the four service children, and the private generation directory.
+pub struct Supervisor {
+    roots: Roots,
+    paths: Paths,
+    preferred_ports: Ports,
+    port_fallback: bool,
+    _lock: File,
+    generation: String,
+    generation_dir: PathBuf,
+    base_child: ChildConfig,
+    ports: Ports,
+    services: Vec<(Role, Child)>,
+    role_configs: Vec<(Role, ChildConfig)>,
+    pid_records: PidRecords,
+    launcher: Box<dyn Launcher>,
+    opener: Box<dyn BrowserOpener>,
+    opts: SupervisorOpts,
+    budgets: [RestartBudget; 4],
+    secrets: Vec<String>,
+    credentials: std::sync::Arc<CredentialStore>,
+    credential_server: Option<credentials::ServerHandle>,
+    credential_token: String,
+    credential_locator: String,
+    installation_id: String,
+    stopped: bool,
+    _pending_open: bool,
+    generation_liveness: LivenessHandles,
+    generation_liveness_fd: Option<Liveness>,
+    drain: Option<Drain>,
+    pending_restart: bool,
+    pending_storage: Option<StorageOperation>,
+    pending_restore: bool,
+    gen_started: u64,
+    /// Settings revision this generation was spawned with. Status
+    /// reports exactly this (never a later on-disk edit) until the
+    /// next restart reloads settings fresh.
+    loaded_revision: u64,
+    /// Last polled lock facts (see `poll_lock_state`): password
+    /// protection on, and whether a lock revoked every session since.
+    password_enabled: bool,
+    lock_revoked: bool,
+    locked: bool,
+    /// At most one update check (background or manual) runs at a time.
+    update_check_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+enum StorageOperation {
+    Move(storage::StorageKind, PathBuf),
+    Clear,
+}
+
+impl StorageOperation {
+    fn confirm(action: Action) -> Option<Self> {
+        use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
+        use storage::StorageKind;
+        let (operation, prompt) = match action {
+            Action::Relocate(kind) => {
+                let name = match kind {
+                    StorageKind::Data => "CV Data",
+                    StorageKind::Database => "database.sqlite",
+                    StorageKind::Cache => "CV Cache",
+                    StorageKind::BrowserProfile => "CV Browser Profile",
+                    StorageKind::Documents => "CV Documents",
+                };
+                let folder = FileDialog::new()
+                    .set_title(format!("Choose parent folder for {name}"))
+                    .pick_folder()?;
+                let path = folder.join(name);
+                let prompt = format!(
+                    "Copy to {} and restart CV? Originals will be kept. Close the dedicated Chrome browser first.",
+                    path.display()
+                );
+                (Self::Move(kind, path), prompt)
+            }
+            Action::ClearCache => (
+                Self::Clear,
+                "Clear generated PDFs, favicons and expired picker files and restart CV?".to_owned(),
+            ),
+            _ => return None,
+        };
+        (MessageDialog::new()
+            .set_title("CV storage")
+            .set_description(prompt)
+            .set_buttons(MessageButtons::OkCancel)
+            .show()
+            == MessageDialogResult::Ok)
+            .then_some(operation)
+    }
+}
+
+/// Observable, interruptible drain progress. Roles are signalled one at
+/// a time in drain order; the signalled role shows as not running in
+/// status while its grace runs, and `ForceQuit` can end the wait
+/// deliberately at any point.
+struct Drain {
+    admission: Option<File>,
+    next: usize,
+    current: Option<(Role, Instant)>,
+    descendants_deadline: Option<Instant>,
+}
+
+impl Supervisor {
+    pub fn start(roots: Roots) -> Result<Self, StandaloneError> {
+        let launcher = Box::new(RealLauncher) as Box<dyn Launcher>;
+        Self::start_inner(roots, launcher, Box::new(HandoffOpener), SupervisorOpts::default())
+    }
+
+    pub(crate) fn start_inner(
+        roots: Roots,
+        launcher: Box<dyn Launcher>,
+        opener: Box<dyn BrowserOpener>,
+        opts: SupervisorOpts,
+    ) -> Result<Self, StandaloneError> {
+        settings::ensure_private_dir(&roots.config).map_err(StandaloneError::Io)?;
+        let lock = acquire_account_lock(&roots.config)?;
+        Self::boot(roots, launcher, opener, opts, lock)
+    }
+
+    fn boot(
+        roots: Roots,
+        mut launcher: Box<dyn Launcher>,
+        opener: Box<dyn BrowserOpener>,
+        opts: SupervisorOpts,
+        lock: File,
+    ) -> Result<Self, StandaloneError> {
+        // Publish this generation immediately after taking the lock, before
+        // settings/path work or any lengthy preparation, so a concurrent
+        // second launch can queue its Open through the bounded handshake
+        // instead of failing or signalling a stale marker. Publication is
+        // atomic: metadata is completed in a staging directory and renamed
+        // into place, so a crash mid-creation leaves a provably unstarted
+        // staging tree that verification ignores rather than a finalized
+        // generation every later boot rejects.
+        let generation = random_hex(16)?;
+        let generation_dir = finalize_generation(&roots.config, &generation)?;
+        // Verify previous owners BEFORE publishing the active marker or
+        // modifying runtime assets: on failure the previous marker and
+        // runtime tree are untouched (the finalized-but-inactive
+        // generation is harmless evidence for the next boot).
+        verify_previous_generation_exited(&roots.config, &generation, opts.old_children_timeout)?;
+        activate_generation(&roots.config, &generation)?;
+        // Crash-restart hygiene: bearer redirect documents from dead
+        // generations can never be redeemed again; destroy them all.
+        // (This generation's own handoff dir is still empty here.)
+        super::handoff::purge_all_handoff_html(&roots.config);
+        let fail = |error: StandaloneError| {
+            clear_active_generation(&roots.config, &generation);
+            error
+        };
+        // Interrupted restore switches converge before any path is
+        // read or migration starts; storage rollback owns only its
+        // own journal afterwards.
+        super::restore::recover(&roots.config).map_err(fail)?;
+        storage::rollback(&roots.config).map_err(fail)?;
+        let loaded = load_settings(&roots.config).map_err(fail)?;
+        let paths = Paths::resolve(&roots, &loaded)
+            .map_err(StandaloneError::Io)
+            .map_err(fail)?;
+        for dir in [&paths.cache, &paths.documents, &paths.browser_profile, &paths.media] {
+            std::fs::create_dir_all(dir)
+                .map_err(StandaloneError::Io)
+                .map_err(fail)?;
+        }
+        let apply_dir = paths.data.join("apply");
+        std::fs::create_dir_all(&apply_dir)
+            .map_err(StandaloneError::Io)
+            .map_err(fail)?;
+        let (gen_liveness, gen_handles) = match new_liveness(&generation_dir) {
+            Ok(pair) => pair,
+            Err(error) => {
+                clear_active_generation(&roots.config, &generation);
+                return Err(error);
+            }
+        };
+
+        // Preserved-but-unrestored runtime storage is surfaced in the
+        // private log for manual recovery, never blind-pruned.
+        for orphan in scan_orphaned_trash(&paths.data.join("runtime")) {
+            append_log(
+                &paths.logs,
+                &[],
+                &format!(
+                    "orphaned runtime storage preserved at {}; manual recovery required",
+                    orphan.display()
+                ),
+            );
+        }
+
+        // Asset preparation failure is a startup failure: never ignored.
+        let runtime = match assets::prepare(&paths.data) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                append_log(&paths.logs, &[], "runtime asset preparation failed; startup aborted");
+                clear_active_generation(&roots.config, &generation);
+                return Err(StandaloneError::Io(error));
+            }
+        };
+
+        let (marker, secrets) = match settings::ensure_installation(&paths.config) {
+            Ok(pair) => pair,
+            Err(error) => {
+                clear_active_generation(&roots.config, &generation);
+                return Err(map_installation_error(error));
+            }
+        };
+        let mut settings = load_settings(&paths.config).unwrap_or(loaded);
+        let paths = match Paths::resolve(&roots, &settings) {
+            Ok(paths) => paths,
+            Err(error) => {
+                clear_active_generation(&roots.config, &generation);
+                return Err(StandaloneError::Io(error));
+            }
+        };
+        let mut secret_values = vec![
+            secrets.app_key.clone(),
+            secrets.reverb_app_secret.clone(),
+            secrets.reverb_app_key.clone(),
+        ];
+        // The supervisor owns credential storage: the OS store when
+        // available, otherwise session-only material in this process.
+        // Child AI environment is derived from current settings and
+        // this store on every spawn/respawn, never cached into the
+        // base child config.
+        let credentials = std::sync::Arc::new(CredentialStore::new_os());
+        let ai_env = credentials::ai_child_env(&settings, &*credentials, &marker.installation_id, Role::Queue);
+        if let Some((_, key)) = ai_env.iter().find(|(name, _)| name == "AI_API_KEY") {
+            secret_values.push(key.clone());
+        }
+        let credential_token = random_hex(32)?;
+        let credential_locator = credentials::locator_for(&paths.config, &marker.installation_id);
+        let ipc_env = vec![
+            ("STANDALONE_CREDENTIAL_LOCATOR".to_string(), credential_locator.clone()),
+            ("STANDALONE_CREDENTIAL_TOKEN".to_string(), credential_token.clone()),
+        ];
+
+        let executable = match std::env::current_exe() {
+            Ok(executable) => executable,
+            Err(error) => {
+                clear_active_generation(&roots.config, &generation);
+                return Err(StandaloneError::Io(error));
+            }
+        };
+        let base_child = ChildConfig {
+            executable,
+            runtime,
+            config_file: generation_dir.join("child.json"),
+            overrides: base_overrides(&secrets, &paths, &apply_dir, &marker.installation_id, &settings),
+        };
+
+        child::set_liveness(Some(gen_liveness.clone()));
+        let pid_records: PidRecords = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        child::set_register_hook(Some(std::rc::Rc::new({
+            let records = pid_records.clone();
+            let dir = generation_dir.clone();
+            let gen_id = generation.clone();
+            move |child: &Child, command: &str| {
+                records.lock().expect("pid records lock").push(PidRecord {
+                    role: command.to_string(),
+                    pid: child.id(),
+                    started: process_started(child.id()),
+                });
+                let snapshot = records.lock().expect("pid records lock").clone();
+                write_pid_records(&dir, &gen_id, &snapshot)
+            }
+        })));
+        let initialized = if opts.skip_database_initialize {
+            Ok(())
+        } else {
+            database::initialize(&paths, &base_child)
+        };
+        if let Err(error) = initialized {
+            if matches!(error, StandaloneError::UpgradeInterrupted) {
+                let restore = match database::recorded_snapshot(&paths) {
+                    Ok(Some(path)) if database::verify_snapshot(&path).is_ok() => {
+                        format!("verified snapshot restore is available at {}", path.display())
+                    }
+                    _ => "no verified snapshot is recorded for restore".to_owned(),
+                };
+                append_log(
+                    &paths.logs,
+                    &secret_values,
+                    &format!("database upgrade interrupted; {restore}"),
+                );
+            } else {
+                append_log(
+                    &paths.logs,
+                    &secret_values,
+                    "database initialization failed; startup aborted",
+                );
+            }
+            clear_active_generation(&roots.config, &generation);
+            child::set_liveness(None);
+            child::set_register_hook(None);
+            return Err(error);
+        }
+        child::set_register_hook(None);
+        // Migration consumed the boot channel; serving attempts own
+        // their per-attempt channels from here on.
+        child::set_liveness(None);
+        drop(gen_handles);
+
+        let database_url = match database::url(&paths.database, false) {
+            Ok(url) => url,
+            Err(error) => {
+                clear_active_generation(&roots.config, &generation);
+                child::set_liveness(None);
+                return Err(error);
+            }
+        };
+        let serving_child = base_child.clone().with_database_url(database_url);
+        let deadline = Instant::now() + opts.readiness_timeout;
+        let (ports, services, role_configs, att_handles, att_liveness) = match spawn_generation(
+            &mut *launcher,
+            &generation_dir,
+            &serving_child,
+            &mut settings,
+            &paths,
+            &opts,
+            deadline,
+            pid_records.clone(),
+            &ai_env,
+            &ipc_env,
+        ) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                clear_active_generation(&roots.config, &generation);
+                child::set_liveness(None);
+                append_log(
+                    &paths.logs,
+                    &secret_values,
+                    "service startup failed; earlier children torn down",
+                );
+                return Err(error);
+            }
+        };
+
+        let credential_server = match credentials::serve(
+            credentials.clone(),
+            credential_token.clone(),
+            credential_locator.clone(),
+        ) {
+            Ok(server) => Some(server),
+            Err(_) => {
+                append_log(
+                    &paths.logs,
+                    &secret_values,
+                    "credential channel unavailable; stored AI keys cannot be managed",
+                );
+                None
+            }
+        };
+        let supervisor = Self {
+            roots,
+            paths,
+            preferred_ports: settings.ports,
+            port_fallback: settings.port_fallback,
+            credentials,
+            credential_server,
+            credential_token,
+            credential_locator,
+            installation_id: marker.installation_id.clone(),
+            _lock: lock,
+            generation,
+            generation_dir,
+            base_child: serving_child,
+            ports,
+            services,
+            role_configs,
+            pid_records,
+            launcher,
+            opener,
+            opts,
+            budgets: std::array::from_fn(|_| RestartBudget::default()),
+            secrets: secret_values,
+            stopped: false,
+            _pending_open: false,
+            drain: None,
+            pending_restart: false,
+            pending_storage: None,
+            pending_restore: false,
+            gen_started: process_started(std::process::id()),
+            loaded_revision: settings.revision,
+            password_enabled: false,
+            lock_revoked: false,
+            locked: false,
+            update_check_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            generation_liveness: att_handles,
+            generation_liveness_fd: Some(att_liveness),
+        };
+        let mut supervisor = supervisor;
+        supervisor.poll_lock_state();
+        supervisor.write_pids().map_err(|_| StandaloneError::BootFailed)?;
+        supervisor.write_status().map_err(|_| StandaloneError::BootFailed)?;
+        append_log(&supervisor.paths.logs, &supervisor.secrets, "serving generation ready");
+        Ok(supervisor)
+    }
+
+    pub fn status(&self) -> RuntimeStatus {
+        let prefs = self.loaded_settings();
+        RuntimeStatus {
+            generation: self.generation.clone(),
+            ports: self.ports.clone(),
+            services: SPAWN_ORDER
+                .iter()
+                .map(|role| ServiceStatus {
+                    name: role.name().to_owned(),
+                    running: self.services.iter().any(|(present, _)| present == role)
+                        && self
+                            .drain
+                            .as_ref()
+                            .and_then(|drain| drain.current.map(|(current, _)| current))
+                            != Some(*role),
+                })
+                .collect(),
+            revision: self.revision(),
+            locked: self.locked,
+            busy: self.drain.is_some() || self.pending_restart,
+            scheduled_scans: prefs.scheduled_scans,
+            login_startup: prefs.login_startup,
+            update_version: super::updates::visible_notice(&super::updates::load_state(&self.paths.config))
+                .map(|notice| notice.version),
+        }
+    }
+
+    /// Current on-disk settings (authoritative for tray check state
+    /// and auto-open policy); defaults when the file is absent.
+    pub fn loaded_settings(&self) -> Settings {
+        load_settings(&self.paths.config).unwrap_or_default()
+    }
+
+    /// Refresh lock facts from the workspace DB: locked means no
+    /// owner session exists while password protection is on, or a
+    /// lock revoked every session and none has been minted since
+    /// (ticket exchange unprotected, password login protected). A
+    /// failed read keeps the last known state.
+    fn poll_lock_state(&mut self) {
+        match tray::read_lock_state(&self.paths.database) {
+            Some(state) => {
+                self.password_enabled = state.password_enabled;
+                if state.valid_owner_sessions > 0 {
+                    self.lock_revoked = false;
+                }
+                self.locked = state.valid_owner_sessions == 0 && (state.password_enabled || self.lock_revoked);
+            }
+            // Fail closed: any unreadable workspace database —
+            // missing included — means the lock state is unknown, so
+            // privileged actions stay blocked. (Fake boots that skip
+            // database initialization therefore start locked; the
+            // dashboard reauth path remains available.)
+            None => {
+                self.locked = true;
+            }
+        }
+    }
+
+    fn revision(&self) -> u64 {
+        self.loaded_revision
+    }
+
+    pub fn dispatch(&mut self, action: Action) -> Result<(), StandaloneError> {
+        // Privileged actions are refused while locked even if a stale
+        // menu or inbox message asks for them; tray gating uses the
+        // same predicate (`Action::allowed_when_locked`).
+        if self.locked && !action.allowed_when_locked() {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "blocked privileged action while locked",
+            );
+            return Ok(());
+        }
+        if (self.pending_storage.is_some() || self.pending_restore) && !action.allowed_when_locked() {
+            return Ok(());
+        }
+        match action {
+            // Open actions issue a one-use ticket for the current
+            // generation's effective origin (or the login page while
+            // password-protected). Never an implicit launch: only an
+            // explicit action reaches the opener after validated boot.
+            Action::OpenDashboard | Action::OpenCv | Action::OpenSettings => {
+                if self.stopped && self.drain.is_none() {
+                    return Ok(());
+                }
+                self._pending_open = true;
+                let destination = match action {
+                    Action::OpenDashboard => Destination::Dashboard,
+                    Action::OpenCv => Destination::Cv,
+                    _ => Destination::Settings,
+                };
+                self.opener.open_destination(
+                    &self.paths.config,
+                    &self.generation,
+                    &self.ports,
+                    &self.paths.database,
+                    destination,
+                );
+                Ok(())
+            }
+            Action::ToggleScheduled => {
+                match tray::toggle_scheduled(&self.paths.config) {
+                    Ok(_) => {
+                        let _ = self.write_status();
+                    }
+                    Err(error) => append_log(
+                        &self.paths.logs,
+                        &self.secrets,
+                        &format!("scheduled scans toggle failed: {error}"),
+                    ),
+                }
+                Ok(())
+            }
+            Action::OpenBrowser => {
+                self.open_automation_browser();
+                Ok(())
+            }
+            // Lock drops every live Reverb socket by restarting that
+            // one role; sessions/epochs are revoked by the web lock
+            // path (`LocalWorkspace::lock_owner`), which also sends
+            // this action. The tray path runs the same revocation
+            // alongside it via `dispatch_tray_action`.
+            Action::Lock => {
+                self.pending_storage = None;
+                self.pending_restore = false;
+                self.lock_revoked = true;
+                self.locked = true;
+                self.restart_reverb();
+                Ok(())
+            }
+            Action::OpenData => {
+                if tray::open_path(&self.paths.data).is_err() {
+                    append_log(&self.paths.logs, &self.secrets, "data folder could not be opened");
+                }
+                Ok(())
+            }
+            Action::OpenStorage(kind) => {
+                let path = kind.path(&self.paths);
+                let folder = if kind == storage::StorageKind::Database {
+                    path.parent().unwrap_or(path)
+                } else {
+                    path
+                };
+                if !folder.is_dir() || tray::open_path(folder).is_err() {
+                    append_log(&self.paths.logs, &self.secrets, "storage folder could not be opened");
+                }
+                Ok(())
+            }
+            Action::Relocate(_) | Action::ClearCache => {
+                if self.stopped || self.is_draining() || std::env::var_os("CV_SUPPRESS_BROWSER_OPEN").is_some() {
+                    return Ok(());
+                }
+                let Some(operation) = StorageOperation::confirm(action) else {
+                    return Ok(());
+                };
+                self.poll_lock_state();
+                if !self.locked {
+                    self.pending_storage = Some(operation);
+                    self.pending_restart = true;
+                    self.begin_drain();
+                }
+                Ok(())
+            }
+            Action::OpenLogs => {
+                if tray::open_path(&self.paths.logs).is_err() {
+                    append_log(&self.paths.logs, &self.secrets, "logs folder could not be opened");
+                }
+                Ok(())
+            }
+            Action::ToggleStartup => {
+                let toggled = std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| startup::toggle_startup(&self.paths.config, &exe).ok());
+                match toggled {
+                    Some(_) => {
+                        let _ = self.write_status();
+                    }
+                    None => append_log(&self.paths.logs, &self.secrets, "login startup toggle failed"),
+                }
+                Ok(())
+            }
+            Action::ExportWorkspace => {
+                self.export_workspace();
+                Ok(())
+            }
+            Action::InspectWorkspace => {
+                self.inspect_workspace();
+                Ok(())
+            }
+            Action::ConfirmRestore => {
+                self.confirm_restore_preview();
+                Ok(())
+            }
+            Action::CheckUpdates => {
+                self.start_update_check(true);
+                Ok(())
+            }
+            Action::DismissUpdate => {
+                match super::updates::dismiss(&self.paths.config) {
+                    Ok(Some(_)) => append_log(&self.paths.logs, &self.secrets, "update notice dismissed"),
+                    Ok(None) => {}
+                    Err(_) => append_log(&self.paths.logs, &self.secrets, "update notice could not be dismissed"),
+                }
+                let _ = self.write_status();
+                Ok(())
+            }
+            // Update details live on the Settings About surface; the
+            // tray item and this action both open it. Nothing is ever
+            // downloaded or executed from here.
+            Action::ShowUpdate => {
+                self.opener.open_destination(
+                    &self.paths.config,
+                    &self.generation,
+                    &self.ports,
+                    &self.paths.database,
+                    Destination::Settings,
+                );
+                Ok(())
+            }
+            Action::Retry => {
+                self.retry_failed();
+                Ok(())
+            }
+            // Restart never force-kills: it queues a respawn behind the
+            // graceful drain (or respawns immediately when stopped).
+            Action::Restart => {
+                if self.stopped && self.drain.is_none() {
+                    self.spawn_next_generation()
+                } else {
+                    self.pending_restart = true;
+                    self.begin_drain();
+                    Ok(())
+                }
+            }
+            // Quit only begins the observable drain; the supervision
+            // loop (or `shutdown`) drives it to completion, and an
+            // explicit ForceQuit can interrupt the wait at any time.
+            Action::Quit => {
+                self.pending_storage = None;
+                self.pending_restore = false;
+                self.pending_restart = false;
+                self.begin_drain();
+                Ok(())
+            }
+            Action::ForceQuit => {
+                self.pending_storage = None;
+                self.pending_restore = false;
+                self.pending_restart = false;
+                self.force_quit();
+                Ok(())
+            }
+        }
+    }
+
+    /// Tray-channel entry point. A tray Lock must revoke sessions and
+    /// tickets (`LocalWorkspace::lock_owner`: epoch bump + session and
+    /// ticket deletion) alongside the supervisor `Lock` action, exactly
+    /// as the web lock path does before sending `Action::Lock`. All
+    /// other actions dispatch identically to inbox messages.
+    pub fn dispatch_tray_action(&mut self, action: Action) -> Result<(), StandaloneError> {
+        self.dispatch_tray_action_with(action, &Self::lock_owner_via_app)
+    }
+
+    /// Tray-channel dispatch with an injectable revocation step (tests
+    /// substitute success/failure without a framework app). A failed
+    /// revocation fails closed: Reverb still restarts so no private
+    /// frame can be delivered, the workspace is **not** marked locked,
+    /// and the error propagates so supervision surfaces it and exits
+    /// nonzero instead of serving on with valid sessions.
+    pub(crate) fn dispatch_tray_action_with(
+        &mut self,
+        action: Action,
+        revoker: &dyn Fn(&Supervisor) -> Result<(), StandaloneError>,
+    ) -> Result<(), StandaloneError> {
+        if action == Action::Lock {
+            match revoker(self) {
+                Ok(()) => {
+                    self.lock_revoked = true;
+                }
+                Err(error) => {
+                    append_log(
+                        &self.paths.logs,
+                        &self.secrets,
+                        &format!("tray lock revocation failed: {error}"),
+                    );
+                    self.restart_reverb();
+                    return Err(StandaloneError::BootFailed);
+                }
+            }
+        }
+        self.dispatch(action)
+    }
+
+    /// Poll the background update gate (file reads only, no network).
+    /// A due check is handed to [`Self::start_update_check`] on a side
+    /// thread so supervision and startup are never blocked by it.
+    fn poll_update_check(&mut self) {
+        if self.stopped || self.drain.is_some() {
+            return;
+        }
+        if super::updates::background_due(&self.paths.config, super::updates::now_secs()) {
+            self.start_update_check(false);
+        }
+    }
+
+    /// Start one update check on a side thread inside a short-lived
+    /// framework scope built from the serving HTTP child's own
+    /// environment (the same pattern as the tray-lock revocation), so
+    /// the Laravel HTTP client (and its test fake) owns the request.
+    /// Synchronous pre-gates (configured slug, opt-out, retry deadline,
+    /// background interval) run before spawning: a declined check costs
+    /// no application boot and no request. Returns whether a check was
+    /// started. The check itself re-gates inside `updates::check`.
+    fn start_update_check(&self, manual: bool) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.update_check_running.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let release = |running: &std::sync::Arc<std::sync::atomic::AtomicBool>| {
+            running.store(false, Ordering::SeqCst);
+        };
+        let now = super::updates::now_secs();
+        let config_dir = self.paths.config.clone();
+        // Fail closed on any settings-load error (see
+        // `updates::settings_enabled`): an unreadable preferences file
+        // must never re-enable checks behind the opt-out.
+        let update_enabled = super::updates::settings_enabled(&config_dir);
+        let state = super::updates::load_state(&config_dir);
+        let allowed = super::updates::repository().is_some()
+            && update_enabled
+            && super::updates::retry_allows(&state, now)
+            && (manual || super::updates::due(now, state.last_attempt, true));
+        if !allowed {
+            release(&self.update_check_running);
+            return false;
+        }
+        let http_config = self
+            .role_configs
+            .iter()
+            .find(|(role, _)| *role == Role::Http)
+            .map(|(_, config)| config.clone())
+            .unwrap_or_else(|| self.base_child.clone());
+        let running = self.update_check_running.clone();
+        let logs = self.paths.logs.clone();
+        std::thread::spawn(move || {
+            // RAII single-flight release: the flag resets when this
+            // guard drops, including on unwind if the check panics —
+            // a stuck flag would disable updates until restart.
+            let _guard = UpdateCheckGuard(running);
+            let outcome = run_update_check_via_app(&http_config, &config_dir, manual);
+            match outcome {
+                Some(super::updates::CheckOutcome::Checked(Some(_))) => {
+                    append_log(&logs, &[], "update check found a newer stable release");
+                }
+                Some(super::updates::CheckOutcome::Checked(None)) => {
+                    append_log(&logs, &[], "update check completed; no newer stable release");
+                }
+                Some(other) => {
+                    append_log(
+                        &logs,
+                        &[],
+                        &format!("update check finished without a notice: {other:?}"),
+                    );
+                }
+                None => append_log(&logs, &[], "update check could not run"),
+            }
+        });
+        true
+    }
+
+    /// Run the web lock revocation in a short-lived framework scope
+    /// built from the serving web child's own environment, so the tray
+    /// and the browser share one lock implementation. The target
+    /// database is verified byte-for-byte against the supervisor's own
+    /// resolved database path first: a child config pointing anywhere
+    /// else (hosted layout, stale attempt) refuses to run at all.
+    fn lock_owner_via_app(&self) -> Result<(), StandaloneError> {
+        let http_config = self
+            .role_configs
+            .iter()
+            .find(|(role, _)| *role == Role::Http)
+            .map(|(_, config)| config.clone())
+            .ok_or(StandaloneError::BootFailed)?;
+        if !lock_target_ok(&http_config.overrides, &self.paths.database) {
+            return Err(StandaloneError::BootFailed);
+        }
+        let env = http_config.overrides.iter().cloned().collect();
+        let app = crate::configure()
+            .replace_env(env)
+            .with_env("APP_BASE_PATH", http_config.runtime.to_string_lossy().into_owned())
+            .create();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| StandaloneError::BootFailed)?;
+        runtime
+            .block_on(app.scope(async || crate::models::LocalWorkspace::lock_owner().await))
+            .map_err(|_| StandaloneError::BootFailed)?;
+        let _ = super::handoff::revoke_all_at(&self.paths.config, &self.generation);
+        Ok(())
+    }
+
+    /// Respawn every service that is not running (deliberate user
+    /// retry resets that role's restart budget). Queue recovery runs
+    /// inside `respawn` before a replacement worker starts.
+    fn retry_failed(&mut self) {
+        if self.stopped || self.drain.is_some() {
+            return;
+        }
+        let mut retried = false;
+        for role in SPAWN_ORDER {
+            if self.services.iter().any(|(present, _)| *present == role) {
+                continue;
+            }
+            self.budgets[role.index()].failures.clear();
+            match self.respawn(role) {
+                Ok(()) => {
+                    retried = true;
+                    append_log(
+                        &self.paths.logs,
+                        &self.secrets,
+                        &format!("service {} restarted by retry", role.name()),
+                    );
+                }
+                Err(_) => append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    &format!("service {} could not be restarted by retry", role.name()),
+                ),
+            }
+        }
+        if retried {
+            let _ = self.write_pids();
+            let _ = self.write_status();
+        }
+    }
+
+    /// Export a portable workspace archive: the supervisor owns the
+    /// native Save dialog (suggesting `cv-workspace-YYYY-MM-DD.zip`),
+    /// then a private one-shot `workspace:export` child reads a
+    /// read-only snapshot — no scheduler, no AI key, no live workers.
+    /// Cancelling the dialog spawns nothing and leaves nothing behind.
+    fn export_workspace(&mut self) {
+        if self.stopped || self.drain.is_some() || std::env::var_os("CV_SUPPRESS_BROWSER_OPEN").is_some() {
+            return;
+        }
+        let suggested = format!("cv-workspace-{}.zip", super::backup::today_stamp());
+        let Some(destination) = rfd::FileDialog::new()
+            .set_title("Export workspace archive")
+            .set_file_name(&suggested)
+            .add_filter("Workspace archive", &["zip"])
+            .save_file()
+        else {
+            return;
+        };
+        match self.run_workspace_export(&destination) {
+            Ok(()) => append_log(&self.paths.logs, &self.secrets, "workspace export completed"),
+            Err(()) => append_log(&self.paths.logs, &self.secrets, "workspace export failed"),
+        }
+    }
+
+    fn run_workspace_export(&mut self, destination: &Path) -> Result<(), ()> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let snapshot = self
+            .paths
+            .backups
+            .join(format!("export-source-{stamp}-{}.sqlite", std::process::id()));
+        let staged = database::snapshot(&self.paths.database, &snapshot)
+            .map_err(|_| ())
+            .and_then(|()| {
+                let read_only = database::read_only_url(&snapshot).map_err(|_| ())?;
+                let config = self
+                    .base_child
+                    .clone()
+                    .with_database_url(read_only)
+                    .with_env("STANDALONE_DATABASE_PATH", &snapshot.to_string_lossy())
+                    .with_env("STANDALONE_BACKUPS_DIR", &self.paths.backups.to_string_lossy());
+                let register = record_closure(
+                    self.generation_dir.clone(),
+                    self.generation.clone(),
+                    self.pid_records.clone(),
+                    "workspace:export".to_string(),
+                );
+                let destination_arg = destination.to_string_lossy().into_owned();
+                let child = child::run_with_liveness_registered(
+                    "workspace:export",
+                    &["--destination", &destination_arg],
+                    &config,
+                    self.generation_liveness_fd.as_ref(),
+                    &register,
+                )
+                .map_err(|_| ())?;
+                wait_for_export(child)
+            });
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(PathBuf::from(format!("{}{suffix}", snapshot.display())));
+        }
+        staged
+    }
+
+    /// Choose a workspace archive natively, validate it read-only,
+    /// and store the digest/revision-bound pending preview for the
+    /// authenticated settings page. Cancelling or a rejected archive
+    /// leaves no pending preview; nothing live is written either way.
+    fn inspect_workspace(&mut self) {
+        if self.stopped || self.drain.is_some() || std::env::var_os("CV_SUPPRESS_BROWSER_OPEN").is_some() {
+            return;
+        }
+        let _ = super::restore::clear_pending(&self.generation_dir);
+        let Some(source) = rfd::FileDialog::new()
+            .set_title("Choose workspace archive to restore")
+            .add_filter("Workspace archive", &["zip"])
+            .pick_file()
+        else {
+            return;
+        };
+        let preview = match super::restore::inspect(&source) {
+            Ok(preview) => preview,
+            Err(error) => {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    &format!("workspace restore preview rejected: {error}"),
+                );
+                return;
+            }
+        };
+        if super::restore::ensure_staging_space(&self.paths.backups, preview.uncompressed_size).is_err() {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "workspace restore preview rejected: insufficient staging space",
+            );
+            return;
+        }
+        let Some(owner_id) = self.owner_id() else {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "workspace restore preview failed: no owner",
+            );
+            return;
+        };
+        let pending = match super::restore::PendingPreview::new(
+            source,
+            preview.digest,
+            preview.version,
+            preview.summary,
+            preview.created_at,
+            preview.warnings,
+            self.loaded_settings().revision,
+            owner_id,
+            preview.uncompressed_size,
+        ) {
+            Ok(pending) => pending,
+            Err(error) => {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    &format!("workspace restore preview failed: {error}"),
+                );
+                return;
+            }
+        };
+        match super::restore::store_pending(&self.generation_dir, &pending) {
+            Ok(()) => append_log(&self.paths.logs, &self.secrets, "workspace restore preview ready"),
+            Err(error) => append_log(
+                &self.paths.logs,
+                &self.secrets,
+                &format!("workspace restore preview could not be stored: {error}"),
+            ),
+        }
+    }
+
+    /// Confirmation re-verifies the stored preview end to end
+    /// (owner, settings revision, recomputed archive digest), marks
+    /// it approved, and queues the staged replacement behind a full
+    /// drain: `restore_restart` re-verifies and consumes the record
+    /// once every service has stopped (Plan 04 admission discipline).
+    fn confirm_restore_preview(&mut self) {
+        if self.stopped || self.drain.is_some() || self.pending_restore {
+            return;
+        }
+        self.poll_lock_state();
+        if self.locked {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "workspace restore confirmation rejected while locked",
+            );
+            return;
+        }
+        let Some(owner_id) = self.owner_id() else {
+            let _ = super::restore::clear_pending(&self.generation_dir);
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "workspace restore confirmation rejected: no owner",
+            );
+            return;
+        };
+        match super::restore::approve_pending(&self.generation_dir, owner_id, self.loaded_settings().revision) {
+            Ok(_) => {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "workspace restore confirmed for the exact archive and settings revision; draining to stage the replacement",
+                );
+                self.pending_restore = true;
+                self.pending_restart = true;
+                self.begin_drain();
+            }
+            Err(error) => {
+                let _ = super::restore::clear_pending(&self.generation_dir);
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    &format!("workspace restore confirmation rejected: {error}"),
+                );
+            }
+        }
+    }
+
+    fn owner_id(&self) -> Option<u64> {
+        let connection =
+            rusqlite::Connection::open_with_flags(&self.paths.database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .ok()?;
+        connection.busy_timeout(Duration::from_millis(200)).ok()?;
+        let user_id: i64 = connection
+            .query_row("SELECT user_id FROM local_workspaces WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .ok()?;
+        u64::try_from(user_id).ok()
+    }
+
+    /// Open the dedicated automation browser on a side thread (the
+    /// supervision loop must stay responsive): the shared profile
+    /// browser on the effective Chrome debug port, attachable later
+    /// by the web child exactly like the web "open-browser" action.
+    fn open_automation_browser(&mut self) {
+        let settings = self.loaded_settings();
+        let executable = settings
+            .browser_executable
+            .clone()
+            .filter(|path| path.is_absolute())
+            .or_else(|| chromiumoxide::detection::default_executable(Default::default()).ok());
+        let Some(executable) = executable else {
+            append_log(&self.paths.logs, &self.secrets, "automation browser was not found");
+            return;
+        };
+        let window = match BrowserWindow::parse(settings.browser_window.as_str()) {
+            Ok(window) => window,
+            Err(_) => return,
+        };
+        let browser = BrowserSettings {
+            window,
+            profile_dir: self.paths.browser_profile.clone(),
+            executable: Some(executable),
+            ws_url: None,
+            debug_port: self.ports.chrome,
+            timeout: Duration::from_secs(settings.browser_timeout_seconds.max(1) as u64),
+            settle: Duration::from_millis(settings.browser_settle_ms as u64),
+            no_sandbox: false,
+            user_agent: None,
+        };
+        std::thread::spawn(move || {
+            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                let _ = runtime.block_on(async move { BrowserHandle::open(&browser).await });
+            }
+        });
+    }
+
+    /// Consume every pending control message (including ones queued by a
+    /// second launch during startup) in arrival order and dispatch them
+    /// sequentially. Later messages apply to the state earlier ones
+    /// created (Restart→Quit cancels the pending restart; Quit→ForceQuit
+    /// forces the drain it just began) — nothing is discarded unseen.
+    pub fn process_pending(&mut self) -> Result<Vec<Action>, StandaloneError> {
+        let received = control::receive_all(&self.generation_dir, &self.generation)?;
+        if received.rejected > 0 {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                &format!("rejected {} invalid or stale control message(s)", received.rejected),
+            );
+        }
+        let batch_generation = self.generation.clone();
+        let mut dispatched = Vec::new();
+        let mut first_error: Option<StandaloneError> = None;
+        for action in received.actions {
+            // A batch belongs to the generation it was read for: once
+            // that generation terminates or is replaced, later messages
+            // in the same batch must not be applied to the successor.
+            if !dispatched.is_empty() && (self.generation != batch_generation || (self.stopped && self.drain.is_none()))
+            {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "discarding remaining control actions addressed to a terminated generation",
+                );
+                break;
+            }
+            match self.dispatch(action) {
+                Ok(()) => dispatched.push(action),
+                Err(error) => {
+                    append_log(
+                        &self.paths.logs,
+                        &self.secrets,
+                        &format!("control action {action:?} failed: {error}"),
+                    );
+                    // A spawned-generation failure (e.g. immediate
+                    // Restart while stopped) must surface to `run` so
+                    // the supervisor exits nonzero, never silently 0.
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(dispatched),
+        }
+    }
+
+    /// Monitor children after an unexpected exit: respawn within the
+    /// bounded restart budget, otherwise report the service degraded.
+    /// Returns the roles that are no longer running.
+    pub fn monitor_children(&mut self) -> Result<Vec<Role>, StandaloneError> {
+        if self.stopped || self.drain.is_some() {
+            return Ok(Vec::new());
+        }
+        let mut degraded = Vec::new();
+        let exited: Vec<Role> = self
+            .services
+            .iter_mut()
+            .filter_map(|(role, child)| match child.try_wait() {
+                Ok(Some(_)) => Some(*role),
+                Ok(None) => None,
+                Err(_) => Some(*role),
+            })
+            .collect();
+        let had_exits = !exited.is_empty();
+        for role in exited {
+            self.services.retain(|(present, _)| *present != role);
+            match self.budgets[role.index()].next_delay(Instant::now()) {
+                Some(delay) => {
+                    std::thread::sleep(delay);
+                    match self.respawn(role) {
+                        Ok(()) => append_log(
+                            &self.paths.logs,
+                            &self.secrets,
+                            &format!("service {} restarted after failure", role.name()),
+                        ),
+                        Err(_) => {
+                            degraded.push(role);
+                            append_log(
+                                &self.paths.logs,
+                                &self.secrets,
+                                &format!("service {} could not be restarted", role.name()),
+                            );
+                        }
+                    }
+                }
+                None => {
+                    degraded.push(role);
+                    append_log(
+                        &self.paths.logs,
+                        &self.secrets,
+                        &format!("service {} stopped; restart budget exhausted", role.name()),
+                    );
+                }
+            }
+        }
+        if had_exits {
+            // Ownership evidence is rewritten on every exit/respawn.
+            let _ = self.write_pids();
+            let _ = self.write_status();
+        }
+        Ok(degraded)
+    }
+
+    /// Restart only Reverb, disconnecting every live socket so no
+    /// frame can reach a tab that stayed subscribed through a lock.
+    fn restart_reverb(&mut self) {
+        if self.stopped || self.drain.is_some() {
+            return;
+        }
+        let Some(position) = self.services.iter().position(|(role, _)| *role == Role::Reverb) else {
+            return;
+        };
+        let (_, mut child) = self.services.remove(position);
+        terminate_child(&mut *self.launcher, Role::Reverb, &mut child, self.opts.teardown_grace);
+        match self.respawn(Role::Reverb) {
+            Ok(()) => {
+                append_log(&self.paths.logs, &self.secrets, "service reverb restarted for lock");
+                let _ = self.write_pids();
+                let _ = self.write_status();
+            }
+            Err(_) => append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "service reverb could not be restarted for lock",
+            ),
+        }
+    }
+
+    fn respawn(&mut self, role: Role) -> Result<(), StandaloneError> {
+        let stored = self
+            .role_configs
+            .iter()
+            .find(|(candidate, _)| *candidate == role)
+            .map(|(_, config)| config.clone())
+            .ok_or(StandaloneError::BootFailed)?;
+        // Re-derive the AI environment from current settings and the
+        // credential store: a provider switch that landed while this
+        // queue was running must not resurrect the previous key.
+        let fresh = load_settings(&self.paths.config).unwrap_or_default();
+        let env = credentials::ai_child_env(&fresh, &*self.credentials, &self.installation_id, role);
+        let config = with_ai_env(&stored, &env);
+        if role == Role::Queue {
+            // A replacement worker resumes durable work only after
+            // interrupted work from the dead worker is reconciled.
+            let recover_register = record_closure(
+                self.generation_dir.clone(),
+                self.generation.clone(),
+                self.pid_records.clone(),
+                "standalone:recover".to_string(),
+            );
+            // The recovery helper must not signal worker readiness or
+            // hold for admission: `child::run_inner` strips the ready
+            // env for one-shot commands at the shared seam.
+            self.launcher
+                .recover(&config, self.generation_liveness_fd.as_ref(), &recover_register)?;
+        }
+        let register = record_closure(
+            self.generation_dir.clone(),
+            self.generation.clone(),
+            self.pid_records.clone(),
+            role.name().to_string(),
+        );
+        let child = self
+            .launcher
+            .spawn(role, &config, self.generation_liveness_fd.as_ref(), &register)?;
+        self.services.push((role, child));
+        self.services.sort_by_key(|(present, _)| present.index());
+        self.write_pids().map_err(|_| StandaloneError::BootFailed)?;
+        Ok(())
+    }
+
+    /// Windows has no deliverable console signal for an unknown-console
+    /// child (`GenerateConsoleCtrlEvent` to a nonzero process group
+    /// succeeds without delivering). The framework's documented
+    /// cooperative worker exit is `queue:restart`, which writes the
+    /// restart signal to the shared (database) cache: the worker
+    /// finishes its current job and exits. Other roles have no
+    /// framework cooperative channel on Windows and report undelivered.
+    #[cfg(any(windows, test))]
+    fn restart_queue(&self) -> bool {
+        let Some((_, config)) = self.role_configs.iter().find(|(role, _)| *role == Role::Queue) else {
+            return false;
+        };
+        let Some(liveness) = self.generation_liveness_fd.as_ref() else {
+            return false;
+        };
+        let register = record_closure(
+            self.generation_dir.clone(),
+            self.generation.clone(),
+            self.pid_records.clone(),
+            "queue:restart".to_owned(),
+        );
+        let Ok(restart) = child::run_with_liveness_registered("queue:restart", &[], config, Some(liveness), &register)
+        else {
+            return false;
+        };
+        helper_succeeded(restart)
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.drain.is_some()
+    }
+
+    fn revoke_attempt(&self) {
+        if let Err(error) = std::fs::remove_file(self.generation_dir.join(control::ACTIVE_ATTEMPT_FILE))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            clear_active_generation(&self.roots.config, &self.generation);
+        }
+    }
+
+    /// Begin draining scheduler → workers → web → Reverb without blocking.
+    pub fn begin_drain(&mut self) {
+        if self.stopped || self.drain.is_some() {
+            return;
+        }
+        self.revoke_attempt();
+        // Stop new intake at once, regardless of any in-flight Apply
+        // admission holding the admission lock: the frameworks finish
+        // in-flight work gracefully and take no new jobs or schedule
+        // ticks after termination is requested. The drain machine
+        // below still owns their exit deadlines and later roles.
+        for role in [Role::Scheduler, Role::Queue] {
+            if let Some(position) = self.services.iter().position(|(present, _)| *present == role) {
+                self.launcher.terminate(role, &mut self.services[position].1);
+            }
+        }
+        self.drain = Some(Drain {
+            admission: try_admission(&self.paths).ok().flatten(),
+            next: 0,
+            current: None,
+            descendants_deadline: None,
+        });
+        let _ = self.write_status();
+    }
+
+    /// Advance the drain one step. Returns true once fully stopped.
+    /// Cooperative termination is requested per role; a role that does
+    /// not exit within its grace is force-killed (only that owned
+    /// child), and after the direct children the generation liveness
+    /// writer closes so descendants EOF-exit within their grace.
+    pub fn poll_drain(&mut self) -> Result<bool, StandaloneError> {
+        let Some(drain) = &mut self.drain else {
+            return Ok(self.stopped);
+        };
+        // The Apply admission lock gates only web/Reverb signalling
+        // (an in-flight admission linking durable work settles
+        // first). Scheduler and queue were signalled at drain start
+        // and never wait on it, so no new intake occurs while held.
+        if drain.next >= 2 && drain.admission.is_none() {
+            drain.admission = try_admission(&self.paths)?;
+            if drain.admission.is_none() {
+                return Ok(false);
+            }
+        }
+        loop {
+            let (next, current, descendants_deadline) = {
+                let drain = self.drain.as_ref().expect("drain checked");
+                (drain.next, drain.current, drain.descendants_deadline)
+            };
+            if let Some((role, deadline)) = current {
+                let Some(position) = self.services.iter().position(|(present, _)| *present == role) else {
+                    self.drain.as_mut().expect("drain").current = None;
+                    self.drain.as_mut().expect("drain").next += 1;
+                    continue;
+                };
+                match self.services[position].1.try_wait() {
+                    Ok(Some(_)) => {
+                        self.services.remove(position);
+                        self.drain.as_mut().expect("drain").current = None;
+                        self.drain.as_mut().expect("drain").next += 1;
+                        let _ = self.write_status();
+                        continue;
+                    }
+                    Ok(None) if Instant::now() < deadline => return Ok(false),
+                    Ok(None) => {
+                        let (_, mut child) = self.services.remove(position);
+                        self.launcher.kill(role, &mut child);
+                        let _ = child.wait();
+                        self.drain.as_mut().expect("drain").current = None;
+                        self.drain.as_mut().expect("drain").next += 1;
+                        let _ = self.write_status();
+                        continue;
+                    }
+                    Err(_) => {
+                        self.services.remove(position);
+                        self.drain.as_mut().expect("drain").current = None;
+                        self.drain.as_mut().expect("drain").next += 1;
+                        continue;
+                    }
+                }
+            }
+            if next < DRAIN_ORDER.len() {
+                let role = DRAIN_ORDER[next];
+                let Some(position) = self.services.iter().position(|(present, _)| *present == role) else {
+                    self.drain.as_mut().expect("drain").next += 1;
+                    continue;
+                };
+                #[cfg(windows)]
+                let delivered = role == Role::Queue && self.restart_queue();
+                #[cfg(not(windows))]
+                let delivered = self.launcher.terminate(role, &mut self.services[position].1);
+                if !delivered {
+                    append_log(
+                        &self.paths.logs,
+                        &self.secrets,
+                        &format!(
+                            "service {} accepted no cooperative termination; waiting (force-quit remains available)",
+                            role.name()
+                        ),
+                    );
+                }
+                self.drain.as_mut().expect("drain").current =
+                    Some((role, Instant::now() + self.opts.drain[role.index()]));
+                let _ = self.write_status();
+                return Ok(false);
+            }
+            match descendants_deadline {
+                None => {
+                    self.generation_liveness = empty_liveness_handles();
+                    self.generation_liveness_fd = None;
+                    self.drain.as_mut().expect("drain").descendants_deadline =
+                        Some(Instant::now() + self.opts.descendant_grace);
+                    return Ok(false);
+                }
+                Some(deadline) if Instant::now() < deadline => {
+                    // Confirm, don't assume: finish early once the scan
+                    // proves no descendant of this generation remains.
+                    if descendants_gone(self.gen_started, &[]) {
+                        return self.finish_or_restart();
+                    }
+                    return Ok(false);
+                }
+                Some(_) => return self.finish_or_restart(),
+            }
+        }
+    }
+
+    /// Explicit force: kill every remaining owned child now, close the
+    /// generation liveness channel, and stop. The only interruption
+    /// path for long-running jobs besides grace expiry.
+    pub fn force_quit(&mut self) {
+        self.revoke_attempt();
+        for (role, child) in &mut self.services {
+            self.launcher.kill(*role, child);
+            let _ = child.wait();
+        }
+        self.services.clear();
+        self.finish_stop();
+    }
+
+    /// Drain completion: stop, then respawn iff a Restart queued behind
+    /// the drain. Returns true when fully stopped.
+    fn finish_or_restart(&mut self) -> Result<bool, StandaloneError> {
+        self.finish_stop();
+        if self.pending_restart {
+            self.pending_restart = false;
+            if let Some(operation) = self.pending_storage.take() {
+                self.poll_lock_state();
+                if self.locked {
+                    self.spawn_next_generation()?;
+                } else {
+                    let result = self.storage_restart(operation);
+                    let message = match &result {
+                        Ok(message) => message.as_str(),
+                        Err(_) => "Restart failed. Original files were kept. Check the supervisor log.",
+                    };
+                    rfd::MessageDialog::new()
+                        .set_title("CV storage")
+                        .set_description(message)
+                        .show();
+                    result?;
+                }
+            } else if self.pending_restore {
+                self.pending_restore = false;
+                self.poll_lock_state();
+                if self.locked {
+                    self.spawn_next_generation()?;
+                } else {
+                    let result = self.restore_restart();
+                    let message = match &result {
+                        Ok(message) => message.as_str(),
+                        Err(_) => {
+                            "The workspace restore failed. Your original workspace was kept. Check the supervisor log."
+                        }
+                    };
+                    rfd::MessageDialog::new()
+                        .set_title("CV workspace restore")
+                        .set_description(message)
+                        .show();
+                    result?;
+                }
+            } else {
+                self.spawn_next_generation()?;
+            }
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
+
+    fn storage_restart(&mut self, request: StorageOperation) -> Result<String, StandaloneError> {
+        if !self.stopped || !await_descendants_gone(self.gen_started, &[], self.opts.descendant_grace) {
+            return Err(StandaloneError::BootFailed);
+        }
+        let original = Settings::load(&self.roots.config)?;
+        let outcome = match &request {
+            StorageOperation::Move(kind, destination) => {
+                storage::relocate_at(*kind, destination, &self.paths, original.clone())
+                    .map(|_| "Storage moved. Originals were kept. Reload Settings to see the new location.".to_owned())
+            }
+            StorageOperation::Clear => storage::clear_cache(&self.paths)
+                .map(|bytes| format!("Cleared {bytes} bytes. Reload Settings to refresh usage.")),
+        };
+        let moved = matches!(request, StorageOperation::Move(..)) && outcome.is_ok();
+        let message = outcome.unwrap_or_else(|error| {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                &format!("storage operation failed: {error}"),
+            );
+            "Storage operation failed. Close Chrome and check the location, permissions and free space.".to_owned()
+        });
+        if let Err(error) = self.spawn_next_generation() {
+            if moved && self.stopped && storage::rollback(&self.roots.config)? {
+                self.spawn_next_generation()?;
+                return Ok("Restart failed at the new location. Restored the original settings.".to_owned());
+            }
+            return Err(error);
+        }
+        Ok(message)
+    }
+
+    /// Staged restore behind the completed drain, mirroring
+    /// `storage_restart`: apply builds and provisionally switches to
+    /// the staged generation, the replacement generation must prove
+    /// healthy before the restore journal clears, and any failure
+    /// rolls the settings pointer back to the previous workspace and
+    /// respawns it — old DB is never mixed with new documents.
+    fn restore_restart(&mut self) -> Result<String, StandaloneError> {
+        if !self.stopped || !await_descendants_gone(self.gen_started, &[], self.opts.descendant_grace) {
+            return Err(StandaloneError::BootFailed);
+        }
+        if let Err(error) = super::restore::apply(&self.generation_dir, &self.paths, &self.base_child) {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                &format!("workspace restore staging failed: {error}; original workspace kept"),
+            );
+            // Retry convergence in-session before respawning (the
+            // storage path retries its rollback the same way): apply
+            // never deletes a candidate settings still point at, and
+            // recover/rollback_pending restore the previous pointer
+            // even when apply's own rollback attempt failed.
+            super::restore::recover(&self.roots.config)?;
+            super::restore::rollback_pending(&self.roots.config)?;
+            self.spawn_next_generation()?;
+            return Ok(
+                "The restore could not be staged, so nothing changed. Choose the archive again to retry.".to_owned(),
+            );
+        }
+        append_log(
+            &self.paths.logs,
+            &self.secrets,
+            "workspace restore staged; starting the restored generation",
+        );
+        match self.spawn_next_generation() {
+            Ok(()) => {
+                super::restore::clear_journal(&self.roots.config)?;
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "workspace restore completed; restored generation serving",
+                );
+                Ok(
+                    "Workspace restored. Your sign-in password is unchanged; set up your AI key again, \
+                     and scheduled sources are off until you enable them."
+                        .to_owned(),
+                )
+            }
+            Err(error) => {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    &format!("restored generation failed to start: {error}; rolling back"),
+                );
+                super::restore::rollback_pending(&self.roots.config)?;
+                match self.spawn_next_generation() {
+                    Ok(()) => Ok(
+                        "The restored workspace failed to start, so your original workspace was restored. \
+                         The staged copy was kept out of service."
+                            .to_owned(),
+                    ),
+                    Err(_) => Err(error),
+                }
+            }
+        }
+    }
+
+    fn finish_stop(&mut self) {
+        self.drain = None;
+        self.stopped = true;
+        self.generation_liveness = empty_liveness_handles();
+        self.generation_liveness_fd = None;
+        clear_active_generation(&self.roots.config, &self.generation);
+        clear_inbox(&self.generation_dir);
+        child::set_liveness(None);
+        let _ = self.write_status();
+        append_log(&self.paths.logs, &self.secrets, "serving generation stopped");
+    }
+
+    /// Blocking drain used by tests and embedders: drives `poll_drain`
+    /// to completion. The supervision loop instead polls between
+    /// control messages so ForceQuit stays responsive.
+    pub fn shutdown(&mut self) -> Result<(), StandaloneError> {
+        if self.stopped {
+            return Ok(());
+        }
+        self.pending_restart = false;
+        self.begin_drain();
+        while !self.poll_drain()? {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    }
+
+    /// Spawn the replacement generation. Callers guarantee the old
+    /// generation is fully stopped (drain completed or already stopped);
+    /// descendant exit is positively confirmed before publishing.
+    fn spawn_next_generation(&mut self) -> Result<(), StandaloneError> {
+        // Positive descendant-exit evidence before a replacement
+        // generation may serve: no same-executable process started
+        // since this supervisor may remain (the old channel is closed).
+        if !await_descendants_gone(self.gen_started, &[], self.opts.descendant_grace) {
+            return Err(restart_failed(
+                &self.roots.config,
+                &self.generation.clone(),
+                &self.paths.logs.clone(),
+                &self.secrets.clone(),
+                StandaloneError::BootFailed,
+            ));
+        }
+        let generation = random_hex(16)?;
+        let generation_dir = match publish_generation(&self.roots.config, &generation) {
+            Ok(dir) => dir,
+            Err(error) => {
+                return Err(restart_failed(
+                    &self.roots.config,
+                    &self.generation.clone(),
+                    &self.paths.logs.clone(),
+                    &self.secrets.clone(),
+                    error,
+                ));
+            }
+        };
+        let pid_records: PidRecords = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        // A restart activates whatever was committed while the old
+        // generation drained: reload settings, paths, secrets, and
+        // identity fresh — never boot-cached stale ports/paths/secrets.
+        // Corrupt committed settings fail the restart (last-known-good
+        // file is left exactly as written) instead of silently
+        // resetting to defaults.
+        let mut fresh = match load_settings(&self.roots.config) {
+            Ok(settings) => settings,
+            Err(error) => {
+                return Err(restart_failed(
+                    &self.roots.config,
+                    &generation,
+                    &self.paths.logs.clone(),
+                    &self.secrets.clone(),
+                    error,
+                ));
+            }
+        };
+        if let Some(field) = fresh.invalid_field() {
+            return Err(restart_failed(
+                &self.roots.config,
+                &generation,
+                &self.paths.logs.clone(),
+                &self.secrets.clone(),
+                StandaloneError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid settings field: {field}"),
+                )),
+            ));
+        }
+        if fresh.pending_storage.is_some() {
+            // A restore switch validates through its own journal; a
+            // storage relocation through the storage journal.
+            let validated = if super::restore::journal_present(&self.roots.config) {
+                super::restore::validate_provisional(&self.roots.config)
+            } else {
+                storage::recover(&self.roots.config)
+            };
+            validated.map_err(|error| {
+                restart_failed(&self.roots.config, &generation, &self.paths.logs, &self.secrets, error)
+            })?;
+        }
+        let fresh_paths = match Paths::resolve(&self.roots, &fresh) {
+            Ok(paths) => paths,
+            Err(error) => {
+                return Err(restart_failed(
+                    &self.roots.config,
+                    &generation,
+                    &self.paths.logs.clone(),
+                    &self.secrets.clone(),
+                    StandaloneError::Io(error),
+                ));
+            }
+        };
+        let fresh_secrets = match (
+            settings::installation_id(&fresh_paths.config),
+            InstallationSecrets::load(&fresh_paths.config),
+        ) {
+            (Ok(id), Ok(secrets)) => (id, secrets),
+            (Err(error), _) => {
+                return Err(restart_failed(
+                    &self.roots.config,
+                    &generation,
+                    &fresh_paths.logs.clone(),
+                    &self.secrets.clone(),
+                    map_installation_error(error),
+                ));
+            }
+            (_, Err(error)) => {
+                return Err(restart_failed(
+                    &self.roots.config,
+                    &generation,
+                    &fresh_paths.logs.clone(),
+                    &self.secrets.clone(),
+                    map_installation_error(error),
+                ));
+            }
+        };
+        let (fresh_installation, fresh_secret_values) = fresh_secrets;
+        let mut secret_values = vec![
+            fresh_secret_values.app_key.clone(),
+            fresh_secret_values.reverb_app_secret.clone(),
+            fresh_secret_values.reverb_app_key.clone(),
+        ];
+
+        for dir in [
+            &fresh_paths.cache,
+            &fresh_paths.documents,
+            &fresh_paths.browser_profile,
+            &fresh_paths.media,
+        ] {
+            if let Err(error) = std::fs::create_dir_all(dir) {
+                return Err(restart_failed(
+                    &self.roots.config,
+                    &generation,
+                    &fresh_paths.logs,
+                    &secret_values,
+                    StandaloneError::Io(error),
+                ));
+            }
+        }
+        let apply_dir = fresh_paths.data.join("apply");
+        if let Err(error) = std::fs::create_dir_all(&apply_dir) {
+            return Err(restart_failed(
+                &self.roots.config,
+                &generation,
+                &fresh_paths.logs,
+                &secret_values,
+                StandaloneError::Io(error),
+            ));
+        }
+        let runtime = match assets::prepare(&fresh_paths.data) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                return Err(restart_failed(
+                    &self.roots.config,
+                    &generation,
+                    &fresh_paths.logs,
+                    &secret_values,
+                    StandaloneError::Io(error),
+                ));
+            }
+        };
+
+        let credential_locator = credentials::locator_for(&fresh_paths.config, &fresh_installation);
+        let ai_env = credentials::ai_child_env(&fresh, &*self.credentials, &fresh_installation, Role::Queue);
+        if let Some((_, key)) = ai_env.iter().find(|(name, _)| name == "AI_API_KEY") {
+            secret_values.push(key.clone());
+        }
+        let ipc_env = vec![
+            ("STANDALONE_CREDENTIAL_LOCATOR".to_string(), credential_locator.clone()),
+            ("STANDALONE_CREDENTIAL_TOKEN".to_string(), self.credential_token.clone()),
+        ];
+
+        let mut child = ChildConfig {
+            executable: self.base_child.executable.clone(),
+            runtime,
+            config_file: generation_dir.join("child.json"),
+            overrides: base_overrides(
+                &fresh_secret_values,
+                &fresh_paths,
+                &apply_dir,
+                &fresh_installation,
+                &fresh,
+            ),
+        };
+        // A relocated database is migrated/initialized before the new
+        // generation serves it (production only; test doubles skip).
+        if !self.opts.skip_database_initialize && fresh_paths.database != self.paths.database {
+            let (gen_liveness, gen_handles) = match new_liveness(&generation_dir) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    return Err(restart_failed(
+                        &self.roots.config,
+                        &generation,
+                        &fresh_paths.logs,
+                        &secret_values,
+                        error,
+                    ));
+                }
+            };
+            child::set_liveness(Some(gen_liveness));
+            child::set_register_hook(Some(std::rc::Rc::new({
+                let records = pid_records.clone();
+                let dir = generation_dir.clone();
+                let gen_id = generation.clone();
+                move |child: &Child, command: &str| {
+                    records.lock().expect("pid records lock").push(PidRecord {
+                        role: command.to_string(),
+                        pid: child.id(),
+                        started: process_started(child.id()),
+                    });
+                    let snapshot = records.lock().expect("pid records lock").clone();
+                    write_pid_records(&dir, &gen_id, &snapshot)
+                }
+            })));
+            let initialized = database::initialize(&fresh_paths, &child);
+            child::set_register_hook(None);
+            child::set_liveness(None);
+            drop(gen_handles);
+            if let Err(error) = initialized {
+                return Err(restart_failed(
+                    &self.roots.config,
+                    &generation,
+                    &fresh_paths.logs,
+                    &secret_values,
+                    error,
+                ));
+            }
+        }
+        let database_url = match database::url(&fresh_paths.database, false) {
+            Ok(url) => url,
+            Err(error) => {
+                return Err(restart_failed(
+                    &self.roots.config,
+                    &generation,
+                    &fresh_paths.logs,
+                    &secret_values,
+                    error,
+                ));
+            }
+        };
+        child = child.with_database_url(database_url);
+        child = with_ai_env(&child, &[]);
+
+        let deadline = Instant::now() + self.opts.readiness_timeout;
+        let spawned = spawn_generation(
+            &mut *self.launcher,
+            &generation_dir,
+            &child,
+            &mut fresh,
+            &fresh_paths,
+            &self.opts.clone(),
+            deadline,
+            pid_records.clone(),
+            &ai_env,
+            &ipc_env,
+        );
+        let (ports, services, role_configs, att_handles, att_liveness) = match spawned {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                return Err(restart_failed(
+                    &self.roots.config,
+                    &generation,
+                    &fresh_paths.logs,
+                    &secret_values,
+                    error,
+                ));
+            }
+        };
+        child::set_liveness(Some(att_liveness.clone()));
+        self.generation_liveness = att_handles;
+        self.generation_liveness_fd = Some(att_liveness);
+        self.generation = generation;
+        self.generation_dir = generation_dir;
+        self.paths = fresh_paths;
+        self.preferred_ports = fresh.ports.clone();
+        self.port_fallback = fresh.port_fallback;
+        self.loaded_revision = fresh.revision;
+        self.installation_id = fresh_installation;
+        self.credential_locator = credential_locator;
+        self.secrets = secret_values;
+        self.base_child = child;
+        self.ports = ports;
+        self.services = services;
+        self.role_configs = role_configs;
+        self.pid_records = pid_records;
+        self.budgets = std::array::from_fn(|_| RestartBudget::default());
+        self.stopped = false;
+        if let Err(error) = self.write_pids().map_err(|_| StandaloneError::BootFailed) {
+            return Err(restart_failed(
+                &self.roots.config,
+                &self.generation.clone(),
+                &self.paths.logs.clone(),
+                &self.secrets.clone(),
+                error,
+            ));
+        }
+        if let Err(error) = self.write_status().map_err(|_| StandaloneError::BootFailed) {
+            return Err(restart_failed(
+                &self.roots.config,
+                &self.generation.clone(),
+                &self.paths.logs.clone(),
+                &self.secrets.clone(),
+                error,
+            ));
+        }
+        append_log(&self.paths.logs, &self.secrets, "serving generation restarted");
+        Ok(())
+    }
+
+    fn write_status(&self) -> io::Result<()> {
+        let mut bytes = serde_json::to_vec(&self.status()).map_err(io::Error::other)?;
+        bytes.push(b'\n');
+        settings::write_private_atomic(&self.generation_dir.join(control::STATUS_FILE), &bytes)
+    }
+
+    fn write_pids(&self) -> io::Result<()> {
+        let snapshot = self.pid_records.lock().expect("pid records lock").clone();
+        write_pid_records(&self.generation_dir, &self.generation, &snapshot).map_err(io::Error::from)
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        // Quit ends the credential channel; session-only keys held by
+        // the store die with this supervisor process.
+        if let Some(server) = &self.credential_server {
+            server.stop();
+        }
+        self.revoke_attempt();
+        // Last-resort reaping only: graceful paths drain through
+        // `shutdown`, which empties `services` first.
+        for (role, child) in &mut self.services {
+            self.launcher.kill(*role, child);
+            let _ = child.wait();
+        }
+        self.services.clear();
+    }
+}
+
+/// Blocking teardown used only for failed startup attempts (nothing is
+/// serving yet, so no long-running job can be interrupted). Serving
+/// generations drain through the observable `poll_drain` machine.
+fn teardown_services(mut services: Vec<(Role, Child)>, launcher: &mut dyn Launcher, opts: &SupervisorOpts) {
+    for role in DRAIN_ORDER {
+        if let Some(position) = services.iter().position(|(present, _)| *present == role) {
+            let (_, mut child) = services.remove(position);
+            // Failed attempts never served work, so teardown grace is
+            // short for every role (never the 35-minute worker drain).
+            terminate_child(launcher, role, &mut child, opts.teardown_grace);
+        }
+    }
+}
+
+fn terminate_child(launcher: &mut dyn Launcher, role: Role, child: &mut Child, grace: Duration) {
+    launcher.terminate(role, child);
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(None) => {
+                launcher.kill(role, child);
+                let _ = child.wait();
+                return;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// Single-flight release guard for the update-check thread: dropping
+/// it (normal completion or unwind) clears the running flag, so a
+/// panicking check can never wedge updates until restart.
+struct UpdateCheckGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for UpdateCheckGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Run one update check in a short-lived framework scope built from a
+/// serving child's environment (mirrors `lock_owner_via_app`). The
+/// check performs at most one bounded metadata GET and writes only the
+/// private update state file; failures yield `None` and never surface
+/// beyond a generic log line.
+fn run_update_check_via_app(
+    http_config: &ChildConfig,
+    config_dir: &Path,
+    manual: bool,
+) -> Option<super::updates::CheckOutcome> {
+    let env = http_config.overrides.iter().cloned().collect();
+    let app = crate::configure()
+        .replace_env(env)
+        .with_env("APP_BASE_PATH", http_config.runtime.to_string_lossy().into_owned())
+        .create();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let config_dir = config_dir.to_path_buf();
+    Some(runtime.block_on(
+        app.scope(async move || super::updates::check(&config_dir, manual, super::updates::now_secs()).await),
+    ))
+}
+
+/// Whether a child config's `DATABASE_URL` targets exactly the
+/// supervisor-resolved standalone database. Anything else (missing,
+/// relative, or a hosted-layout path) refuses the tray lock path.
+fn lock_target_ok(overrides: &[(String, String)], database: &Path) -> bool {
+    let expected = database::url(database, false);
+    match (expected, overrides.iter().find(|(name, _)| name == "DATABASE_URL")) {
+        (Ok(expected), Some((_, actual))) => *actual == expected,
+        _ => false,
+    }
+}
+
+fn load_settings(config: &Path) -> Result<Settings, StandaloneError> {
+    match Settings::load(config) {
+        Ok(settings) => Ok(settings),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            Err(StandaloneError::InvalidSettings(Box::new(error)))
+        }
+        Err(error) => Err(StandaloneError::Io(error)),
+    }
+}
+
+fn map_installation_error(error: io::Error) -> StandaloneError {
+    match error.kind() {
+        io::ErrorKind::NotFound => StandaloneError::MissingSecrets,
+        io::ErrorKind::InvalidData => StandaloneError::InvalidSettings(Box::new(error)),
+        _ => StandaloneError::Io(error),
+    }
+}
+
+fn acquire_account_lock(config: &Path) -> Result<File, StandaloneError> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(config.join(ACCOUNT_LOCK_FILE))
+        .map_err(StandaloneError::Io)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(StandaloneError::AlreadyRunning),
+        Err(std::fs::TryLockError::Error(_)) => Err(StandaloneError::BootFailed),
+    }
+}
+
+fn base_overrides(
+    secrets: &InstallationSecrets,
+    paths: &Paths,
+    apply_dir: &Path,
+    installation_id: &str,
+    settings: &Settings,
+) -> Vec<(String, String)> {
+    let pair = |key: &str, value: &str| (key.to_owned(), value.to_owned());
+    // The session cookie is unique to this installation and dies with
+    // the browser session; it is never shared with a hosted deployment.
+    let session_cookie = format!("cv_local_{}", &installation_id[..installation_id.len().min(16)]);
+    vec![
+        pair("APP_KEY", &secrets.app_key),
+        pair("SESSION_COOKIE", &session_cookie),
+        pair("SESSION_SAME_SITE", "strict"),
+        pair("SESSION_EXPIRE_ON_CLOSE", "true"),
+        pair("SESSION_SECURE_COOKIE", "false"),
+        pair("STANDALONE_CONFIG_DIR", &paths.config.to_string_lossy()),
+        pair("REVERB_APP_ID", &secrets.reverb_app_id),
+        pair("REVERB_APP_KEY", &secrets.reverb_app_key),
+        pair("REVERB_APP_SECRET", &secrets.reverb_app_secret),
+        pair("SESSION_DRIVER", "database"),
+        pair("CACHE_STORE", "database"),
+        pair("QUEUE_CONNECTION", "database"),
+        pair("WORKFLOW_STORE", "database"),
+        pair("BROADCAST_CONNECTION", "reverb"),
+        pair("INERTIA_SSR", "false"),
+        pair("APP_DEBUG", "false"),
+        pair("STANDALONE_CACHE_DIR", &paths.cache.to_string_lossy()),
+        pair("STANDALONE_APPLY_DIR", &apply_dir.to_string_lossy()),
+        pair("STANDALONE_DOCUMENTS_DIR", &paths.documents.to_string_lossy()),
+        pair("BROWSER_PROFILE_DIR", &paths.browser_profile.to_string_lossy()),
+        pair("CV_MEDIA_PATH", &paths.media.to_string_lossy()),
+        pair("STANDALONE_DATA_DIR", &paths.data.to_string_lossy()),
+        pair("STANDALONE_LOGS_DIR", &paths.logs.to_string_lossy()),
+        pair("STANDALONE_DATABASE_PATH", &paths.database.to_string_lossy()),
+        pair("SCAN_FETCHER", settings.browser_mode.as_str()),
+        pair("BROWSER_WINDOW", settings.browser_window.as_str()),
+        pair("BROWSER_TIMEOUT_SECONDS", &settings.browser_timeout_seconds.to_string()),
+        pair("BROWSER_SETTLE_MS", &settings.browser_settle_ms.to_string()),
+        pair(
+            "STANDALONE_WORKER_CONCURRENCY",
+            &settings.worker_concurrency.to_string(),
+        ),
+    ]
+    .into_iter()
+    .chain(
+        settings
+            .browser_executable
+            .as_ref()
+            .filter(|path| path.is_absolute())
+            .map(|path| pair("BROWSER_PATH", &path.to_string_lossy())),
+    )
+    .chain(
+        super::updates::repository()
+            .as_ref()
+            .map(|slug| pair("CV_RELEASE_REPOSITORY", slug)),
+    )
+    .collect()
+}
+
+type SpawnedGeneration = (
+    Ports,
+    Vec<(Role, Child)>,
+    Vec<(Role, ChildConfig)>,
+    LivenessHandles,
+    Liveness,
+);
+
+/// Select ports for one attempt: the configured fallback policy is
+/// preserved on every attempt, excluded (previously failed) ports stay
+/// excluded, and all three ports are re-probed before binding.
+fn select_attempt_ports(preferred: &Ports, fallback: bool, excluded: &BTreeSet<u16>) -> Result<Ports, StandaloneError> {
+    use super::ports::probe_unavailable;
+
+    let mut unavailable = excluded.clone();
+    unavailable.extend(probe_unavailable(&preferred.all()));
+    let mut selected = Ports::select(preferred.clone(), fallback, &unavailable)?;
+    loop {
+        let raced: BTreeSet<u16> = probe_unavailable(&selected.all())
+            .difference(&unavailable)
+            .copied()
+            .collect();
+        if raced.is_empty() {
+            return Ok(selected);
+        }
+        unavailable.extend(raced);
+        selected = Ports::select(preferred.clone(), fallback, &unavailable)?;
+    }
+}
+
+/// Spawn one generation with bounded bind-conflict retries under one
+/// absolute post-migration readiness deadline shared by all attempts: a
+/// failed attempt is fully torn down before the next, with its
+/// HTTP/Reverb ports excluded from re-selection.
+/// This config with every `AI_*` override replaced by `env`. Roles
+/// that never call providers get an empty replacement, so no AI key
+/// can reach Reverb, the scheduler, or their descendants.
+fn with_ai_env(config: &ChildConfig, env: &[(String, String)]) -> ChildConfig {
+    let mut config = config.clone();
+    config.overrides.retain(|(name, _)| !name.starts_with("AI_"));
+    for (name, value) in env {
+        config = config.with_env(name, value);
+    }
+    config
+}
+
+fn try_admission(paths: &Paths) -> Result<Option<File>, StandaloneError> {
+    let gate = crate::support::apply_runs::admission_at(&paths.data.join("apply"))?;
+    match gate.try_lock() {
+        Ok(()) => Ok(Some(gate)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_generation(
+    launcher: &mut dyn Launcher,
+    generation_dir: &Path,
+    base: &ChildConfig,
+    settings: &mut Settings,
+    paths: &Paths,
+    opts: &SupervisorOpts,
+    deadline: Instant,
+    records: PidRecords,
+    ai_env: &[(String, String)],
+    ipc_env: &[(String, String)],
+) -> Result<SpawnedGeneration, StandaloneError> {
+    let mut excluded: BTreeSet<u16> = BTreeSet::new();
+    let attempts = opts.generation_attempts.max(1);
+    let supervisor_started = process_started(std::process::id());
+    let generation = generation_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for attempt in 0..attempts {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let ports = select_attempt_ports(&settings.ports, settings.port_fallback, &excluded)?;
+        // Per-attempt identity: a failed attempt keeps its own locator
+        // directory and liveness channel, revoked on failure. Nothing
+        // from a failed attempt is overwritten by its replacement.
+        let attempt_dir = generation_dir.join("attempts").join(attempt.to_string());
+        settings::ensure_private_dir(&attempt_dir).map_err(StandaloneError::Io)?;
+        let (att_liveness, att_handles) = new_liveness(&attempt_dir)?;
+        let mut att_base = base.clone();
+        att_base.config_file = attempt_dir.join("child.json");
+        let config = att_base
+            .try_with_ports(&ports)?
+            .with_env("STANDALONE_GENERATION", &generation)
+            .with_env("STANDALONE_ATTEMPT", &attempt.to_string());
+        // Only the web and queue children receive the derived AI
+        // environment (and, for web, the credential-channel locator);
+        // Reverb/scheduler configs are stripped of every AI override.
+        let ai_config = with_ai_env(&config, ai_env);
+        let nonce = random_hex(32)?;
+        let expected_digest = sha256_hex(nonce.as_bytes());
+        let mut web_config = ai_config.clone().with_env("STANDALONE_BOOT_NONCE", &nonce);
+        for (name, value) in ipc_env {
+            web_config = web_config.with_env(name, value);
+        }
+        web_config.config_file = attempt_dir.join("web-child.json");
+
+        let mut services: Vec<(Role, Child)> = Vec::new();
+        let mut failed = false;
+        let admission = try_admission(paths)?.ok_or(StandaloneError::AlreadyRunning)?;
+        // Queue/scheduler children signal genuine post-boot readiness
+        // on per-role files, then hold intake in their `booted` hook
+        // until this attempt is published below. A child still waiting
+        // outside framework initialization is never "healthy", and no
+        // scheduler descendant can pass locator validation before the
+        // attempt marker exists.
+        let queue_ready = attempt_dir.join("queue.ready");
+        let scheduler_ready = attempt_dir.join("scheduler.ready");
+        let queue_config = ai_config
+            .clone()
+            .with_env(child::READY_FILE_ENV, queue_ready.to_string_lossy().as_ref());
+        let scheduler_config = config
+            .clone()
+            .with_env(child::READY_FILE_ENV, scheduler_ready.to_string_lossy().as_ref());
+        for role in SPAWN_ORDER {
+            if failed {
+                break;
+            }
+            let role_config = match role {
+                Role::Http => &web_config,
+                Role::Queue => &queue_config,
+                Role::Scheduler => &scheduler_config,
+                Role::Reverb => &config,
+            };
+            let register = record_closure(
+                generation_dir.to_path_buf(),
+                generation.clone(),
+                records.clone(),
+                role.name().to_string(),
+            );
+            match launcher.spawn(role, role_config, Some(&att_liveness), &register) {
+                Ok(child) => services.push((role, child)),
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        let ready_files = [&queue_ready, &scheduler_ready];
+        if !failed && !opts.skip_network_readiness {
+            failed = !await_readiness(&mut services, &ports, &expected_digest, &ready_files, opts, deadline);
+        } else if !failed {
+            failed = !stability_ok(&mut services, opts, deadline)
+                || !await_ready_files(&mut services, &ready_files, opts, deadline);
+        }
+        if !failed
+            && services
+                .iter_mut()
+                .any(|(_, child)| !matches!(child.try_wait(), Ok(None)))
+        {
+            failed = true;
+        }
+
+        if !failed && Instant::now() < deadline {
+            // Recovery first, durable cutover second, admission last:
+            // a recovery or worker-init failure leaves rollback intact.
+            // Workers are framework-booted but still holding intake in
+            // their booted hook, and the attempt marker is unpublished,
+            // so no session, queue job, or scheduler descendant can
+            // write yet. The supervisor's own admission lock drops
+            // first so the recovery helper can take it (no deadlock).
+            drop(admission);
+            let register = record_closure(
+                generation_dir.to_path_buf(),
+                generation.clone(),
+                records.clone(),
+                "standalone:recover".to_string(),
+            );
+            if let Err(error) = launcher.recover(&config, Some(&att_liveness), &register) {
+                teardown_services(services, launcher, opts);
+                return Err(error);
+            }
+            // A worker that died during recovery fails the attempt
+            // before cutover (teardown tail below), rollback intact.
+            let workers_alive = !services
+                .iter_mut()
+                .any(|(_, child)| !matches!(child.try_wait(), Ok(None)));
+            if workers_alive {
+                let cutover = if super::restore::journal_present(&paths.config) {
+                    super::restore::cutover(&paths.config, settings)
+                } else {
+                    storage::cutover(&paths.config, settings)
+                };
+                if let Err(error) = cutover {
+                    teardown_services(services, launcher, opts);
+                    return Err(error);
+                }
+                if let Err(error) = settings::write_private_atomic(
+                    &generation_dir.join(control::ACTIVE_ATTEMPT_FILE),
+                    attempt.to_string().as_bytes(),
+                ) {
+                    teardown_services(services, launcher, opts);
+                    return Err(StandaloneError::Io(error));
+                }
+                let role_configs: Vec<(Role, ChildConfig)> = SPAWN_ORDER
+                    .iter()
+                    .map(|role| {
+                        (
+                            *role,
+                            match role {
+                                Role::Http => web_config.clone(),
+                                Role::Queue => queue_config.clone(),
+                                Role::Scheduler => scheduler_config.clone(),
+                                Role::Reverb => config.clone(),
+                            },
+                        )
+                    })
+                    .collect();
+                services.sort_by_key(|(role, _)| role.index());
+                return Ok((ports, services, role_configs, att_handles, att_liveness));
+            }
+        }
+
+        teardown_services(services, launcher, opts);
+        // Revoke this attempt's liveness channel, then positively
+        // confirm no descendant survives before any retry may spawn
+        // replacement configuration. Unconfirmed exit aborts startup.
+        drop(att_handles);
+        if !await_descendants_gone(supervisor_started, &[], opts.descendant_grace) {
+            return Err(StandaloneError::BootFailed);
+        }
+        excluded.insert(ports.http);
+        excluded.insert(ports.reverb);
+    }
+    Err(StandaloneError::BootFailed)
+}
+
+fn stability_ok(services: &mut [(Role, Child)], opts: &SupervisorOpts, deadline: Instant) -> bool {
+    // Test doubles have no sockets: readiness is a short stability
+    // window in which no child exits, bounded by the shared deadline.
+    let stability = Instant::now() + Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now()));
+    loop {
+        if services
+            .iter_mut()
+            .any(|(_, child)| matches!(child.try_wait(), Ok(Some(_))))
+        {
+            return false;
+        }
+        if Instant::now() >= stability {
+            return true;
+        }
+        std::thread::sleep(opts.poll_interval);
+    }
+}
+
+/// Poll until both workers have signalled post-boot readiness (or a
+/// child exits / the deadline passes). Used for test doubles without
+/// sockets; real readiness additionally requires the network proofs.
+fn await_ready_files(
+    services: &mut [(Role, Child)],
+    ready_files: &[&PathBuf],
+    opts: &SupervisorOpts,
+    deadline: Instant,
+) -> bool {
+    loop {
+        if services
+            .iter_mut()
+            .any(|(_, child)| matches!(child.try_wait(), Ok(Some(_)) | Err(_)))
+        {
+            return false;
+        }
+        if ready_files.iter().all(|file| file.is_file()) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(
+            opts.poll_interval
+                .min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+
+fn await_readiness(
+    services: &mut [(Role, Child)],
+    ports: &Ports,
+    expected_digest: &str,
+    ready_files: &[&PathBuf],
+    opts: &SupervisorOpts,
+    deadline: Instant,
+) -> bool {
+    loop {
+        if services
+            .iter_mut()
+            .any(|(_, child)| matches!(child.try_wait(), Ok(Some(_)) | Err(_)))
+        {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        if ready_files.iter().all(|file| file.is_file()) && boot_proof_matches_at(ports.http, expected_digest, deadline)
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() && TcpStream::connect_timeout(&port_deadline(ports.reverb), remaining).is_ok() {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(
+            opts.poll_interval
+                .min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+
+fn port_deadline(port: u16) -> std::net::SocketAddr {
+    (std::net::Ipv4Addr::LOCALHOST, port).into()
+}
+
+/// True only when the loopback boot-proof route returns exactly the
+/// digest of this generation's web-child nonce. A hostile or foreign
+/// listener answering garbage can never satisfy this. All network
+/// operations are bounded by `deadline`.
+pub fn boot_proof_matches(port: u16, expected_digest: &str) -> bool {
+    boot_proof_matches_at(port, expected_digest, Instant::now() + Duration::from_secs(2))
+}
+
+fn boot_proof_matches_at(port: u16, expected_digest: &str, deadline: Instant) -> bool {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    let Ok(mut stream) = TcpStream::connect_timeout(&port_deadline(port), remaining) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(remaining));
+    let _ = stream.set_write_timeout(Some(remaining));
+    let request = format!("GET /local/boot-proof HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    // Absolute deadline across the whole read: per-read timeouts alone
+    // would let a slow-drip response stretch past it indefinitely, so
+    // remaining time is recomputed before every read.
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                response.extend_from_slice(&chunk[..read]);
+                if response.len() > 16 * 1024 {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    let text = String::from_utf8_lossy(&response);
+    let Some(body) = text.split("\r\n\r\n").nth(1) else {
+        return false;
+    };
+    body.trim() == expected_digest
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn random_hex(bytes: usize) -> Result<String, StandaloneError> {
+    let mut buffer = vec![0u8; bytes];
+    getrandom::fill(&mut buffer).map_err(|_| StandaloneError::BootFailed)?;
+    Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Runtime trees named `.trash-*` that still contain a `storage/` tree:
+/// preserved user state from an interrupted asset heal. Reported for
+/// manual recovery; never removed by the supervisor.
+fn scan_orphaned_trash(runtime_parent: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(runtime_parent) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(".trash-"))
+                && !path.is_symlink()
+                && path.join("storage").is_dir()
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct PidEntry {
+    role: String,
+    pid: u32,
+    started: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PidRecord {
+    role: String,
+    pid: u32,
+    started: u64,
+}
+
+type PidRecords = std::sync::Arc<std::sync::Mutex<Vec<PidRecord>>>;
+
+/// Recording closure factory: pushes the child's record and persists
+/// the evidence file. Invoked by the launcher after spawn but before
+/// the child's startup configuration is delivered.
+fn record_closure(
+    generation_dir: PathBuf,
+    generation: String,
+    records: PidRecords,
+    role: String,
+) -> impl Fn(&Child, &str) -> Result<(), StandaloneError> + Send + Sync {
+    move |child: &Child, command: &str| {
+        records.lock().expect("pid records lock").push(PidRecord {
+            role: if command == "standalone:recover" {
+                command.to_owned()
+            } else {
+                role.clone()
+            },
+            pid: child.id(),
+            started: process_started(child.id()),
+        });
+        let snapshot = records.lock().expect("pid records lock").clone();
+        write_pid_records(&generation_dir, &generation.clone(), &snapshot)
+    }
+}
+
+/// Persist the generation's ownership evidence (supervisor owner pid/start
+/// plus every child spawned for it) before the child can do any work, so
+/// a later boot can positively prove these processes are gone.
+fn write_pid_records(generation_dir: &Path, generation: &str, records: &[PidRecord]) -> Result<(), StandaloneError> {
+    #[derive(Serialize)]
+    struct PidsFile<'a> {
+        version: u32,
+        generation: &'a str,
+        owner_pid: u32,
+        owner_started: u64,
+        children: Vec<PidEntry>,
+    }
+    let file = PidsFile {
+        version: 1,
+        generation,
+        owner_pid: std::process::id(),
+        owner_started: process_started(std::process::id()),
+        children: records
+            .iter()
+            .map(|record| PidEntry {
+                role: record.role.clone(),
+                pid: record.pid,
+                started: record.started,
+            })
+            .collect(),
+    };
+    let mut bytes = serde_json::to_vec(&file).map_err(|_| StandaloneError::BootFailed)?;
+    bytes.push(b'\n');
+    settings::write_private_atomic(&generation_dir.join(control::PIDS_FILE), &bytes).map_err(StandaloneError::Io)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessState {
+    Dead,
+    Alive,
+    Unknown,
+}
+
+fn process_state(pid: u32, started: u64) -> ProcessState {
+    match process_started_result(pid) {
+        Err(()) => ProcessState::Unknown,
+        Ok(None) => ProcessState::Dead,
+        Ok(Some(current)) if started == 0 || current == started => ProcessState::Alive,
+        Ok(Some(_)) => ProcessState::Dead,
+    }
+}
+
+/// After a crash the account lock frees immediately; every previous
+/// generation's owner and children must be *positively* confirmed exited
+/// (pid + start time) before migration. Unreadable or malformed records,
+/// linked paths, and failed process inspections are startup failures —
+/// never treated as absence of owners.
+fn verify_previous_generation_exited(
+    config: &Path,
+    exclude_generation: &str,
+    timeout: Duration,
+) -> Result<(), StandaloneError> {
+    #[derive(serde::Deserialize)]
+    struct GenerationRecord {
+        version: u32,
+        generation: String,
+        owner_pid: u32,
+        owner_started: u64,
+    }
+    #[derive(serde::Deserialize)]
+    struct ChildRecord {
+        role: String,
+        pid: u32,
+        started: u64,
+    }
+    #[derive(serde::Deserialize)]
+    struct PidsFile {
+        version: u32,
+        generation: String,
+        owner_pid: u32,
+        owner_started: u64,
+        children: Vec<ChildRecord>,
+    }
+
+    let dir = config.join(control::GENERATIONS_DIR);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(StandaloneError::BootFailed),
+    };
+
+    let mut previous: Vec<(u32, u64)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| StandaloneError::BootFailed)?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == exclude_generation {
+            continue;
+        }
+        // Provably unstarted: a `.staging-*` tree was never renamed into
+        // place, so no child can have been spawned from it. Foreign
+        // entries inside the generations root still fail closed.
+        if let Some(staging_id) = name.strip_prefix(".staging-") {
+            let metadata = std::fs::symlink_metadata(&path).map_err(|_| StandaloneError::BootFailed)?;
+            if !control::valid_generation_id(staging_id) || metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(StandaloneError::BootFailed);
+            }
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(&path).map_err(|_| StandaloneError::BootFailed)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(StandaloneError::BootFailed);
+        }
+        let marker_path = path.join(control::GENERATION_FILE);
+        if std::fs::symlink_metadata(&marker_path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            return Err(StandaloneError::BootFailed);
+        }
+        let marker_text = read_bounded_text(&marker_path, 64 * 1024)?;
+        let marker: GenerationRecord = serde_json::from_str(&marker_text).map_err(|_| StandaloneError::BootFailed)?;
+        if marker.version != 1 || marker.generation != name {
+            return Err(StandaloneError::BootFailed);
+        }
+        // An owner record naming this very process can only come from a
+        // failed earlier boot in the same process (a live peer supervisor
+        // would still hold the account lock); its children are still
+        // verified below.
+        let self_started = process_started(std::process::id());
+        if marker.owner_pid != std::process::id() || (marker.owner_started != 0 && marker.owner_started != self_started)
+        {
+            previous.push((marker.owner_pid, marker.owner_started));
+        }
+
+        let pids_path = path.join(control::PIDS_FILE);
+        match std::fs::symlink_metadata(&pids_path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(StandaloneError::BootFailed);
+            }
+            Ok(_) => {
+                let text = read_bounded_text(&pids_path, 256 * 1024)?;
+                let file: PidsFile = serde_json::from_str(&text).map_err(|_| StandaloneError::BootFailed)?;
+                const KNOWN_ROLES: [&str; 8] = [
+                    "reverb",
+                    "http",
+                    "queue",
+                    "scheduler",
+                    "migrate",
+                    "standalone:init",
+                    "standalone:recover",
+                    "queue:restart",
+                ];
+                if file.version != 1
+                    || file.generation != name
+                    || file.owner_pid != marker.owner_pid
+                    || file.owner_started != marker.owner_started
+                    || file
+                        .children
+                        .iter()
+                        .any(|child| !KNOWN_ROLES.contains(&child.role.as_str()))
+                {
+                    return Err(StandaloneError::BootFailed);
+                }
+                previous.extend(file.children.iter().map(|child| (child.pid, child.started)));
+            }
+            // Finalized generations always carry ownership records
+            // (written before the atomic rename); absence is corruption.
+            Err(_) => return Err(StandaloneError::BootFailed),
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if previous
+            .iter()
+            .all(|(pid, started)| process_state(*pid, *started) == ProcessState::Dead)
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(StandaloneError::BootFailed);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn read_bounded_text(path: &Path, max: usize) -> Result<String, StandaloneError> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|_| StandaloneError::BootFailed)?
+        .take((max + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| StandaloneError::BootFailed)?;
+    if bytes.len() > max {
+        return Err(StandaloneError::BootFailed);
+    }
+    String::from_utf8(bytes).map_err(|_| StandaloneError::BootFailed)
+}
+
+fn process_started(pid: u32) -> u64 {
+    process_started_result(pid).ok().flatten().unwrap_or(0)
+}
+
+/// `Err(())` means inspection itself failed (distinct from "no such
+/// process", which is `Ok(None)`).
+fn process_started_result(pid: u32) -> Result<Option<u64>, ()> {
+    let system = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+    )
+    .map_err(|_| ())?;
+    Ok(system
+        .process(sysinfo::Pid::from(pid as usize))
+        .map(|process| process.start_time()))
+}
+
+#[cfg(unix)]
+fn sigterm(pid: u32) -> bool {
+    let Ok(system) = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+    ) else {
+        return false;
+    };
+    let Some(process) = system.process(sysinfo::Pid::from(pid as usize)) else {
+        return false;
+    };
+    process.kill_with(sysinfo::Signal::Term).unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn sigterm(_pid: u32) -> bool {
+    // Never broadcast console events: `GenerateConsoleCtrlEvent` to a
+    // nonzero group id from a process without that console succeeds
+    // without delivering anything, and group zero would signal every
+    // process on the console. Windows cooperative exit goes through
+    // framework channels instead (queue:restart for workers).
+    false
+}
+
+#[cfg(not(any(unix, windows)))]
+fn sigterm(_pid: u32) -> bool {
+    false
+}
+
+/// True when no process of this executable started at/after
+/// `started_after` remains (excluding self and `exclude`). This is the
+/// positive evidence that framework descendants of a finished
+/// generation have actually exited, not merely been signalled.
+fn descendants_gone(started_after: u64, exclude: &[u32]) -> bool {
+    let Ok(system) = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+    ) else {
+        return false;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    system.processes().iter().all(|(pid, process)| {
+        let pid = pid.as_u32();
+        pid == std::process::id()
+            || exclude.contains(&pid)
+            || process.start_time() < started_after
+            || process
+                .exe()
+                .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+                != Some(exe.clone())
+    })
+}
+
+fn await_descendants_gone(started_after: u64, exclude: &[u32], timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if descendants_gone(started_after, exclude) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn clear_inbox(generation_dir: &Path) {
+    let _ = std::fs::remove_dir_all(generation_dir.join(control::INBOX_DIR));
+}
+
+fn write_private_json(path: &Path, value: &serde_json::Value) -> Result<(), StandaloneError> {
+    let mut bytes = serde_json::to_vec(value).map_err(|_| StandaloneError::BootFailed)?;
+    bytes.push(b'\n');
+    settings::write_private_atomic(path, &bytes).map_err(StandaloneError::Io)
+}
+
+/// Atomically publish a generation: complete metadata (generation
+/// marker, empty ownership records, inbox) is built in a staging
+/// directory and renamed into place, then the active marker flips. A
+/// crash before the rename leaves a provably unstarted `.staging-*`
+/// tree (no child can have been spawned from it) that later boots
+/// ignore instead of rejecting forever.
+fn publish_generation(config: &Path, generation: &str) -> Result<PathBuf, StandaloneError> {
+    let generation_dir = finalize_generation(config, generation)?;
+    activate_generation(config, generation)?;
+    Ok(generation_dir)
+}
+
+/// Complete generation metadata in staging and rename it into place,
+/// WITHOUT flipping the active marker. Boot verifies previous owners
+/// against this finalized-but-inactive state first, so a failed
+/// verification leaves the previous active marker untouched.
+fn finalize_generation(config: &Path, generation: &str) -> Result<PathBuf, StandaloneError> {
+    let generations = config.join(control::GENERATIONS_DIR);
+    settings::ensure_private_dir(&generations).map_err(StandaloneError::Io)?;
+    let staging = generations.join(format!(".staging-{generation}"));
+    let final_dir = generations.join(generation);
+    if std::fs::symlink_metadata(&staging).is_ok() || std::fs::symlink_metadata(&final_dir).is_ok() {
+        return Err(StandaloneError::BootFailed);
+    }
+    let owner_started = process_started(std::process::id());
+    if owner_started == 0 {
+        return Err(StandaloneError::BootFailed);
+    }
+    let build = || -> Result<(), StandaloneError> {
+        settings::ensure_private_dir(&staging).map_err(StandaloneError::Io)?;
+        settings::ensure_private_dir(&staging.join(control::INBOX_DIR)).map_err(StandaloneError::Io)?;
+        write_private_json(
+            &staging.join(control::GENERATION_FILE),
+            &serde_json::json!({
+                "version": 1,
+                "generation": generation,
+                "owner_pid": std::process::id(),
+                "owner_started": owner_started,
+            }),
+        )?;
+        write_pid_records(&staging, generation, &[])
+    };
+    if let Err(error) = build() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    std::fs::rename(&staging, &final_dir).map_err(StandaloneError::Io)?;
+    sync_parent_dir(&generations);
+    Ok(final_dir)
+}
+
+fn activate_generation(config: &Path, generation: &str) -> Result<(), StandaloneError> {
+    write_active_generation(config, generation)
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(dir: &Path) {
+    if let Ok(handle) = std::fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_dir: &Path) {}
+
+fn write_active_generation(config: &Path, generation: &str) -> Result<(), StandaloneError> {
+    settings::write_private_atomic(
+        &config.join(control::ACTIVE_GENERATION_FILE),
+        format!("{generation}\n").as_bytes(),
+    )
+    .map_err(StandaloneError::Io)
+}
+
+fn clear_active_generation(config: &Path, generation: &str) {
+    let path = config.join(control::ACTIVE_GENERATION_FILE);
+    if std::fs::read_to_string(&path).is_ok_and(|text| text.trim() == generation) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Log a failed restart generation, revoke its active marker, and
+/// hand the error back so `run` exits nonzero — a failed restart is
+/// never a silent exit 0.
+fn restart_failed(
+    config: &Path,
+    generation: &str,
+    logs: &Path,
+    secrets: &[String],
+    error: StandaloneError,
+) -> StandaloneError {
+    append_log(
+        logs,
+        secrets,
+        &format!("serving generation restart failed; supervisor exiting: {error}"),
+    );
+    clear_active_generation(config, generation);
+    error
+}
+
+fn append_log(logs: &Path, secrets: &[String], line: &str) {
+    let _ = settings::ensure_private_dir(logs);
+    let path = logs.join(LOG_FILE);
+    rotate_log(&path);
+    let mut redacted = line.to_owned();
+    for secret in secrets {
+        if !secret.is_empty() {
+            redacted = redacted.replace(secret.as_str(), "[redacted]");
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(&path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = writeln!(file, "{redacted}");
+    }
+}
+
+fn rotate_log(path: &Path) {
+    let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    if size <= LOG_ROTATE_BYTES {
+        return;
+    }
+    let numbered = |index: u32| PathBuf::from(format!("{}.{index}", path.display()));
+    let _ = std::fs::remove_file(numbered(3));
+    let _ = std::fs::rename(numbered(2), numbered(3));
+    let _ = std::fs::rename(numbered(1), numbered(2));
+    let _ = std::fs::rename(path, numbered(1));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for index in 1..=3 {
+            let _ = std::fs::set_permissions(numbered(index), std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+/// Supervision loop on a background thread: tray-channel actions,
+/// inbox messages, child monitoring, and status publication until
+/// Quit. The native tray owns the main thread meanwhile.
+fn supervise(
+    mut supervisor: Supervisor,
+    actions: std::sync::mpsc::Receiver<Action>,
+    status: std::sync::mpsc::Sender<RuntimeStatus>,
+) -> ExitCode {
+    let mut failed = false;
+    let mut tick: u32 = 0;
+    let mut degraded_notified = false;
+    loop {
+        while let Ok(action) = actions.try_recv() {
+            let is_lock = action == Action::Lock;
+            match supervisor.dispatch_tray_action(action) {
+                Ok(()) => {
+                    if is_lock {
+                        tray::notify_with(
+                            &tray::SystemNotifier,
+                            &supervisor.loaded_settings(),
+                            tray::NotificationKind::Locked,
+                        );
+                    }
+                }
+                Err(error) => {
+                    append_log(
+                        &supervisor.paths.logs,
+                        &supervisor.secrets,
+                        &format!("control action {action:?} failed: {error}"),
+                    );
+                    // Surface failures beyond the log (e.g. a failed
+                    // lock revocation) with generic attention copy;
+                    // never a success claim for the failed action.
+                    tray::notify_with(
+                        &tray::SystemNotifier,
+                        &supervisor.loaded_settings(),
+                        tray::NotificationKind::Attention,
+                    );
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed {
+            break;
+        }
+        match supervisor.process_pending() {
+            Ok(_) => {}
+            Err(_) => {
+                failed = true;
+                break;
+            }
+        }
+        if supervisor.is_draining() {
+            match supervisor.poll_drain() {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(_) => {
+                    // Restart-spawn failure: already logged by
+                    // `spawn_next_generation`; exit nonzero.
+                    failed = true;
+                    break;
+                }
+            }
+        } else if supervisor.stopped {
+            break;
+        } else {
+            match supervisor.monitor_children() {
+                Ok(degraded) if !degraded.is_empty() && !degraded_notified => {
+                    degraded_notified = true;
+                    tray::notify_with(
+                        &tray::SystemNotifier,
+                        &supervisor.loaded_settings(),
+                        tray::NotificationKind::Attention,
+                    );
+                }
+                Ok(degraded) => {
+                    if degraded.is_empty() {
+                        degraded_notified = false;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        tick = tick.wrapping_add(1);
+        if tick.is_multiple_of(5) {
+            supervisor.poll_lock_state();
+        }
+        // ~30 s cadence for the file-only background gate; the check
+        // itself runs on a side thread and never blocks this loop.
+        if tick.is_multiple_of(150) {
+            supervisor.poll_update_check();
+        }
+        // A dropped receiver means the tray went away; supervision and
+        // web controls continue headless until Quit.
+        let _ = status.send(supervisor.status());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if failed {
+        return ExitCode::from(1);
+    }
+    let _ = supervisor.shutdown();
+    ExitCode::from(0)
+}
+
+/// Long-running supervisor loop: boot one generation on the main
+/// thread, then supervise it on a background thread while the native
+/// tray owns the main thread. A second launch never boots anything:
+/// it queues Open for the owner and exits.
+pub fn run() -> ExitCode {
+    // Root-cause gate: an unmarked internal/framework invocation
+    // (schedule:run, migrate, serve, queue:work, …) must be rejected
+    // before touching any account directory — never reinterpreted as a
+    // launcher boot against ambient roots. The only accepted external
+    // switch is `--login-startup`, suppressing automatic browser
+    // launch on a quiet login start.
+    let mut login_startup = false;
+    for arg in std::env::args_os().skip(1) {
+        if arg != "--login-startup" {
+            eprintln!("standalone launcher accepts only --login-startup");
+            return ExitCode::from(1);
+        }
+        login_startup = true;
+    }
+    let roots = match Roots::discover() {
+        Ok(roots) => roots,
+        Err(_) => return ExitCode::from(1),
+    };
+
+    // Launcher loop: if the owner dies between our lock attempt and the
+    // Open delivery, becoming the supervisor ourselves (bounded) beats
+    // queueing into a dead generation's inbox.
+    let launcher_deadline = Instant::now() + Duration::from_secs(10);
+    let supervisor = loop {
+        match Supervisor::start(roots.clone()) {
+            Ok(supervisor) => break supervisor,
+            Err(StandaloneError::AlreadyRunning) => {
+                // A quiet login-startup launch against a running
+                // instance asks for nothing at all.
+                let Some(action) = tray::second_launch_action(login_startup) else {
+                    return ExitCode::from(0);
+                };
+                match Control::new(roots.config.clone()).send_wait(action, Duration::from_secs(2)) {
+                    Ok(()) => return ExitCode::from(0),
+                    Err(_) => {
+                        if Instant::now() >= launcher_deadline {
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("standalone startup failed: {error}");
+                return ExitCode::from(1);
+            }
+        }
+    };
+
+    // A moved application refreshes its startup registration path;
+    // a manual launch opens the browser unless this is a quiet
+    // login-startup launch (auto-open policy lives in the tray
+    // module so tests can assert it without a display).
+    let mut supervisor = supervisor;
+    let loaded = supervisor.loaded_settings();
+    // Boot refresh runs under the shared transition lock and re-reads
+    // the preference fresh inside it (never the stale snapshot
+    // above), so a concurrent browser disable cannot be overwritten
+    // back on. A failed refresh is visible (log + generic
+    // notification), never silently ignored. Boot continues.
+    if let Ok(executable) = std::env::current_exe()
+        && let Err(error) = startup::refresh_registration(&supervisor.paths.config, &executable)
+    {
+        append_log(
+            &supervisor.paths.logs,
+            &supervisor.secrets,
+            &format!("login startup registration refresh failed: {error}"),
+        );
+        tray::notify_with(&tray::SystemNotifier, &loaded, tray::NotificationKind::Attention);
+    }
+    if tray::should_auto_open(login_startup, &loaded) {
+        let _ = supervisor.dispatch(Action::OpenDashboard);
+    }
+
+    let (actions_tx, actions_rx) = std::sync::mpsc::channel::<Action>();
+    let (status_tx, status_rx) = std::sync::mpsc::channel::<RuntimeStatus>();
+    let handle = std::thread::spawn(move || supervise(supervisor, actions_rx, status_tx));
+    let _ = tray::run(actions_tx, status_rx);
+    match handle.join() {
+        Ok(code) => code,
+        Err(_) => ExitCode::from(1),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::Command as ProcCommand;
+
+    /// Boot-using unit tests serialize: descendant-confirmation scans
+    /// are same-executable-global, so sibling tests' helper processes
+    /// must not overlap a boot under test.
+    static UNIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn unit_guard() -> std::sync::MutexGuard<'static, ()> {
+        UNIT_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn update_check_guard_releases_on_drop_and_unwind() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let running = std::sync::Arc::new(AtomicBool::new(true));
+        drop(UpdateCheckGuard(running.clone()));
+        assert!(!running.load(Ordering::SeqCst));
+
+        running.store(true, Ordering::SeqCst);
+        let flag = running.clone();
+        let panicked = std::panic::catch_unwind(move || {
+            let _guard = UpdateCheckGuard(flag);
+            panic!("simulated check panic");
+        });
+        assert!(panicked.is_err());
+        assert!(
+            !running.load(Ordering::SeqCst),
+            "panic must not wedge the single-flight flag"
+        );
+    }
+
+    fn sleep_child() -> Child {
+        ProcCommand::new("/bin/sleep").arg("30").spawn().expect("sleep stub")
+    }
+
+    fn exited_child() -> Child {
+        ProcCommand::new("/usr/bin/true").spawn().expect("true stub")
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        ProcCommand::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[derive(Default)]
+    struct FakeShared {
+        spawned: Vec<(Role, u32, Option<u16>, PathBuf)>,
+        descendant_pid: Option<u32>,
+        terminated: Vec<Role>,
+        fail_http: bool,
+        fail_recover: bool,
+        unready_role: Option<Role>,
+    }
+
+    struct FakeLauncher {
+        shared: std::sync::Arc<std::sync::Mutex<FakeShared>>,
+        fail_role: Option<Role>,
+        http_exits_remaining: usize,
+        http_exit_delay: Option<Duration>,
+        spawn_sleeper_descendant: bool,
+        sleeper_spawned: bool,
+    }
+
+    impl FakeLauncher {
+        fn new() -> Self {
+            Self {
+                shared: std::sync::Arc::new(std::sync::Mutex::new(FakeShared::default())),
+                fail_role: None,
+                http_exits_remaining: 0,
+                http_exit_delay: None,
+                spawn_sleeper_descendant: false,
+                sleeper_spawned: false,
+            }
+        }
+
+        fn shared_handle(&self) -> std::sync::Arc<std::sync::Mutex<FakeShared>> {
+            self.shared.clone()
+        }
+    }
+
+    impl Launcher for FakeLauncher {
+        fn spawn(
+            &mut self,
+            role: Role,
+            config: &ChildConfig,
+            _liveness: Option<&Liveness>,
+            register: &child::RegisterFn,
+        ) -> Result<Child, StandaloneError> {
+            if self.fail_role == Some(role) {
+                return Err(StandaloneError::BootFailed);
+            }
+            if role == Role::Http && self.shared.lock().expect("fake lock").fail_http {
+                return Err(StandaloneError::BootFailed);
+            }
+            if self.spawn_sleeper_descendant && !self.sleeper_spawned {
+                self.sleeper_spawned = true;
+                let sleeper = ProcCommand::new(std::env::current_exe().expect("test exe"))
+                    .args([
+                        "standalone::supervisor::tests::descendant_sleeper_helper",
+                        "--exact",
+                        "--nocapture",
+                    ])
+                    .env("CV_TEST_DESCENDANT_SLEEPER", "1")
+                    .spawn()
+                    .expect("spawn sleeper descendant");
+                self.shared.lock().expect("fake lock").descendant_pid = Some(sleeper.id());
+                std::mem::forget(sleeper);
+            }
+            let child = if role == Role::Http && self.http_exits_remaining > 0 {
+                self.http_exits_remaining -= 1;
+                match self.http_exit_delay {
+                    Some(delay) => ProcCommand::new("/bin/sh")
+                        .args(["-c", &format!("sleep {}", delay.as_secs_f64())])
+                        .spawn()
+                        .expect("delayed-exit stub"),
+                    None => exited_child(),
+                }
+            } else {
+                sleep_child()
+            };
+            let port = config
+                .overrides
+                .iter()
+                .find(|(key, _)| key == "SERVER_PORT")
+                .and_then(|(_, value)| value.parse().ok());
+            if let Some(parent) = config.config_file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&config.config_file, b"{}");
+            self.shared
+                .lock()
+                .expect("fake lock")
+                .spawned
+                .push((role, child.id(), port, config.config_file.clone()));
+            // Real workers signal post-boot readiness through the
+            // per-role ready file; emulate unless this role is the
+            // configured never-ready failure.
+            if matches!(role, Role::Queue | Role::Scheduler)
+                && self.shared.lock().expect("fake lock").unready_role != Some(role)
+                && let Some((_, ready)) = config.overrides.iter().find(|(key, _)| key == child::READY_FILE_ENV)
+                && let Some(parent) = Path::new(ready).parent()
+            {
+                let _ = std::fs::create_dir_all(parent);
+                let _ = std::fs::write(ready, b"ready\n");
+            }
+            register(&child, role.name())?;
+            Ok(child)
+        }
+
+        fn recover(
+            &mut self,
+            _config: &ChildConfig,
+            _liveness: Option<&Liveness>,
+            _register: &child::RegisterFn,
+        ) -> Result<(), StandaloneError> {
+            if self.shared.lock().expect("fake lock").fail_recover {
+                Err(StandaloneError::BootFailed)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn terminate(&mut self, role: Role, child: &mut Child) -> bool {
+            self.shared.lock().expect("fake lock").terminated.push(role);
+            sigterm(child.id())
+        }
+    }
+
+    fn fast_opts() -> SupervisorOpts {
+        SupervisorOpts {
+            readiness_timeout: Duration::from_secs(2),
+            poll_interval: Duration::from_millis(10),
+            drain: [Duration::from_millis(300); 4],
+            teardown_grace: Duration::from_millis(300),
+            descendant_grace: Duration::from_millis(50),
+            skip_network_readiness: true,
+            skip_database_initialize: true,
+            generation_attempts: 3,
+            old_children_timeout: Duration::from_millis(300),
+        }
+    }
+
+    fn temp_roots() -> (tempfile::TempDir, Roots) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let roots = Roots {
+            config: home.join("config"),
+            data: home.join("data"),
+            cache: home.join("cache"),
+            logs: home.join("logs"),
+        };
+        (dir, roots)
+    }
+
+    struct NoopOpener;
+
+    impl BrowserOpener for NoopOpener {
+        fn open_destination(
+            &mut self,
+            _config: &Path,
+            _generation: &str,
+            _ports: &Ports,
+            _database: &Path,
+            _destination: Destination,
+        ) {
+        }
+    }
+
+    struct CountingOpener {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl BrowserOpener for CountingOpener {
+        fn open_destination(
+            &mut self,
+            _config: &Path,
+            _generation: &str,
+            _ports: &Ports,
+            _database: &Path,
+            _destination: Destination,
+        ) {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn counting_opener() -> (Box<dyn BrowserOpener>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (Box::new(CountingOpener { calls: calls.clone() }), calls)
+    }
+
+    fn start_fake(roots: Roots, launcher: FakeLauncher) -> Result<Supervisor, StandaloneError> {
+        Supervisor::start_inner(roots, Box::new(launcher), Box::new(NoopOpener), fast_opts())
+    }
+
+    #[test]
+    fn open_dashboard_uses_stub_opener_and_failed_boot_never_opens() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let (opener, calls) = counting_opener();
+        let mut supervisor = Supervisor::start_inner(roots.clone(), Box::new(FakeLauncher::new()), opener, fast_opts())
+            .expect("fake start");
+        supervisor.dispatch(Action::OpenDashboard).expect("open");
+        supervisor.dispatch(Action::OpenDashboard).expect("open again");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        supervisor.shutdown().expect("shutdown");
+
+        let (_dir2, roots2) = temp_roots();
+        let (opener, calls) = counting_opener();
+        let mut failing = FakeLauncher::new();
+        failing.fail_role = Some(Role::Http);
+        let result = Supervisor::start_inner(roots2, Box::new(failing), opener, fast_opts());
+        assert!(matches!(result, Err(StandaloneError::BootFailed)));
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a failed/hostile boot never reaches the browser opener"
+        );
+    }
+
+    /// Create an unlocked workspace database (password off, no
+    /// sessions) at the paths a fake boot resolves, so lock-state
+    /// polling starts from a readable unlocked baseline.
+    fn create_unlocked_workspace_db(roots: &Roots) {
+        let paths = Paths::resolve(roots, &Settings::default()).expect("paths");
+        std::fs::create_dir_all(paths.database.parent().expect("db parent")).expect("db dir");
+        let db = rusqlite::Connection::open(&paths.database).expect("db");
+        db.execute_batch(
+            "CREATE TABLE local_workspaces (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, \
+             password_enabled INTEGER NOT NULL, session_epoch INTEGER NOT NULL); \
+             CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, \
+             last_activity INTEGER NOT NULL, payload TEXT NOT NULL DEFAULT '{}'); \
+             INSERT INTO local_workspaces VALUES (1, 7, 0, 0);",
+        )
+        .expect("schema");
+    }
+
+    #[test]
+    fn tray_lock_revocation_failure_fails_closed_without_claiming_locked() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        create_unlocked_workspace_db(&roots);
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor =
+            Supervisor::start_inner(roots, Box::new(launcher), Box::new(NoopOpener), fast_opts()).expect("fake start");
+        let reverb_before = shared
+            .lock()
+            .expect("lock")
+            .spawned
+            .iter()
+            .filter(|(role, _, _, _)| *role == Role::Reverb)
+            .count();
+
+        let result = supervisor.dispatch_tray_action_with(Action::Lock, &|_| Err(StandaloneError::BootFailed));
+        assert!(result.is_err(), "failed revocation surfaces as an error");
+        assert!(
+            !supervisor.locked,
+            "failed revocation never claims the workspace is locked"
+        );
+        assert!(
+            shared.lock().expect("lock").terminated.contains(&Role::Reverb),
+            "private frames are still blocked by the Reverb restart"
+        );
+        assert_eq!(
+            shared
+                .lock()
+                .expect("lock")
+                .spawned
+                .iter()
+                .filter(|(role, _, _, _)| *role == Role::Reverb)
+                .count(),
+            reverb_before + 1,
+            "replacement Reverb serves no pre-lock sockets"
+        );
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn missing_database_fails_closed_but_dashboard_reauth_stays_open() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let (opener, calls) = counting_opener();
+        let mut supervisor =
+            Supervisor::start_inner(roots, Box::new(FakeLauncher::new()), opener, fast_opts()).expect("fake start");
+        // Fake boots never create the workspace DB; lock state must
+        // fail closed rather than retain an unlocked default.
+        assert!(supervisor.locked, "missing database fails closed");
+        supervisor.dispatch(Action::OpenCv).expect("blocked cv");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "privileged open blocked"
+        );
+        supervisor.dispatch(Action::OpenDashboard).expect("reauth open");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "dashboard reopen allowed"
+        );
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn tray_lock_revocation_success_locks() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        create_unlocked_workspace_db(&roots);
+        let mut supervisor = start_fake(roots, FakeLauncher::new()).expect("fake start");
+        assert!(!supervisor.locked, "readable unlocked baseline before lock");
+        supervisor
+            .dispatch_tray_action_with(Action::Lock, &|_| Ok(()))
+            .expect("revoked lock dispatches");
+        assert!(supervisor.locked);
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn lock_target_must_match_supervisor_database() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = dir.path().join("data").join("database.sqlite");
+        let expected = database::url(&database, false).expect("db url");
+        assert!(lock_target_ok(&[("DATABASE_URL".to_string(), expected)], &database));
+        assert!(!lock_target_ok(
+            &[("DATABASE_URL".to_string(), "sqlite:/elsewhere/hosted.db".to_string())],
+            &database
+        ));
+        assert!(!lock_target_ok(&[], &database));
+    }
+
+    fn start_fake_opts(
+        roots: Roots,
+        launcher: FakeLauncher,
+        opts: SupervisorOpts,
+    ) -> Result<Supervisor, StandaloneError> {
+        Supervisor::start_inner(roots, Box::new(launcher), Box::new(NoopOpener), opts)
+    }
+
+    #[test]
+    fn start_has_four_services_second_start_rejected_and_drain_order() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake(roots.clone(), launcher).expect("fake start");
+        let status = supervisor.status();
+        assert_eq!(status.services.len(), 4);
+        assert!(status.services.iter().all(|service| service.running));
+        let pids: Vec<u32> = shared
+            .lock()
+            .expect("lock")
+            .spawned
+            .iter()
+            .map(|(_, pid, _, _)| *pid)
+            .collect();
+        assert_eq!(pids.len(), 4);
+
+        let second = start_fake(roots, FakeLauncher::new());
+        assert!(matches!(second, Err(StandaloneError::AlreadyRunning)));
+
+        supervisor.dispatch(Action::Quit).expect("quit begins drain");
+        assert!(
+            supervisor.is_draining(),
+            "quit is observable waiting state, not a blocking kill"
+        );
+        assert_eq!(
+            first_signals(&shared),
+            [Role::Scheduler, Role::Queue],
+            "intake roles are signalled at drain start; web/reverb untouched"
+        );
+        assert!(
+            !supervisor.poll_drain().expect("first poll"),
+            "scheduler signalled first"
+        );
+        assert_eq!(
+            first_signals(&shared),
+            [Role::Scheduler, Role::Queue],
+            "web/reverb still unsignalled while scheduler drains"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !supervisor.poll_drain().expect("poll drain") {
+            assert!(Instant::now() < deadline, "drain completes");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!supervisor.is_draining() && supervisor.stopped);
+        assert_eq!(
+            first_signals(&shared),
+            [Role::Scheduler, Role::Queue, Role::Http, Role::Reverb]
+        );
+        assert!(poll_dead(&pids));
+    }
+
+    /// Roles in first-signal order (drain start signals scheduler +
+    /// queue immediately; the drain machine re-signals each role when
+    /// its turn comes, which must not count as a new signal).
+    fn first_signals(shared: &std::sync::Arc<std::sync::Mutex<FakeShared>>) -> Vec<Role> {
+        let mut seen = Vec::new();
+        for role in shared.lock().expect("lock").terminated.iter() {
+            if !seen.contains(role) {
+                seen.push(*role);
+            }
+        }
+        seen
+    }
+
+    fn drive_drain(supervisor: &mut Supervisor) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while supervisor.is_draining() || supervisor.pending_restart {
+            supervisor.poll_drain().expect("poll drain");
+            assert!(Instant::now() < deadline, "drain completes");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn restart_during_drain_respawns_after_graceful_drain_without_force() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake(roots, launcher).expect("fake start");
+        let old_generation = supervisor.generation.clone();
+        let old_pids: Vec<u32> = shared
+            .lock()
+            .expect("lock")
+            .spawned
+            .iter()
+            .map(|(_, pid, _, _)| *pid)
+            .collect();
+
+        supervisor.dispatch(Action::Quit).expect("quit begins drain");
+        assert!(!supervisor.poll_drain().expect("poll"), "scheduler signalled");
+        supervisor
+            .dispatch(Action::Restart)
+            .expect("restart queues behind drain");
+        assert!(supervisor.is_draining());
+        assert_eq!(
+            first_signals(&shared),
+            [Role::Scheduler, Role::Queue],
+            "restart did not force-kill: intake roles got cooperative termination, later roles untouched"
+        );
+        let http_pid = old_pids[1];
+        assert!(
+            pid_alive(http_pid),
+            "web child untouched until the drain order reaches it"
+        );
+
+        drive_drain(&mut supervisor);
+        assert!(
+            !supervisor.stopped && !supervisor.is_draining(),
+            "respawned after drain"
+        );
+        assert_ne!(supervisor.generation, old_generation);
+        assert_eq!(supervisor.services.len(), 4);
+        assert_eq!(
+            first_signals(&shared),
+            [Role::Scheduler, Role::Queue, Role::Http, Role::Reverb],
+            "old generation drained gracefully in order"
+        );
+        assert!(poll_dead(&old_pids));
+        assert_eq!(
+            shared.lock().expect("lock").spawned.len(),
+            8,
+            "replacement generation spawned"
+        );
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn queued_restart_then_quit_cancels_respawn() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let config = roots.config.clone();
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake(roots, launcher).expect("fake start");
+        Control::new(config.clone())
+            .send(Action::Restart)
+            .expect("queue restart");
+        Control::new(config.clone()).send(Action::Quit).expect("queue quit");
+        let dispatched = supervisor.process_pending().expect("process batch");
+        assert_eq!(dispatched, [Action::Restart, Action::Quit]);
+        drive_drain(&mut supervisor);
+        assert!(supervisor.stopped, "later Quit wins over earlier Restart");
+        assert_eq!(
+            shared.lock().expect("lock").spawned.len(),
+            4,
+            "no replacement generation spawned"
+        );
+    }
+
+    #[test]
+    fn queued_quit_then_forcequit_both_apply() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let config = roots.config.clone();
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake(roots, launcher).expect("fake start");
+        let pids: Vec<u32> = shared
+            .lock()
+            .expect("lock")
+            .spawned
+            .iter()
+            .map(|(_, pid, _, _)| *pid)
+            .collect();
+        Control::new(config.clone()).send(Action::Quit).expect("queue quit");
+        Control::new(config).send(Action::ForceQuit).expect("queue force");
+        let dispatched = supervisor.process_pending().expect("process batch");
+        assert_eq!(dispatched, [Action::Quit, Action::ForceQuit]);
+        assert!(
+            supervisor.stopped && !supervisor.is_draining(),
+            "ForceQuit was not discarded after Quit"
+        );
+        assert!(poll_dead(&pids));
+    }
+
+    #[test]
+    fn restart_when_stopped_respawns_immediately() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let mut supervisor = start_fake(roots, FakeLauncher::new()).expect("fake start");
+        let old_generation = supervisor.generation.clone();
+        supervisor.shutdown().expect("shutdown");
+        assert!(supervisor.stopped);
+        supervisor
+            .dispatch(Action::Restart)
+            .expect("restart stopped supervisor");
+        assert!(!supervisor.stopped);
+        assert_ne!(supervisor.generation, old_generation);
+        assert_eq!(supervisor.services.len(), 4);
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn drain_blocks_concurrent_apply_admission() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let mut supervisor = start_fake(roots.clone(), FakeLauncher::new()).unwrap();
+        supervisor.begin_drain();
+        let gate = roots.data.join("apply/admission.lock");
+        let blocked = std::thread::spawn(move || {
+            let file = File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(gate)
+                .unwrap();
+            file.try_lock().is_err()
+        })
+        .join()
+        .unwrap();
+        assert!(blocked);
+        supervisor.shutdown().unwrap();
+    }
+
+    #[test]
+    fn crash_after_settings_publication_and_failed_health_preserves_original_sqlite() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        create_unlocked_workspace_db(&roots);
+        let mut supervisor = start_fake(roots.clone(), FakeLauncher::new()).unwrap();
+        supervisor.shutdown().unwrap();
+        let paths = supervisor.paths.clone();
+        drop(supervisor);
+        let target = roots.data.with_file_name("provisional data");
+        let moved = storage::relocate(storage::StorageKind::Data, &target, &paths).unwrap();
+        std::fs::remove_dir(&moved.documents).unwrap();
+        std::fs::remove_dir(&moved.browser_profile).unwrap();
+        let mut failing = FakeLauncher::new();
+        failing.fail_role = Some(Role::Http);
+        assert!(start_fake(roots.clone(), failing).is_err());
+        let current = Paths::resolve(&roots, &Settings::load(&roots.config).unwrap()).unwrap();
+        assert_eq!(current, paths);
+        assert!(!moved.documents.exists() && !moved.browser_profile.exists());
+        assert!(tray::read_lock_state(&current.database).is_some());
+    }
+
+    #[test]
+    fn worker_never_ready_fails_startup_and_storage_restart() {
+        let _guard = unit_guard();
+        // Normal startup: a queue worker that never signals post-boot
+        // readiness (still waiting outside framework init) is not healthy.
+        let (_dir, roots) = temp_roots();
+        let launcher = FakeLauncher::new();
+        launcher.shared_handle().lock().unwrap().unready_role = Some(Role::Queue);
+        assert!(matches!(
+            start_fake(roots.clone(), launcher),
+            Err(StandaloneError::BootFailed)
+        ));
+
+        // Storage restart: the same failure must not retire rollback —
+        // old settings and SQLite stay authoritative.
+        let (_dir2, roots) = temp_roots();
+        create_unlocked_workspace_db(&roots);
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake(roots.clone(), launcher).expect("start");
+        let original = supervisor.paths.clone();
+        supervisor.shutdown().unwrap();
+        shared.lock().unwrap().unready_role = Some(Role::Queue);
+        let moved = roots.data.with_file_name("unready worker.sqlite");
+        assert!(
+            supervisor
+                .storage_restart(StorageOperation::Move(storage::StorageKind::Database, moved))
+                .is_err()
+        );
+        let settings = Settings::load(&roots.config).unwrap();
+        assert!(settings.pending_storage.is_none());
+        assert_eq!(Paths::resolve(&roots, &settings).unwrap(), original);
+        assert!(tray::read_lock_state(&original.database).is_some());
+    }
+
+    #[test]
+    fn recovery_failure_before_cutover_retains_old_storage() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        create_unlocked_workspace_db(&roots);
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake(roots.clone(), launcher).expect("start");
+        let original = supervisor.paths.clone();
+        supervisor.shutdown().unwrap();
+        shared.lock().unwrap().fail_recover = true;
+        let moved = roots.data.with_file_name("recovery failed.sqlite");
+        assert!(
+            supervisor
+                .storage_restart(StorageOperation::Move(storage::StorageKind::Database, moved))
+                .is_err()
+        );
+        let settings = Settings::load(&roots.config).unwrap();
+        assert!(settings.pending_storage.is_none());
+        assert_eq!(Paths::resolve(&roots, &settings).unwrap(), original);
+        assert!(tray::read_lock_state(&original.database).is_some());
+        assert!(!roots.config.join("storage-move.json").exists());
+    }
+
+    #[test]
+    fn drain_signals_workers_before_admission_lock() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake(roots.clone(), launcher).unwrap();
+        // Another admission mid-flight holds the Apply lock: drain must
+        // still stop intake (scheduler + queue) immediately.
+        let gate = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(roots.data.join("apply/admission.lock"))
+            .unwrap();
+        gate.lock().unwrap();
+        supervisor.begin_drain();
+        {
+            let shared = shared.lock().unwrap();
+            assert!(
+                shared.terminated.contains(&Role::Scheduler) && shared.terminated.contains(&Role::Queue),
+                "workers are signalled during drain even while the admission lock is held: {:?}",
+                shared.terminated
+            );
+        }
+        drop(gate);
+        supervisor.shutdown().unwrap();
+    }
+
+    #[test]
+    fn storage_restart_and_rollback_with_real_sqlite() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        create_unlocked_workspace_db(&roots);
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake(roots.clone(), launcher).expect("start");
+        let original = supervisor.paths.database.clone();
+        let folder = roots.data.with_file_name("storage rehearsal");
+        std::fs::create_dir(&folder).unwrap();
+        let moved = folder.join("new database.sqlite");
+        supervisor.shutdown().unwrap();
+        supervisor
+            .storage_restart(StorageOperation::Move(storage::StorageKind::Database, moved.clone()))
+            .unwrap();
+        assert_eq!(supervisor.paths.database, moved);
+        assert!(tray::read_lock_state(&original).is_some());
+        assert!(tray::read_lock_state(&moved).is_some());
+        supervisor.shutdown().unwrap();
+        shared.lock().unwrap().fail_http = true;
+        let failed = moved.with_file_name("failed restart.sqlite");
+        assert!(
+            supervisor
+                .storage_restart(StorageOperation::Move(storage::StorageKind::Database, failed))
+                .is_err()
+        );
+        assert_eq!(
+            Settings::load(&roots.config).unwrap().paths.database,
+            Some(moved.clone())
+        );
+        assert!(tray::read_lock_state(&moved).is_some());
+    }
+
+    #[test]
+    fn failed_restart_generation_logs_and_errors() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let logs = roots.logs.clone();
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake(roots, launcher).expect("fake start");
+        supervisor.shutdown().expect("shutdown");
+
+        shared.lock().expect("lock").fail_http = true;
+        let result = supervisor.dispatch(Action::Restart);
+        assert!(
+            matches!(result, Err(StandaloneError::BootFailed)),
+            "failed restart spawn must surface as an error (run exits nonzero): {result:?}"
+        );
+        let log = std::fs::read_to_string(logs.join(LOG_FILE)).expect("supervisor log");
+        assert!(
+            log.contains("serving generation restart failed"),
+            "failure logged, never silent: {log}"
+        );
+    }
+
+    #[test]
+    fn supervisor_log_and_rotations_are_private() {
+        let _guard = unit_guard();
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_dir, roots) = temp_roots();
+        let logs = roots.logs.clone();
+        append_log(&logs, &[], "first line");
+        let path = logs.join(LOG_FILE);
+        assert_eq!(
+            std::fs::metadata(&path).expect("log").permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Force a rotation: the rotated file keeps owner-only mode too.
+        std::fs::write(&path, vec![b'x'; (LOG_ROTATE_BYTES + 1) as usize]).expect("oversize log");
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("loosen log");
+        append_log(&logs, &[], "second line");
+        for candidate in [path.clone(), logs.join(format!("{LOG_FILE}.1"))] {
+            assert_eq!(
+                std::fs::metadata(&candidate).expect("log file").permissions().mode() & 0o777,
+                0o600,
+                "{} must be owner-only",
+                candidate.display()
+            );
+        }
+    }
+
+    #[test]
+    fn queued_force_restart_quit_stops_at_generation_end() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let config = roots.config.clone();
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake(roots, launcher).expect("fake start");
+        let generation = supervisor.generation.clone();
+        Control::new(config.clone())
+            .send(Action::ForceQuit)
+            .expect("queue force");
+        Control::new(config.clone())
+            .send(Action::Restart)
+            .expect("queue restart");
+        Control::new(config).send(Action::Quit).expect("queue quit");
+        let dispatched = supervisor.process_pending().expect("process batch");
+        assert_eq!(
+            dispatched,
+            [Action::ForceQuit],
+            "batch stops when its generation terminates"
+        );
+        assert!(supervisor.stopped);
+        assert_eq!(
+            supervisor.generation, generation,
+            "no replacement created by the discarded Restart"
+        );
+        assert_eq!(
+            shared.lock().expect("lock").spawned.len(),
+            4,
+            "no respawn from the terminated batch"
+        );
+    }
+
+    #[test]
+    fn force_quit_interrupts_drain_and_kills_owned_children() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake(roots, launcher).expect("fake start");
+        let pids: Vec<u32> = shared
+            .lock()
+            .expect("lock")
+            .spawned
+            .iter()
+            .map(|(_, pid, _, _)| *pid)
+            .collect();
+
+        supervisor.dispatch(Action::Quit).expect("quit");
+        assert!(!supervisor.poll_drain().expect("poll"), "draining");
+        supervisor.dispatch(Action::ForceQuit).expect("force quit");
+        assert!(supervisor.stopped && !supervisor.is_draining());
+        assert!(poll_dead(&pids), "force-quit kills every owned child immediately");
+        assert_eq!(
+            first_signals(&shared),
+            [Role::Scheduler, Role::Queue],
+            "force path does not cooperative-signal web/reverb"
+        );
+    }
+
+    #[test]
+    fn startup_failure_tears_down_earlier_children_and_releases_lock() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let mut failing = FakeLauncher::new();
+        failing.fail_role = Some(Role::Http);
+        let shared = failing.shared_handle();
+        let result = start_fake(roots.clone(), failing);
+        assert!(matches!(result, Err(StandaloneError::BootFailed)));
+        let earlier: Vec<u32> = shared
+            .lock()
+            .expect("lock")
+            .spawned
+            .iter()
+            .map(|(_, pid, _, _)| *pid)
+            .collect();
+        assert_eq!(
+            earlier.len(),
+            3,
+            "reverb spawned once per bounded attempt before http failed"
+        );
+        assert!(
+            poll_dead(&earlier),
+            "earlier children torn down on every failed attempt"
+        );
+
+        // Lock released: a later start succeeds and shuts down cleanly.
+        let mut supervisor = start_fake(roots, FakeLauncher::new()).expect("retry start");
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn bind_conflict_retries_generation_with_reselected_ports() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        std::fs::create_dir_all(&roots.config).expect("config dir");
+        Settings::default().write(&roots.config, 0).expect("settings");
+        let mut launcher = FakeLauncher::new();
+        launcher.http_exits_remaining = 1;
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake(roots, launcher).expect("second attempt starts");
+        assert_eq!(supervisor.status().services.len(), 4);
+        let spawned = shared.lock().expect("lock").spawned.clone();
+        let http: Vec<(u32, Option<u16>)> = spawned
+            .iter()
+            .filter(|(role, _, _, _)| *role == Role::Http)
+            .map(|(_, pid, port, _)| (*pid, *port))
+            .collect();
+        assert_eq!(http.len(), 2, "failed generation torn down, generation retried");
+        assert_ne!(http[0].1, http[1].1, "retry re-selects the HTTP port: {http:?}");
+        // The scheduler spawns with its attempt (its descendants still
+        // cannot pass locator validation before admission publishes):
+        // one per attempt, and attempt 1's locator was never overwritten.
+        assert_eq!(
+            spawned
+                .iter()
+                .filter(|(role, _, _, _)| *role == Role::Scheduler)
+                .count(),
+            2
+        );
+        let locators: Vec<PathBuf> = spawned
+            .iter()
+            .filter(|(role, _, _, _)| *role == Role::Http)
+            .map(|(_, _, _, locator)| locator.clone())
+            .collect();
+        assert_ne!(
+            locators[0], locators[1],
+            "retry uses its own attempt locator: {locators:?}"
+        );
+        assert!(locators[0].exists(), "failed attempt locator preserved");
+        let first_attempt: Vec<u32> = {
+            let att0 = locators[0].parent().expect("attempt dir").to_path_buf();
+            spawned
+                .iter()
+                .filter(|(_, _, _, locator)| locator.parent() == Some(att0.as_path()))
+                .map(|(_, pid, _, _)| *pid)
+                .collect()
+        };
+        assert_eq!(
+            first_attempt.len(),
+            4,
+            "attempt 1 spawned all four roles before http exited: {spawned:?}"
+        );
+        assert!(poll_dead(&first_attempt), "failed attempt children all exited");
+        let active = supervisor.generation_dir.join("active-attempt");
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), "1");
+        supervisor.begin_drain();
+        assert!(!active.exists());
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn unconfirmed_descendant_exit_aborts_before_retry() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        std::fs::create_dir_all(&roots.config).expect("config dir");
+        Settings::default().write(&roots.config, 0).expect("settings");
+        let mut launcher = FakeLauncher::new();
+        launcher.http_exits_remaining = 1;
+        launcher.spawn_sleeper_descendant = true;
+        let shared = launcher.shared_handle();
+        let result = start_fake(roots, launcher);
+        assert!(
+            matches!(result, Err(StandaloneError::BootFailed)),
+            "unconfirmed descendant exit aborts"
+        );
+        let (http_spawns, descendant_pid) = {
+            let guard = shared.lock().expect("lock");
+            (
+                guard
+                    .spawned
+                    .iter()
+                    .filter(|(role, _, _, _)| *role == Role::Http)
+                    .count(),
+                guard.descendant_pid,
+            )
+        };
+        assert_eq!(http_spawns, 1, "no retry spawned after unconfirmed descendant exit");
+        let descendant_pid = descendant_pid.expect("sleeper spawned");
+        assert!(
+            pid_alive(descendant_pid),
+            "descendant still running (why the abort fired)"
+        );
+        sigterm(descendant_pid);
+    }
+
+    #[test]
+    fn previous_owner_malformed_record_fails_closed() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let gen_id = "b".repeat(32);
+        let gen_dir = roots.config.join(control::GENERATIONS_DIR).join(&gen_id);
+        std::fs::create_dir_all(&gen_dir).expect("gen dir");
+        std::fs::write(gen_dir.join(control::GENERATION_FILE), b"not json at all").expect("marker");
+        let result = start_fake(roots, FakeLauncher::new());
+        assert!(matches!(result, Err(StandaloneError::BootFailed)));
+    }
+
+    #[test]
+    fn incomplete_staging_generation_does_not_block_startup() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let staging = roots
+            .config
+            .join(control::GENERATIONS_DIR)
+            .join(format!(".staging-{}", "b".repeat(32)));
+        std::fs::create_dir_all(&staging).expect("staging dir");
+        std::fs::write(staging.join("generation.json"), b"{\"partial\":").expect("partial marker");
+        let mut supervisor = start_fake(roots, FakeLauncher::new()).expect("starts despite staging debris");
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn finalized_generation_without_pid_records_fails_closed() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let gen_id = "c".repeat(32);
+        let gen_dir = roots.config.join(control::GENERATIONS_DIR).join(&gen_id);
+        std::fs::create_dir_all(&gen_dir).expect("gen dir");
+        std::fs::write(
+            gen_dir.join(control::GENERATION_FILE),
+            serde_json::json!({
+                "version": 1, "generation": gen_id, "owner_pid": 4_000_000_000u64, "owner_started": 1
+            })
+            .to_string(),
+        )
+        .expect("marker");
+        let result = start_fake(roots, FakeLauncher::new());
+        assert!(
+            matches!(result, Err(StandaloneError::BootFailed)),
+            "missing pids.json is corruption, not absence"
+        );
+    }
+
+    #[test]
+    fn pid_record_generation_mismatch_fails_closed() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let gen_id = "d".repeat(32);
+        let gen_dir = roots.config.join(control::GENERATIONS_DIR).join(&gen_id);
+        std::fs::create_dir_all(&gen_dir).expect("gen dir");
+        std::fs::write(
+            gen_dir.join(control::GENERATION_FILE),
+            serde_json::json!({
+                "version": 1, "generation": gen_id, "owner_pid": 4_000_000_000u64, "owner_started": 1
+            })
+            .to_string(),
+        )
+        .expect("marker");
+        std::fs::write(
+            gen_dir.join(control::PIDS_FILE),
+            serde_json::json!({
+                "version": 1, "generation": "e".repeat(32), "owner_pid": 4_000_000_000u64, "owner_started": 1,
+                "children": []
+            })
+            .to_string(),
+        )
+        .expect("pids");
+        let result = start_fake(roots, FakeLauncher::new());
+        assert!(matches!(result, Err(StandaloneError::BootFailed)));
+    }
+
+    #[test]
+    fn prior_owner_failure_leaves_marker_and_assets_untouched() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let prev_id = "f".repeat(32);
+        let prev_dir = roots.config.join(control::GENERATIONS_DIR).join(&prev_id);
+        std::fs::create_dir_all(&prev_dir).expect("prev gen dir");
+        let mut sleeper = sleep_child();
+        let child_pid = sleeper.id();
+        std::fs::write(
+            prev_dir.join(control::GENERATION_FILE),
+            serde_json::json!({
+                "version": 1, "generation": prev_id, "owner_pid": 4_000_000_000u64, "owner_started": 1
+            })
+            .to_string(),
+        )
+        .expect("marker");
+        std::fs::write(
+            prev_dir.join(control::PIDS_FILE),
+            serde_json::json!({
+                "version": 1, "generation": prev_id, "owner_pid": 4_000_000_000u64, "owner_started": 1,
+                "children": [{ "role": "queue", "pid": child_pid, "started": process_started(child_pid) }]
+            })
+            .to_string(),
+        )
+        .expect("pids");
+        std::fs::create_dir_all(&roots.config).expect("config dir");
+        std::fs::write(
+            roots.config.join(control::ACTIVE_GENERATION_FILE),
+            format!("{prev_id}\n"),
+        )
+        .expect("active marker");
+        let runtime_parent = roots.data.join("runtime");
+        std::fs::create_dir_all(&runtime_parent).expect("runtime parent");
+        std::fs::write(runtime_parent.join("keep.txt"), b"sentinel").expect("sentinel");
+
+        let result = start_fake(roots.clone(), FakeLauncher::new());
+        assert!(matches!(result, Err(StandaloneError::BootFailed)));
+        assert_eq!(
+            std::fs::read_to_string(roots.config.join(control::ACTIVE_GENERATION_FILE)).expect("active"),
+            format!("{prev_id}\n"),
+            "previous active marker untouched on verification failure"
+        );
+        let runtime_entries: Vec<String> = std::fs::read_dir(&runtime_parent)
+            .expect("runtime")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            runtime_entries,
+            ["keep.txt"],
+            "runtime assets untouched on verification failure"
+        );
+
+        sleeper.kill().expect("kill sleeper");
+        let _ = sleeper.wait();
+    }
+
+    #[test]
+    fn restart_helper_receives_liveness_and_is_registered_before_config() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let mut supervisor = start_fake(roots, FakeLauncher::new()).unwrap();
+        let dir = supervisor.generation_dir.clone();
+        let (_, config) = supervisor
+            .role_configs
+            .iter_mut()
+            .find(|(role, _)| *role == Role::Queue)
+            .unwrap();
+        assert!(
+            config.overrides.iter().any(|(name, _)| name == child::READY_FILE_ENV),
+            "stored queue config carries the ready env (test setup)"
+        );
+        config.runtime = dir.clone();
+        config.executable = dir.join("restart");
+        std::fs::write(
+            &config.executable,
+            r#"#!/bin/sh
+read -r payload && test -n "$payload" &&
+test "$1" = queue:restart && test "$CV_STANDALONE_LIVENESS_FD" = 3 && test -p /dev/fd/3 &&
+! printf '%s' "$payload" | grep -q '"STANDALONE_READY_FILE"' &&
+grep -q "\"role\":\"queue:restart\",\"pid\":$$," pids.json
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&config.executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        supervisor.begin_drain();
+        assert!(supervisor.restart_queue());
+        supervisor.shutdown().unwrap();
+    }
+
+    #[test]
+    fn previous_owner_live_child_blocks_until_it_exits() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let gen_id = "c".repeat(32);
+        let gen_dir = roots.config.join(control::GENERATIONS_DIR).join(&gen_id);
+        std::fs::create_dir_all(&gen_dir).expect("gen dir");
+        let mut sleeper = sleep_child();
+        let child_pid = sleeper.id();
+        let child_started = process_started(child_pid);
+        std::fs::write(
+            gen_dir.join(control::GENERATION_FILE),
+            serde_json::json!({
+                "version": 1, "generation": gen_id, "owner_pid": 4_000_000_000u64, "owner_started": 1
+            })
+            .to_string(),
+        )
+        .expect("marker");
+        std::fs::write(
+            gen_dir.join(control::PIDS_FILE),
+            serde_json::json!({
+                "version": 1, "generation": gen_id, "owner_pid": 4_000_000_000u64, "owner_started": 1,
+                "children": [{ "role": "queue:restart", "pid": child_pid, "started": child_started }]
+            })
+            .to_string(),
+        )
+        .expect("pids");
+
+        let blocked = start_fake(roots.clone(), FakeLauncher::new());
+        assert!(
+            matches!(blocked, Err(StandaloneError::BootFailed)),
+            "live previous child blocks migration"
+        );
+
+        sleeper.kill().expect("kill sleeper");
+        let _ = sleeper.wait();
+        let mut supervisor = start_fake(roots, FakeLauncher::new()).expect("starts once previous child exited");
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn respawn_records_new_child_pid() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake(roots, launcher).expect("fake start");
+        let http_pid = shared
+            .lock()
+            .expect("lock")
+            .spawned
+            .iter()
+            .find(|(role, _, _, _)| *role == Role::Http)
+            .map(|(_, pid, _, _)| *pid)
+            .expect("http spawned");
+        sigterm(http_pid);
+        let degraded = supervisor.monitor_children().expect("monitor");
+        assert!(degraded.is_empty(), "http respawned within budget");
+        let new_pid = shared
+            .lock()
+            .expect("lock")
+            .spawned
+            .iter()
+            .rev()
+            .find(|(role, _, _, _)| *role == Role::Http)
+            .map(|(_, pid, _, _)| *pid)
+            .expect("http respawned");
+        assert_ne!(new_pid, http_pid);
+        let pids_text =
+            std::fs::read_to_string(supervisor.generation_dir.join(control::PIDS_FILE)).expect("pids recorded");
+        assert!(
+            pids_text.contains(&format!("\"pid\":{new_pid}")),
+            "respawned pid recorded for next boot: {pids_text}"
+        );
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn fallback_disabled_busy_preference_is_not_forced() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let mut held = None;
+        let mut triple = None;
+        for base in (7200..7600).step_by(3) {
+            if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", base)) {
+                held = Some(listener);
+                triple = Some(Ports {
+                    http: base,
+                    reverb: base + 1,
+                    chrome: base + 2,
+                });
+                break;
+            }
+        }
+        let triple = triple.expect("free triple");
+        let _held = held.expect("held listener");
+        std::fs::create_dir_all(&roots.config).expect("config dir");
+        Settings {
+            ports: triple,
+            port_fallback: false,
+            ..Settings::default()
+        }
+        .write(&roots.config, 0)
+        .expect("settings");
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let result = start_fake(roots, launcher);
+        assert!(matches!(result, Err(StandaloneError::PortsExhausted)));
+        assert!(
+            shared.lock().expect("lock").spawned.is_empty(),
+            "no child spawned on exhausted ports"
+        );
+    }
+
+    #[test]
+    fn readiness_deadline_is_shared_across_attempts() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        std::fs::create_dir_all(&roots.config).expect("config dir");
+        Settings::default().write(&roots.config, 0).expect("settings");
+        let mut launcher = FakeLauncher::new();
+        launcher.http_exits_remaining = 99;
+        launcher.http_exit_delay = Some(Duration::from_millis(150));
+        let shared = launcher.shared_handle();
+        let mut opts = fast_opts();
+        opts.skip_network_readiness = false;
+        opts.readiness_timeout = Duration::from_millis(1000);
+        opts.generation_attempts = 10;
+        let started = Instant::now();
+        let result = start_fake_opts(roots, launcher, opts);
+        let elapsed = started.elapsed();
+        assert!(matches!(result, Err(StandaloneError::BootFailed)));
+        let http_spawns = shared
+            .lock()
+            .expect("lock")
+            .spawned
+            .iter()
+            .filter(|(role, _, _, _)| *role == Role::Http)
+            .count();
+        // Load-proof discriminator: each attempt burns ≥150 ms before
+        // its http child exits, so a per-attempt deadline reset would
+        // spawn all 10 attempts over ≥2.2 s; the shared 1 s deadline
+        // cuts retries short while still retrying at least twice.
+        assert!(
+            (2..10).contains(&http_spawns),
+            "deadline cut retries short of all 10 attempts: {http_spawns} after {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2400),
+            "shared deadline bounds total time: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn hostile_boot_proof_response_is_rejected() {
+        use std::net::TcpListener as Listener;
+
+        let listener = Listener::bind(("127.0.0.1", 0)).expect("listener");
+        let port = listener.local_addr().expect("addr").port();
+        let expected = sha256_hex(b"correct-nonce");
+        let served = expected.clone();
+        let thread = std::thread::spawn(move || {
+            for body in [b"hostile-garbage".as_slice(), served.as_bytes()] {
+                let (mut stream, _) = listener.accept().expect("accept");
+                // Drain the request first: closing with unread data would
+                // RST the connection and can discard the response.
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = stream.write_all(body);
+            }
+        });
+        assert!(!boot_proof_matches(port, &expected), "hostile response must not verify");
+        assert!(boot_proof_matches(port, &expected), "fresh child digest verifies");
+        thread.join().expect("server thread");
+    }
+
+    #[test]
+    fn orphaned_trash_with_storage_is_reported_not_pruned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = dir.path().join("runtime");
+        let kept = parent.join(".trash-1/storage/app");
+        std::fs::create_dir_all(&kept).expect("trash storage");
+        let bare = parent.join(".trash-2");
+        std::fs::create_dir_all(&bare).expect("bare trash");
+        let found = scan_orphaned_trash(&parent);
+        assert_eq!(found, vec![parent.join(".trash-1")]);
+        assert!(kept.is_dir(), "scan never prunes");
+    }
+
+    #[test]
+    fn descendant_sleeper_helper() {
+        if std::env::var_os("CV_TEST_DESCENDANT_SLEEPER").is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+
+    #[test]
+    fn descendant_scan_detects_same_exe_orphans() {
+        let _guard = unit_guard();
+        let started_after = process_started(std::process::id());
+        assert!(descendants_gone(started_after, &[]), "none before spawn");
+        let mut sleeper = ProcCommand::new(std::env::current_exe().expect("test exe"))
+            .args([
+                "standalone::supervisor::tests::descendant_sleeper_helper",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("CV_TEST_DESCENDANT_SLEEPER", "1")
+            .spawn()
+            .expect("spawn sleeper helper");
+        let detected = poll_until_scan(started_after);
+        let pid = sleeper.id();
+        sleeper.kill().expect("kill sleeper");
+        let _ = sleeper.wait();
+        assert!(detected, "scan sees the same-executable orphan (pid {pid})");
+        assert!(
+            await_descendants_gone(started_after, &[], Duration::from_secs(3)),
+            "scan confirms exit after kill"
+        );
+    }
+
+    fn poll_until_scan(started_after: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !descendants_gone(started_after, &[]) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    fn poll_dead(pids: &[u32]) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if pids.iter().all(|pid| !pid_alive(*pid)) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        false
+    }
+}

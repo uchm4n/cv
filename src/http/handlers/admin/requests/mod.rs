@@ -1,0 +1,15 @@
+#[cfg(feature = "standalone")]
+pub mod ai_tests;
+pub mod assistant;
+pub mod cv_imports;
+pub mod dashboard;
+#[cfg(feature = "standalone")]
+pub mod local_password;
+#[cfg(feature = "standalone")]
+pub mod local_sessions;
+#[cfg(feature = "standalone")]
+pub mod onboarding;
+pub mod scan_sources;
+pub mod scans;
+#[cfg(feature = "standalone")]
+pub mod settings;

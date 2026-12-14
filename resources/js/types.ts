@@ -1,0 +1,450 @@
+export type UserRole = 'admin' | 'user';
+
+export interface User {
+    id: number;
+    name: string;
+    email: string;
+    role: UserRole;
+}
+
+export type SharedData = {
+    name: string;
+    status: string | null;
+    auth: { user: User | null };
+    local_password: boolean;
+    local_standalone: boolean;
+    update_version: string | null;
+};
+
+export type CvType = 'full_stack_developer' | 'ai_developer' | 'custom';
+
+export type ScanView = 'day' | 'week' | 'month';
+
+export type PipelineStatus = 'fetched' | 'evaluated' | 'skipped' | 'failed';
+
+export type Decision = 'apply' | 'consider' | 'research_first' | 'skip';
+
+export type Confidence = 'low' | 'medium' | 'high';
+
+export interface PipelineCard {
+    pipeline_id: number;
+    url: string;
+    original_url: string;
+    source_url: string | null;
+    host: string;
+    status: PipelineStatus;
+    company: string | null;
+    title: string | null;
+    location: string | null;
+    salary: string | null;
+    apply_url: string | null;
+    score: number | null;
+    decision: Decision | null;
+    confidence: Confidence | null;
+    summary: string | null;
+    created_at: string;
+    applied_at: string | null;
+    fetched_at: string | null;
+    evaluated_at: string | null;
+    display_at: string;
+}
+
+export type SourceKind = 'json' | 'xml' | 'html';
+
+export interface SourceGroupSettings {
+    start_folded: boolean;
+    tags: string[];
+    pinned_at: string | null;
+}
+
+export interface ScanSourceCard {
+    id: number;
+    url: string;
+    enabled: boolean;
+    kind: SourceKind | null;
+    needs_browser: boolean;
+    has_mapping: boolean;
+    last_fetched_at: string | null;
+    last_error: string | null;
+    fetched_count: number;
+    evaluated_count: number;
+    fresh_count: number;
+    settings: SourceGroupSettings;
+}
+
+export interface ScheduledItemCard {
+    id: number;
+    url: string;
+    title: string | null;
+    company: string | null;
+    location: string | null;
+    description: string | null;
+    salary: string | null;
+    metadata: Record<string, string>;
+    posted_at: string | null;
+    status: PipelineStatus;
+    error: string | null;
+    evaluated_at: string | null;
+    evaluation_started_at: string | null;
+    fetched_at: string | null;
+    matched_tags: string[];
+}
+
+export interface ItemsPage {
+    data: ScheduledItemCard[];
+    total: number;
+    page: number;
+    per_page: number;
+    last_page: number;
+}
+
+export interface FieldMapping {
+    select: string;
+    attr: string | null;
+    many: boolean;
+    index?: number;
+}
+
+export type MappingFieldName =
+    | 'title'
+    | 'url'
+    | 'company'
+    | 'location'
+    | 'description'
+    | 'employment_type'
+    | 'salary'
+    | 'posted_at'
+    | 'apply_url';
+
+export interface SourceMapping {
+    kind: SourceKind;
+    list: string;
+    fields: Partial<Record<MappingFieldName, FieldMapping>>;
+    metadata: Record<string, FieldMapping>;
+    version: number;
+}
+
+export interface PickerSession {
+    id: string;
+    kind: SourceKind;
+    final_url: string;
+}
+
+export interface PickerPreviewItem {
+    title: string | null;
+    url: string | null;
+    description: string | null;
+    salary: string | null;
+    company: string | null;
+    location: string | null;
+    posted_at: string | null;
+    employment_type: string | null;
+    apply_url: string | null;
+    metadata: Record<string, string>;
+}
+
+export interface PickerPreview {
+    count: number;
+    items: PickerPreviewItem[];
+}
+
+export interface DispatchCounts {
+    dispatched: number;
+    already_evaluating: number;
+    already_evaluated: number;
+    failed: number;
+}
+
+export interface ScanMapData {
+    view: ScanView;
+    date: string;
+    date_provided: boolean;
+    from: string;
+    to: string;
+    entries: PipelineCard[];
+}
+
+export type WorkType = 'remote' | 'onsite' | 'hybrid' | 'unspecified';
+
+export interface WorkExperience {
+    company: string;
+    company_url: string;
+    position: string;
+    tagline: string;
+    location: string;
+    work_type: WorkType;
+    start_date: string;
+    end_date: string | null;
+    bullets: string[];
+}
+
+export interface SkillGroup {
+    title: string;
+    items: string[];
+}
+
+export interface Project {
+    name: string;
+    url: string;
+    description: string;
+}
+
+export interface Education {
+    institution: string;
+    location: string;
+    start_date: string;
+    end_date: string;
+    description: string;
+}
+
+export interface Certificate {
+    name: string;
+    url: string;
+}
+
+export interface Cv {
+    id: number;
+    cv_type: CvType;
+    profile_name: string;
+    base_cv_id: number | null;
+    full_name: string;
+    role: string;
+    location: string;
+    linkedin_url: string;
+    github_url: string;
+    summary: string;
+    work_history: WorkExperience[];
+    skills: SkillGroup[];
+    projects: Project[];
+    education: Education[];
+    certificates: Certificate[];
+    status: number;
+    pipeline_id: number | null;
+    created_at: string;
+    updated_at: string;
+}
+
+export type CvForm = Omit<Cv, 'id' | 'cv_type' | 'base_cv_id' | 'status' | 'pipeline_id' | 'created_at' | 'updated_at'>;
+
+export type CvEditorProps =
+    | {
+          mode: 'create';
+          draft: CvForm | null;
+          cv: null;
+          label: null;
+          preview_url: null;
+          pdf_url: null;
+          wizard_step: string | null;
+          wizard_attempt: string | null;
+          from_wizard: boolean;
+          onboarding_step: string | null;
+      }
+    | {
+          mode: 'edit';
+          draft: null;
+          cv: Cv;
+          label: string;
+          preview_url: string;
+          pdf_url: string;
+          onboarding_step: string | null;
+      };
+
+export interface CvSummary {
+    id: number;
+    profile_name: string;
+    label: string;
+    full_name: string;
+    role: string;
+    active: boolean;
+}
+
+export interface DashboardStats {
+    cv_profiles: number;
+    work_entries: number;
+    projects: number;
+    tracked_sites: number;
+    applied_jobs: number;
+    average_score: number;
+    scans_this_week: number;
+}
+
+export type ScanRunStatus = 'queued' | 'running' | 'completed' | 'failed';
+
+export interface ScanCounts {
+    evaluated: number;
+    skipped: number;
+    failed: number;
+    duplicates: number;
+}
+
+export interface ScanRunCard {
+    scan_run_id: number;
+    cv_id: number;
+    status: ScanRunStatus;
+    input: string[];
+    force: boolean;
+    max_jobs: number;
+    counts: ScanCounts;
+    error: string | null;
+    created_at: string;
+    started_at: string | null;
+    finished_at: string | null;
+}
+
+export type ScanRunFrame = {
+    type: 'started' | 'progress' | 'completed' | 'failed';
+    run: ScanRunCard;
+};
+
+export interface CvOption {
+    id: number;
+    label: string;
+}
+
+export type AssistantRole = 'user' | 'assistant';
+
+export type AssistantStatus = 'streaming' | 'complete' | 'failed';
+
+export interface AssistantActivity {
+    tool: string;
+    input: unknown;
+    output: unknown;
+    error: string | null;
+}
+
+export type AssistantResult =
+    | { kind: 'pipelines'; items: PipelineCard[] }
+    | { kind: 'pipeline'; item: PipelineCard }
+    | { kind: 'scan_run'; run: ScanRunCard }
+    | { kind: 'tailored_cv'; cv_id: number; label: string; active: boolean }
+    | { kind: 'error'; message: string };
+
+export interface AssistantMessageView {
+    id: number;
+    role: AssistantRole;
+    status: AssistantStatus;
+    content: string;
+    reasoning: string | null;
+    activities: AssistantActivity[];
+    results: AssistantResult[];
+    error: string | null;
+    created_at: string;
+}
+
+export interface AssistantHistoryPage {
+    messages: AssistantMessageView[];
+    has_more: boolean;
+}
+
+export type AssistantFrame =
+    | { type: 'reasoning_delta'; message_id: number; delta: string }
+    | { type: 'text_delta'; message_id: number; delta: string }
+    | { type: 'tool_start'; message_id: number; tool: string; input: unknown }
+    | { type: 'tool_end'; message_id: number; tool: string; output: unknown; error: string | null }
+    | { type: 'result'; message_id: number; result: AssistantResult }
+    | { type: 'done'; message_id: number }
+    | { type: 'failed'; message_id: number; error: string };
+
+export interface JobPayload {
+    title: string | null;
+    company: string | null;
+    location: string | null;
+    description: string | null;
+    description_html?: string;
+    employment_type: string | null;
+    salary: string | null;
+    posted_at: string | null;
+    apply_url: string | null;
+    page_type: string;
+    raw_text: string;
+}
+
+export interface EvaluationDimension {
+    name: string;
+    score: number | null;
+    reason: string;
+    evidence: 'supported' | 'partial' | 'unknown';
+}
+
+export interface RequirementMatch {
+    requirement: string;
+    importance: 'critical' | 'high' | 'meaningful' | 'preferred' | 'low_signal';
+    match: 'strong' | 'partial' | 'missing' | 'na';
+    evidence: string;
+}
+
+export interface Evaluation {
+    score: number;
+    decision: Decision;
+    archetype: string;
+    confidence: Confidence;
+    summary: string;
+    dimensions: EvaluationDimension[];
+    strengths: string[];
+    gaps: string[];
+    red_flags: string[];
+    requirements: RequirementMatch[];
+    next_action: string;
+}
+
+export interface ScanDetail {
+    id: number;
+    pipeline_id: number;
+    cv_id: number;
+    score: number;
+    decision: Decision;
+    archetype: string;
+    confidence: Confidence;
+    summary: string;
+    evaluation: Evaluation;
+    model: string;
+    evaluated_at: string;
+}
+
+export interface PipelineDetail {
+    id: number;
+    source_id: number | null;
+    url: string;
+    original_url: string;
+    source_url: string | null;
+    status: PipelineStatus;
+    payload: JobPayload | null;
+    error: string | null;
+    applied_at: string | null;
+    fetched_at: string | null;
+    evaluated_at: string | null;
+    evaluation_started_at: string | null;
+    created_at: string;
+    updated_at: string;
+    scan: ScanDetail | null;
+    tailored_cv_id: number | null;
+    cover_letter_id: number | null;
+    document_conflict: boolean;
+    apply_run: ApplyRunCard | null;
+    matched_tags: string[];
+}
+
+export type ApplyRunStatus = 'queued' | 'running' | 'needs_human' | 'ready' | 'failed' | 'cancelled';
+
+export interface ApplyRunStep {
+    step: string;
+    at: number;
+    url: string | null;
+}
+
+export interface ApplyRunCard {
+    apply_run_id: number;
+    pipeline_id: number;
+    status: ApplyRunStatus;
+    message: string | null;
+    error: string | null;
+    current_url: string | null;
+    steps: ApplyRunStep[];
+    created_at: string;
+    finished_at: string | null;
+}
+
+export type ApplyRunFrame =
+    | { type: 'started'; run: ApplyRunCard }
+    | { type: 'progress'; run: ApplyRunCard }
+    | { type: 'finished'; run: ApplyRunCard };

@@ -1,0 +1,517 @@
+name: Standalone
+
+# Build/verification jobs run on branches, tags, and pull requests and
+# never publish. The `publish` job runs only on a strict vX.Y.Z tag push,
+# behind the protected `release` environment, and creates a draft release
+# in this same public repository (see docs/releasing.md).
+# No signing is claimed beyond the ad-hoc macOS re-sign at packaging.
+# Per-target runtime reports remain required before a target is
+# advertised as supported.
+
+on:
+    workflow_dispatch:
+    push:
+        branches: [main, master, 0.x]
+        tags: ['v*.*.*']
+    pull_request:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+    verify:
+        name: Verify
+        runs-on: ubuntu-latest
+        services:
+            postgres:
+                image: postgres:18-alpine
+                env:
+                    POSTGRES_PASSWORD: password
+                    POSTGRES_DB: laravel_standalone_test
+                ports:
+                    - 5432:5432
+                options: >-
+                    --health-cmd "pg_isready -U postgres"
+                    --health-interval 5s
+                    --health-timeout 5s
+                    --health-retries 10
+        env:
+            CARGO_TERM_COLOR: always
+            CARGO_INCREMENTAL: 0
+            DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/laravel_standalone_test
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+              with:
+                  persist-credentials: false
+
+            - name: Install Linux standalone build dependencies
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev pkg-config
+
+            - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+              with:
+                  node-version: 24
+                  cache: npm
+
+            - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+              with:
+                  python-version: '3.13'
+
+            - name: Install dependencies
+              run: npm ci
+
+            - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+              with:
+                  toolchain: stable
+                  components: rustfmt, clippy
+
+            - name: Build frontend assets
+              run: npm run build
+
+            - name: Check Rust formatting
+              run: cargo fmt --check
+
+            - name: Lint and format frontend
+              run: npm run check
+
+            - name: Typecheck frontend
+              run: npm run types:check
+
+            - name: Test frontend
+              run: npm test -- --run
+
+            - name: Test packaging scripts
+              run: python3 -m unittest discover -s packaging -p 'test_*.py'
+
+            - name: Lint Rust
+              run: cargo clippy --all-targets -- -D warnings
+
+            - name: Lint standalone Rust
+              run: cargo clippy --all-targets --features standalone -- -D warnings
+
+            - name: Test Rust
+              run: cargo test --locked
+
+            - name: Test standalone Rust
+              run: cargo test --locked --features standalone
+
+            - name: Stage release collateral
+              run: |
+                  cargo fetch --locked
+                  mkdir -p collateral
+                  python3 packaging/package.py --generate-notices collateral/THIRD_PARTY_NOTICES.md
+                  python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])" > collateral/VERSION
+                  cp packaging/verify_release.py collateral/verify_release.py
+                  cp packaging/public/RELEASE_NOTES.md collateral/RELEASE_NOTES.md
+
+            - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: release-collateral
+                  path: collateral
+                  if-no-files-found: error
+                  retention-days: 7
+
+    build:
+        name: ${{ matrix.asset }}
+        needs: verify
+        runs-on: ${{ matrix.runner }}
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - triple: x86_64-pc-windows-msvc
+                      runner: windows-latest
+                      asset: cv-windows-x64.exe
+                    - triple: aarch64-apple-darwin
+                      runner: macos-latest
+                      asset: cv-macos-arm64.zip
+                    # Cross-built from an Apple Silicon runner: a native
+                    # Intel launch report is still required (task 5/6).
+                    - triple: x86_64-apple-darwin
+                      runner: macos-latest
+                      asset: cv-macos-x64.zip
+                    - triple: x86_64-unknown-linux-gnu
+                      runner: ubuntu-22.04
+                      asset: cv-linux-x64
+                    # ubuntu-24.04-arm raises the glibc floor above
+                    # Ubuntu 22.04 until a 22.04 ARM runner is used.
+                    - triple: aarch64-unknown-linux-gnu
+                      runner: ubuntu-24.04-arm
+                      asset: cv-linux-arm64
+        env:
+            CARGO_TERM_COLOR: always
+            CARGO_INCREMENTAL: 0
+            CV_RELEASE_REPOSITORY: ${{ vars.CV_RELEASE_REPOSITORY }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+              with:
+                  persist-credentials: false
+
+            - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+              with:
+                  node-version: 24
+                  cache: npm
+
+            - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+              with:
+                  python-version: '3.13'
+
+            - name: Install dependencies
+              run: npm ci
+
+            - name: Build frontend assets
+              run: npm run build
+
+            - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+              with:
+                  toolchain: stable
+                  components: rustfmt, clippy
+                  targets: ${{ matrix.triple }}
+
+            - name: Install Linux standalone build dependencies
+              if: startsWith(matrix.runner, 'ubuntu')
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev pkg-config
+
+            - name: Build release binary (Unix)
+              if: startsWith(matrix.runner, 'windows') == false
+              shell: bash
+              run: |
+                  export RUSTFLAGS="--remap-path-prefix=$HOME=/__home --remap-path-prefix=$PWD=/__src"
+                  cargo build --release --locked --features standalone --target ${{ matrix.triple }}
+
+            - name: Build release binary (Windows)
+              if: startsWith(matrix.runner, 'windows')
+              shell: pwsh
+              run: |
+                  $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=C:\__home --remap-path-prefix=$env:GITHUB_WORKSPACE=C:\__src"
+                  cargo build --release --locked --features standalone --target ${{ matrix.triple }}
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            - name: Materialize private canaries (trusted runs only)
+              if: github.event_name != 'pull_request'
+              shell: bash
+              env:
+                  CV_PRIVATE_CANARIES: ${{ secrets.CV_PRIVATE_CANARIES }}
+              run: |
+                  if [ -n "${CV_PRIVATE_CANARIES:-}" ]; then
+                    printf '%s' "$CV_PRIVATE_CANARIES" > "$RUNNER_TEMP/private-canaries.txt"
+                  fi
+
+            - name: Package and verify release artifact
+              shell: bash
+              run: |
+                  PY=python
+                  command -v python >/dev/null 2>&1 || PY=python3
+                  VERSION=$("$PY" -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])")
+                  "$PY" packaging/package.py --target ${{ matrix.triple }} --version "$VERSION" --out dist
+                  CANARY_ARGS=()
+                  if [ -f "$RUNNER_TEMP/private-canaries.txt" ]; then
+                    CANARY_ARGS+=(--canary-file "$RUNNER_TEMP/private-canaries.txt")
+                  fi
+                  case "$GITHUB_REF" in
+                    refs/tags/*)
+                      # Trusted publish-path runs fail closed without
+                      # private canary material; build-only runs above
+                      # may stay generic.
+                      CANARY_ARGS+=(--require-canaries)
+                      ;;
+                  esac
+                  "$PY" packaging/verify_release.py --directory dist --target ${{ matrix.triple }} "${CANARY_ARGS[@]}"
+
+            - name: Inspect macOS dependencies
+              if: startsWith(matrix.runner, 'macos')
+              shell: bash
+              run: |
+                  mkdir -p "$RUNNER_TEMP/inspect"
+                  unzip -q "dist/${{ matrix.asset }}" -d "$RUNNER_TEMP/inspect"
+                  otool -L "$RUNNER_TEMP/inspect/CV.app/Contents/MacOS/cv-rust"
+
+            - name: Inspect Linux dependencies
+              if: startsWith(matrix.runner, 'ubuntu')
+              shell: bash
+              run: |
+                  file "dist/${{ matrix.asset }}"
+                  ldd "dist/${{ matrix.asset }}"
+                  readelf -d "dist/${{ matrix.asset }}" | head -n 50
+
+            - name: Inspect Windows dependencies
+              if: startsWith(matrix.runner, 'windows')
+              shell: pwsh
+              run: |
+                  $dumpbinPath = $null
+                  $cmd = Get-Command dumpbin -ErrorAction SilentlyContinue
+                  if ($cmd) { $dumpbinPath = $cmd.Source }
+                  if (-not $dumpbinPath) {
+                    $found = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($found) { $dumpbinPath = $found.FullName }
+                  }
+                  if (-not $dumpbinPath) {
+                    throw "dumpbin unavailable on this runner; Windows dependency inspection is required evidence"
+                  }
+                  & $dumpbinPath /dependents "dist\${{ matrix.asset }}"
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: ${{ matrix.asset }}
+                  path: dist/${{ matrix.asset }}
+                  if-no-files-found: error
+                  retention-days: 7
+
+    publish:
+        name: Publish draft release
+        # Publication ONLY from a tag push. The `release` environment
+        # (manual approval, tag-restricted deployments; see
+        # docs/releasing.md) gates execution, and this job needs the
+        # verified build artifacts from this same run. It never runs
+        # for pull requests, branch pushes, or workflow_dispatch, and
+        # it performs no private checkout: inputs are the exact-name
+        # build artifacts plus the verify-job collateral only.
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        needs: [verify, build]
+        runs-on: ubuntu-latest
+        environment: release
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+              with:
+                  python-version: '3.13'
+
+            - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+              with:
+                  name: release-collateral
+                  path: collateral
+
+            - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+              with:
+                  name: cv-linux-arm64
+                  path: release
+
+            - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+              with:
+                  name: cv-linux-x64
+                  path: release
+
+            - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+              with:
+                  name: cv-macos-arm64.zip
+                  path: release
+
+            - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+              with:
+                  name: cv-macos-x64.zip
+                  path: release
+
+            - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+              with:
+                  name: cv-windows-x64.exe
+                  path: release
+
+            - name: Validate release configuration (fail closed)
+              id: release-config
+              env:
+                  CV_RELEASE_REPOSITORY: ${{ vars.CV_RELEASE_REPOSITORY }}
+                  REF_NAME: ${{ github.ref_name }}
+              run: |
+                  set -euo pipefail
+                  cp collateral/THIRD_PARTY_NOTICES.md release/THIRD_PARTY_NOTICES.md
+                  TAG="$REF_NAME"
+                  if ! grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' <<< "$TAG"; then
+                    echo "::error::Ref $TAG is not a strict vX.Y.Z release tag; refusing to publish"
+                    exit 1
+                  fi
+                  VERSION="${TAG#v}"
+                  ATTESTED="$(tr -d '[:space:]' < collateral/VERSION)"
+                  if [ "$VERSION" != "$ATTESTED" ]; then
+                    echo "::error::Tag version $VERSION does not match attested package version $ATTESTED"
+                    exit 1
+                  fi
+                  SLUG="${CV_RELEASE_REPOSITORY:-}"
+                  if [ -z "$SLUG" ]; then
+                    echo "::error::CV_RELEASE_REPOSITORY variable is unset; the public repository is not provisioned (see docs/releasing.md)"
+                    exit 1
+                  fi
+                  python3 collateral/verify_release.py --final-directory release --version "$VERSION" --repository "$SLUG"
+                  {
+                    echo "tag=$TAG"
+                    echo "version=$VERSION"
+                    echo "slug=$SLUG"
+                    echo "owner=${SLUG%%/*}"
+                    echo "repo=${SLUG#*/}"
+                  } >> "$GITHUB_OUTPUT"
+
+            - name: Verify public repository and tag state
+              id: repo-check
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  SLUG: ${{ steps.release-config.outputs.slug }}
+                  TAG: ${{ steps.release-config.outputs.tag }}
+              run: |
+                  set -euo pipefail
+                  API="https://api.github.com/repos/$SLUG"
+                  AUTH=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
+                  curl -fsSL "${AUTH[@]}" "$API" -o "$RUNNER_TEMP/repo.json"
+                  python3 - "$SLUG" "$RUNNER_TEMP/repo.json" <<'PYEOF'
+                  import json, sys
+                  slug, path = sys.argv[1], sys.argv[2]
+                  repo = json.load(open(path))
+                  if repo.get("private") is not False:
+                      print("::error::Destination repository is not public", file=sys.stderr)
+                      sys.exit(1)
+                  if (repo.get("full_name") or "").lower() != slug.lower():
+                      print("::error::Destination repository slug mismatch", file=sys.stderr)
+                      sys.exit(1)
+                  print("public repository verified")
+                  PYEOF
+                  code=$(curl -s -o "$RUNNER_TEMP/release.json" -w '%{http_code}' "${AUTH[@]}" "$API/releases/tags/$TAG")
+                  if [ "$code" = "200" ]; then
+                    echo "::error::A release already exists for $TAG in $SLUG; refusing to overwrite"
+                    exit 1
+                  fi
+                  if [ "$code" != "404" ]; then
+                    echo "::error::Unexpected GitHub API status $code while checking existing releases"
+                    exit 1
+                  fi
+
+            - name: Generate SHA256SUMS over the five platform binaries
+              env:
+                  SLUG: ${{ steps.release-config.outputs.slug }}
+                  VERSION: ${{ steps.release-config.outputs.version }}
+              run: |
+                  set -euo pipefail
+                  python3 collateral/verify_release.py --final-directory release --version "$VERSION" --repository "$SLUG" --write-checksums
+
+            - name: Verify SHA256SUMS and final inventory
+              env:
+                  SLUG: ${{ steps.release-config.outputs.slug }}
+                  VERSION: ${{ steps.release-config.outputs.version }}
+              run: |
+                  set -euo pipefail
+                  python3 collateral/verify_release.py --final-directory release --version "$VERSION" --repository "$SLUG" --verify-final
+
+            - name: Render release notes
+              env:
+                  SLUG: ${{ steps.release-config.outputs.slug }}
+                  TAG: ${{ steps.release-config.outputs.tag }}
+                  VERSION: ${{ steps.release-config.outputs.version }}
+              run: |
+                  set -euo pipefail
+                  python3 - <<'PYEOF'
+                  import os, pathlib
+                  body = pathlib.Path("collateral/RELEASE_NOTES.md").read_text(encoding="utf-8")
+                  body = (
+                      body.replace("__VERSION__", os.environ["VERSION"])
+                      .replace("__TAG__", os.environ["TAG"])
+                      .replace("__REPOSITORY__", os.environ["SLUG"])
+                  )
+                  assert "__" not in body, "unrendered placeholder remains in release notes"
+                  pathlib.Path("release-body.md").write_text(body, encoding="utf-8")
+                  PYEOF
+
+            - name: Create draft release in the public repository
+              id: draft
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  SLUG: ${{ steps.release-config.outputs.slug }}
+                  TAG: ${{ steps.release-config.outputs.tag }}
+                  VERSION: ${{ steps.release-config.outputs.version }}
+              run: |
+                  set -euo pipefail
+                  python3 - <<'PYEOF'
+                  import json, os, pathlib
+                  payload = {
+                      "tag_name": os.environ["TAG"],
+                      "name": f"CV {os.environ['VERSION']}",
+                      "body": pathlib.Path("release-body.md").read_text(encoding="utf-8"),
+                      "draft": True,
+                      "prerelease": False,
+                      "generate_release_notes": False,
+                  }
+                  pathlib.Path("payload.json").write_text(json.dumps(payload), encoding="utf-8")
+                  PYEOF
+                  curl -fsSL -X POST \
+                    -H "Authorization: Bearer $GH_TOKEN" \
+                    -H "Accept: application/vnd.github+json" \
+                    -H "X-GitHub-Api-Version: 2022-11-28" \
+                    --data @payload.json \
+                    "https://api.github.com/repos/$SLUG/releases" -o "$RUNNER_TEMP/created.json"
+                  python3 - "$RUNNER_TEMP/created.json" >> "$GITHUB_OUTPUT" <<'PYEOF'
+                  import json, sys
+                  created = json.load(open(sys.argv[1]))
+                  print(f"release-id={created['id']}")
+                  print(f"upload-url={created['upload_url'].split('{')[0]}")
+                  PYEOF
+
+            - name: Upload release assets (exact names, no wildcard)
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  UPLOAD_URL: ${{ steps.draft.outputs.upload-url }}
+              run: |
+                  set -euo pipefail
+                  for asset in cv-linux-arm64 cv-linux-x64 cv-macos-arm64.zip cv-macos-x64.zip cv-windows-x64.exe SHA256SUMS THIRD_PARTY_NOTICES.md; do
+                    curl -fsSL -X POST \
+                      -H "Authorization: Bearer $GH_TOKEN" \
+                      -H "Accept: application/vnd.github+json" \
+                      -H "X-GitHub-Api-Version: 2022-11-28" \
+                      -H "Content-Type: application/octet-stream" \
+                      --data-binary "@release/$asset" \
+                      "$UPLOAD_URL?name=$asset" -o /dev/null
+                    echo "uploaded $asset"
+                  done
+
+            - name: Verify draft assets and record release evidence
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  SLUG: ${{ steps.release-config.outputs.slug }}
+                  TAG: ${{ steps.release-config.outputs.tag }}
+                  RELEASE_ID: ${{ steps.draft.outputs.release-id }}
+              run: |
+                  set -euo pipefail
+                  curl -fsSL \
+                    -H "Authorization: Bearer $GH_TOKEN" \
+                    -H "Accept: application/vnd.github+json" \
+                    -H "X-GitHub-Api-Version: 2022-11-28" \
+                    "https://api.github.com/repos/$SLUG/releases/$RELEASE_ID" -o "$RUNNER_TEMP/draft.json"
+                  python3 - "$RUNNER_TEMP/draft.json" <<'PYEOF'
+                  import json, sys
+                  data = json.load(open(sys.argv[1]))
+                  names = sorted(a["name"] for a in data["assets"])
+                  expected = sorted([
+                      "cv-linux-arm64", "cv-linux-x64", "cv-macos-arm64.zip",
+                      "cv-macos-x64.zip", "cv-windows-x64.exe", "SHA256SUMS",
+                      "THIRD_PARTY_NOTICES.md",
+                  ])
+                  assert data["draft"] is True, "release is not a draft"
+                  assert names == expected, f"asset mismatch: {names}"
+                  print("draft assets verified")
+                  PYEOF
+                  {
+                    echo "## Draft release created (NOT published)"
+                    echo
+                    echo "- Repository: \`$SLUG\`"
+                    echo "- Tag: \`$TAG\`"
+                    echo "- Release ID: \`$RELEASE_ID\`"
+                    echo "- Signature status: macOS ad-hoc only (not notarized); Windows/Linux unsigned"
+                    echo "- Dependency notices: complete license texts generated into THIRD_PARTY_NOTICES.md"
+                    echo
+                    echo "### SHA256SUMS"
+                    echo
+                    echo '```'
+                    cat release/SHA256SUMS
+                    echo '```'
+                    echo
+                    echo "### Before publishing (maintainer)"
+                    echo
+                    echo "1. Download the draft assets and re-verify SHA256SUMS."
+                    echo "2. Record the final acceptance evidence in docs/releasing.md (smoke results, per-target runtime evidence; missing evidence blocks advertising that target)."
+                    echo "3. Replace the placeholder highlights in the draft release notes."
+                    echo "4. Publish manually in the GitHub UI. Rollback: delete the draft, or unpublish and ship a corrective patch release; never overwrite assets."
+                  } >> "$GITHUB_STEP_SUMMARY"

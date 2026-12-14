@@ -1,0 +1,751 @@
+#![cfg(not(feature = "standalone"))]
+
+use app::models::{ApplyRun, ApplyRunStatus, ApplyRunStep, Cv, Pipeline, PipelineStatus, User};
+use app::services::application::files::ApplyFiles;
+use app::services::application::{ApplyOutcome, ApplyPhase, ApplySession, ApplyStatus};
+use app::support::apply_runs::{ApplyRunCard, recover_stale, set_application_started, set_status};
+use app::workflows::{ApplyCommand, ApplyToPipeline, apply_resume_token};
+use laravel::model::{create, update};
+use laravel::queue;
+use laravel::testing::prelude::*;
+use laravel::time::{Timestamp, ToSpan};
+
+#[laravel::test]
+async fn apply_run_status_active_matches_the_drawer_rules(_app: Application) {
+    assert!(ApplyRunStatus::Queued.is_active());
+    assert!(ApplyRunStatus::Running.is_active());
+    assert!(ApplyRunStatus::NeedsHuman.is_active());
+    assert!(!ApplyRunStatus::Ready.is_active());
+    assert!(!ApplyRunStatus::Failed.is_active());
+    assert!(!ApplyRunStatus::Cancelled.is_active());
+}
+
+#[laravel::test]
+async fn apply_run_cards_carry_the_timeline(_app: Application) {
+    let card = ApplyRunCard {
+        apply_run_id: 7,
+        pipeline_id: 3,
+        status: ApplyRunStatus::Running,
+        message: Some("Filling the form".into()),
+        error: None,
+        current_url: Some("https://example.com/apply".into()),
+        steps: vec![
+            ApplyRunStep {
+                step: "Opened the posting".into(),
+                at: 1,
+                url: Some("https://example.com/jobs/1".into()),
+            },
+            ApplyRunStep {
+                step: "Clicked the apply entry".into(),
+                at: 2,
+                url: Some("https://example.com/apply".into()),
+            },
+        ],
+        created_at: "2026-12-06T10:00:00Z".parse::<Timestamp>().unwrap(),
+        finished_at: None,
+    };
+
+    let value = serde_json::to_value(&card).unwrap();
+
+    assert_eq!(value["apply_run_id"], 7);
+    assert_eq!(value["pipeline_id"], 3);
+    assert_eq!(value["status"], "running");
+    assert_eq!(value["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(value["steps"][0]["step"], "Opened the posting");
+    assert_eq!(value["steps"][1]["url"], "https://example.com/apply");
+}
+
+#[laravel::test]
+async fn the_application_latch_is_durable(_app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let pipeline = create!(Pipeline {
+        url: "https://example.com/jobs/1",
+        original_url: "https://example.com/jobs/1",
+        source_url: None::<String>,
+        status: PipelineStatus::Fetched,
+        payload: None::<serde_json::Value>,
+        error: None::<String>,
+        fetched_at: None::<Timestamp>,
+    })
+    .await?;
+
+    let run = create!(ApplyRun {
+        user_id: user.id,
+        pipeline_id: pipeline.id,
+        phase: 1,
+        steps: laravel::db::Json(Vec::<ApplyRunStep>::new()),
+    })
+    .await?;
+
+    assert!(!run.application_started);
+    let updated_before = pipeline.updated_at;
+
+    set_application_started(run.id, true).await?;
+
+    let run = ApplyRun::find_or_fail(run.id).await?;
+    assert!(run.application_started);
+
+    let pipeline = Pipeline::find_or_fail(pipeline.id).await?;
+    assert!(
+        pipeline.applied_at.is_some(),
+        "entering the form marks the pipeline applied"
+    );
+    assert_eq!(
+        pipeline.updated_at, updated_before,
+        "the scan map timestamp is untouched"
+    );
+
+    set_application_started(run.id, false).await?;
+    assert!(
+        Pipeline::find_or_fail(pipeline.id).await?.applied_at.is_some(),
+        "resetting the per-run latch never clears the pipeline stamp"
+    );
+
+    Ok(())
+}
+
+async fn queued_run() -> laravel::Result<ApplyRun> {
+    let user = User::factory().create().await?;
+    let pipeline = create!(Pipeline {
+        url: "https://example.com/jobs/1",
+        original_url: "https://example.com/jobs/1",
+        source_url: None::<String>,
+        status: PipelineStatus::Fetched,
+        payload: None::<serde_json::Value>,
+        error: None::<String>,
+        fetched_at: None::<Timestamp>,
+    })
+    .await?;
+
+    create!(ApplyRun {
+        user_id: user.id,
+        pipeline_id: pipeline.id,
+        phase: 1,
+        steps: laravel::db::Json(Vec::<ApplyRunStep>::new()),
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_step_without_a_url_keeps_the_last_url(_app: Application) -> laravel::Result<()> {
+    use app::support::apply_runs::record_step;
+
+    let run = queued_run().await?;
+    record_step(run.id, "Opened the posting", Some("https://example.com/apply".into())).await?;
+    record_step(run.id, "Filled 2 fields", None).await?;
+
+    let run = ApplyRun::find_or_fail(run.id).await?;
+    assert_eq!(run.current_url.as_deref(), Some("https://example.com/apply"));
+    assert_eq!(run.steps.0.len(), 2);
+    assert!(run.steps.0[1].url.is_none());
+    Ok(())
+}
+
+async fn run_with_status(status: ApplyRunStatus) -> laravel::Result<(User, Pipeline, ApplyRun)> {
+    let user = User::factory().create().await?;
+    let pipeline = create!(Pipeline {
+        url: "https://example.com/jobs/1",
+        original_url: "https://example.com/jobs/1",
+        source_url: None::<String>,
+        status: PipelineStatus::Fetched,
+        payload: None::<serde_json::Value>,
+        error: None::<String>,
+        fetched_at: None::<Timestamp>,
+    })
+    .await?;
+
+    let run = create!(ApplyRun {
+        user_id: user.id,
+        pipeline_id: pipeline.id,
+        status,
+        phase: 1,
+        steps: laravel::db::Json(Vec::<ApplyRunStep>::new()),
+    })
+    .await?;
+
+    Ok((user, pipeline, run))
+}
+
+#[laravel::test]
+async fn a_ready_run_marks_the_pipeline_applied(_app: Application) -> laravel::Result<()> {
+    let (_, pipeline, run) = run_with_status(ApplyRunStatus::Running).await?;
+    let updated_before = pipeline.updated_at;
+
+    set_status(run.id, ApplyRunStatus::Ready, Some("Filled the form."), None).await?;
+
+    let pipeline = Pipeline::find_or_fail(pipeline.id).await?;
+    assert!(pipeline.applied_at.is_some(), "the pipeline is marked applied");
+    assert_eq!(
+        pipeline.updated_at, updated_before,
+        "the scan map timestamp is untouched"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_cancelled_run_never_marks_the_pipeline_applied(_app: Application) -> laravel::Result<()> {
+    let (_, pipeline, run) = run_with_status(ApplyRunStatus::Cancelled).await?;
+
+    set_status(run.id, ApplyRunStatus::Ready, Some("Late ready."), None).await?;
+
+    assert!(Pipeline::find_or_fail(pipeline.id).await?.applied_at.is_none());
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_failed_run_never_marks_the_pipeline_applied(_app: Application) -> laravel::Result<()> {
+    let (_, pipeline, run) = run_with_status(ApplyRunStatus::Failed).await?;
+
+    set_status(run.id, ApplyRunStatus::Ready, Some("Late ready."), None).await?;
+
+    assert!(Pipeline::find_or_fail(pipeline.id).await?.applied_at.is_none());
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_repeated_ready_does_not_restamp_the_pipeline(app: Application) -> laravel::Result<()> {
+    let (_, pipeline, run) = run_with_status(ApplyRunStatus::Running).await?;
+    set_status(run.id, ApplyRunStatus::Ready, Some("Filled the form."), None).await?;
+    let applied_at = Pipeline::find_or_fail(pipeline.id)
+        .await?
+        .applied_at
+        .expect("the first ready stamps it");
+
+    app.travel(1.hours());
+    set_status(run.id, ApplyRunStatus::Ready, Some("Replayed ready."), None).await?;
+
+    assert_eq!(
+        Pipeline::find_or_fail(pipeline.id).await?.applied_at,
+        Some(applied_at),
+        "a replayed ready keeps the original apply time"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn repeating_the_latch_keeps_the_first_applied_stamp(app: Application) -> laravel::Result<()> {
+    let (_, pipeline, run) = run_with_status(ApplyRunStatus::Running).await?;
+
+    set_application_started(run.id, true).await?;
+    let applied_at = Pipeline::find_or_fail(pipeline.id)
+        .await?
+        .applied_at
+        .expect("the latch stamps it");
+
+    app.travel(1.hours());
+    set_application_started(run.id, true).await?;
+
+    assert_eq!(
+        Pipeline::find_or_fail(pipeline.id).await?.applied_at,
+        Some(applied_at),
+        "a repeated latch keeps the original apply time"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_latch_that_is_already_set_still_stamps_the_pipeline(_app: Application) -> laravel::Result<()> {
+    let (_, pipeline, run) = run_with_status(ApplyRunStatus::Running).await?;
+
+    let mut run = ApplyRun::find_or_fail(run.id).await?;
+    update!(run {
+        application_started: true
+    })
+    .await?;
+    assert!(Pipeline::find_or_fail(pipeline.id).await?.applied_at.is_none());
+
+    set_application_started(run.id, true).await?;
+
+    assert!(Pipeline::find_or_fail(pipeline.id).await?.applied_at.is_some());
+    Ok(())
+}
+
+#[laravel::test]
+async fn cancelling_before_the_form_opens_leaves_the_pipeline_retryable(_app: Application) -> laravel::Result<()> {
+    let (_, pipeline, run) = run_with_status(ApplyRunStatus::Running).await?;
+
+    set_status(run.id, ApplyRunStatus::Cancelled, Some("Cancelled."), None).await?;
+
+    assert!(Pipeline::find_or_fail(pipeline.id).await?.applied_at.is_none());
+    Ok(())
+}
+
+#[laravel::test]
+async fn ready_after_the_latch_keeps_the_latch_timestamp(app: Application) -> laravel::Result<()> {
+    let (_, pipeline, run) = run_with_status(ApplyRunStatus::Running).await?;
+
+    set_application_started(run.id, true).await?;
+    let applied_at = Pipeline::find_or_fail(pipeline.id)
+        .await?
+        .applied_at
+        .expect("the latch stamps it");
+
+    app.travel(1.hours());
+    set_status(run.id, ApplyRunStatus::Ready, Some("Filled the form."), None).await?;
+
+    assert_eq!(
+        Pipeline::find_or_fail(pipeline.id).await?.applied_at,
+        Some(applied_at),
+        "the ready fallback never restamps"
+    );
+    Ok(())
+}
+
+fn session() -> ApplySession {
+    ApplySession {
+        posting_url: "https://example.com/jobs/posting".into(),
+        url: "https://example.com/jobs/apply".into(),
+        target_id: None,
+        application_started: false,
+        system: "You are a careful assistant.".into(),
+        files: ApplyFiles {
+            cv: "/tmp/cv.pdf".into(),
+            cover_letter: None,
+        },
+        documents: Default::default(),
+        last_blocker: None,
+    }
+}
+
+fn phase(status: ApplyStatus, message: &str) -> ApplyPhase {
+    ApplyPhase {
+        outcome: ApplyOutcome {
+            status,
+            message: message.to_string(),
+        },
+        session: session(),
+        cancelled: false,
+    }
+}
+
+#[laravel::test]
+async fn replayed_checks_cannot_restart_a_cancelled_phase(app: Application) -> laravel::Result<()> {
+    let row = queued_run().await?;
+    set_status(row.id, ApplyRunStatus::Cancelled, Some("Interrupted"), None).await?;
+    let run = app
+        .workflow(ApplyToPipeline {
+            apply_run_id: row.id,
+            ai_revision: None,
+        })
+        .with_step("prepare", Some(session()))
+        .with_step("check cancelled 1", false)
+        .with_step("set phase 1", ())
+        .await;
+    run.assert_completed();
+    set_status(row.id, ApplyRunStatus::Cancelled, Some("Late timeout"), None).await?;
+    app::support::apply_runs::set_phase(row.id, 2).await?;
+    app::support::apply_runs::record_step(row.id, "Late tool", None).await?;
+    app::support::apply_runs::touch_tab(row.id, "late-tab", None).await?;
+    set_application_started(row.id, true).await?;
+    let row = ApplyRun::find_or_fail(row.id).await?;
+    assert!(row.steps.0.is_empty());
+    assert!(row.target_id.is_none());
+    assert!(Pipeline::find_or_fail(row.pipeline_id).await?.applied_at.is_none());
+    assert_eq!(row.phase, 1);
+    assert_eq!(row.message.as_deref(), Some("Interrupted"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_ready_agent_marks_the_run_ready(app: Application) -> laravel::Result<()> {
+    let run_row = queued_run().await?;
+    let run = app
+        .workflow(ApplyToPipeline {
+            apply_run_id: run_row.id,
+            ai_revision: None,
+        })
+        .with_step("prepare", Some(session()))
+        .with_step("agent phase 1", phase(ApplyStatus::Ready, "Filled the form."))
+        .await;
+
+    run.assert_completed();
+    assert_eq!(ApplyRun::find_or_fail(run_row.id).await?.status, ApplyRunStatus::Ready);
+    Ok(())
+}
+
+#[laravel::test]
+async fn an_interrupted_phase_marks_the_run_failed_with_a_sanitized_error(app: Application) -> laravel::Result<()> {
+    let run_row = queued_run().await?;
+
+    let run = app
+        .workflow(ApplyToPipeline {
+            apply_run_id: run_row.id,
+            ai_revision: None,
+        })
+        .with_step("prepare", Some(session()))
+        .with_step(
+            "agent phase 1",
+            phase(ApplyStatus::Failed, "AI stream interrupted before a terminal event."),
+        )
+        .await;
+
+    run.assert_completed();
+    let run_row = ApplyRun::find_or_fail(run_row.id).await?;
+    assert_eq!(run_row.status, ApplyRunStatus::Failed);
+    assert_eq!(
+        run_row.error.as_deref(),
+        Some("AI stream interrupted before a terminal event.")
+    );
+    assert!(!run_row.error.unwrap().contains("synthetic-key"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_needs_human_run_resumes_to_ready(app: Application) -> laravel::Result<()> {
+    let run_row = queued_run().await?;
+    let token = apply_resume_token(run_row.id);
+
+    let run = app
+        .workflow(ApplyToPipeline {
+            apply_run_id: run_row.id,
+            ai_revision: None,
+        })
+        .with_step("prepare", Some(session()))
+        .with_step("agent phase 1", phase(ApplyStatus::NeedsHuman, "Needs you."))
+        .with_step("agent phase 2", phase(ApplyStatus::Ready, "Done."))
+        .await;
+
+    run.assert_waiting_for(&token);
+    assert_eq!(
+        ApplyRun::find_or_fail(run_row.id).await?.status,
+        ApplyRunStatus::NeedsHuman
+    );
+
+    run.resume(token, ApplyCommand::Resume { phase: 1 })
+        .await
+        .assert_completed();
+    assert_eq!(ApplyRun::find_or_fail(run_row.id).await?.status, ApplyRunStatus::Ready);
+    Ok(())
+}
+
+#[laravel::test]
+async fn two_needs_human_phases_resume_on_the_same_inbox(app: Application) -> laravel::Result<()> {
+    let run_row = queued_run().await?;
+    let token = apply_resume_token(run_row.id);
+
+    let run = app
+        .workflow(ApplyToPipeline {
+            apply_run_id: run_row.id,
+            ai_revision: None,
+        })
+        .with_step("prepare", Some(session()))
+        .with_step("agent phase 1", phase(ApplyStatus::NeedsHuman, "First block."))
+        .with_step("agent phase 2", phase(ApplyStatus::NeedsHuman, "Second block."))
+        .with_step("agent phase 3", phase(ApplyStatus::Ready, "Done."))
+        .await;
+
+    run.assert_waiting_for(&token);
+
+    run.resume(token.clone(), ApplyCommand::Resume { phase: 1 })
+        .await
+        .assert_waiting_for(&token);
+    assert_eq!(ApplyRun::find_or_fail(run_row.id).await?.phase, 2);
+
+    run.resume(token, ApplyCommand::Resume { phase: 2 })
+        .await
+        .assert_completed();
+    assert_eq!(ApplyRun::find_or_fail(run_row.id).await?.status, ApplyRunStatus::Ready);
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_stale_phase_resume_is_ignored(app: Application) -> laravel::Result<()> {
+    let run_row = queued_run().await?;
+    let token = apply_resume_token(run_row.id);
+
+    let run = app
+        .workflow(ApplyToPipeline {
+            apply_run_id: run_row.id,
+            ai_revision: None,
+        })
+        .with_step("prepare", Some(session()))
+        .with_step("agent phase 1", phase(ApplyStatus::NeedsHuman, "First block."))
+        .with_step("agent phase 2", phase(ApplyStatus::NeedsHuman, "Second block."))
+        .with_step("agent phase 3", phase(ApplyStatus::Ready, "Done."))
+        .await;
+
+    run.resume(token.clone(), ApplyCommand::Resume { phase: 1 })
+        .await
+        .assert_waiting_for(&token);
+    assert_eq!(ApplyRun::find_or_fail(run_row.id).await?.phase, 2);
+
+    // A stale phase-1 resume is ignored: the run keeps waiting at phase 2.
+    run.resume(token.clone(), ApplyCommand::Resume { phase: 1 })
+        .await
+        .assert_waiting_for(&token);
+    assert_eq!(ApplyRun::find_or_fail(run_row.id).await?.phase, 2);
+
+    run.resume(token, ApplyCommand::Resume { phase: 2 })
+        .await
+        .assert_completed();
+    assert_eq!(ApplyRun::find_or_fail(run_row.id).await?.status, ApplyRunStatus::Ready);
+    Ok(())
+}
+
+#[laravel::test]
+async fn terminal_statuses_are_not_reopened(_app: Application) -> laravel::Result<()> {
+    let (user, pipeline, run) = run_with_status(ApplyRunStatus::Ready).await?;
+    set_status(run.id, ApplyRunStatus::Running, Some("late"), None).await?;
+    assert_eq!(ApplyRun::find_or_fail(run.id).await?.status, ApplyRunStatus::Ready);
+
+    set_status(run.id, ApplyRunStatus::Failed, Some("late"), Some("late")).await?;
+    assert_eq!(ApplyRun::find_or_fail(run.id).await?.status, ApplyRunStatus::Ready);
+
+    let run = create!(ApplyRun {
+        user_id: user.id,
+        pipeline_id: pipeline.id,
+        status: ApplyRunStatus::Failed,
+        phase: 1,
+        steps: laravel::db::Json(Vec::<ApplyRunStep>::new()),
+    })
+    .await?;
+    set_status(run.id, ApplyRunStatus::Running, Some("late"), None).await?;
+    assert_eq!(ApplyRun::find_or_fail(run.id).await?.status, ApplyRunStatus::Failed);
+
+    let before = ApplyRun::find_or_fail(run.id).await?;
+    set_status(run.id, ApplyRunStatus::Failed, Some("again"), Some("new error")).await?;
+    let after = ApplyRun::find_or_fail(run.id).await?;
+    assert_eq!(after.status, ApplyRunStatus::Failed);
+    assert_eq!(after.message.as_deref(), Some("again"));
+    assert_eq!(after.error.as_deref(), Some("new error"));
+    assert_eq!(
+        after.finished_at, before.finished_at,
+        "a same-status rewrite keeps the finish time"
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_resume_window_expires_to_cancelled(app: Application) -> laravel::Result<()> {
+    let run_row = queued_run().await?;
+
+    let run = app
+        .workflow(ApplyToPipeline {
+            apply_run_id: run_row.id,
+            ai_revision: None,
+        })
+        .with_step("prepare", Some(session()))
+        .with_step("agent phase 1", phase(ApplyStatus::NeedsHuman, "Needs you."))
+        .await;
+
+    run.assert_waiting_for(apply_resume_token(run_row.id));
+
+    app.travel(1.hours());
+    run.advance().await;
+
+    assert_eq!(
+        ApplyRun::find_or_fail(run_row.id).await?.status,
+        ApplyRunStatus::Cancelled
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn cancel_is_not_overwritten_by_a_late_phase(app: Application) -> laravel::Result<()> {
+    let run_row = queued_run().await?;
+
+    let run = app
+        .workflow(ApplyToPipeline {
+            apply_run_id: run_row.id,
+            ai_revision: None,
+        })
+        .with_step("prepare", Some(session()))
+        .with_step("agent phase 1", phase(ApplyStatus::NeedsHuman, "Needs you."))
+        .await;
+
+    run.assert_waiting_for(apply_resume_token(run_row.id));
+
+    laravel::workflow::cancel(run.id()).await?;
+    set_status(run_row.id, ApplyRunStatus::Cancelled, Some("Cancelled."), None).await?;
+
+    run.advance().await;
+
+    assert_eq!(
+        ApplyRun::find_or_fail(run_row.id).await?.status,
+        ApplyRunStatus::Cancelled
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn prepare_failure_marks_the_run_failed(app: Application) -> laravel::Result<()> {
+    let run_row = queued_run().await?;
+
+    for cv in Cv::query().get().await? {
+        cv.delete().await?;
+    }
+
+    let run = app
+        .workflow(ApplyToPipeline {
+            apply_run_id: run_row.id,
+            ai_revision: None,
+        })
+        .await;
+
+    run.assert_failed();
+    assert_eq!(ApplyRun::find_or_fail(run_row.id).await?.status, ApplyRunStatus::Failed);
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_user_can_read_the_latest_apply_run_in_the_pipeline_detail(app: Application) -> laravel::Result<()> {
+    let (user, pipeline, run) = run_with_status(ApplyRunStatus::Running).await?;
+
+    app.get(format!("/admin/pipelines/{}", pipeline.id))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_json_path("apply_run.apply_run_id", run.id);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn resume_requires_needs_human(app: Application) -> laravel::Result<()> {
+    let (user, _pipeline, run) = run_with_status(ApplyRunStatus::Running).await?;
+
+    app.post(format!("/admin/apply-runs/{}/resume", run.id))
+        .acting_as(&user)
+        .await
+        .assert_conflict();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn resume_returns_conflict_when_no_workflow_is_waiting(app: Application) -> laravel::Result<()> {
+    let (user, _pipeline, run) = run_with_status(ApplyRunStatus::NeedsHuman).await?;
+
+    app.post(format!("/admin/apply-runs/{}/resume", run.id))
+        .acting_as(&user)
+        .await
+        .assert_conflict();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn cancel_marks_an_active_run_cancelled(app: Application) -> laravel::Result<()> {
+    let (user, _pipeline, run) = run_with_status(ApplyRunStatus::Running).await?;
+
+    app.post(format!("/admin/apply-runs/{}/cancel", run.id))
+        .acting_as(&user)
+        .await
+        .assert_accepted();
+
+    assert_eq!(ApplyRun::find_or_fail(run.id).await?.status, ApplyRunStatus::Cancelled);
+    Ok(())
+}
+
+#[laravel::test]
+async fn cancel_rejects_a_finished_run(app: Application) -> laravel::Result<()> {
+    let (user, _pipeline, run) = run_with_status(ApplyRunStatus::Ready).await?;
+
+    app.post(format!("/admin/apply-runs/{}/cancel", run.id))
+        .acting_as(&user)
+        .await
+        .assert_conflict();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn another_user_cannot_resume_or_cancel(app: Application) -> laravel::Result<()> {
+    let (_owner, _pipeline, run) = run_with_status(ApplyRunStatus::NeedsHuman).await?;
+    let other = User::factory().create().await?;
+
+    app.post(format!("/admin/apply-runs/{}/resume", run.id))
+        .acting_as(&other)
+        .await
+        .assert_not_found();
+
+    app.post(format!("/admin/apply-runs/{}/cancel", run.id))
+        .acting_as(&other)
+        .await
+        .assert_not_found();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_waiting_run_resumes_to_accepted_and_completes(app: Application) -> laravel::Result<()> {
+    let (user, _pipeline, run_row) = run_with_status(ApplyRunStatus::Queued).await?;
+    let _queue = queue::fake();
+
+    let run = app
+        .workflow(ApplyToPipeline {
+            apply_run_id: run_row.id,
+            ai_revision: None,
+        })
+        .with_step("prepare", Some(session()))
+        .with_step("agent phase 1", phase(ApplyStatus::NeedsHuman, "Needs you."))
+        .with_step("agent phase 2", phase(ApplyStatus::Ready, "Done."))
+        .await;
+
+    run.assert_waiting_for(apply_resume_token(run_row.id));
+
+    let mut row = ApplyRun::find_or_fail(run_row.id).await?;
+    update!(row {
+        workflow_run_id: Some(run.id())
+    })
+    .await?;
+
+    app.post(format!("/admin/apply-runs/{}/resume", run_row.id))
+        .acting_as(&user)
+        .await
+        .assert_accepted();
+
+    run.advance().await.assert_completed();
+    assert_eq!(ApplyRun::find_or_fail(run_row.id).await?.status, ApplyRunStatus::Ready);
+    Ok(())
+}
+
+fn ts(value: &str) -> Timestamp {
+    value.parse().unwrap()
+}
+
+#[laravel::test]
+async fn recover_stale_spares_a_live_run_with_a_fresh_updated_at(_app: Application) -> laravel::Result<()> {
+    let _broadcasts = laravel::broadcast::fake();
+
+    let user = User::factory().create().await?;
+    let pipeline = create!(Pipeline {
+        url: "https://example.com/jobs/1",
+        original_url: "https://example.com/jobs/1",
+        source_url: None::<String>,
+        status: PipelineStatus::Fetched,
+        payload: None::<serde_json::Value>,
+        error: None::<String>,
+        fetched_at: None::<Timestamp>,
+    })
+    .await?;
+
+    let live = create!(ApplyRun {
+        user_id: user.id,
+        pipeline_id: pipeline.id,
+        status: ApplyRunStatus::Running,
+        phase: 1,
+        steps: laravel::db::Json(Vec::<ApplyRunStep>::new()),
+        created_at: ts("2020-01-01T00:00:00Z"),
+        updated_at: laravel::now().timestamp(),
+    })
+    .await?;
+
+    let stale = create!(ApplyRun {
+        user_id: user.id,
+        pipeline_id: pipeline.id,
+        status: ApplyRunStatus::Queued,
+        phase: 1,
+        steps: laravel::db::Json(Vec::<ApplyRunStep>::new()),
+        created_at: ts("2020-01-01T00:00:00Z"),
+        updated_at: ts("2020-01-01T00:00:00Z"),
+    })
+    .await?;
+
+    recover_stale(user.id).await?;
+
+    assert_eq!(ApplyRun::find_or_fail(live.id).await?.status, ApplyRunStatus::Running);
+    assert_eq!(ApplyRun::find_or_fail(stale.id).await?.status, ApplyRunStatus::Failed);
+    Ok(())
+}

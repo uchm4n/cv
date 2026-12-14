@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ cover_letter.full_name }} · Cover Letter</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    <link rel="icon" href="/favicon.ico" sizes="any">
+    <style>{{ css }}</style>
+</head>
+<body>
+<header class="cv-header">
+    <div class="cv-header-top">
+        <div class="identity">
+            <h1>{{ cover_letter.full_name|rich_text }}</h1>
+            <p class="role">{{ cover_letter.role|rich_text }}</p>
+        </div>
+    </div>
+    {% if cover_letter.location or cover_letter.linkedin_url or cover_letter.github_url %}
+    <p class="contact">
+        {% if cover_letter.location %}<span class="location">{{ cover_letter.location|rich_text }}</span>{% endif %}
+        {% for url in [cover_letter.linkedin_url, cover_letter.github_url] if url %}
+        {% if cover_letter.location or not loop.first %}<span class="sep">·</span>{% endif %}
+        <a href="{{ url }}" target="_blank" rel="noopener">{{ url|replace("https://", "")|replace("www.", "") }}</a>
+        {% endfor %}
+    </p>
+    {% endif %}
+</header>
+
+<h2>Cover Letter</h2>
+
+<article class="letter">
+    {% if cover_letter.content.greeting %}
+    <p>{{ cover_letter.content.greeting|rich_text }}</p>
+    {% endif %}
+    {% if cover_letter.content.opening %}
+    <p>{{ cover_letter.content.opening|rich_text }}</p>
+    {% endif %}
+    {% if cover_letter.content.highlights %}
+    <ul>
+        {% for item in cover_letter.content.highlights %}
+        <li>{{ item|rich_text }}</li>
+        {% endfor %}
+    </ul>
+    {% endif %}
+    {% for paragraph in cover_letter.content.body %}
+    <p>{{ paragraph|rich_text }}</p>
+    {% endfor %}
+    {% if cover_letter.content.closing %}
+    <p>{{ cover_letter.content.closing|rich_text }}</p>
+    {% endif %}
+</article>
+</body>
+</html>

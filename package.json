@@ -1,0 +1,66 @@
+{
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "dev": "concurrently --kill-others --names server,queue,reverb,vite --prefix-colors blue,green,yellow,magenta \"npm run dev:server\" \"npm run dev:queue\" \"npm run dev:reverb\" \"npm run dev:vite\" \"npm run schedule\"",
+        "dev:server": "nodemon --watch src --watch database/migrations --watch database/schema --watch Cargo.toml --watch Cargo.lock --watch .env --ext rs,sql,toml,lock,env --delay 300ms --signal SIGTERM --exec \"cargo run\"",
+        "dev:queue": "nodemon --watch src --watch database/migrations --watch database/schema --watch Cargo.toml --watch Cargo.lock --watch .env --ext rs,sql,toml,lock,env --delay 300ms --signal SIGTERM --exec \"cargo run --quiet -- queue:work --queue=default,scans,assistant,apply --concurrency=2\"",
+        "dev:reverb": "cargo run -- reverb:start",
+        "dev:vite": "vp dev",
+        "build": "vp build",
+        "build:ssr": "vp build && vp build --ssr",
+        "build:standalone": "npm run build && CARGO_TARGET_DIR=\"$PWD/target/standalone-isolated\" cargo build --release --locked --features standalone",
+        "run:standalone": "npm run build:standalone && target/standalone-isolated/release/cv-rust",
+        "release": "node scripts/release.mjs",
+        "release:minor": "node scripts/release.mjs minor",
+        "release:major": "node scripts/release.mjs major",
+        "ssr": "node bootstrap/ssr/app.js",
+        "types:check": "tsc --noEmit",
+        "test": "vp test",
+        "check": "vp check",
+        "check:fix": "vp check --fix",
+        "schedule": "cargo run --quiet -- schedule:work",
+        "deploy": "git pull && cargo build --release && npm ci && npm run build && ./target/release/cv-rust migrate --force && sudo supervisorctl restart cv-rust",
+        "chrome": "open -na \"Google Chrome\" --args --remote-debugging-port=7002 --user-data-dir=\"storage/browser-profile\" --no-first-run --no-default-browser-check"
+    },
+    "dependencies": {
+        "@inertiajs/react": "^3.8.0",
+        "@inertiajs/vite": "^3.8.0",
+        "@laravel/echo-react": "^2.6.3",
+        "@radix-ui/react-slot": "^1.5.0",
+        "@tailwindcss/vite": "^4.3.3",
+        "@tanstack/react-table": "^9.3.1",
+        "@types/react": "^19.3.0",
+        "@types/react-dom": "^19.3.0",
+        "@vitejs/plugin-react": "^6.1.1",
+        "class-variance-authority": "^0.7.1",
+        "clsx": "^2.1.1",
+        "cn": "^0.5.2",
+        "laravel-echo": "^2.6.3",
+        "lucide-react": "^1.87.0",
+        "pusher-js": "^8.6.0",
+        "radix-ui": "^1.8.2",
+        "react": "^19.3.0",
+        "react-dom": "^19.3.0",
+        "react-markdown": "^10.1.0",
+        "remark-gfm": "^4.0.1",
+        "tailwind-merge": "^3.7.3",
+        "tailwindcss": "^4.3.3",
+        "tw-animate-css": "^1.4.0",
+        "typescript": "^5.9.3",
+        "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001"
+    },
+    "devDependencies": {
+        "@types/node": "^22.13.5",
+        "concurrently": "^10.0.6",
+        "laravel-vite-plugin": "^3.2.0",
+        "nodemon": "3.1.11",
+        "vite-plus": "1.8.0"
+    },
+    "overrides": {
+        "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001"
+    },
+    "engines": {
+        "node": "^22.18.0 || ^24.11.0 || >=26.0.0"
+    }
+}

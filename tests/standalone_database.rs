@@ -1,0 +1,523 @@
+#![cfg(feature = "standalone")]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use app::standalone::StandaloneError;
+use app::standalone::child::{CHILD_CONFIG_ENV, CHILD_MARKER_ENV, ChildConfig, GENERATION_ENV};
+use app::standalone::database;
+use app::standalone::settings::ensure_installation;
+use app::standalone::{Paths, Roots, Settings};
+
+const FIXTURE_GENERATION: &str = "dddddddddddddddddddddddddddddddd";
+
+fn own_started() -> u64 {
+    let system = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+    )
+    .expect("sysinfo");
+    system
+        .process(sysinfo::Pid::from(std::process::id() as usize))
+        .expect("own process")
+        .start_time()
+}
+
+fn fixture() -> (tempfile::TempDir, Paths, ChildConfig) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Unicode, spaces and '#' in the account home: the SQLite URL must be
+    // percent-encoded so the framework opens exactly this file.
+    let home = dir.path().join("ünïcode home #1");
+    // Discover-shaped roots so descendant validation (which binds the
+    // locator to the independently discovered account root) agrees.
+    #[cfg(target_os = "macos")]
+    let roots = {
+        let app_support = home.join("Library/Application Support/CV");
+        Roots {
+            config: app_support.join("config"),
+            data: app_support.join("data"),
+            cache: home.join("Library/Caches/CV"),
+            logs: home.join("Library/Logs/CV"),
+        }
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let roots = Roots {
+        config: home.join(".config/cv"),
+        data: home.join(".local/share/cv"),
+        cache: home.join(".cache/cv"),
+        logs: home.join(".local/state/cv/logs"),
+    };
+    #[cfg(windows)]
+    let roots = Roots {
+        config: home.join("config"),
+        data: home.join("data"),
+        cache: home.join("cache"),
+        logs: home.join("logs"),
+    };
+    let paths = Paths::resolve(&roots, &Settings::default()).expect("resolve paths");
+    let runtime = app::standalone::assets::prepare(&paths.data).expect("prepare runtime assets");
+    let (_, secrets) = ensure_installation(&paths.config).expect("installation secrets");
+    // Descendants validate a generation-scoped locator owned by a live
+    // supervisor; this fixture plays the supervisor (owner = test process).
+    let gen_dir = paths.config.join("generations").join(FIXTURE_GENERATION);
+    std::fs::create_dir_all(&gen_dir).expect("generation dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&gen_dir, std::fs::Permissions::from_mode(0o700)).expect("gen mode");
+    }
+    std::fs::write(
+        gen_dir.join("generation.json"),
+        serde_json::json!({
+            "version": 1,
+            "generation": FIXTURE_GENERATION,
+            "owner_pid": std::process::id(),
+            "owner_started": own_started(),
+        })
+        .to_string(),
+    )
+    .expect("generation marker");
+    std::fs::write(
+        paths.config.join("active-generation"),
+        format!("{FIXTURE_GENERATION}\n"),
+    )
+    .expect("active marker");
+    let child = ChildConfig {
+        executable: PathBuf::from(env!("CARGO_BIN_EXE_cv-rust")),
+        runtime,
+        config_file: gen_dir.join("child.json"),
+        overrides: vec![("APP_KEY".to_owned(), secrets.app_key)],
+    };
+    (dir, paths, child)
+}
+
+fn open_db(path: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .expect("open database");
+    conn.busy_timeout(Duration::from_millis(5000)).expect("busy timeout");
+    conn
+}
+
+fn owner_id(path: &Path) -> u64 {
+    open_db(path)
+        .query_row("SELECT user_id FROM local_workspaces WHERE id = 1", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .expect("workspace owner") as u64
+}
+
+fn cv_count(path: &Path) -> i64 {
+    open_db(path)
+        .query_row("SELECT COUNT(*) FROM cvs", [], |row| row.get(0))
+        .expect("cv count")
+}
+
+fn ran_migrations(path: &Path) -> Vec<String> {
+    let conn = open_db(path);
+    let mut stmt = conn
+        .prepare("SELECT migration FROM migrations ORDER BY id")
+        .expect("ran query");
+    stmt.query_map([], |row| row.get::<_, String>(0))
+        .expect("ran rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("ran migrations")
+}
+
+/// Roll the fixture database back to the previous application version: the
+/// migrations creating `local_workspaces` and altering it are unrecorded and
+/// its table dropped, as if an older binary had created it.
+fn simulate_older_schema(path: &Path) {
+    let migrations = database::embedded_migrations();
+    let removed = &migrations[migrations.len() - 2..];
+    let conn = open_db(path);
+    for name in removed {
+        conn.execute("DELETE FROM migrations WHERE migration = ?1", rusqlite::params![*name])
+            .expect("unrecord workspace migrations");
+    }
+    conn.execute("DROP TABLE local_workspaces", [])
+        .expect("drop workspace table");
+}
+
+#[test]
+fn file_database_survives_relaunch() {
+    let (_dir, paths, child) = fixture();
+
+    database::initialize(&paths, &child).expect("first boot migrates and initializes");
+    let database_path = paths.database.clone();
+    assert!(database_path.is_file(), "database created at the configured path");
+    assert!(
+        !child.runtime.join("database.sqlite").exists(),
+        "database must not leak into the runtime cwd"
+    );
+
+    // The framework URL (written into the child config) must open exactly the
+    // configured Unicode/'# path back: SQLite reports the real opened file.
+    let url = database::url(&database_path, false).expect("database url");
+    assert!(url.contains("%23"), "URL percent-encodes '#': {url}");
+    assert!(url.contains("%20"), "URL percent-encodes spaces: {url}");
+    let uri = format!("file:{}", url.strip_prefix("sqlite://").expect("sqlite url"));
+    let conn = rusqlite::Connection::open_with_flags(
+        &uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .expect("open via encoded URI");
+    let listed: String = {
+        let mut stmt = conn.prepare("PRAGMA database_list").expect("database_list");
+        stmt.query_row([], |row| row.get(2)).expect("main file")
+    };
+    assert_eq!(
+        std::fs::canonicalize(&listed).expect("canonical listed path"),
+        std::fs::canonicalize(&database_path).expect("canonical database path"),
+    );
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("journal mode");
+    assert_eq!(journal_mode, "wal");
+    let busy_timeout: i64 = conn
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+        .expect("busy timeout");
+    assert_eq!(busy_timeout, 5000);
+    let foreign_keys: i64 = conn
+        .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+        .expect("foreign keys");
+    assert_eq!(foreign_keys, 1);
+
+    let owner_before = owner_id(&database_path);
+    assert_eq!(cv_count(&database_path), 0);
+    {
+        let conn = open_db(&database_path);
+        let (password_enabled, session_epoch, onboarding_step): (i64, i64, String) = conn
+            .query_row(
+                "SELECT password_enabled, session_epoch, onboarding_step FROM local_workspaces WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("workspace singleton row");
+        assert_eq!(password_enabled, 0);
+        assert_eq!(session_epoch, 0);
+        assert_eq!(onboarding_step, "welcome");
+        let role: String = conn
+            .query_row(
+                "SELECT role FROM users WHERE id = ?1",
+                rusqlite::params![owner_before as i64],
+                |row| row.get(0),
+            )
+            .expect("owner role");
+        assert_eq!(role, "admin");
+    }
+
+    database::initialize(&paths, &child).expect("relaunch migrates nothing and succeeds");
+    let owner_after = owner_id(&database_path);
+
+    assert_eq!(owner_before, owner_after);
+    assert_eq!(cv_count(&database_path), 0);
+}
+
+#[test]
+fn standalone_init_ignores_hosted_admin_env() {
+    // Hosted ADMIN_* env present in the init child's environment must
+    // not leak into the local owner: the placeholder identity always
+    // wins. Scoped to the child overrides, so no process env changes.
+    let (_dir, paths, mut child) = fixture();
+    child
+        .overrides
+        .push(("ADMIN_EMAIL".to_owned(), "sentinel-admin@example.com".to_owned()));
+    child
+        .overrides
+        .push(("ADMIN_PASSWORD".to_owned(), "sentinel-password".to_owned()));
+
+    database::initialize(&paths, &child).expect("first boot with hosted admin env present");
+
+    // Workspace singleton created, owned by the placeholder user.
+    let owner = owner_id(&paths.database);
+    let conn = open_db(&paths.database);
+    let email: String = conn
+        .query_row(
+            "SELECT email FROM users WHERE id = ?1",
+            rusqlite::params![owner as i64],
+            |row| row.get(0),
+        )
+        .expect("owner email");
+    assert_eq!(email, "owner@local.invalid");
+    let sentinel_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM users WHERE email = 'sentinel-admin@example.com'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("sentinel user count");
+    assert_eq!(sentinel_count, 0);
+}
+
+#[test]
+fn snapshot_includes_wal() {
+    let (_dir, paths, child) = fixture();
+    database::initialize(&paths, &child).expect("first boot");
+    let owner_before = owner_id(&paths.database);
+    simulate_older_schema(&paths.database);
+
+    // Commit a row that lives only in the WAL (no checkpoint): a raw file
+    // copy would lose it, the SQLite backup API must not.
+    let wal_conn = open_db(&paths.database);
+    wal_conn
+        .execute_batch("CREATE TABLE wal_probe (note TEXT NOT NULL)")
+        .expect("wal probe table");
+    wal_conn
+        .execute(
+            "INSERT INTO wal_probe (note) VALUES (?1)",
+            rusqlite::params!["committed only in WAL"],
+        )
+        .expect("wal probe insert");
+
+    database::initialize(&paths, &child).expect("upgrade boot snapshots, migrates, initializes");
+    drop(wal_conn);
+
+    let mut snapshots: Vec<PathBuf> = std::fs::read_dir(&paths.backups)
+        .expect("backups dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sqlite"))
+        .collect();
+    snapshots.sort();
+    assert_eq!(snapshots.len(), 1, "exactly one pre-upgrade snapshot");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let snapshot_mode = std::fs::metadata(&snapshots[0])
+            .expect("snapshot metadata")
+            .permissions()
+            .mode();
+        assert_eq!(snapshot_mode & 0o777, 0o600, "snapshot file is private");
+        let backups_mode = std::fs::metadata(&paths.backups)
+            .expect("backups metadata")
+            .permissions()
+            .mode();
+        assert_eq!(backups_mode & 0o777, 0o700, "snapshot directory is private");
+    }
+    let snapshot_conn = open_db(&snapshots[0]);
+    let restored_note: String = snapshot_conn
+        .query_row("SELECT note FROM wal_probe", [], |row| row.get(0))
+        .expect("snapshot alone contains the WAL row");
+    assert_eq!(restored_note, "committed only in WAL");
+    // The snapshot predates the newest migration: recovery restores the old
+    // version, it does not silently swallow the upgrade.
+    let snapshot_ran = {
+        let mut stmt = snapshot_conn
+            .prepare("SELECT migration FROM migrations ORDER BY id")
+            .expect("snapshot migrations query");
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .expect("snapshot rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("snapshot migrations")
+    };
+    assert_eq!(snapshot_ran.len(), database::embedded_migrations().len() - 2);
+    drop(snapshot_conn);
+
+    assert_eq!(owner_id(&paths.database), owner_before);
+}
+
+#[test]
+fn failed_upgrade_stops_boot() {
+    let (_dir, paths, child) = fixture();
+    database::initialize(&paths, &child).expect("first boot");
+    let owner_before = owner_id(&paths.database);
+    simulate_older_schema(&paths.database);
+    let ran_before = ran_migrations(&paths.database);
+
+    // Snapshot failure (a regular file where the backups directory must be)
+    // aborts the upgrade before any migration runs.
+    std::fs::remove_dir_all(&paths.backups).expect("remove backups dir");
+    std::fs::write(&paths.backups, b"not a directory").expect("sabotage backups");
+
+    let mut workers_started = false;
+    let result = database::initialize(&paths, &child);
+    if result.is_ok() {
+        workers_started = true;
+    }
+    assert!(matches!(result, Err(StandaloneError::SnapshotFailed)));
+    assert!(!workers_started);
+    assert_eq!(ran_migrations(&paths.database), ran_before, "no migration ran");
+    assert_eq!(owner_id_or_none(&paths.database), None, "workspace table still absent");
+
+    // Disk-full style failures are recoverable: removing the obstruction
+    // lets the same upgrade complete against the untouched original.
+    std::fs::remove_file(&paths.backups).expect("remove sabotage");
+    database::initialize(&paths, &child).expect("upgrade succeeds once snapshot can be taken");
+    assert_eq!(owner_id(&paths.database), owner_before);
+}
+
+fn owner_id_or_none(path: &Path) -> Option<u64> {
+    open_db(path)
+        .query_row("SELECT user_id FROM local_workspaces WHERE id = 1", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .ok()
+        .map(|id| id as u64)
+}
+
+#[test]
+fn missing_existing_database_is_fatal() {
+    let (_dir, paths, child) = fixture();
+    database::initialize(&paths, &child).expect("first boot");
+    let lost_database = paths.database.clone();
+    for suffix in ["", "-wal", "-shm"] {
+        let sibling = PathBuf::from(format!("{}{suffix}", lost_database.display()));
+        if sibling.exists() {
+            std::fs::remove_file(sibling).expect("remove database file");
+        }
+    }
+
+    let result = database::initialize(&paths, &child);
+    assert!(matches!(result, Err(StandaloneError::DatabaseMissing)));
+    assert!(!lost_database.exists());
+
+    // A missing configured volume (whole data root gone) is the same halt:
+    // no directory or blank database is silently recreated.
+    let (_dir2, paths2, child2) = fixture();
+    database::initialize(&paths2, &child2).expect("second fixture first boot");
+    let lost_volume = paths2.data.clone();
+    let lost_database2 = paths2.database.clone();
+    std::fs::rename(&lost_volume, lost_volume.with_extension("gone")).expect("unmount volume");
+
+    let result = database::initialize(&paths2, &child2);
+    assert!(matches!(result, Err(StandaloneError::DatabaseMissing)));
+    assert!(!lost_database2.exists());
+    assert!(!lost_volume.exists(), "missing volume is not recreated");
+}
+
+fn spawn_descendant(child: &ChildConfig, locator: &Path, args: &[&str]) -> std::process::Output {
+    // Point discovery at the fixture account root exactly as a real
+    // supervisor child's inherited platform environment would.
+    let config_root = child.config_file.ancestors().nth(5);
+    let mut command = Command::new(&child.executable);
+    command
+        .args(args)
+        .current_dir(&child.runtime)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env(CHILD_MARKER_ENV, "1")
+        .env(CHILD_CONFIG_ENV, locator)
+        .env(GENERATION_ENV, FIXTURE_GENERATION)
+        .stdin(Stdio::null());
+    #[cfg(target_os = "macos")]
+    if let Some(home) = config_root.and_then(|config| config.ancestors().nth(4)) {
+        command.env("HOME", home);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(config_root) = config_root.and_then(|config| config.parent()) {
+        command.env("XDG_CONFIG_HOME", config_root);
+    }
+    #[cfg(windows)]
+    command.env("HOME", std::env::var_os("HOME").unwrap_or_default());
+    command.output().expect("spawn descendant")
+}
+
+// Windows discovery binds to real known folders, which a temp-home
+// fixture cannot redirect; the strict descendant path is unix-covered
+// and fails closed (never silently passes) on Windows.
+#[cfg(not(windows))]
+#[test]
+fn scheduler_descendant_uses_locator_file() {
+    let (_dir, paths, mut child) = fixture();
+    database::initialize(&paths, &child).expect("first boot");
+    database::initialize(&paths, &child).expect("relaunch");
+    let generation = child.config_file.parent().unwrap().to_owned();
+    let locator = generation.join("attempts/0/child.json");
+    std::fs::create_dir_all(locator.parent().unwrap()).unwrap();
+    std::fs::copy(&child.config_file, &locator).unwrap();
+    std::fs::write(generation.join("active-attempt"), b"0").unwrap();
+    child.config_file = locator;
+    assert!(child.config_file.is_file(), "locator file exists for descendants");
+
+    // Framework task shape (`schedule:run` spawning a task):
+    // `--no-interaction <command>`.
+    let output = spawn_descendant(&child, &child.config_file, &["--no-interaction", "workflow:prune"]);
+    assert!(
+        output.status.success(),
+        "descendant failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Framework `schedule:work` shape: `schedule:run --no-interaction
+    // --silent-when-idle` (the command leads). Any tasks due this minute run
+    // against the empty fixture database and are no-ops.
+    let output = spawn_descendant(
+        &child,
+        &child.config_file,
+        &["schedule:run", "--no-interaction", "--silent-when-idle"],
+    );
+    assert!(
+        output.status.success(),
+        "schedule:run descendant failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // A stale or missing locator fails closed instead of booting hosted-style.
+    let output = spawn_descendant(
+        &child,
+        &paths.config.join("no-such-child-config.json"),
+        &["--no-interaction", "workflow:prune"],
+    );
+    assert!(!output.status.success(), "descendant without config must not run");
+}
+
+#[test]
+fn embedded_migrations_match_directory() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("database/migrations");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .expect("migrations dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .filter_map(|path| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
+        .collect();
+    names.sort();
+    let embedded: Vec<String> = database::embedded_migrations()
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    assert_eq!(embedded, names);
+}
+
+#[test]
+fn fresh_file_bootstrap_migrates_a_staging_database_without_touching_live() {
+    let (_dir, paths, child) = fixture();
+    database::initialize(&paths, &child).expect("live first boot");
+    let live_before = std::fs::read(&paths.database).expect("live bytes");
+
+    // The restore staging shape: same config, a brand-new database file
+    // on the destination volume. Bootstrap must migrate it cleanly
+    // (owner created by standalone:init) and leave the live file alone.
+    let mut staging_paths = paths.clone();
+    staging_paths.database = paths.data.join(".cv-restore-staging").join("database.sqlite");
+    database::bootstrap_fresh_at(&staging_paths, &child).expect("staging bootstrap");
+    assert!(staging_paths.database.is_file());
+    assert_eq!(
+        ran_migrations(&staging_paths.database).len(),
+        database::embedded_migrations().len()
+    );
+    assert_eq!(owner_id(&staging_paths.database), 1, "fresh bootstrap owner");
+    assert_eq!(std::fs::read(&paths.database).expect("live bytes after"), live_before);
+}
+
+#[test]
+fn child_config_debug_redacts_override_values() {
+    let config = ChildConfig {
+        executable: PathBuf::from("cv-rust"),
+        runtime: PathBuf::from("/runtime"),
+        config_file: PathBuf::from("/runtime/child.json"),
+        overrides: vec![("APP_KEY".to_owned(), "secret-canary-value".to_owned())],
+    };
+    let rendered = format!("{config:?}");
+    assert!(
+        !rendered.contains("secret-canary-value"),
+        "Debug leaked a secret: {rendered}"
+    );
+    assert!(
+        rendered.contains("APP_KEY"),
+        "Debug still shows override names: {rendered}"
+    );
+}

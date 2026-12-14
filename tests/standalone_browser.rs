@@ -1,0 +1,461 @@
+use std::io::{Read, Write};
+use std::net::TcpListener;
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use app::services::browser::{BrowserHandle, BrowserIdentity, BrowserSettings, BrowserWindow, owned_browser};
+
+const FOREIGN_ID: &str = "FOREIGN-BROWSER-ID";
+const STUB_ID: &str = "STUB-BROWSER-ID";
+
+fn settings(profile_dir: PathBuf, executable: Option<PathBuf>, debug_port: u16) -> BrowserSettings {
+    BrowserSettings {
+        window: BrowserWindow::Headless,
+        profile_dir,
+        executable,
+        ws_url: None,
+        debug_port,
+        timeout: Duration::from_secs(10),
+        settle: Duration::from_millis(10),
+        no_sandbox: false,
+        user_agent: None,
+    }
+}
+
+/// A loopback listener advertising someone else's browser on a CDP port.
+struct ForeignCdp {
+    port: u16,
+    version_probes: Arc<AtomicUsize>,
+    page_commands: Arc<AtomicUsize>,
+}
+
+fn start_foreign() -> ForeignCdp {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let version_probes = Arc::new(AtomicUsize::new(0));
+    let page_commands = Arc::new(AtomicUsize::new(0));
+    let probes = version_probes.clone();
+    let commands = page_commands.clone();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let probes = probes.clone();
+            let commands = commands.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut request = [0_u8; 8192];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let text = String::from_utf8_lossy(&request[..read]);
+
+                if text.contains("/json/version") {
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    let body = serde_json::json!({
+                        "Browser": "ForeignChrome/1.0",
+                        "Protocol-Version": "1.3",
+                        "User-Agent": "ForeignChrome/1.0",
+                        "V8-Version": "1",
+                        "WebKit-Version": "1",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/{FOREIGN_ID}"),
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                } else {
+                    // Any websocket upgrade or other CDP traffic is a page command
+                    // sent to a browser we do not own.
+                    commands.fetch_add(1, Ordering::SeqCst);
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            });
+        }
+    });
+
+    ForeignCdp {
+        port,
+        version_probes,
+        page_commands,
+    }
+}
+
+#[tokio::test]
+async fn unowned_cdp_listener_is_never_attached() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let foreign = start_foreign();
+    let settings = settings(profile, None, foreign.port);
+
+    assert!(owned_browser(&settings).await.unwrap().is_none());
+    assert_eq!(foreign.page_commands.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn browser_missing_preserves_http_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let missing = PathBuf::from("/nonexistent-cv-chrome/chrome");
+    let settings = settings(profile.clone(), Some(missing.clone()), 0);
+
+    assert!(owned_browser(&settings).await.unwrap().is_none());
+
+    // HTTP mode never needs a browser executable or a valid window.
+    let config = app::config::services::Scan {
+        fetcher: "http".into(),
+        window: "not-a-window".into(),
+        profile_dir: profile.to_string_lossy().into_owned(),
+        executable: Some(missing.to_string_lossy().into_owned()),
+        ws_url: None,
+        debug_port: 7002,
+        timeout_seconds: 30,
+        settle_ms: 1200,
+        no_sandbox: false,
+        user_agent: None,
+    };
+    assert!(matches!(
+        app::services::job_scan::fetcher::Fetcher::from_config(&config, dir.path()),
+        Ok(app::services::job_scan::fetcher::Fetcher::Http(_))
+    ));
+}
+
+#[cfg(unix)]
+const STUB_CHROME: &str = r##"#!/usr/bin/env python3
+import base64, hashlib, json, socketserver, struct, sys
+
+COUNT_FILE = __COUNT_FILE__
+LOG_FILE = __LOG_FILE__
+BROWSER_ID = __BROWSER_ID__
+
+port = 0
+for arg in sys.argv[1:]:
+    if arg.startswith("--remote-debugging-port="):
+        port = int(arg.split("=", 1)[1])
+with open(COUNT_FILE, "a") as f:
+    f.write("launch\n")
+
+def result_for(method):
+    if method == "Browser.getVersion":
+        return {"protocolVersion": "1.3", "product": "FakeChrome/1.0", "revision": "1", "userAgent": "FakeChrome/1.0", "jsVersion": "13"}
+    if method == "Target.getTargets":
+        return {"targetInfos": []}
+    if method == "Target.getBrowserContexts":
+        return {"browserContextIds": []}
+    if method == "Target.createBrowserContext":
+        return {"browserContextId": "FAKE_CONTEXT"}
+    if method == "Target.createTarget":
+        return {"targetId": "FAKE_TARGET"}
+    return {}
+
+class Conn:
+    def __init__(self, sock):
+        self.sock = sock
+        self.buf = b""
+    def exact(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise EOFError
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+    def frame(self):
+        h = self.exact(2)
+        opcode = h[0] & 0x0F
+        masked = h[1] & 0x80
+        ln = h[1] & 0x7F
+        if ln == 126:
+            ln = struct.unpack(">H", self.exact(2))[0]
+        elif ln == 127:
+            ln = struct.unpack(">Q", self.exact(8))[0]
+        mask = self.exact(4) if masked else None
+        payload = bytearray(self.exact(ln))
+        if mask:
+            for i in range(ln):
+                payload[i] ^= mask[i % 4]
+        return opcode, bytes(payload)
+    def send(self, opcode, payload):
+        header = bytes([0x80 | opcode])
+        ln = len(payload)
+        if ln < 126:
+            header += bytes([ln])
+        elif ln < 65536:
+            header += bytes([126]) + struct.pack(">H", ln)
+        else:
+            header += bytes([127]) + struct.pack(">Q", ln)
+        self.sock.sendall(header + payload)
+
+def handle_ws(conn):
+    try:
+        while True:
+            opcode, payload = conn.frame()
+            if opcode == 8:
+                break
+            if opcode == 9:
+                conn.send(0x8A, payload)
+                continue
+            if opcode not in (1, 2):
+                continue
+            msg = json.loads(payload.decode())
+            method = msg.get("method", "")
+            with open(LOG_FILE, "a") as f:
+                f.write(method + "\n")
+            resp = json.dumps({"id": msg.get("id"), "result": result_for(method)}).encode()
+            conn.send(1, resp)
+    except Exception:
+        pass
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(60)
+        conn = Conn(self.request)
+        while b"\r\n\r\n" not in conn.buf:
+            chunk = self.request.recv(65536)
+            if not chunk:
+                return
+            conn.buf += chunk
+        head, conn.buf = conn.buf.split(b"\r\n\r\n", 1)
+        lines = head.decode("iso-8859-1").split("\r\n")
+        parts = lines[0].split(" ")
+        path = parts[1] if len(parts) > 1 else "/"
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        if path.startswith("/json/version"):
+            body = json.dumps({
+                "Browser": "FakeChrome/1.0",
+                "Protocol-Version": "1.3",
+                "User-Agent": "FakeChrome/1.0",
+                "V8-Version": "13",
+                "WebKit-Version": "537",
+                "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/browser/{BROWSER_ID}",
+            }).encode()
+            resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body
+            self.request.sendall(resp)
+            return
+        if headers.get("upgrade", "").lower() == "websocket":
+            key = headers.get("sec-websocket-key", "")
+            accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            resp = f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode()
+            self.request.sendall(resp)
+            handle_ws(conn)
+            return
+        self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
+
+class Server(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+Server(("127.0.0.1", port), Handler).serve_forever()
+"##;
+
+#[cfg(unix)]
+fn stub_chrome(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = dir.join("fake-chrome.py");
+    let text = STUB_CHROME
+        .replace(
+            "__COUNT_FILE__",
+            &serde_json::to_string(&dir.join("launches").to_string_lossy()).unwrap(),
+        )
+        .replace(
+            "__LOG_FILE__",
+            &serde_json::to_string(&dir.join("methods").to_string_lossy()).unwrap(),
+        )
+        .replace("__BROWSER_ID__", &serde_json::to_string(STUB_ID).unwrap());
+    std::fs::write(&script, text).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[cfg(unix)]
+fn launched_browsers(count_file: &Path) -> usize {
+    std::fs::read_to_string(count_file)
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn kill(pid: u32) {
+    let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+}
+
+#[cfg(unix)]
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+#[cfg(unix)]
+fn identity_file(dir: &Path) -> PathBuf {
+    let stored: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert_eq!(stored.len(), 1, "identity file next to the profile: {stored:?}");
+    stored.into_iter().next().unwrap()
+}
+
+#[cfg(unix)]
+fn tamper_identity(dir: &Path, mutate: impl Fn(&mut BrowserIdentity)) -> BrowserIdentity {
+    let file = identity_file(dir);
+    let mut identity: BrowserIdentity = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    mutate(&mut identity);
+    std::fs::write(&file, serde_json::to_string_pretty(&identity).unwrap()).unwrap();
+    identity
+}
+
+#[cfg(unix)]
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(unix)]
+#[tokio::test]
+async fn owned_profile_reconnects_after_restart() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let foreign = start_foreign();
+    let executable = stub_chrome(dir.path());
+    let settings = settings(profile.clone(), Some(executable), foreign.port);
+
+    // Two concurrent opens of one owned profile launch exactly one browser.
+    let (first, second) = tokio::join!(BrowserHandle::open(&settings), BrowserHandle::open(&settings));
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(launched_browsers(&dir.path().join("launches")), 1);
+    assert_eq!(foreign.page_commands.load(Ordering::SeqCst), 0);
+
+    let identity = owned_browser(&settings).await.unwrap().expect("owned browser");
+    assert_eq!(identity.browser_id, STUB_ID);
+    assert_eq!(identity.profile, profile);
+    assert_ne!(identity.port, foreign.port);
+    assert!(identity.pid > 0);
+    assert!(identity.started > 0);
+
+    // The identity is stored privately outside the Chrome profile.
+    let stored: Vec<PathBuf> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert_eq!(stored.len(), 1, "identity file next to the profile: {stored:?}");
+    assert!(!stored[0].starts_with(&profile));
+    let recorded: BrowserIdentity = serde_json::from_str(&std::fs::read_to_string(&stored[0]).unwrap()).unwrap();
+    assert_eq!(recorded, identity);
+
+    // App restart: the connection is dropped, the owned browser outlives it.
+    BrowserHandle::shutdown().await.unwrap();
+    let reconnected = owned_browser(&settings)
+        .await
+        .unwrap()
+        .expect("owned browser after restart");
+    assert_eq!(reconnected, identity);
+
+    BrowserHandle::open(&settings).await.unwrap();
+    assert_eq!(launched_browsers(&dir.path().join("launches")), 1);
+    assert_eq!(foreign.page_commands.load(Ordering::SeqCst), 0);
+    let _ = foreign.version_probes.load(Ordering::SeqCst);
+
+    BrowserHandle::shutdown().await.unwrap();
+    kill(identity.pid);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn start_mismatch_identity_relaunches_owned_browser() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let settings = settings(profile, Some(stub_chrome(dir.path())), free_port());
+
+    BrowserHandle::open(&settings).await.unwrap();
+    let identity = owned_browser(&settings).await.unwrap().expect("owned browser");
+    assert_eq!(launched_browsers(&dir.path().join("launches")), 1);
+
+    BrowserHandle::shutdown().await.unwrap();
+    kill(identity.pid);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Point the record at a live process (this test) with an impossible
+    // start time: the recorded instance is gone, so this is stale.
+    let own_pid = std::process::id();
+    tamper_identity(dir.path(), |recorded| {
+        recorded.pid = own_pid;
+        recorded.started = 1;
+    });
+    assert!(owned_browser(&settings).await.unwrap().is_none());
+
+    BrowserHandle::open(&settings).await.unwrap();
+    assert_eq!(launched_browsers(&dir.path().join("launches")), 2);
+    let relaunched = owned_browser(&settings).await.unwrap().expect("relaunched browser");
+    assert_eq!(relaunched.browser_id, STUB_ID);
+    assert_ne!(relaunched.pid, own_pid);
+
+    BrowserHandle::shutdown().await.unwrap();
+    kill(relaunched.pid);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stale_pid_identity_relaunches_owned_browser() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let settings = settings(profile, Some(stub_chrome(dir.path())), free_port());
+
+    BrowserHandle::open(&settings).await.unwrap();
+    let identity = owned_browser(&settings).await.unwrap().expect("owned browser");
+    assert_eq!(launched_browsers(&dir.path().join("launches")), 1);
+
+    BrowserHandle::shutdown().await.unwrap();
+    kill(identity.pid);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    tamper_identity(dir.path(), |recorded| recorded.pid = 4_000_000_000);
+    assert!(owned_browser(&settings).await.unwrap().is_none());
+
+    BrowserHandle::open(&settings).await.unwrap();
+    assert_eq!(launched_browsers(&dir.path().join("launches")), 2);
+    let relaunched = owned_browser(&settings).await.unwrap().expect("relaunched browser");
+    assert_eq!(relaunched.browser_id, STUB_ID);
+
+    BrowserHandle::shutdown().await.unwrap();
+    kill(relaunched.pid);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn corrupt_identity_file_is_treated_as_missing() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(dir.path().join(".profile.browser-identity.json"), b"not json").unwrap();
+    let foreign = start_foreign();
+    let settings = settings(profile, Some(stub_chrome(dir.path())), foreign.port);
+
+    assert!(owned_browser(&settings).await.unwrap().is_none());
+
+    BrowserHandle::open(&settings).await.unwrap();
+    assert_eq!(launched_browsers(&dir.path().join("launches")), 1);
+    assert_eq!(foreign.page_commands.load(Ordering::SeqCst), 0);
+
+    let identity = owned_browser(&settings).await.unwrap().expect("owned browser");
+    assert_eq!(identity.browser_id, STUB_ID);
+
+    BrowserHandle::shutdown().await.unwrap();
+    kill(identity.pid);
+}

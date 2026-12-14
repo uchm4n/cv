@@ -1,0 +1,38 @@
+#[cfg(feature = "standalone")]
+pub mod ai_tests;
+pub mod apply_runs;
+pub mod assistant;
+pub mod auth;
+pub mod cover_letters;
+pub mod cv;
+pub mod cv_exports;
+pub mod cv_imports;
+pub mod dashboard;
+#[cfg(feature = "standalone")]
+pub mod local_lock;
+#[cfg(feature = "standalone")]
+pub mod local_password;
+#[cfg(feature = "standalone")]
+pub mod local_sessions;
+#[cfg(feature = "standalone")]
+pub mod onboarding;
+pub mod picker;
+pub mod pipeline_applications;
+pub mod pipeline_rescans;
+pub mod pipeline_tailored_cvs;
+pub mod pipelines;
+pub mod requests;
+pub mod scan_runs;
+pub mod scan_sources;
+pub mod scans;
+#[cfg(feature = "standalone")]
+pub mod service_actions;
+#[cfg(feature = "standalone")]
+pub mod settings;
+
+/// Whether an AI destination is usable right now, shared by the
+/// hosted and standalone handlers that gate entry points on it.
+pub(crate) fn ai_configured() -> bool {
+    let ai = laravel::config().section::<crate::config::services::Ai>().clone();
+    crate::services::ai::AiClient::new(&ai).is_ok()
+}

@@ -1,0 +1,966 @@
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use ::url::Url;
+use chromiumoxide::cdp::browser_protocol::browser::{
+    Bounds, GetWindowForTargetParams, SetWindowBoundsParams, WindowState,
+};
+use chromiumoxide::handler::{Handler, HandlerConfig};
+use chromiumoxide::{Browser, Page};
+use futures::StreamExt;
+use tokio::sync::Mutex;
+
+use crate::config::services::Scan as ScanConfig;
+use crate::services::job_scan::url::is_public_host;
+
+const LAUNCH_ARGS: &[&str] = &[
+    "--disable-background-networking",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-breakpad",
+    "--disable-client-side-phishing-detection",
+    "--disable-component-extensions-with-background-pages",
+    "--disable-default-apps",
+    "--disable-dev-shm-usage",
+    "--disable-features=TranslateUI",
+    "--disable-hang-monitor",
+    "--disable-ipc-flooding-protection",
+    "--disable-popup-blocking",
+    "--disable-prompt-on-repost",
+    "--disable-renderer-backgrounding",
+    "--disable-sync",
+    "--force-color-profile=srgb",
+    "--metrics-recording-only",
+    "--no-default-browser-check",
+    "--no-first-run",
+];
+
+/// Chrome flags that do not advertise automation or use a mock keychain.
+///
+/// Chromiumoxide's defaults include `--enable-automation`, which sets
+/// `navigator.webdriver`. Cloudflare treats that as a bot signal. We keep the
+/// useful background/CI flags and drop the automation/keychain ones.
+pub fn launch_args() -> &'static [&'static str] {
+    LAUNCH_ARGS
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserWindow {
+    Minimized,
+    Headless,
+    Visible,
+}
+
+impl BrowserWindow {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "minimized" | "minimize" | "minimised" | "minimise" => Ok(Self::Minimized),
+            "headless" => Ok(Self::Headless),
+            "visible" | "headed" => Ok(Self::Visible),
+            _ => Err(format!(
+                "unknown BROWSER_WINDOW `{value}`; use minimized, headless, or visible"
+            )),
+        }
+    }
+
+    pub(crate) const fn is_headless(self) -> bool {
+        matches!(self, Self::Headless)
+    }
+}
+
+#[derive(Clone)]
+pub struct BrowserSettings {
+    pub window: BrowserWindow,
+    pub profile_dir: PathBuf,
+    pub executable: Option<PathBuf>,
+    pub ws_url: Option<String>,
+    pub debug_port: u16,
+    pub timeout: Duration,
+    pub settle: Duration,
+    pub no_sandbox: bool,
+    pub user_agent: Option<String>,
+}
+
+impl BrowserSettings {
+    pub fn from_config(config: &ScanConfig, base_path: &Path) -> Result<Self, String> {
+        let window = BrowserWindow::parse(&config.window)?;
+        let profile_dir = resolve_path(base_path, &config.profile_dir);
+        let executable = config.executable.as_deref().map(|path| resolve_path(base_path, path));
+
+        if config.ws_url.is_none() {
+            std::fs::create_dir_all(&profile_dir).map_err(|error| {
+                format!(
+                    "could not create browser profile directory {}: {error}",
+                    profile_dir.display()
+                )
+            })?;
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&profile_dir, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
+                    format!(
+                        "could not restrict browser profile directory {}: {error}",
+                        profile_dir.display()
+                    )
+                })?;
+            }
+        }
+
+        Ok(Self {
+            window,
+            profile_dir,
+            executable,
+            ws_url: config.ws_url.clone(),
+            debug_port: config.debug_port,
+            timeout: Duration::from_secs(config.timeout_seconds.max(1)),
+            settle: Duration::from_millis(config.settle_ms),
+            no_sandbox: config.no_sandbox,
+            user_agent: config.user_agent.clone(),
+        })
+    }
+}
+
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+const UNCERTAIN_BROWSER: &str = "the dedicated automation browser could not be verified as the browser this app launched; \
+     close and reopen the dedicated browser window, then retry. Nothing was attached to or closed by this attempt.";
+
+/// A Chrome process this app launched for one dedicated profile, recorded
+/// outside the profile so other local workers can recognize it. The CDP
+/// listener alone proves nothing: a stale or foreign listener on the port
+/// is never mistaken for this session.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct BrowserIdentity {
+    pub pid: u32,
+    pub started: u64,
+    pub port: u16,
+    pub profile: PathBuf,
+    pub browser_id: String,
+}
+
+pub(crate) fn identity_path(profile_dir: &Path) -> PathBuf {
+    let name = profile_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "browser-profile".to_owned());
+    let parent = profile_dir.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".{name}.browser-identity.json"))
+}
+
+pub(crate) fn identity_lock_path(profile_dir: &Path) -> PathBuf {
+    let name = profile_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "browser-profile".to_owned());
+    let parent = profile_dir.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".{name}.browser-identity.lock"))
+}
+
+/// The verified owned browser for `settings`, if one is running. An
+/// explicit `BROWSER_WS_URL` browser is external, never owned, so it
+/// reports `None`. A missing or corrupt identity file is treated as no
+/// record. A process whose pid/start no longer matches the record is
+/// stale (`None`); only a same-process facet mismatch (executable,
+/// profile, port, observed browser ID) is an error prompting a
+/// close/reopen. Processes are never killed here.
+pub async fn owned_browser(settings: &BrowserSettings) -> Result<Option<BrowserIdentity>, String> {
+    if settings.ws_url.is_some() {
+        return Ok(None);
+    }
+
+    let Some(identity) = load_identity(&settings.profile_dir)? else {
+        return Ok(None);
+    };
+
+    Ok(match check_identity(settings, &identity) {
+        OwnedState::Verified(identity) => Some(identity),
+        OwnedState::Missing | OwnedState::Stale => None,
+        OwnedState::Uncertain(_) => return Err(UNCERTAIN_BROWSER.to_owned()),
+    })
+}
+
+enum OwnedState {
+    Verified(BrowserIdentity),
+    Missing,
+    Stale,
+    Uncertain(String),
+}
+
+fn check_identity(settings: &BrowserSettings, identity: &BrowserIdentity) -> OwnedState {
+    if !path_matches(&identity.profile, &settings.profile_dir) {
+        return OwnedState::Uncertain(UNCERTAIN_BROWSER.to_owned());
+    }
+
+    let Some(process) = process_info(identity.pid) else {
+        return OwnedState::Stale;
+    };
+
+    // A different start time proves this is not the recorded process
+    // (the pid was reused or the record is stale), never uncertainty
+    // about a browser that is still the recorded one.
+    if process.started != identity.started {
+        return OwnedState::Stale;
+    }
+
+    if !process_matches(settings, &process, identity.port, &identity.profile) {
+        return OwnedState::Uncertain(UNCERTAIN_BROWSER.to_owned());
+    }
+
+    match observed_browser_id(identity.port) {
+        Some((browser_id, _)) if browser_id == identity.browser_id => OwnedState::Verified(identity.clone()),
+        Some(_) => OwnedState::Uncertain(UNCERTAIN_BROWSER.to_owned()),
+        None => OwnedState::Missing,
+    }
+}
+
+fn load_identity(profile_dir: &Path) -> Result<Option<BrowserIdentity>, String> {
+    // A missing, unreadable, or corrupt record is treated as no record:
+    // the launch path under the identity lock relaunches and overwrites
+    // it, and still never attaches to a foreign listener.
+    let path = identity_path(profile_dir);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+
+    Ok(serde_json::from_str(&text).ok())
+}
+
+fn store_identity(identity: &BrowserIdentity) -> Result<(), String> {
+    let path = identity_path(&identity.profile);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|error| format!("could not create browser identity directory: {error}"))?;
+
+    let mut bytes = serde_json::to_vec_pretty(identity).map_err(|_| "browser identity is invalid".to_owned())?;
+    bytes.push(b'\n');
+    write_private_atomic(&path, &bytes)
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let temp = parent.join(format!(
+        ".{}.tmp-{}-{nanos}-{}",
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result.map_err(|error| format!("could not store browser identity: {error}"))
+}
+
+pub(crate) fn lock_identity_file(profile_dir: &Path) -> Result<std::fs::File, String> {
+    let path = identity_lock_path(profile_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("could not create browser lock directory: {error}"))?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(&path)
+        .map_err(|error| format!("could not open browser lock: {error}"))?;
+    lock.lock()
+        .map_err(|error| format!("could not lock browser launch: {error}"))?;
+    Ok(lock)
+}
+
+struct ProcessInfo {
+    started: u64,
+    executable: Option<PathBuf>,
+    args: Vec<String>,
+}
+
+fn process_info(pid: u32) -> Option<ProcessInfo> {
+    let system = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+    )
+    .ok()?;
+    let process = system.process(sysinfo::Pid::from(pid as usize))?;
+
+    Some(ProcessInfo {
+        started: process.start_time(),
+        executable: process.exe().map(Path::to_path_buf),
+        args: process
+            .cmd()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect(),
+    })
+}
+
+fn all_processes() -> Vec<(u32, ProcessInfo)> {
+    let Ok(system) = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+    ) else {
+        return Vec::new();
+    };
+
+    system
+        .processes()
+        .iter()
+        .map(|(pid, process)| {
+            (
+                pid.as_u32(),
+                ProcessInfo {
+                    started: process.start_time(),
+                    executable: process.exe().map(Path::to_path_buf),
+                    args: process
+                        .cmd()
+                        .iter()
+                        .map(|arg| arg.to_string_lossy().into_owned())
+                        .collect(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn expected_executable(settings: &BrowserSettings) -> Option<PathBuf> {
+    settings
+        .executable
+        .clone()
+        .or_else(|| chromiumoxide::detection::default_executable(Default::default()).ok())
+}
+
+fn chrome_named(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        name.contains("chrome") || name.contains("chromium")
+    })
+}
+
+fn executable_name_matches(process: &ProcessInfo) -> bool {
+    process.executable.as_deref().is_some_and(chrome_named)
+        || process.args.first().is_some_and(|arg| chrome_named(Path::new(arg)))
+}
+
+fn process_matches(settings: &BrowserSettings, process: &ProcessInfo, port: u16, profile: &Path) -> bool {
+    let has_profile = process.args.iter().any(|arg| {
+        arg.strip_prefix("--user-data-dir=")
+            .is_some_and(|value| path_matches(Path::new(value), profile))
+    });
+    let has_port = process
+        .args
+        .iter()
+        .any(|arg| arg == &format!("--remote-debugging-port={port}"));
+
+    // Exact-path match, or a chrome/chromium-named executable: Debian
+    // detection resolves a shell wrapper (`google-chrome-stable`) that
+    // execs the real binary elsewhere, so the running exe/argv[0] need
+    // not equal the configured path. Pid + start + profile/port argv +
+    // observed browser ID already bind the record.
+    let executable_matches = match expected_executable(settings) {
+        Some(expected) => {
+            process
+                .executable
+                .as_deref()
+                .is_some_and(|exe| path_matches(exe, &expected))
+                || process.args.iter().any(|arg| path_matches(Path::new(arg), &expected))
+                || executable_name_matches(process)
+        }
+        None => executable_name_matches(process),
+    };
+
+    has_profile && has_port && executable_matches
+}
+
+fn path_matches(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// The browser ID a loopback CDP HTTP endpoint advertises, without sending
+/// it any page command. Returns the ID and the advertised websocket URL.
+fn observed_browser_id(port: u16) -> Option<(String, String)> {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+    stream.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
+    stream
+        .write_all(
+            format!("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .ok()?;
+
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).ok()?;
+    let text = String::from_utf8_lossy(&response);
+    let body = text.split("\r\n\r\n").nth(1)?;
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let ws_url = value.get("webSocketDebuggerUrl")?.as_str()?.to_owned();
+
+    let url = Url::parse(&ws_url).ok()?;
+    if !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1")) || url.port() != Some(port) {
+        return None;
+    }
+    let browser_id = url.path_segments()?.next_back()?.to_owned();
+    (!browser_id.is_empty()).then_some((browser_id, ws_url))
+}
+
+async fn observed_browser_id_waiting(port: u16, timeout: Duration) -> Option<(String, String)> {
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        if let Some(observed) = observed_browser_id(port) {
+            return Some(observed);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+// The standalone managed range (mirrors standalone::ports): a conflicted
+// managed preference retries only free ports inside it. Hosted/ephemeral
+// preferences stay as configured; only a busy one falls back to a fresh
+// ephemeral port.
+const MANAGED_FIRST: u16 = 7000;
+const MANAGED_LAST: u16 = 7999;
+const RESERVED_PORT: u16 = 7003;
+const FALLBACK_FIRST: u16 = 7004;
+
+fn choose_free_port(preferred: u16) -> Option<u16> {
+    let managed = (MANAGED_FIRST..=MANAGED_LAST).contains(&preferred);
+    // The reserved Vite port is never a candidate, even as a preference.
+    let mut candidates = Vec::new();
+    if preferred != RESERVED_PORT {
+        candidates.push(preferred);
+    }
+
+    if managed {
+        candidates.extend((FALLBACK_FIRST..=MANAGED_LAST).filter(|port| *port != RESERVED_PORT && *port != preferred));
+        candidates.extend((MANAGED_FIRST..FALLBACK_FIRST).filter(|port| *port != RESERVED_PORT && *port != preferred));
+    }
+
+    if let Some(port) = candidates
+        .into_iter()
+        .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
+    {
+        return Some(port);
+    }
+
+    if managed {
+        None
+    } else {
+        TcpListener::bind(("127.0.0.1", 0))
+            .ok()
+            .and_then(|listener| listener.local_addr().ok())
+            .map(|address| address.port())
+    }
+}
+
+/// Records a dedicated browser that is already serving the profile on the
+/// configured port (for example one opened by hand with the same flags).
+/// A listener whose process does not carry this profile, port, and
+/// executable is foreign and is never adopted.
+fn adopt_running_browser(settings: &BrowserSettings) -> Result<Option<BrowserIdentity>, String> {
+    let Some((browser_id, _)) = observed_browser_id(settings.debug_port) else {
+        return Ok(None);
+    };
+
+    let mut matching = all_processes()
+        .into_iter()
+        .filter(|(pid, process)| {
+            *pid != std::process::id() && process_matches(settings, process, settings.debug_port, &settings.profile_dir)
+        })
+        .map(|(pid, process)| BrowserIdentity {
+            pid,
+            started: process.started,
+            port: settings.debug_port,
+            profile: settings.profile_dir.clone(),
+            browser_id: browser_id.clone(),
+        })
+        .collect::<Vec<_>>();
+
+    match matching.len() {
+        0 => Ok(None),
+        1 => Ok(matching.pop()),
+        _ => Err(UNCERTAIN_BROWSER.to_owned()),
+    }
+}
+
+async fn wait_process_start(pid: u32, timeout: Duration) -> Option<u64> {
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        if let Some(process) = process_info(pid) {
+            return Some(process.started);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// The arguments for a Chrome that outlives the app and speaks CDP on `debug_port`.
+pub fn detached_args(settings: &BrowserSettings) -> Vec<String> {
+    detached_args_with_port(settings, settings.debug_port)
+}
+
+fn detached_args_with_port(settings: &BrowserSettings, port: u16) -> Vec<String> {
+    let mut args: Vec<String> = launch_args().iter().map(|arg| (*arg).to_owned()).collect();
+
+    args.push(format!("--remote-debugging-port={port}"));
+    args.push("--remote-debugging-address=127.0.0.1".into());
+    args.push(format!("--user-data-dir={}", settings.profile_dir.display()));
+    args.push("--window-size=1280,900".into());
+
+    if settings.window.is_headless() {
+        args.push("--headless".into());
+    }
+
+    if settings.no_sandbox {
+        args.push("--no-sandbox".into());
+        args.push("--disable-setuid-sandbox".into());
+    }
+
+    args
+}
+
+struct Host {
+    browser: Arc<Mutex<Browser>>,
+    handler: tokio::task::JoinHandle<()>,
+    key: String,
+}
+
+fn host_key(settings: &BrowserSettings) -> String {
+    match &settings.ws_url {
+        Some(ws_url) => format!("ws:{ws_url}"),
+        None => format!("profile:{}", settings.profile_dir.display()),
+    }
+}
+
+static HOST: OnceLock<Mutex<Option<Host>>> = OnceLock::new();
+
+fn host() -> &'static Mutex<Option<Host>> {
+    HOST.get_or_init(|| Mutex::new(None))
+}
+
+/// A process-wide Chrome shared by scans and Apply.
+#[derive(Clone)]
+pub struct BrowserHandle {
+    browser: Arc<Mutex<Browser>>,
+}
+
+impl BrowserHandle {
+    pub async fn open(settings: &BrowserSettings) -> Result<Self, String> {
+        let mut host = host().lock().await;
+        let key = host_key(settings);
+
+        if let Some(existing) = host.as_ref().filter(|existing| existing.key == key) {
+            let browser = existing.browser.lock().await;
+
+            if browser.pages().await.is_ok() {
+                return Ok(Self {
+                    browser: existing.browser.clone(),
+                });
+            }
+        }
+
+        if let Some(stale) = host.take() {
+            stale.handler.abort();
+        }
+
+        let (browser, handler) = open_browser(settings).await?;
+        let handler = tokio::spawn(async move {
+            let mut handler = handler;
+            while handler.next().await.is_some() {}
+        });
+        let browser = Arc::new(Mutex::new(browser));
+
+        *host = Some(Host {
+            browser: browser.clone(),
+            handler,
+            key,
+        });
+
+        Ok(Self { browser })
+    }
+
+    pub async fn new_page(&self, url: &str) -> Result<Page, String> {
+        self.browser
+            .lock()
+            .await
+            .new_page(url)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn pages(&self) -> Result<Vec<Page>, String> {
+        self.browser
+            .lock()
+            .await
+            .pages()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn minimize(&self, page: &Page) -> Result<(), String> {
+        self.set_window_state(page, WindowState::Minimized).await
+    }
+
+    pub async fn show(&self, page: &Page) -> Result<(), String> {
+        self.set_window_state(page, WindowState::Normal).await?;
+
+        page.bring_to_front()
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn set_window_state(&self, page: &Page, state: WindowState) -> Result<(), String> {
+        let browser = self.browser.lock().await;
+        let target = page.target_id().clone();
+        let window = browser
+            .execute(GetWindowForTargetParams::builder().target_id(target).build())
+            .await
+            .map_err(|error| error.to_string())?;
+
+        let bounds = Bounds::builder().window_state(state).build();
+
+        browser
+            .execute(SetWindowBoundsParams::new(window.result.window_id, bounds))
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Closes the shared Chrome. Only ignored tests and explicit cleanup use this.
+    pub async fn shutdown() -> Result<(), String> {
+        let Some(Host { browser, handler, .. }) = host().lock().await.take() else {
+            return Ok(());
+        };
+
+        let result = browser
+            .lock()
+            .await
+            .close()
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+
+        handler.abort();
+
+        result
+    }
+}
+
+fn handler_config(settings: &BrowserSettings) -> HandlerConfig {
+    HandlerConfig {
+        ignore_https_errors: false,
+        request_timeout: settings.timeout,
+        ..Default::default()
+    }
+}
+
+async fn connect(settings: &BrowserSettings, endpoint: impl Into<String>) -> Result<(Browser, Handler), String> {
+    Browser::connect_with_config(endpoint, handler_config(settings))
+        .await
+        .map_err(|error| format!("could not connect to browser: {error}"))
+}
+
+async fn open_browser(settings: &BrowserSettings) -> Result<(Browser, Handler), String> {
+    if let Some(ws_url) = &settings.ws_url {
+        return tokio::time::timeout(settings.timeout, connect(settings, ws_url.clone()))
+            .await
+            .map_err(|_| "timed out connecting to BROWSER_WS_URL".to_string())?;
+    }
+
+    let endpoint = owned_endpoint(settings).await?;
+    let port = Url::parse(&endpoint)
+        .ok()
+        .and_then(|url| url.port())
+        .unwrap_or(settings.debug_port);
+
+    tokio::time::timeout(settings.timeout, connect(settings, endpoint.clone()))
+        .await
+        .map_err(|_| launch_error(port, "timed out waiting for Chrome"))?
+        .map_err(|error| launch_error(port, &error))
+}
+
+/// The websocket endpoint of the verified owned browser, launching and
+/// recording one under the interprocess identity lock when none is
+/// verified. Foreign listeners are never attached to and never killed.
+async fn owned_endpoint(settings: &BrowserSettings) -> Result<String, String> {
+    let endpoint = {
+        let _lock = lock_identity_file(&settings.profile_dir)?;
+        let mut last_error: Option<String> = None;
+
+        let mut endpoint = None;
+        for _attempt in 0..2 {
+            if let Some(identity) = load_identity(&settings.profile_dir)? {
+                match check_identity(settings, &identity) {
+                    OwnedState::Verified(identity) => {
+                        endpoint = Some(ws_endpoint(identity.port, &identity.browser_id));
+                        break;
+                    }
+                    OwnedState::Uncertain(message) => return Err(message),
+                    OwnedState::Missing | OwnedState::Stale => {}
+                }
+            }
+
+            if let Some(identity) = adopt_running_browser(settings)? {
+                let found = ws_endpoint(identity.port, &identity.browser_id);
+                store_identity(&identity)?;
+                endpoint = Some(found);
+                break;
+            }
+
+            let Some(candidate) = choose_free_port(settings.debug_port) else {
+                return Err(launch_error(
+                    settings.debug_port,
+                    "no free managed port for the dedicated browser; close the conflicting application or choose another port",
+                ));
+            };
+
+            let pid = spawn_chrome(settings, candidate)?;
+            let Some((browser_id, ws_url)) = observed_browser_id_waiting(candidate, settings.timeout).await else {
+                last_error = Some(launch_error(candidate, "timed out waiting for Chrome"));
+                continue;
+            };
+            let Some(started) = wait_process_start(pid, Duration::from_secs(2)).await else {
+                last_error = Some(launch_error(
+                    candidate,
+                    "launched Chrome exited before it could be identified",
+                ));
+                continue;
+            };
+
+            store_identity(&BrowserIdentity {
+                pid,
+                started,
+                port: candidate,
+                profile: settings.profile_dir.clone(),
+                browser_id: browser_id.clone(),
+            })?;
+            endpoint = Some(ws_url);
+            break;
+        }
+
+        match endpoint {
+            Some(endpoint) => endpoint,
+            None => return Err(last_error.unwrap_or_else(|| launch_error(settings.debug_port, UNCERTAIN_BROWSER))),
+        }
+    };
+
+    Ok(endpoint)
+}
+
+fn ws_endpoint(port: u16, browser_id: &str) -> String {
+    format!("ws://127.0.0.1:{port}/devtools/browser/{browser_id}")
+}
+
+fn launch_error(port: u16, reason: &str) -> String {
+    format!(
+        "could not start Chrome on port {port}: {reason}. Install Chrome/Chromium, set BROWSER_PATH, use BROWSER_WINDOW=headless on a display-less server, or set BROWSER_WS_URL. \
+         If a dedicated browser window is open, close and reopen it, then retry."
+    )
+}
+
+fn spawn_chrome(settings: &BrowserSettings, port: u16) -> Result<u32, String> {
+    let executable = match &settings.executable {
+        Some(path) => path.clone(),
+        None => chromiumoxide::detection::default_executable(Default::default())
+            .map_err(|error| format!("could not find Chrome/Chromium: {error}"))?,
+    };
+
+    let mut command = std::process::Command::new(&executable);
+    command
+        .args(detached_args_with_port(settings, port))
+        // The browser runs untrusted page content; the provider key
+        // must never enter its environment.
+        .env_remove("AI_API_KEY")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("could not launch Chrome at {}: {error}", executable.display()))?;
+    let pid = child.id();
+
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+
+    Ok(pid)
+}
+
+fn resolve_path(base_path: &Path, value: &str) -> PathBuf {
+    let path = PathBuf::from(value);
+
+    if path.is_absolute() { path } else { base_path.join(path) }
+}
+
+pub fn public_http_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https") && is_public_host(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_settings(executable: Option<PathBuf>) -> BrowserSettings {
+        BrowserSettings {
+            window: BrowserWindow::Minimized,
+            profile_dir: PathBuf::from("/tmp/cv-test-profile"),
+            executable,
+            ws_url: None,
+            debug_port: 7002,
+            timeout: Duration::from_secs(5),
+            settle: Duration::from_millis(10),
+            no_sandbox: false,
+            user_agent: None,
+        }
+    }
+
+    fn process(executable: &str, args: &[&str]) -> ProcessInfo {
+        ProcessInfo {
+            started: 1_700_000_000,
+            executable: Some(PathBuf::from(executable)),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        }
+    }
+
+    // Debian-style detection resolves `google-chrome-stable`, a shell
+    // wrapper that execs /opt/google/chrome/chrome: neither exe nor
+    // argv[0] is the configured wrapper path, and no argv element is.
+    #[test]
+    fn wrapper_executable_matches_by_chrome_name() {
+        let settings = test_settings(Some(PathBuf::from("/usr/bin/google-chrome-stable")));
+        let profile = Path::new("/tmp/cv-test-profile");
+        let process = process(
+            "/opt/google/chrome/chrome",
+            &[
+                "/opt/google/chrome/chrome",
+                "--user-data-dir=/tmp/cv-test-profile",
+                "--remote-debugging-port=7002",
+            ],
+        );
+
+        assert!(process_matches(&settings, &process, 7002, profile));
+    }
+
+    #[test]
+    fn unrelated_executable_does_not_match() {
+        let settings = test_settings(Some(PathBuf::from("/usr/bin/google-chrome-stable")));
+        let profile = Path::new("/tmp/cv-test-profile");
+        let process = process(
+            "/usr/bin/python3",
+            &[
+                "/usr/bin/python3",
+                "/tmp/fake-chrome.py",
+                "--user-data-dir=/tmp/cv-test-profile",
+                "--remote-debugging-port=7002",
+            ],
+        );
+
+        assert!(!process_matches(&settings, &process, 7002, profile));
+    }
+
+    fn identity(pid: u32, started: u64) -> BrowserIdentity {
+        BrowserIdentity {
+            pid,
+            started,
+            port: 7002,
+            profile: PathBuf::from("/tmp/cv-test-profile"),
+            browser_id: "recorded".into(),
+        }
+    }
+
+    #[test]
+    fn dead_pid_is_stale() {
+        let settings = test_settings(None);
+
+        assert!(matches!(
+            check_identity(&settings, &identity(4_000_000_000, 1_700_000_000)),
+            OwnedState::Stale
+        ));
+    }
+
+    // A live pid whose start time differs is a different process reusing
+    // the pid: the recorded instance is gone, so this is Stale.
+    #[test]
+    fn start_mismatch_is_stale_not_uncertain() {
+        let settings = test_settings(None);
+        let pid = std::process::id();
+
+        assert!(matches!(
+            check_identity(&settings, &identity(pid, 1)),
+            OwnedState::Stale
+        ));
+    }
+
+    // Same pid and start, but the process facets do not match: uncertain.
+    #[test]
+    fn same_start_facet_mismatch_is_uncertain() {
+        let settings = test_settings(None);
+        let pid = std::process::id();
+        let started = process_info(pid).unwrap().started;
+
+        assert!(matches!(
+            check_identity(&settings, &identity(pid, started)),
+            OwnedState::Uncertain(_)
+        ));
+    }
+
+    #[test]
+    fn fallback_port_excludes_reserved_vite_port() {
+        let port = choose_free_port(7003).expect("a free managed port");
+        assert_ne!(port, 7003);
+        assert!((7000..=7999).contains(&port));
+    }
+}

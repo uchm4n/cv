@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+        <link rel="icon" href="/favicon.ico" sizes="any">
+        <title>{{ app_name }}</title>
+        {% if reverb_key %}
+        <meta name="cv-reverb-key" content="{{ reverb_key }}">
+        <meta name="cv-reverb-host" content="{{ reverb_host }}">
+        <meta name="cv-reverb-port" content="{{ reverb_port }}">
+        <meta name="cv-reverb-scheme" content="{{ reverb_scheme }}">
+        {% endif %}
+
+        {{ vite_react_refresh() }}
+        {{ vite("resources/js/app.tsx", "resources/js/pages/" ~ page.component ~ ".tsx") }}
+        {{ inertia_head }}
+    </head>
+    <body class="antialiased">
+        {{ inertia }}
+    </body>
+</html>

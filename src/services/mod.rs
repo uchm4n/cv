@@ -1,0 +1,11 @@
+pub mod ai;
+pub mod application;
+pub mod assistant;
+pub mod browser;
+pub mod cover_letter;
+pub mod cv_import;
+pub mod cv_pdf;
+pub mod cv_tailoring;
+pub mod job_scan;
+pub mod realtime;
+pub mod scan_map;

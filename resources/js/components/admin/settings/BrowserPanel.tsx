@@ -1,0 +1,218 @@
+import { useForm } from '@inertiajs/react';
+import { useState } from 'react';
+
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+
+import { serviceAction, type ServiceActionResult, type SettingsView } from './preferences';
+
+interface BrowserPanelProps {
+    settings: SettingsView;
+}
+
+export default function BrowserPanel({ settings }: BrowserPanelProps) {
+    const browser = settings.browser;
+    const defaults = settings.defaults;
+    const form = useForm({
+        revision: settings.revision,
+        browser_mode: browser.mode,
+        browser_window: browser.window,
+        browser_timeout_seconds: browser.timeout_seconds,
+        browser_settle_ms: browser.settle_ms,
+    });
+    const [actionResult, setActionResult] = useState<ServiceActionResult | null>(null);
+    const [actionError, setActionError] = useState<string | null>(null);
+    const [actionPending, setActionPending] = useState(false);
+
+    async function runBrowserAction(action: string) {
+        setActionPending(true);
+        setActionError(null);
+        try {
+            setActionResult(await serviceAction(action));
+        } catch (reason) {
+            setActionError(reason instanceof Error ? reason.message : 'Browser action failed.');
+            setActionResult(null);
+        } finally {
+            setActionPending(false);
+        }
+    }
+
+    return (
+        <Card>
+            <CardHeader>
+                <CardTitle>Browser &amp; scanner</CardTitle>
+                <CardDescription>
+                    The dedicated automation browser is separate from this dashboard browser. If no browser is
+                    installed, HTTP scanning and the editor still work. Headless mode is rejected for interactive Apply.
+                </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+                <p className="text-sm text-muted-foreground">
+                    Configured executable: {browser.executable ?? 'auto-detected'}
+                    <br />
+                    Detected: {browser.detected_executable ?? 'none found'}
+                </p>
+
+                <form
+                    onSubmit={(event) => {
+                        event.preventDefault();
+                        form.patch('/admin/settings/browser');
+                    }}
+                    className="space-y-4"
+                >
+                    <div className="grid gap-4 sm:grid-cols-2">
+                        <div className="space-y-2">
+                            <label htmlFor="browser-mode" className="text-sm font-medium">
+                                Fetch mode
+                            </label>
+                            <Select
+                                value={form.data.browser_mode}
+                                onValueChange={(value) => form.setData('browser_mode', value)}
+                            >
+                                <SelectTrigger
+                                    id="browser-mode"
+                                    className="w-full"
+                                    aria-invalid={Boolean(form.errors.browser_mode)}
+                                    aria-describedby={form.errors.browser_mode ? 'browser-mode-error' : undefined}
+                                >
+                                    <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                    <SelectItem value="auto">Auto (HTTP, then browser)</SelectItem>
+                                    <SelectItem value="http">HTTP only</SelectItem>
+                                    <SelectItem value="browser">Browser only</SelectItem>
+                                </SelectContent>
+                            </Select>
+                            <p className="text-xs text-muted-foreground">Default: {defaults.browser_mode}</p>
+                            {form.errors.browser_mode && (
+                                <p id="browser-mode-error" className="text-xs text-destructive">
+                                    {form.errors.browser_mode}
+                                </p>
+                            )}
+                        </div>
+                        <div className="space-y-2">
+                            <label htmlFor="browser-window" className="text-sm font-medium">
+                                Window
+                            </label>
+                            <Select
+                                value={form.data.browser_window}
+                                onValueChange={(value) => form.setData('browser_window', value)}
+                            >
+                                <SelectTrigger
+                                    id="browser-window"
+                                    className="w-full"
+                                    aria-invalid={Boolean(form.errors.browser_window)}
+                                    aria-describedby={form.errors.browser_window ? 'browser-window-error' : undefined}
+                                >
+                                    <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                    <SelectItem value="minimized">Minimized</SelectItem>
+                                    <SelectItem value="visible">Visible</SelectItem>
+                                    <SelectItem value="headless">Headless</SelectItem>
+                                </SelectContent>
+                            </Select>
+                            <p className="text-xs text-muted-foreground">Default: {defaults.browser_window}</p>
+                            {form.errors.browser_window && (
+                                <p id="browser-window-error" className="text-xs text-destructive">
+                                    {form.errors.browser_window}
+                                </p>
+                            )}
+                        </div>
+                        <div className="space-y-2">
+                            <label htmlFor="browser-timeout" className="text-sm font-medium">
+                                Timeout (seconds, 1–120)
+                            </label>
+                            <Input
+                                id="browser-timeout"
+                                type="number"
+                                min={1}
+                                max={120}
+                                value={form.data.browser_timeout_seconds}
+                                onChange={(event) =>
+                                    form.setData('browser_timeout_seconds', Number(event.target.value))
+                                }
+                                aria-invalid={Boolean(form.errors.browser_timeout_seconds)}
+                                aria-describedby={
+                                    form.errors.browser_timeout_seconds ? 'browser-timeout-error' : undefined
+                                }
+                            />
+                            <p className="text-xs text-muted-foreground">Default: {defaults.browser_timeout_seconds}</p>
+                            {form.errors.browser_timeout_seconds && (
+                                <p id="browser-timeout-error" className="text-xs text-destructive">
+                                    {form.errors.browser_timeout_seconds}
+                                </p>
+                            )}
+                        </div>
+                        <div className="space-y-2">
+                            <label htmlFor="browser-settle" className="text-sm font-medium">
+                                Settle time (ms, 0–10000)
+                            </label>
+                            <Input
+                                id="browser-settle"
+                                type="number"
+                                min={0}
+                                max={10000}
+                                value={form.data.browser_settle_ms}
+                                onChange={(event) => form.setData('browser_settle_ms', Number(event.target.value))}
+                                aria-invalid={Boolean(form.errors.browser_settle_ms)}
+                                aria-describedby={form.errors.browser_settle_ms ? 'browser-settle-error' : undefined}
+                            />
+                            <p className="text-xs text-muted-foreground">Default: {defaults.browser_settle_ms}</p>
+                            {form.errors.browser_settle_ms && (
+                                <p id="browser-settle-error" className="text-xs text-destructive">
+                                    {form.errors.browser_settle_ms}
+                                </p>
+                            )}
+                        </div>
+                    </div>
+
+                    <Button type="submit" disabled={form.processing}>
+                        {form.processing ? 'Saving…' : 'Save browser settings'}
+                    </Button>
+                </form>
+
+                <div className="flex flex-wrap gap-2 border-t pt-4">
+                    <Button
+                        type="button"
+                        variant="outline"
+                        disabled={actionPending}
+                        onClick={() => runBrowserAction('detect-browser')}
+                    >
+                        Detect browser
+                    </Button>
+                    <Button
+                        type="button"
+                        variant="outline"
+                        disabled={actionPending}
+                        onClick={() => runBrowserAction('test-browser')}
+                    >
+                        Test browser
+                    </Button>
+                    <Button
+                        type="button"
+                        variant="outline"
+                        disabled={actionPending}
+                        onClick={() => runBrowserAction('open-browser')}
+                    >
+                        Open dedicated profile
+                    </Button>
+                </div>
+
+                {actionError && (
+                    <p role="alert" className="text-sm text-destructive">
+                        {actionError}
+                    </p>
+                )}
+                {actionResult && (
+                    <p role="status" className="text-sm text-muted-foreground">
+                        {actionResult.action}: {actionResult.status}
+                        {actionResult.message ? ` — ${actionResult.message}` : ''}
+                    </p>
+                )}
+            </CardContent>
+        </Card>
+    );
+}

@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="referrer" content="no-referrer">
+        <meta name="csrf-token" content="{{ csrf_token() }}">
+        <title>Opening CV</title>
+        {{ vite("resources/js/launch.ts") }}
+    </head>
+    <body>
+        <p id="launch-message">Opening CV…</p>
+    </body>
+</html>

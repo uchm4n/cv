@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ cv.full_name }} · {{ cv.role }}</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    <link rel="icon" href="/favicon.ico" sizes="any">
+    <style>{{ css }}</style>
+</head>
+<body>
+{% if not for_pdf %}
+<a href="{{ pdf_url }}" target="_blank" rel="noopener noreferrer" aria-label="Download CV as PDF" class="cv-control cv-control-download">
+    <svg class="cv-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M12 3v11m0 0 4-4m-4 4-4-4M5 15v3a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3" />
+    </svg>
+</a>
+{% endif %}
+{% if has_audio %}
+<button type="button" id="cv-audio-toggle" aria-label="Play intro audio" aria-pressed="false" class="cv-control cv-control-audio">
+    <svg data-audio-icon="play" class="cv-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M11 5 6 9H3v6h3l5 4V5Z" />
+        <path stroke-linecap="round" stroke-linejoin="round" d="M15.5 8.5a5 5 0 0 1 0 7" />
+        <path stroke-linecap="round" stroke-linejoin="round" d="M18.5 5.5a9 9 0 0 1 0 13" />
+    </svg>
+    <svg data-audio-icon="pause" class="hidden cv-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <rect x="6" y="5" width="4" height="14" rx="1" />
+        <rect x="14" y="5" width="4" height="14" rx="1" />
+    </svg>
+</button>
+<audio id="cv-audio" src="/intro.mp3" loop preload="none" class="hidden"></audio>
+{% endif %}
+{% if has_video %}
+<button type="button" id="cv-video-toggle" aria-label="Play intro video" aria-expanded="false" aria-controls="cv-video-panel" class="cv-control cv-control-video{{ ' with-audio' if has_audio else '' }}">
+    <svg data-video-icon="play" class="cv-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path d="M8 5.14v13.72c0 .79.87 1.27 1.54.84l10.54-6.86a1 1 0 0 0 0-1.68L9.54 4.3A1 1 0 0 0 8 5.14Z" />
+    </svg>
+    <svg data-video-icon="close" class="hidden cv-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M18 6 6 18" />
+    </svg>
+</button>
+<div id="cv-video-panel" class="cv-video-panel{{ ' with-audio' if has_audio else '' }} hidden">
+    <video id="cv-video" src="/intro.mp4" playsinline preload="metadata" class="cv-video"></video>
+</div>
+{% endif %}
+<header class="cv-header">
+    <div class="cv-header-top">
+        <div class="identity">
+            <h1>{{ cv.full_name|rich_text }}</h1>
+            <p class="role">{{ cv.role|rich_text }}</p>
+        </div>
+    </div>
+    {% if cv.location or cv.linkedin_url or cv.github_url %}
+    <p class="contact">
+        {% if cv.location %}<span class="location">{{ cv.location|rich_text }}</span>{% endif %}
+        {% for url in [cv.linkedin_url, cv.github_url] if url %}
+        {% if cv.location or not loop.first %}<span class="sep">·</span>{% endif %}
+        <a href="{{ url }}" target="_blank" rel="noopener">{{ url|replace("https://", "")|replace("www.", "") }}</a>
+        {% endfor %}
+    </p>
+    {% endif %}
+</header>
+{% if cv.summary %}
+<div class="summary-divider" aria-hidden="true"></div>
+<p class="summary">{{ cv.summary|rich_text }}</p>
+<br>
+{% endif %}
+
+{% if cv.work_history %}
+<h2>Work History</h2>
+<div class="work-history">
+    {% for job in cv.work_history %}
+    <section class="job">
+        <div class="job-head">
+            <h3>{{ job.position|rich_text }} at {% if job.company_url %}<a href="{{ job.company_url }}" target="_blank" rel="noopener">{% endif %}{{ job.company|rich_text }}{% if job.company_url %}</a>{% endif %}</h3>
+            {% if job.tagline %}<p class="tagline">{{ job.tagline|rich_text }}</p>{% endif %}
+            <p class="meta">
+                {% set arrangement = job.work_type|capitalize if job.work_type != 'unspecified' else '' %}
+                {% if job.location %}
+                <span class="loc">{{ job.location|rich_text }}{% if arrangement %} ({{ arrangement }}){% endif %}</span>
+                {% elif arrangement %}
+                <span class="loc">{{ arrangement }}</span>
+                {% endif %}
+                <span class="dates">{{ date_range(job.start_date, job.end_date) }}</span>
+            </p>
+        </div>
+        {% if job.bullets %}
+        <div class="body">
+            <ul>
+                {% for bullet in job.bullets %}
+                <li>{{ bullet|rich_text }}</li>
+                {% endfor %}
+            </ul>
+        </div>
+        {% endif %}
+    </section>
+    {% endfor %}
+</div>
+{% endif %}
+
+{% set skills = cv.skills|selectattr("items")|list %}
+{% if skills %}
+<h2>{{ 'Skills' if cv.cv_type == 'custom' else 'Technical Skills' }}</h2>
+<div class="lines skills">
+    {% for group in skills %}
+    <div class="line"><strong>{{ group.title|rich_text }}</strong><span>{% for item in group.items %}{{ item|rich_text }}{% if not loop.last %}, {% endif %}{% endfor %}</span></div>
+    {% endfor %}
+</div>
+{% endif %}
+
+{% if cv.projects %}
+<h2>Projects</h2>
+<div class="lines projects">
+    {% for project in cv.projects %}
+    <div class="project">
+        <div class="project-body">
+            <p class="project-name"><strong>{% if project.url %}<a href="{{ project.url }}" target="_blank" rel="noopener">{% endif %}{{ project.name|rich_text }}{% if project.url %}</a>{% endif %}</strong></p>
+            <p class="project-desc">{{ project.description|rich_text }}</p>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+{% endif %}
+
+{% if cv.education %}
+<h2>Education</h2>
+<div class="lines education">
+    {% for entry in cv.education %}
+    <div class="edu">
+        <p class="edu-school"><strong>{{ entry.institution|rich_text }}</strong> {% if entry.location %}<span class="edu-loc">· {{ entry.location|rich_text }}</span>{% endif %}</p>
+        <span class="edu-dates">{{ entry.start_date }} – {{ entry.end_date }}</span>
+        {% if entry.description %}<p class="edu-sub">{{ entry.description|rich_text }}</p>{% endif %}
+    </div>
+    {% endfor %}
+</div>
+{% endif %}
+
+{% if cv.certificates %}
+<h2>Certificates</h2>
+<ul class="certs">
+    {% for certificate in cv.certificates %}
+    <li>{% if certificate.url %}<a href="{{ certificate.url }}" target="_blank" rel="noopener">{% endif %}<strong>{{ certificate.name|rich_text }}</strong>{% if certificate.url %}</a>{% endif %}</li>
+    {% endfor %}
+</ul>
+{% endif %}
+{% if not for_pdf %}
+<script>
+    const video = document.getElementById("cv-video");
+    const videoToggle = document.getElementById("cv-video-toggle");
+    const videoPanel = document.getElementById("cv-video-panel");
+    let videoRatio = null;
+
+    function isVideoOpen() {
+        return videoPanel !== null && ! videoPanel.classList.contains("hidden");
+    }
+
+    function syncVideoToggle() {
+        const isOpen = isVideoOpen();
+
+        videoToggle?.setAttribute("aria-expanded", isOpen ? "true" : "false");
+        videoToggle?.setAttribute("aria-label", isOpen ? "Close intro video" : "Play intro video");
+        videoToggle?.querySelector('[data-video-icon="play"]')?.classList.toggle("hidden", isOpen);
+        videoToggle?.querySelector('[data-video-icon="close"]')?.classList.toggle("hidden", ! isOpen);
+    }
+
+    function fitVideoPanel() {
+        if (! video || ! videoPanel || ! videoToggle || ! videoRatio) {
+            return;
+        }
+
+        const paper = document.body.getBoundingClientRect();
+        const toggle = videoToggle.getBoundingClientRect();
+        const margin = 12;
+        const top = toggle.bottom + 8;
+        const bottom = Math.min(window.innerHeight, paper.bottom);
+        const availableWidth = Math.min(window.innerWidth, paper.right) - Math.max(paper.left, 0) - margin * 2;
+        const availableHeight = bottom - top - margin;
+
+        if (availableWidth <= 0 || availableHeight <= 0) {
+            return;
+        }
+
+        const width = Math.min(availableWidth, availableHeight * videoRatio);
+
+        videoPanel.style.width = `${width}px`;
+        videoPanel.style.height = `${width / videoRatio}px`;
+    }
+
+    function rememberVideoRatio() {
+        if (video === null || ! video.videoWidth || ! video.videoHeight) {
+            return;
+        }
+
+        videoRatio = video.videoWidth / video.videoHeight;
+        fitVideoPanel();
+    }
+
+    video?.addEventListener("loadedmetadata", rememberVideoRatio);
+    window.addEventListener("resize", fitVideoPanel);
+    rememberVideoRatio();
+
+    function openVideo() {
+        if (! video || ! videoPanel) {
+            return;
+        }
+
+        rememberVideoRatio();
+        videoPanel.classList.remove("hidden");
+        fitVideoPanel();
+        video.play().catch(() => {});
+        syncVideoToggle();
+    }
+
+    function closeVideo() {
+        if (! video || ! videoPanel) {
+            return;
+        }
+
+        video.pause();
+        video.currentTime = 0;
+        videoPanel.classList.add("hidden");
+        syncVideoToggle();
+    }
+
+    videoToggle?.addEventListener("click", () => {
+        if (isVideoOpen()) {
+            closeVideo();
+        } else {
+            openVideo();
+        }
+    });
+
+    document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && isVideoOpen()) {
+            closeVideo();
+        }
+    });
+
+    const audio = document.getElementById("cv-audio");
+    const audioToggle = document.getElementById("cv-audio-toggle");
+
+    function syncAudioToggle() {
+        const isPlaying = audio !== null && ! audio.paused;
+
+        audioToggle?.setAttribute("aria-pressed", isPlaying ? "true" : "false");
+        audioToggle?.setAttribute("aria-label", isPlaying ? "Pause intro audio" : "Play intro audio");
+        audioToggle?.querySelector('[data-audio-icon="play"]')?.classList.toggle("hidden", isPlaying);
+        audioToggle?.querySelector('[data-audio-icon="pause"]')?.classList.toggle("hidden", ! isPlaying);
+    }
+
+    audioToggle?.addEventListener("click", () => {
+        if (! audio) {
+            return;
+        }
+
+        if (audio.paused) {
+            audio.play().catch(() => {});
+        } else {
+            audio.pause();
+        }
+    });
+
+    audio?.addEventListener("play", syncAudioToggle);
+    audio?.addEventListener("pause", syncAudioToggle);
+</script>
+{% endif %}
+</body>
+</html>

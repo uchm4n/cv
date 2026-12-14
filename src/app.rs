@@ -1,0 +1,100 @@
+use laravel::foundation::ApplicationBuilder;
+use laravel::{Application, inertia, model};
+
+use crate::http::handlers::cv::{date_range, rich_text};
+use crate::http::middleware::HandleInertiaRequests;
+#[cfg(not(feature = "standalone"))]
+use crate::http::middleware::example_middleware;
+use crate::models::User;
+use crate::routes;
+
+laravel::db::migrations!(fn migrations = "database/migrations");
+
+pub fn configure() -> ApplicationBuilder {
+    let builder = Application::configure().with_migrations(migrations());
+
+    // Standalone runs the transactional Rust migrations only; an external
+    // schema dump would need a SQLite CLI the release does not ship.
+    #[cfg(not(feature = "standalone"))]
+    let builder = builder.with_schema(laravel::db::schema!("database/schema"));
+
+    let builder = builder
+        .with_auth(|auth, _| {
+            auth.session::<model::Users<User>>();
+        })
+        .with_routing(|routing, _| {
+            routing
+                .web(routes::web::routes)
+                .api(routes::api::routes)
+                .channels(routes::channels::routes)
+                .health("/up");
+        })
+        .with_middleware(|middleware, _| {
+            #[cfg(feature = "standalone")]
+            middleware.trust_hosts(["127.0.0.1"]);
+            #[cfg(feature = "standalone")]
+            middleware.append(crate::http::middleware::local_admission);
+            #[cfg(not(feature = "standalone"))]
+            middleware.trust_proxies(["127.0.0.1"]).trust_hosts([
+                "cv.nuc.ge",
+                "cv.lamart.ge",
+                "uchm4n.ge",
+                "*.uchm4n.ge",
+            ]);
+            middleware.web(|web| {
+                web.append(inertia::middleware(HandleInertiaRequests));
+                #[cfg(feature = "standalone")]
+                web.append(crate::http::middleware::ensure_local_origin);
+                #[cfg(feature = "standalone")]
+                web.append(crate::http::middleware::local_owner);
+                #[cfg(not(feature = "standalone"))]
+                web.append(example_middleware);
+            });
+        })
+        .with_views(|views, config| {
+            views.share("app_name", config.app.name.clone());
+            let (reverb_key, reverb_host, reverb_port, reverb_scheme) = reverb_public(config);
+            views.share("reverb_key", reverb_key);
+            views.share("reverb_host", reverb_host);
+            views.share("reverb_port", reverb_port);
+            views.share("reverb_scheme", reverb_scheme);
+            views.minijinja(|environment| {
+                environment.add_filter("rich_text", rich_text);
+                environment.add_function("date_range", date_range);
+            });
+        });
+    // Standalone queue/scheduler children signal post-boot readiness
+    // and hold intake until their attempt is published (see
+    // `child::worker_booted`); every other child passes through.
+    #[cfg(feature = "standalone")]
+    let builder = builder.booted(crate::standalone::child::worker_booted);
+    builder
+}
+
+pub fn create() -> Application {
+    configure().create()
+}
+
+/// Public Reverb fields for the root view's runtime Echo config: the browser
+/// key, host, port, and scheme only — never the app secret. Empty outside
+/// standalone builds, where the hosted/dev `VITE_*` Echo defaults apply.
+#[cfg(feature = "standalone")]
+fn reverb_public(config: &laravel::config::Config) -> (String, String, String, String) {
+    use laravel::config::broadcasting::ConnectionConfig;
+
+    if let Some(ConnectionConfig::Reverb(settings)) = config.broadcasting.connections.get("reverb")
+        && !settings.key.is_empty()
+        && let Ok(endpoint) = url::Url::parse(&settings.endpoint)
+    {
+        let host = endpoint.host_str().unwrap_or_default().to_owned();
+        let port = endpoint.port().map(|port| port.to_string()).unwrap_or_default();
+        return (settings.key.clone(), host, port, endpoint.scheme().to_owned());
+    }
+    (String::new(), String::new(), String::new(), String::new())
+}
+
+#[cfg(not(feature = "standalone"))]
+fn reverb_public(config: &laravel::config::Config) -> (String, String, String, String) {
+    let _ = config;
+    (String::new(), String::new(), String::new(), String::new())
+}

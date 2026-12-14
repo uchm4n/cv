@@ -1,0 +1,680 @@
+/* ATS-first resume stylesheet — single column, no tables, no floats.
+   Every job is a <section class="job">: h3 -> .tagline -> .meta -> ul, in that
+   reading order, so text extractors get a linear stream with no orphaned lines. */
+
+@font-face {
+    font-family: 'CVSans';
+    src: url('fonts/Inter-Regular.ttf') format('truetype');
+    font-style: normal;
+    font-weight: 400;
+}
+
+@font-face {
+    font-family: 'CVSansMedium';
+    src: url('fonts/Inter-Medium.ttf') format('truetype');
+    font-style: normal;
+    font-weight: 500;
+}
+
+@font-face {
+    font-family: 'CVSansSemiBold';
+    src: url('fonts/Inter-SemiBold.ttf') format('truetype');
+    font-style: normal;
+    font-weight: 700;
+}
+
+@font-face {
+    font-family: 'CVSansExtraBold';
+    src: url('fonts/Inter-ExtraBold.ttf') format('truetype');
+    font-style: normal;
+    font-weight: 800;
+}
+
+@font-face {
+    font-family: 'CVMono';
+    src: url('fonts/IBMPlexMono-Regular.ttf') format('truetype');
+    font-style: normal;
+    font-weight: 400;
+}
+
+@font-face {
+    font-family: 'CVMonoMedium';
+    src: url('fonts/IBMPlexMono-Medium.ttf') format('truetype');
+    font-style: normal;
+    font-weight: 500;
+}
+
+@font-face {
+    font-family: 'CVMonoSemiBold';
+    src: url('fonts/IBMPlexMono-SemiBold.ttf') format('truetype');
+    font-style: normal;
+    font-weight: 700;
+}
+
+@page {
+    size: A4;
+    margin: 12mm 14mm;
+}
+
+:root {
+    --accent: #b85045;
+    --accent-deep: #8f362e;
+    --accent-soft: #fffcfb;
+    --accent-line: #fffbfa;
+    --accent-rail: #c98f88;
+    --charcoal: #26262a;
+    --charcoal-2: #333338;
+    --ink: #1f1f22;
+    --muted: #6b6b70;
+    --paper: #fff;
+    --screen: #ededed;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+}
+
+body {
+    font-family: 'CVSans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    color: var(--ink);
+    font-size: 11px;
+    line-height: 1.45;
+    margin: 0;
+}
+
+a {
+    color: inherit;
+    text-decoration: none;
+}
+
+strong,
+b {
+    font-family: 'CVSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 700;
+}
+
+/* ---- header nameplate ---- */
+
+/* ironpress drops link annotations inside decorated block containers; flex columns keep them. */
+.cv-header {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
+    margin: 0 0 2px;
+    padding: 9px 12px 0px;
+    background: var(--accent-soft);
+    border-top: 3px solid var(--accent);
+    border-bottom: 1px solid var(--accent-line);
+    border-radius: 2px 2px 0 0;
+    break-inside: avoid;
+}
+
+.cv-header > * {
+    width: 100%;
+}
+
+.cv-header-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 14px;
+}
+
+h1 {
+    margin: 0;
+    font-family: 'CVSansExtraBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-size: 25px;
+    line-height: 1.05;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    color: var(--ink);
+}
+
+.role {
+    margin: 2px 0 0;
+    font-family:
+        'CVMonoSemiBold', ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1.4;
+    letter-spacing: 0.15em;
+    text-transform: uppercase;
+    color: var(--accent-deep);
+}
+
+.location {
+    margin: 2px 0 0;
+    font-family: 'CVMonoMedium', ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+    font-size: 9px;
+    font-weight: 500;
+    line-height: 1.4;
+    letter-spacing: 0.1em;
+    color: var(--muted);
+    text-align: right;
+    white-space: nowrap;
+}
+
+.contact {
+    margin: 7px 0 0;
+    padding-top: 6px;
+    border-top: 1px solid var(--accent-line);
+    font-family: 'CVMono', ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+    font-size: 9.2px;
+    line-height: 1.4;
+    color: var(--muted);
+}
+
+.contact a {
+    color: var(--ink);
+    border-bottom: 1px solid transparent;
+    transition:
+        color 0.15s,
+        border-color 0.15s;
+}
+
+.contact a:hover {
+    color: var(--accent-deep);
+    border-bottom-color: var(--accent);
+}
+
+.contact .sep {
+    color: var(--accent);
+}
+
+/* ---- numbered section headings ---- */
+
+h2 {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    margin: 16px 0 12px;
+    font-family:
+        'CVMonoSemiBold', ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--accent-deep);
+    white-space: nowrap;
+    break-after: avoid;
+}
+
+h2::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: var(--accent-rail);
+}
+
+.cv-header + h2 {
+    margin-top: 11px;
+}
+
+/* ---- profile ---- */
+
+.summary-divider {
+    margin: 11px 0 12px;
+    height: 1px;
+    background: var(--accent-rail);
+    break-after: avoid;
+}
+
+.summary {
+    margin: 0;
+    padding-left: 10px;
+    font-size: 11px;
+    line-height: 1.5;
+}
+
+.summary strong {
+    color: var(--accent-deep);
+}
+
+.summary b {
+    color: var(--accent-deep);
+}
+
+/* ---- cover letter ---- */
+
+.letter {
+    margin: 0;
+    padding: 10px 12px 10px 13px;
+    border: 1px dotted #d8d7d7;
+    /*border-left: 2px solid var(--accent);*/
+    break-inside: avoid;
+}
+
+.letter p {
+    margin: 0 0 11px;
+    font-size: 12.5px;
+    line-height: 1.6;
+}
+
+.letter p:last-child {
+    margin-bottom: 0;
+}
+
+.letter ul {
+    margin: 2px 0 12px;
+    padding-left: 16px;
+    font-size: 12.5px;
+    line-height: 1.55;
+    list-style: square;
+}
+
+.letter li {
+    margin: 4px 0;
+}
+
+.letter li::marker {
+    color: var(--accent);
+}
+
+.letter strong {
+    color: var(--ink);
+}
+
+/* ---- work history: job cards ---- */
+
+.job {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
+    margin: 0 0 12px;
+    break-inside: avoid;
+    border: 1px dotted #d8d7d7;
+}
+
+.job:last-child {
+    margin-bottom: 0;
+}
+
+.job-head {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
+    padding: 5px 0 3px;
+    border-left: 2px solid var(--accent);
+    break-after: avoid;
+}
+
+.job > * {
+    width: 100%;
+}
+
+.job-head > * {
+    width: 100%;
+}
+
+.job-head h3,
+.job-head .tagline,
+.meta .loc,
+.meta .dates {
+    text-indent: 9px;
+}
+
+.job-head h3 {
+    margin: 0;
+    padding: 0;
+    font-family: 'CVSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-size: 11.5px;
+    font-weight: 700;
+    line-height: 1.35;
+    color: var(--ink);
+}
+
+.job-head h3 a {
+    color: var(--accent-deep);
+}
+
+.job-head h3 a:hover {
+    text-decoration: underline;
+    text-decoration-color: var(--accent);
+    text-underline-offset: 2px;
+}
+
+.tagline {
+    margin: 1px 0 2px;
+    padding: 0;
+    font-family: 'CVSansMedium', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-size: 10.5px;
+    font-weight: 500;
+    line-height: 1.4;
+    color: var(--ink);
+}
+
+.meta {
+    display: block;
+    margin: 0;
+    padding: 3px 0 3px;
+    font-family: 'CVMono', ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+    font-size: 9px;
+    line-height: 1.4;
+    border-bottom: 1px dotted var(--accent-rail);
+}
+
+.meta .loc {
+    display: block;
+    color: var(--muted);
+}
+
+.meta .dates {
+    display: block;
+    margin-top: 5px;
+    color: var(--muted);
+    white-space: nowrap;
+}
+
+.body {
+    padding: 4px 9px 6px 11px;
+}
+
+.job ul {
+    margin: 0;
+    padding-left: 14px;
+    line-height: 1.42;
+    list-style: square;
+}
+
+.job li {
+    margin: 1px 0;
+}
+
+.job li::marker {
+    color: var(--accent);
+}
+
+.job li strong {
+    color: var(--ink);
+}
+
+/* ---- flat label/value rows ---- */
+
+.lines {
+    margin: 0;
+}
+
+.line {
+    display: grid;
+    grid-template-columns: 82px 1fr;
+    gap: 0 10px;
+    padding: 3px 0;
+    border-bottom: 1px solid var(--accent-line);
+}
+
+.line:last-child {
+    border-bottom: 0;
+}
+
+.line strong {
+    font-weight: 700;
+}
+
+.line span {
+    font-size: 10.6px;
+    line-height: 1.5;
+}
+
+/* ---- selected projects ---- */
+
+.project {
+    display: flex;
+    flex-direction: column;
+    grid-template-columns: 26px 1fr;
+    gap: 0 10px;
+    padding: 5px 0;
+    border-bottom: 1px solid var(--accent-line);
+}
+
+.project:last-child {
+    border-bottom: 0;
+}
+
+.project-body {
+    width: 100%;
+    min-width: 0;
+}
+
+.project-name {
+    margin: 0;
+    font-size: 11px;
+    line-height: 1.4;
+}
+
+.project-name a {
+    color: var(--ink);
+    border-bottom: 1px solid transparent;
+}
+
+.project-name a:hover {
+    color: var(--accent-deep);
+    border-bottom-color: var(--accent);
+}
+
+.project-desc {
+    margin: 1px 0 0;
+    font-size: 10px;
+    line-height: 1.45;
+    color: var(--muted);
+}
+
+/* ---- education ---- */
+
+.edu {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    grid-template-areas: 'school dates' 'sub sub';
+    gap: 0 12px;
+    padding: 4px 0;
+    border-bottom: 1px solid var(--accent-line);
+}
+
+.edu:last-child {
+    border-bottom: 0;
+}
+
+.edu-school {
+    grid-area: school;
+    margin: 0;
+    font-size: 11px;
+    line-height: 1.4;
+}
+
+.edu-school strong {
+    color: var(--ink);
+}
+
+.edu-loc {
+    color: var(--muted);
+    font-weight: 400;
+}
+
+.edu-dates {
+    grid-area: dates;
+    font-family:
+        'CVMonoSemiBold', ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 1.5;
+    color: var(--accent-deep);
+    white-space: nowrap;
+}
+
+.edu-sub {
+    grid-area: sub;
+    margin: 1px 0 0;
+    font-size: 10.2px;
+    line-height: 1.45;
+    color: var(--muted);
+}
+
+/* ---- certificates ---- */
+
+.certs {
+    margin: 3px 0 0;
+    padding-left: 14px;
+    list-style: square;
+}
+
+.certs li {
+    margin: 2px 0;
+}
+
+.certs li::marker {
+    color: var(--accent);
+}
+
+.certs a {
+    color: var(--ink);
+    border-bottom: 1px solid var(--accent-line);
+}
+
+.certs a:hover {
+    color: var(--accent-deep);
+    border-bottom-color: var(--accent);
+}
+
+/* ---- screen preview: an A4 sheet matching the print layout ---- */
+
+@media screen {
+    html {
+        background: var(--screen);
+    }
+
+    body {
+        position: relative;
+        width: 210mm;
+        max-width: 100%;
+        min-height: 297mm;
+        margin: 24px auto;
+        padding: 12mm 14mm;
+        background: var(--paper);
+        box-shadow:
+            0 20px 50px rgba(38, 38, 42, 0.12),
+            0 0 0 1px rgba(38, 38, 42, 0.05);
+    }
+
+    .project,
+    .line {
+        transition: background-color 0.15s;
+    }
+
+    .line:hover,
+    .project:hover {
+        background: var(--accent-soft);
+    }
+}
+
+/* ---- floating controls ---- */
+
+.cv-control {
+    position: absolute;
+    right: 12px;
+    z-index: 10;
+    display: inline-flex;
+    width: 40px;
+    height: 40px;
+    align-items: center;
+    justify-content: center;
+    appearance: none;
+    border: 0;
+    border-radius: 0;
+    padding: 0;
+    background: transparent;
+    color: #334155;
+    font: inherit;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition:
+        color 0.15s,
+        background-color 0.15s;
+}
+
+button.cv-control {
+    -webkit-appearance: none;
+    appearance: none;
+    border: 0;
+    box-shadow: none;
+    background: transparent;
+}
+
+.cv-control:hover,
+.cv-control:active {
+    background: #f8fafc;
+    color: #0f172a;
+}
+
+.cv-control:focus {
+    outline: none;
+}
+
+.cv-control:focus-visible {
+    outline: 2px solid var(--accent-rail);
+    outline-offset: 2px;
+}
+
+.cv-control-download {
+    top: 12px;
+}
+
+.cv-control-audio {
+    top: 64px;
+}
+
+.cv-control-video {
+    top: 64px;
+}
+
+.cv-control-video.with-audio {
+    top: 112px;
+}
+
+.cv-video-panel {
+    position: absolute;
+    right: 12px;
+    top: 112px;
+    z-index: 20;
+    overflow: hidden;
+    border-radius: 16px;
+    background: #0f172a;
+    box-shadow:
+        0 20px 25px -5px rgb(0 0 0 / 0.1),
+        0 8px 10px -6px rgb(0 0 0 / 0.1),
+        0 0 0 1px rgb(0 0 0 / 0.1);
+}
+
+.cv-video-panel.with-audio {
+    top: 160px;
+}
+
+.cv-icon {
+    width: 20px;
+    height: 20px;
+}
+
+.cv-video {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+}
+
+.hidden {
+    display: none;
+}
+
+@media print {
+    .cv-control,
+    .cv-video-panel {
+        display: none;
+    }
+}

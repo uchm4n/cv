@@ -1,0 +1,702 @@
+#![cfg(feature = "standalone")]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use app::config::services::{AiProvider, RuntimePaths};
+use app::models::{ApplyRun, ApplyRunStatus, Confidence, Cv, CvType, Decision, Pipeline, PipelineStatus, Scan, User};
+use app::standalone::credentials::{CredentialOps, CredentialStore, FakeBackend};
+use app::standalone::settings::{InstallationSecrets, Settings};
+use laravel::db;
+use laravel::model::create;
+use laravel::testing::prelude::*;
+use serde_json::json;
+
+const ORIGIN: &str = "http://127.0.0.1:7000";
+const GENERATION: &str = "test-generation-0001";
+
+fn config_dir() -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "cv-local-settings-{}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&dir).expect("settings fixture config dir");
+    dir
+}
+
+/// Per-fixture credential socket: production locators are scoped to
+/// the installation (one supervisor per installation under the account
+/// lock), but parallel tests would share one installation while
+/// each owns a unique config dir — seed the locator from it instead.
+fn fixture_locator(dir: &Path) -> String {
+    // Hex seed from the unique tail of the fixture name: the Windows
+    // pipe branch uses seed characters verbatim, so a raw path would
+    // make an invalid pipe name there.
+    let name = dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+    let start = name.len().saturating_sub(16);
+    let seed: String = name.as_bytes()[start..]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    app::standalone::credentials::locator_for(dir, &seed)
+}
+
+fn local_app() -> Application {
+    local_app_at(config_dir())
+}
+
+fn local_app_at(dir: PathBuf) -> Application {
+    Settings::default().write(&dir, 0).expect("initial settings");
+    app::standalone::settings::ensure_installation(&dir).expect("installation marker fixture");
+    let locator = fixture_locator(&dir);
+    let apply_dir = dir.join("apply-fixture");
+    std::fs::create_dir_all(&apply_dir).expect("apply fixture dir");
+    app::testing::configure()
+        .with_env("APP_URL", ORIGIN)
+        .with_env("STANDALONE_CONFIG_DIR", dir.to_string_lossy().into_owned())
+        .with_env("STANDALONE_GENERATION", GENERATION)
+        .with_env("CV_DISABLE_STARTUP_REGISTRATION", "1")
+        .with_env("STANDALONE_CREDENTIAL_LOCATOR", locator)
+        .with_env("STANDALONE_CREDENTIAL_TOKEN", "http-token")
+        .with_env("STANDALONE_APPLY_DIR", apply_dir.to_string_lossy().into_owned())
+        .with_env("SESSION_COOKIE", "cv_local_testfixture")
+        .with_env("SESSION_SAME_SITE", "strict")
+        .with_env("SESSION_EXPIRE_ON_CLOSE", "true")
+        .with_env("SESSION_DRIVER", "database")
+        .create()
+}
+
+async fn owner() -> laravel::Result<User> {
+    let owner = User::factory().admin().create().await?;
+    let user_id = owner.id;
+    let now = laravel::now();
+    db::query!(
+        "INSERT INTO local_workspaces (id, user_id, password_enabled, session_epoch, onboarding_step, created_at, updated_at) VALUES (1, {user_id}, true, 0, 'welcome', {now}, {now})"
+    )
+    .insert()
+    .await?;
+    Ok(owner)
+}
+
+fn dir_of() -> PathBuf {
+    laravel::config()
+        .section::<RuntimePaths>()
+        .standalone_config_dir
+        .clone()
+        .map(PathBuf::from)
+        .expect("config dir env")
+}
+
+fn settings() -> Settings {
+    Settings::load(&dir_of()).expect("load settings")
+}
+
+fn plant_generation(dir: &Path) {
+    let gen_dir = dir.join("generations").join(GENERATION);
+    std::fs::create_dir_all(gen_dir.join("inbox")).expect("generation inbox");
+    let system = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+    )
+    .expect("sysinfo");
+    let started = system
+        .process(sysinfo::Pid::from(std::process::id() as usize))
+        .expect("own process")
+        .start_time();
+    std::fs::write(
+        gen_dir.join("generation.json"),
+        serde_json::json!({
+            "version": 1, "generation": GENERATION,
+            "owner_pid": std::process::id(), "owner_started": started,
+        })
+        .to_string(),
+    )
+    .expect("generation marker");
+    std::fs::write(dir.join("active-generation"), format!("{GENERATION}\n")).expect("active marker");
+}
+
+fn inbox_actions(dir: &Path) -> Vec<String> {
+    let inbox = dir.join("generations").join(GENERATION).join("inbox");
+    let mut names: Vec<_> = std::fs::read_dir(&inbox)
+        .expect("inbox")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+        .iter()
+        .filter_map(|name| std::fs::read_to_string(inbox.join(name)).ok())
+        .collect()
+}
+
+fn start_credentials(backend: Arc<FakeBackend>) -> app::standalone::credentials::ServerHandle {
+    let dir = dir_of();
+    let store = Arc::new(CredentialStore::with_backend(backend));
+    let locator = fixture_locator(&dir);
+    app::standalone::credentials::serve(store, "http-token".into(), locator).expect("credential server")
+}
+
+#[laravel::test(app = local_app)]
+async fn settings_are_private_and_revisioned(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let dir = dir_of();
+    // Plant installation secrets with canaries: the settings page must
+    // never serialize them (or any actual config) into props.
+    InstallationSecrets {
+        app_key: "base64:YXBwLWtleS1jYW5hcnk=".into(),
+        reverb_app_id: "reverb-id-canary".into(),
+        reverb_app_key: "reverb-key-canary".into(),
+        reverb_app_secret: "REVERB_APP_SECRET-canary".into(),
+    }
+    .write(&dir)
+    .expect("secrets fixture");
+
+    app.get("/admin/settings").await.assert_redirect_to("/admin/login");
+    let other = User::factory().create().await?;
+    app.get("/admin/settings").acting_as(&other).await.assert_status(403);
+
+    let prefs = settings();
+    let revision = prefs.revision;
+    let page = app.get("/admin/settings").acting_as(&owner).await;
+    page.assert_ok()
+        .assert_inertia()
+        .component("admin/Settings")
+        .has("settings")
+        .has("runtimeStatus")
+        .equals("runtimeStatus.generation", GENERATION)
+        .equals("runtimeStatus.ports.http", prefs.ports.http)
+        .equals("runtimeStatus.ports.reverb", prefs.ports.reverb)
+        .equals("runtimeStatus.ports.chrome", prefs.ports.chrome)
+        .equals("runtimeStatus.revision", revision)
+        .equals("runtimeStatus.locked", false)
+        .equals("runtimeStatus.busy", false)
+        .equals("runtimeStatus.scheduled_scans", prefs.scheduled_scans)
+        .equals("runtimeStatus.login_startup", prefs.login_startup)
+        .has_count("runtimeStatus.services", 0)
+        .equals("status", json!(null))
+        .has("paths")
+        .missing("secrets")
+        .missing("config");
+    for canary in ["REVERB_APP_SECRET-canary", "reverb-key-canary", "YXBwLWtleS1jYW5hcnk"] {
+        assert!(!page.text().contains(canary), "settings page leaked {canary}");
+    }
+
+    let previous = settings().revision;
+    app.patch("/admin/settings/general")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", previous.to_string().as_str()),
+            ("contact_name", "Real Applicant"),
+            ("contact_email", "applicant@example.org"),
+            ("contact_phone", "+1 555 0100"),
+            ("open_browser_on_launch", "true"),
+            ("login_startup", "false"),
+            ("notifications", "true"),
+            ("scheduled_scans", "false"),
+        ])
+        .await
+        .assert_redirect();
+
+    let current = settings();
+    assert_eq!(current.revision, previous + 1);
+    assert!(!current.scheduled_scans);
+
+    let workspace = app::models::LocalWorkspace::find_or_fail(1).await?;
+    assert_eq!(workspace.contact_name.as_deref(), Some("Real Applicant"));
+    assert_eq!(workspace.contact_email.as_deref(), Some("applicant@example.org"));
+    assert_eq!(workspace.contact_phone.as_deref(), Some("+1 555 0100"));
+
+    // Invalid contact email is a field error and writes nothing.
+    app.patch("/admin/settings/general")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", current.revision.to_string().as_str()),
+            ("contact_email", "not-an-email"),
+        ])
+        .await
+        .assert_invalid(&["contact_email"]);
+    assert_eq!(settings().revision, current.revision);
+
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
+async fn browser_login_startup_change_persists_through_checked_path(app: Application) -> laravel::Result<()> {
+    // The fixture disables real OS registration; the handler still
+    // runs its generation-bound transition check before committing.
+    let owner = owner().await?;
+    let revision = settings().revision;
+    app.patch("/admin/settings/general")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .form([("revision", revision.to_string().as_str()), ("login_startup", "true")])
+        .await
+        .assert_redirect();
+    let enabled = settings();
+    assert!(enabled.login_startup);
+    assert_eq!(enabled.revision, revision + 1);
+
+    app.patch("/admin/settings/general")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", enabled.revision.to_string().as_str()),
+            ("login_startup", "false"),
+        ])
+        .await
+        .assert_redirect();
+    let disabled = settings();
+    assert!(!disabled.login_startup);
+    assert_eq!(disabled.revision, enabled.revision + 1);
+
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
+async fn settings_validate_distinct_ports(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let revision = settings().revision;
+
+    let invalid = app
+        .patch("/admin/settings/network")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", revision.to_string().as_str()),
+            ("http_port", "7200"),
+            ("reverb_port", "7201"),
+            ("chrome_port", "7200"),
+            ("port_fallback", "true"),
+            ("worker_concurrency", "2"),
+        ])
+        .await;
+    invalid.assert_invalid(&["chrome_port"]);
+    assert_eq!(settings().revision, revision, "invalid ports write nothing");
+
+    app.patch("/admin/settings/network")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", revision.to_string().as_str()),
+            ("http_port", "7200"),
+            ("reverb_port", "7201"),
+            ("chrome_port", "7003"),
+            ("port_fallback", "true"),
+            ("worker_concurrency", "2"),
+        ])
+        .await
+        .assert_invalid(&["chrome_port"]);
+
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
+async fn stale_settings_do_not_overwrite(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let previous = settings().revision;
+
+    app.patch("/admin/settings/network")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", previous.to_string().as_str()),
+            ("http_port", "7200"),
+            ("reverb_port", "7201"),
+            ("chrome_port", "7202"),
+            ("port_fallback", "false"),
+            ("worker_concurrency", "3"),
+        ])
+        .await
+        .assert_redirect();
+    assert_eq!(settings().revision, previous + 1);
+    assert_eq!(settings().ports.http, 7200);
+
+    // Replaying the same payload with the old revision conflicts and
+    // leaves the committed settings untouched.
+    let stale = app
+        .patch("/admin/settings/network")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", previous.to_string().as_str()),
+            ("http_port", "7300"),
+            ("reverb_port", "7301"),
+            ("chrome_port", "7302"),
+            ("port_fallback", "true"),
+            ("worker_concurrency", "2"),
+        ])
+        .await;
+    stale.assert_conflict();
+    let current = settings();
+    assert_eq!(current.revision, previous + 1);
+    assert_eq!(current.ports.http, 7200);
+    assert_eq!(current.worker_concurrency, 3);
+
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
+async fn provider_change_clears_draft(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let backend = Arc::new(FakeBackend::new());
+    let server = start_credentials(backend.clone());
+
+    let revision = settings().revision;
+    app.patch("/admin/settings/ai")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", revision.to_string().as_str()),
+            ("provider", "openrouter"),
+            ("model", "openai/gpt-4o-mini"),
+            ("endpoint", ""),
+            ("api_key", "secret-canary"),
+            ("effort", ""),
+            ("session_id", ""),
+            ("clear_key", "false"),
+            ("allow_session", "false"),
+        ])
+        .await
+        .assert_redirect();
+    let saved = settings();
+    assert_eq!(saved.revision, revision + 1);
+    assert!(saved.ai.is_some());
+    assert!(
+        !std::fs::read_to_string(dir_of().join("settings.json"))
+            .expect("settings json")
+            .contains("secret-canary"),
+        "key material never persists in settings.json"
+    );
+
+    // Switching provider with the draft key omitted clears the stored
+    // key for the new destination (never offers the old key to it).
+    app.patch("/admin/settings/ai")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", saved.revision.to_string().as_str()),
+            ("provider", "anthropic"),
+            ("model", "claude-test"),
+            ("endpoint", ""),
+            ("api_key", ""),
+            ("effort", ""),
+            ("session_id", ""),
+            ("clear_key", "false"),
+            ("allow_session", "false"),
+        ])
+        .await
+        .assert_redirect();
+
+    let page = app.get("/admin/settings").acting_as(&owner).await;
+    page.assert_ok()
+        .assert_inertia()
+        .component("admin/Settings")
+        .equals("credential.has_key", false)
+        .equals("credential.unavailable", false);
+    assert!(!page.text().contains("secret-canary"));
+    assert_eq!(backend.len(), 0, "superseded credential removed after commit");
+    server.stop();
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
+async fn ai_save_sequences_supervisor_restart(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let dir = dir_of();
+    plant_generation(&dir);
+    let backend = Arc::new(FakeBackend::new());
+    let server = start_credentials(backend);
+
+    let revision = settings().revision;
+    let saved_response = app
+        .patch("/admin/settings/ai")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", revision.to_string().as_str()),
+            ("provider", "openrouter"),
+            ("model", "openai/gpt-4o-mini"),
+            ("endpoint", ""),
+            ("api_key", "secret-canary"),
+            ("effort", ""),
+            ("session_id", ""),
+            ("clear_key", "false"),
+            ("allow_session", "false"),
+        ])
+        .await;
+    saved_response.assert_redirect().assert_session_has(
+        "status",
+        "AI settings saved. Restarting services to activate the new AI destination.",
+    );
+
+    // AI save must sequence a supervisor Restart so the next generation
+    // re-derives the child env (worker pin is fail-closed meanwhile).
+    let actions = inbox_actions(&dir);
+    assert!(
+        actions.iter().any(|message| message.contains("\"restart\"")),
+        "expected a restart control message, got {actions:?}"
+    );
+    server.stop();
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
+async fn ai_save_without_live_supervisor_says_restart_app(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let backend = Arc::new(FakeBackend::new());
+    let server = start_credentials(backend);
+
+    // No generation is planted: the restart cannot be queued, so the
+    // flash must honestly say to restart the app — settings are still
+    // saved (the worker pin fails closed until the restart).
+    let response = app
+        .patch("/admin/settings/ai")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", settings().revision.to_string().as_str()),
+            ("provider", "openrouter"),
+            ("model", "openai/gpt-4o-mini"),
+            ("endpoint", ""),
+            ("api_key", "secret-canary"),
+            ("effort", ""),
+            ("session_id", ""),
+            ("clear_key", "false"),
+            ("allow_session", "false"),
+        ])
+        .await;
+    response.assert_redirect().assert_session_has(
+        "status",
+        "AI settings saved. Restart the app to apply the new AI destination.",
+    );
+    assert!(settings().ai.is_some(), "settings commit stands despite queue failure");
+    server.stop();
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
+async fn credential_unavailable_surfaces_as_retryable(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let backend = Arc::new(FakeBackend::new());
+    let store = CredentialStore::with_backend(backend.clone());
+    let server = start_credentials(backend.clone());
+
+    app.patch("/admin/settings/ai")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", settings().revision.to_string().as_str()),
+            ("provider", "openrouter"),
+            ("model", "model-a"),
+            ("endpoint", ""),
+            ("api_key", "secret-canary"),
+            ("effort", ""),
+            ("session_id", ""),
+            ("clear_key", "false"),
+            ("allow_session", "false"),
+        ])
+        .await
+        .assert_redirect();
+
+    // Store goes down: the settings page must surface a retryable
+    // unavailable state, never a plain "no key" claim.
+    backend.set_available(false);
+    assert!(
+        store.state("any-account").is_err(),
+        "unavailable store is an error state"
+    );
+    let page = app.get("/admin/settings").acting_as(&owner).await;
+    page.assert_ok()
+        .assert_inertia()
+        .component("admin/Settings")
+        .equals("credential.unavailable", true)
+        .equals("credential.has_key", false);
+    assert!(!page.text().contains("secret-canary"));
+
+    backend.set_available(true);
+    let page = app.get("/admin/settings").acting_as(&owner).await;
+    page.assert_inertia()
+        .component("admin/Settings")
+        .equals("credential.unavailable", false)
+        .equals("credential.has_key", true);
+    server.stop();
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
+async fn service_actions_are_allowlisted(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let dir = dir_of();
+    plant_generation(&dir);
+
+    let accepted = app
+        .post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .json(json!({ "action": "restart" }))
+        .await;
+    accepted.assert_ok().assert_json_path("action", "restart");
+    assert!(
+        !accepted.text().is_empty() && accepted.text().contains("\"id\""),
+        "accepted operation carries an id: {}",
+        accepted.text()
+    );
+    assert!(inbox_actions(&dir).iter().any(|m| m.contains("\"restart\"")));
+
+    app.post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .json(json!({ "action": "move-data", "destination": "/attacker" }))
+        .await
+        .assert_ok();
+    let messages = inbox_actions(&dir);
+    assert!(messages.iter().any(|m| m.contains("\"relocate\":\"data\"")));
+    assert!(messages.iter().all(|m| !m.contains("attacker")));
+
+    // Unknown actions (including arbitrary commands) are rejected.
+    app.post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .json(json!({ "action": "migrate" }))
+        .await
+        .assert_status(422);
+
+    app.post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .json(json!({ "action": "restart" }))
+        .await
+        .assert_status(401);
+
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
+async fn reset_preserves_security_data_and_credentials(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let backend = Arc::new(FakeBackend::new());
+    let server = start_credentials(backend.clone());
+
+    app.patch("/admin/settings/ai")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", settings().revision.to_string().as_str()),
+            ("provider", "openrouter"),
+            ("model", "model-a"),
+            ("endpoint", ""),
+            ("api_key", "secret-canary"),
+            ("effort", ""),
+            ("session_id", ""),
+            ("clear_key", "false"),
+            ("allow_session", "false"),
+        ])
+        .await
+        .assert_redirect();
+    let before = settings();
+
+    app.patch("/admin/settings/reset")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .form([("revision", before.revision.to_string().as_str())])
+        .await
+        .assert_redirect();
+
+    let after = settings();
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(after.ai, before.ai, "reset preserves AI preferences and credential ref");
+    assert_eq!(after.ai_revision, before.ai_revision);
+    assert_eq!(after.paths, before.paths, "reset preserves data paths");
+    let enabled: bool = db::query!("SELECT password_enabled FROM local_workspaces WHERE id = 1")
+        .scalar()
+        .await?
+        .expect("workspace");
+    assert!(enabled, "reset preserves security state");
+    server.stop();
+    Ok(())
+}
+
+async fn evaluated_cv() -> laravel::Result<Cv> {
+    Cv::query()
+        .filter(Cv::cv_type.eq(CvType::FullStackDeveloper))
+        .first_or_fail()
+        .await
+}
+
+#[laravel::test(app = local_app)]
+async fn local_applicant_has_no_placeholder_identity(app: Application) -> laravel::Result<()> {
+    let internal_email = "owner@local.invalid";
+    let contact_email = "applicant@example.org";
+    let owner_user = User::factory().admin().create().await?;
+    let user_id = owner_user.id;
+    let now = laravel::now();
+    db::query!(
+        "INSERT INTO local_workspaces (id, user_id, password_enabled, session_epoch, onboarding_step, contact_email, contact_phone, created_at, updated_at) VALUES (1, {user_id}, false, 0, 'welcome', {contact_email}, '+1 555 0100', {now}, {now})"
+    )
+    .insert()
+    .await?;
+    let _ = internal_email;
+
+    let cv = evaluated_cv().await?;
+    let pipeline = create!(Pipeline {
+        url: "https://example.com/jobs/local-applicant",
+        original_url: "https://example.com/jobs/local-applicant",
+        source_url: None::<String>,
+        status: PipelineStatus::Evaluated,
+        payload: None,
+        error: None::<String>,
+        fetched_at: None,
+    })
+    .await?;
+    create!(Scan {
+        pipeline_id: pipeline.id,
+        cv_id: cv.id,
+        score: 3.0,
+        decision: Decision::Consider,
+        archetype: "ai",
+        confidence: Confidence::Medium,
+        summary: "Strong fit",
+        evaluation: laravel::db::Json(serde_json::from_value(json!({
+            "score": 3.0, "decision": "consider", "archetype": "ai",
+            "confidence": "medium", "summary": "Strong fit",
+            "dimensions": [], "strengths": [], "gaps": [], "red_flags": [],
+            "requirements": [], "next_action": "Apply."
+        }))?),
+        model: "test/model",
+        evaluated_at: laravel::now().timestamp(),
+    })
+    .await?;
+    let run = create!(ApplyRun {
+        user_id: owner_user.id,
+        pipeline_id: pipeline.id,
+        status: ApplyRunStatus::Queued,
+        phase: 1,
+        steps: laravel::db::Json(Vec::<app::models::ApplyRunStep>::new()),
+    })
+    .await?;
+
+    let session = app::actions::application::prepare(&run)
+        .await?
+        .expect("prepared session");
+    assert!(
+        !session.system.contains(&owner_user.email),
+        "login identity must not become the applicant identity"
+    );
+    assert!(
+        session.system.contains(contact_email),
+        "applicant contact email comes from the standalone contact fields"
+    );
+    assert!(session.system.contains(&cv.full_name), "evaluated CV name is retained");
+    let _ = app;
+    let _ = AiProvider::OpenRouter;
+    Ok(())
+}

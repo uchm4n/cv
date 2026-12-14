@@ -1,0 +1,3532 @@
+#![cfg(not(feature = "standalone"))]
+
+use std::collections::VecDeque;
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use app::actions::scan_sources::{
+    EvalDispatch, dispatch_enabled_sources, dispatch_evaluation, dispatch_evaluations, update_source_url,
+};
+use app::config::services::Scan as ScanConfig;
+use app::jobs::{EvaluatePipeline, FetchScanSource, execute_evaluate_pipeline};
+use app::models::{
+    CURRENT_MAPPING_VERSION, Confidence, Cv, CvType, Decision, Evaluation, FieldMapping, JobPayload, MappingField,
+    PICKED_MAPPING_VERSION, PageType, Pipeline, PipelineStatus, Scan, ScanSource, ScanSourceSettings, SourceKind,
+    SourceMapping, User,
+};
+use app::services::job_scan::ai::{AiError, ExtractedJob, PageExtraction};
+use app::services::job_scan::fetch::{FetchError, FetchedPage};
+use app::services::job_scan::mapping::{body_hash, detect_kind, replay};
+use app::services::job_scan::source::JobSource;
+use app::services::job_scan::sources::{LiveSourceFetcher, SourceFetch, SourceFetcher, execute_fetch_source};
+use app::services::job_scan::{ScanOptions, scan_url};
+use laravel::db::Json;
+use laravel::http::client;
+use laravel::model::{create, update};
+use laravel::queue;
+use laravel::testing::prelude::*;
+use laravel::time::{Dates, Timestamp, ToSpan};
+use url::Url;
+
+#[laravel::test]
+async fn factory_creates_a_source_with_defaults(_app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let source = ScanSource::factory().for_user(&user).create().await?;
+
+    assert_eq!(source.user_id, user.id);
+    assert!(source.enabled);
+    assert!(!source.needs_browser);
+    assert!(source.kind.is_none());
+    assert!(source.mapping.is_none());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn deleting_a_source_cascades_to_pipelines_and_scans(_app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let cv = Cv::query()
+        .filter(Cv::cv_type.eq(CvType::FullStackDeveloper))
+        .first_or_fail()
+        .await?;
+    let source = ScanSource::factory().for_user(&user).create().await?;
+    let pipeline = create!(Pipeline {
+        url: "https://example.com/jobs/1",
+        original_url: "https://example.com/jobs/1",
+        source_url: Some(source.url.clone()),
+        source_id: Some(source.id),
+        status: PipelineStatus::Fetched,
+        payload: None::<serde_json::Value>,
+        error: None::<String>,
+        fetched_at: Some(laravel::now()),
+    })
+    .await?;
+
+    let evaluation = Evaluation {
+        score: 4.0,
+        decision: Decision::Apply,
+        archetype: "test".into(),
+        confidence: Confidence::High,
+        summary: "test".into(),
+        dimensions: vec![],
+        strengths: vec![],
+        gaps: vec![],
+        red_flags: vec![],
+        requirements: vec![],
+        next_action: "test".into(),
+    };
+    let scan = create!(Scan {
+        pipeline_id: pipeline.id,
+        cv_id: cv.id,
+        score: 4.0,
+        decision: Decision::Apply,
+        archetype: "test",
+        confidence: Confidence::High,
+        summary: "test",
+        evaluation: Json(evaluation),
+        model: "test/model",
+        evaluated_at: laravel::now(),
+    })
+    .await?;
+
+    source.delete().await?;
+
+    assert!(Pipeline::find(pipeline.id).await?.is_none());
+    assert!(Scan::find(scan.id).await?.is_none());
+    Ok(())
+}
+
+fn mapping(kind: SourceKind, list: &str, fields: &[(MappingField, &str, Option<&str>)]) -> SourceMapping {
+    SourceMapping {
+        kind,
+        list: list.into(),
+        fields: fields
+            .iter()
+            .map(|(field, select, attr)| {
+                (
+                    *field,
+                    FieldMapping {
+                        select: (*select).into(),
+                        attr: attr.map(str::to_string),
+                        many: false,
+                        index: 0,
+                    },
+                )
+            })
+            .collect(),
+        metadata: Default::default(),
+        version: CURRENT_MAPPING_VERSION,
+    }
+}
+
+fn base_url() -> Url {
+    Url::parse("https://example.com/listings").unwrap()
+}
+
+#[test]
+fn replay_json_extracts_items_from_nested_array() {
+    let mapping = mapping(
+        SourceKind::Json,
+        "/data/jobs",
+        &[
+            (MappingField::Title, "/title", None),
+            (MappingField::ApplyUrl, "/apply_url", None),
+            (MappingField::Company, "/company/name", None),
+        ],
+    );
+    let raw = r#"{"data":{"jobs":[{"title":"Rust Dev","apply_url":"https://x.test/j/1","company":{"name":"Acme"}}]}}"#;
+
+    let jobs = replay(&mapping, raw, &base_url());
+
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].title.as_deref(), Some("Rust Dev"));
+    assert_eq!(jobs[0].apply_url.as_deref(), Some("https://x.test/j/1"));
+    assert_eq!(jobs[0].company.as_deref(), Some("Acme"));
+}
+
+#[test]
+fn replay_html_extracts_cards_with_href() {
+    let mapping = mapping(
+        SourceKind::Html,
+        ".job-card",
+        &[
+            (MappingField::Title, "h2 a", None),
+            (MappingField::Url, "h2 a", Some("href")),
+        ],
+    );
+    let raw = r#"<html><body>
+        <div class="job-card"><h2><a href="/jobs/1">Rust Dev</a></h2></div>
+        <div class="job-card"><h2><a href="/jobs/2">Go Dev</a></h2></div>
+    </body></html>"#;
+
+    let jobs = replay(&mapping, raw, &base_url());
+
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].title.as_deref(), Some("Rust Dev"));
+    assert_eq!(jobs[0].url.as_deref(), Some("https://example.com/jobs/1"));
+    assert_eq!(jobs[1].url.as_deref(), Some("https://example.com/jobs/2"));
+}
+
+#[test]
+fn replay_xml_extracts_rss_items() {
+    let mapping = mapping(
+        SourceKind::Xml,
+        "rss/channel/item",
+        &[
+            (MappingField::Title, "title", None),
+            (MappingField::Url, "link", None),
+            (MappingField::PostedAt, "pubDate", None),
+        ],
+    );
+    let raw = r#"<?xml version="1.0"?><rss version="2.0"><channel>
+        <item><title><![CDATA[Rust Dev]]></title><link>https://example.com/jobs/1</link><pubDate>Mon, 01 Jan 2024 00:00:00 GMT</pubDate></item>
+    </channel></rss>"#;
+
+    let jobs = replay(&mapping, raw, &base_url());
+
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].title.as_deref(), Some("Rust Dev"));
+    assert_eq!(jobs[0].url.as_deref(), Some("https://example.com/jobs/1"));
+    assert_eq!(jobs[0].posted_at.as_deref(), Some("Mon, 01 Jan 2024 00:00:00 GMT"));
+}
+
+#[test]
+fn replay_xml_extracts_atom_entries_with_link_href() {
+    let mapping = mapping(
+        SourceKind::Xml,
+        "feed/entry",
+        &[
+            (MappingField::Title, "title", None),
+            (MappingField::Url, "link", Some("href")),
+        ],
+    );
+    let raw = r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">
+        <entry><title>Rust Dev</title><link href="https://example.com/jobs/1"/></entry>
+    </feed>"#;
+
+    let jobs = replay(&mapping, raw, &base_url());
+
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].title.as_deref(), Some("Rust Dev"));
+    assert_eq!(jobs[0].url.as_deref(), Some("https://example.com/jobs/1"));
+}
+
+#[test]
+fn replay_with_non_array_list_returns_empty() {
+    let mapping = mapping(SourceKind::Json, "/data", &[(MappingField::Title, "/title", None)]);
+
+    let jobs = replay(&mapping, r#"{"data":{"title":"Rust Dev"}}"#, &base_url());
+
+    assert!(jobs.is_empty());
+}
+
+#[test]
+fn replay_with_bad_selector_returns_empty() {
+    let mapping = mapping(SourceKind::Html, "div[", &[(MappingField::Url, "a", Some("href"))]);
+
+    let jobs = replay(&mapping, "<div><a href=\"/jobs/1\">x</a></div>", &base_url());
+
+    assert!(jobs.is_empty());
+}
+
+#[test]
+fn detect_kind_classifies_by_content_type_then_sniff() {
+    assert_eq!(detect_kind("application/json", "<html>"), SourceKind::Json);
+    assert_eq!(detect_kind("text/html", r#"{"jobs":[]}"#), SourceKind::Json);
+    assert_eq!(detect_kind("", "<?xml version=\"1.0\"?><rss/>"), SourceKind::Xml);
+    assert_eq!(
+        detect_kind("text/html", "<html><body>hi</body></html>"),
+        SourceKind::Html
+    );
+}
+
+#[test]
+fn body_hash_is_fnv1a_hex() {
+    assert_eq!(body_hash(""), "cbf29ce484222325");
+    assert_eq!(body_hash("a"), "af63dc4c8601ec8c");
+    assert_ne!(body_hash("a"), body_hash("b"));
+}
+
+#[test]
+fn detect_kind_sniffs_rss_after_long_prolog() {
+    let body = format!("<!--{}--><rss version=\"2.0\"></rss>", "x".repeat(2_048));
+
+    assert_eq!(detect_kind("text/html", &body), SourceKind::Xml);
+}
+
+#[test]
+fn replay_json_resolves_relative_apply_url_against_base() {
+    let mapping = mapping(
+        SourceKind::Json,
+        "/jobs",
+        &[
+            (MappingField::Title, "/title", None),
+            (MappingField::ApplyUrl, "/apply", None),
+        ],
+    );
+    let raw = r#"{"jobs":[{"title":"Rust Dev","apply":"/apply/1"}]}"#;
+
+    let jobs = replay(&mapping, raw, &base_url());
+
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].apply_url.as_deref(), Some("https://example.com/apply/1"));
+}
+
+#[test]
+fn replay_json_captures_metadata_and_joins_many_values() {
+    let mut mapping = mapping(
+        SourceKind::Json,
+        "/jobs",
+        &[
+            (MappingField::Title, "/title", None),
+            (MappingField::Url, "/url", None),
+            (MappingField::Description, "/body", None),
+            (MappingField::Salary, "/price", None),
+        ],
+    );
+    mapping.metadata.insert(
+        "skills".into(),
+        FieldMapping {
+            select: "/skills".into(),
+            attr: None,
+            many: true,
+            index: 0,
+        },
+    );
+    mapping.metadata.insert(
+        "client_location".into(),
+        FieldMapping {
+            select: "/client/location".into(),
+            attr: None,
+            many: false,
+            index: 0,
+        },
+    );
+    let raw = r#"{"jobs":[{"title":"Rust Dev","url":"https://x.test/1","body":"Build APIs.","price":"$90k","skills":["Rust","Tokio"],"client":{"location":"Berlin"}}]}"#;
+
+    let jobs = replay(&mapping, raw, &base_url());
+
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].description.as_deref(), Some("Build APIs."));
+    assert_eq!(jobs[0].salary.as_deref(), Some("$90k"));
+    assert_eq!(jobs[0].metadata.get("skills").map(String::as_str), Some("Rust, Tokio"));
+    assert_eq!(
+        jobs[0].metadata.get("client_location").map(String::as_str),
+        Some("Berlin")
+    );
+}
+
+#[test]
+fn replay_html_captures_metadata_and_joins_tag_matches() {
+    let mut mapping = mapping(
+        SourceKind::Html,
+        ".job-card",
+        &[
+            (MappingField::Title, "h2 a", None),
+            (MappingField::Url, "h2 a", Some("href")),
+        ],
+    );
+    mapping.metadata.insert(
+        "skills".into(),
+        FieldMapping {
+            select: ".tag".into(),
+            attr: None,
+            many: true,
+            index: 0,
+        },
+    );
+    mapping.metadata.insert(
+        "proposals".into(),
+        FieldMapping {
+            select: ".proposals".into(),
+            attr: None,
+            many: false,
+            index: 0,
+        },
+    );
+    let raw = r#"<html><body><div class="job-card"><h2><a href="/jobs/1">Rust Dev</a></h2><span class="tag">Rust</span><span class="tag">Postgres</span><span class="proposals">12 proposals</span></div></body></html>"#;
+
+    let jobs = replay(&mapping, raw, &base_url());
+
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(
+        jobs[0].metadata.get("skills").map(String::as_str),
+        Some("Rust, Postgres")
+    );
+    assert_eq!(
+        jobs[0].metadata.get("proposals").map(String::as_str),
+        Some("12 proposals")
+    );
+}
+
+#[test]
+fn replay_xml_captures_metadata_and_joins_repeated_elements() {
+    let mut mapping = mapping(
+        SourceKind::Xml,
+        "rss/channel/item",
+        &[
+            (MappingField::Title, "title", None),
+            (MappingField::Description, "description", None),
+        ],
+    );
+    mapping.metadata.insert(
+        "skills".into(),
+        FieldMapping {
+            select: "skill".into(),
+            attr: None,
+            many: true,
+            index: 0,
+        },
+    );
+    mapping.metadata.insert(
+        "client_location".into(),
+        FieldMapping {
+            select: "client/location".into(),
+            attr: None,
+            many: false,
+            index: 0,
+        },
+    );
+    let raw = r#"<?xml version="1.0"?><rss version="2.0"><channel><item><title>Rust Dev</title><description>Build APIs.</description><skill>Rust</skill><skill>Tokio</skill><client><location>Berlin</location></client></item></channel></rss>"#;
+
+    let jobs = replay(&mapping, raw, &base_url());
+
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].description.as_deref(), Some("Build APIs."));
+    assert_eq!(jobs[0].metadata.get("skills").map(String::as_str), Some("Rust, Tokio"));
+    assert_eq!(
+        jobs[0].metadata.get("client_location").map(String::as_str),
+        Some("Berlin")
+    );
+}
+
+#[test]
+fn mapping_without_new_fields_deserializes_with_defaults() {
+    let mapping: SourceMapping =
+        serde_json::from_str(r#"{"kind":"json","list":"/jobs","fields":{"title":{"select":"/title"}}}"#).unwrap();
+
+    assert!(mapping.metadata.is_empty());
+    assert_eq!(mapping.version, 0);
+    assert!(!mapping.fields[&MappingField::Title].many);
+}
+
+fn clamp_card(i: u32) -> String {
+    format!(
+        r#"<article class="job-card"><div class="air3-line-clamp-wrapper"><h2><a href="/jobs/{i}">Dev {i}</a></h2></div><div class="air3-line-clamp-wrapper clamp mb-3">We are looking for a senior developer to build and scale our platform services, own features end to end, and mentor engineers across the team number {i}.</div><span class="company">Acme</span></article>"#
+    )
+}
+
+#[test]
+fn ground_description_recovers_clamp_wrapper_when_field_missing() {
+    let mut mapping = mapping(
+        SourceKind::Html,
+        ".job-card",
+        &[
+            (MappingField::Title, "h2 a", None),
+            (MappingField::Url, "h2 a", Some("href")),
+        ],
+    );
+    let raw = format!(
+        "<html><body>{}{}{}</body></html>",
+        clamp_card(1),
+        clamp_card(2),
+        clamp_card(3)
+    );
+
+    let selector = app::services::job_scan::mapping::ground_description(&mut mapping, &raw);
+
+    assert_eq!(selector.as_deref(), Some("div.air3-line-clamp-wrapper.clamp.mb-3"));
+    let jobs = replay(&mapping, &raw, &base_url());
+    assert_eq!(jobs.len(), 3);
+    assert!(
+        jobs.iter().all(|job| job
+            .description
+            .as_deref()
+            .is_some_and(|d| d.contains("senior developer"))),
+        "descriptions missing: {jobs:?}"
+    );
+}
+
+#[test]
+fn ground_description_replaces_selector_that_matches_nothing() {
+    let mut mapping = mapping(
+        SourceKind::Html,
+        ".job-card",
+        &[
+            (MappingField::Title, "h2 a", None),
+            (MappingField::Url, "h2 a", Some("href")),
+            (MappingField::Description, ".job-tile-description", None),
+        ],
+    );
+    let raw = format!(
+        "<html><body>{}{}{}</body></html>",
+        clamp_card(1),
+        clamp_card(2),
+        clamp_card(3)
+    );
+
+    let selector = app::services::job_scan::mapping::ground_description(&mut mapping, &raw);
+
+    assert!(
+        selector
+            .as_deref()
+            .is_some_and(|s| s.contains("air3-line-clamp-wrapper")),
+        "got: {selector:?}"
+    );
+    let jobs = replay(&mapping, &raw, &base_url());
+    assert!(jobs.iter().all(|job| job.description.is_some()));
+}
+
+#[test]
+fn replay_html_honors_match_index_for_repeated_blocks() {
+    let mut mapping = mapping(
+        SourceKind::Html,
+        ".job-card",
+        &[
+            (MappingField::Title, "h2 a", None),
+            (MappingField::Url, "h2 a", Some("href")),
+            (MappingField::Description, "div.air3-line-clamp-wrapper", None),
+        ],
+    );
+    let raw = format!(
+        "<html><body>{}{}{}</body></html>",
+        clamp_card(1),
+        clamp_card(2),
+        clamp_card(3)
+    );
+
+    // Index 1 selects the second clamp block (description), not the title clamp.
+    mapping.fields.get_mut(&MappingField::Description).unwrap().index = 1;
+    let jobs = replay(&mapping, &raw, &base_url());
+    assert!(jobs.iter().all(|job| {
+        job.description
+            .as_deref()
+            .is_some_and(|d| d.contains("senior developer"))
+    }));
+
+    // Index 0 selects the title clamp: description equals the title text.
+    mapping.fields.get_mut(&MappingField::Description).unwrap().index = 0;
+    let jobs = replay(&mapping, &raw, &base_url());
+    assert!(
+        jobs.iter()
+            .all(|job| job.description.as_deref() == job.title.as_deref())
+    );
+}
+
+#[test]
+fn replay_html_description_captures_sanitized_html_and_formatted_text() {
+    let mapping = mapping(
+        SourceKind::Html,
+        ".job-card",
+        &[
+            (MappingField::Title, "h2 a", None),
+            (MappingField::Url, "h2 a", Some("href")),
+            (
+                MappingField::Description,
+                "div.air3-line-clamp-wrapper.clamp.mb-3",
+                None,
+            ),
+        ],
+    );
+    let raw = r#"<html><body><article class="job-card"><h2><a href="/jobs/1">Dev One</a></h2><div class="air3-line-clamp-wrapper clamp mb-3"><p>First <strong>bold</strong> para.</p><ul><li>One</li><li>Two</li></ul><script>evil()</script><a href="javascript:alert(1)" onclick="evil()">bad</a></div></article></body></html>"#;
+
+    let jobs = replay(&mapping, raw, &base_url());
+
+    assert_eq!(jobs.len(), 1);
+    let description = jobs[0].description.as_deref().unwrap_or_default();
+    assert!(
+        description.contains("First bold para."),
+        "formatted text missing para: {description:?}"
+    );
+    assert!(
+        description.contains("• One"),
+        "formatted text missing bullet: {description:?}"
+    );
+    assert!(!description.contains('<'), "text should be tag-free: {description:?}");
+
+    let html = jobs[0].description_html.as_deref().unwrap_or_default();
+    assert!(html.contains("<strong>bold</strong>"), "html missing strong: {html}");
+    assert!(html.contains("<li>One</li>"), "html missing list item: {html}");
+    assert!(!html.contains("evil"), "script/handler leaked into html: {html}");
+    assert!(
+        !html.contains("javascript:"),
+        "javascript href leaked into html: {html}"
+    );
+}
+
+#[test]
+fn normalize_promotes_metadata_description_and_salary_into_fields() {
+    let mut mapping = mapping(
+        SourceKind::Json,
+        "/jobs",
+        &[(MappingField::Title, "/title", None), (MappingField::Url, "/url", None)],
+    );
+    mapping.metadata.insert(
+        "description".into(),
+        FieldMapping {
+            select: "/body".into(),
+            attr: None,
+            many: false,
+            index: 0,
+        },
+    );
+    mapping.metadata.insert(
+        "salary".into(),
+        FieldMapping {
+            select: "/price".into(),
+            attr: None,
+            many: false,
+            index: 0,
+        },
+    );
+    mapping.metadata.insert(
+        "skills".into(),
+        FieldMapping {
+            select: "/skills".into(),
+            attr: None,
+            many: true,
+            index: 0,
+        },
+    );
+
+    app::services::job_scan::mapping::normalize_mapping(&mut mapping);
+
+    assert_eq!(mapping.fields[&MappingField::Description].select, "/body");
+    assert_eq!(mapping.fields[&MappingField::Salary].select, "/price");
+    assert!(!mapping.metadata.contains_key("description"));
+    assert!(!mapping.metadata.contains_key("salary"));
+    assert!(mapping.metadata.contains_key("skills"));
+}
+
+// --- Task 5: gathering orchestration ---
+
+struct FakeSourceFetcher {
+    results: StdMutex<VecDeque<Result<SourceFetch, FetchError>>>,
+    calls: StdMutex<Vec<bool>>,
+}
+
+impl FakeSourceFetcher {
+    fn new(results: Vec<Result<SourceFetch, FetchError>>) -> Self {
+        Self {
+            results: StdMutex::new(results.into()),
+            calls: StdMutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<bool> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl SourceFetcher for FakeSourceFetcher {
+    async fn fetch_source(&self, _url: &Url, prefer_browser: bool) -> Result<SourceFetch, FetchError> {
+        self.calls.lock().unwrap().push(prefer_browser);
+        self.results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("scripted fetch result exhausted")
+    }
+}
+
+fn html_mapping() -> SourceMapping {
+    mapping(
+        SourceKind::Html,
+        ".job-card",
+        &[
+            (MappingField::Title, "h2 a", None),
+            (MappingField::Url, "h2 a", Some("href")),
+            (MappingField::Company, ".company", None),
+            (MappingField::Description, ".desc", None),
+        ],
+    )
+}
+
+fn json_mapping() -> SourceMapping {
+    mapping(
+        SourceKind::Json,
+        "/jobs",
+        &[
+            (MappingField::Title, "/title", None),
+            (MappingField::Url, "/url", None),
+            (MappingField::Description, "/description", None),
+        ],
+    )
+}
+
+fn source_fetch(body: &str, content_type: &str) -> SourceFetch {
+    SourceFetch {
+        final_url: base_url(),
+        body: body.into(),
+        content_type: content_type.into(),
+        used_browser: false,
+    }
+}
+
+fn html_body(range: std::ops::RangeInclusive<u32>) -> String {
+    let cards: Vec<String> = range
+        .map(|i| {
+            format!(
+                r#"<div class="job-card"><h2><a href="/jobs/{i}">Rust Dev {i}</a></h2><span class="company">Acme</span><p class="desc">Desc {i}</p></div>"#
+            )
+        })
+        .collect();
+
+    format!("<html><body>{}</body></html>", cards.join(""))
+}
+
+async fn insert_source(
+    url: &str,
+    kind: Option<SourceKind>,
+    mapping: Option<SourceMapping>,
+    hash: Option<String>,
+) -> laravel::Result<ScanSource> {
+    let user = User::factory().create().await?;
+
+    create!(ScanSource {
+        user_id: user.id,
+        url: url,
+        enabled: true,
+        kind,
+        needs_browser: false,
+        mapping: mapping.map(Json),
+        body_hash: hash,
+        favicon_attempted_at: Some(laravel::now().timestamp()),
+    })
+    .await
+}
+
+async fn insert_pipeline_for(
+    source: &ScanSource,
+    url: &str,
+    status: PipelineStatus,
+    fetched_at: Option<Timestamp>,
+    started_at: Option<Timestamp>,
+) -> laravel::Result<Pipeline> {
+    create!(Pipeline {
+        url: url,
+        original_url: url,
+        source_url: Some(source.url.clone()),
+        source_id: Some(source.id),
+        status,
+        payload: None::<serde_json::Value>,
+        error: None::<String>,
+        fetched_at,
+        evaluation_started_at: started_at,
+    })
+    .await
+}
+
+async fn source_pipelines(source_id: i64) -> laravel::Result<Vec<Pipeline>> {
+    Pipeline::query().filter(Pipeline::source_id.eq(source_id)).get().await
+}
+
+#[laravel::test]
+async fn first_run_replays_stored_mapping_and_inserts_rows(_app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let body = html_body(1..=3);
+    let source = insert_source("https://example.com/listings", None, Some(html_mapping()), None).await?;
+    let fetcher = FakeSourceFetcher::new(vec![Ok(source_fetch(&body, "text/html"))]);
+
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+
+    assert_eq!(outcome.inserted, 3);
+
+    // Also closes Task 1's deferred minor: a populated mapping round-trips through the DB.
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    assert_eq!(reloaded.kind, Some(SourceKind::Html));
+    assert_eq!(reloaded.body_hash.as_deref(), Some(body_hash(&body).as_str()));
+    assert_eq!(reloaded.mapping.as_ref().map(|m| m.0.clone()), Some(html_mapping()));
+    assert!(reloaded.last_error.is_none());
+    assert!(reloaded.last_fetched_at.is_some());
+
+    let pipelines = source_pipelines(source.id).await?;
+    assert_eq!(pipelines.len(), 3);
+    assert!(pipelines.iter().all(|p| p.status == PipelineStatus::Fetched));
+    assert!(pipelines.iter().all(|p| p.source_id == Some(source.id)));
+
+    let first = Pipeline::first_where(Pipeline::url.eq("https://example.com/jobs/1"))
+        .await?
+        .unwrap();
+    assert_eq!(first.payload.as_ref().unwrap()["title"], "Rust Dev 1");
+    assert_eq!(first.payload.as_ref().unwrap()["page_type"], "job");
+    assert_eq!(first.payload.as_ref().unwrap()["raw_text"], "Desc 1");
+
+    assert!(Scan::query().get().await?.is_empty());
+    queue.assert_nothing_pushed();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn unchanged_body_second_run_inserts_nothing(_app: Application) -> laravel::Result<()> {
+    let body = html_body(1..=2);
+    let source = insert_source("https://example.com/listings", None, Some(html_mapping()), None).await?;
+    let fetcher = FakeSourceFetcher::new(vec![
+        Ok(source_fetch(&body, "text/html")),
+        Ok(source_fetch(&body, "text/html")),
+    ]);
+
+    execute_fetch_source(&source, &fetcher, false).await?;
+
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    let second = execute_fetch_source(&reloaded, &fetcher, false).await?;
+
+    assert_eq!(second.inserted, 0);
+    assert_eq!(source_pipelines(source.id).await?.len(), 2);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn changed_body_with_mapping_replays_without_learning(_app: Application) -> laravel::Result<()> {
+    let old_body = html_body(1..=2);
+    let new_body = html_body(3..=4);
+    let source = insert_source(
+        "https://example.com/listings",
+        Some(SourceKind::Html),
+        Some(html_mapping()),
+        Some(body_hash(&old_body)),
+    )
+    .await?;
+    let fetcher = FakeSourceFetcher::new(vec![Ok(source_fetch(&new_body, "text/html"))]);
+
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+
+    assert_eq!(outcome.inserted, 2);
+
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    assert_eq!(reloaded.body_hash.as_deref(), Some(body_hash(&new_body).as_str()));
+    assert_eq!(reloaded.mapping.as_ref().map(|m| m.0.clone()), Some(html_mapping()));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn structure_break_sets_repick_error_and_keeps_staged_rows_and_mapping(_app: Application) -> laravel::Result<()> {
+    let old_mapping = mapping(
+        SourceKind::Html,
+        ".old-card",
+        &[
+            (MappingField::Title, "h2 a", None),
+            (MappingField::Url, "h2 a", Some("href")),
+        ],
+    );
+    let body = r#"<html><body>
+        <div class="new-card"><h2><a href="/jobs/new1">New One</a></h2></div>
+        <div class="new-card"><h2><a href="/jobs/new2">New Two</a></h2></div>
+    </body></html>"#;
+    let source = insert_source(
+        "https://example.com/listings",
+        Some(SourceKind::Html),
+        Some(old_mapping.clone()),
+        Some(body_hash("previous body")),
+    )
+    .await?;
+    let staged = insert_pipeline_for(
+        &source,
+        "https://example.com/jobs/old",
+        PipelineStatus::Fetched,
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let fetcher = FakeSourceFetcher::new(vec![Ok(source_fetch(body, "text/html"))]);
+
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+
+    assert_eq!(outcome.inserted, 0);
+
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    assert_eq!(reloaded.mapping.as_ref().map(|m| m.0.clone()), Some(old_mapping));
+    assert!(
+        reloaded.last_error.as_deref().is_some_and(|e| e.contains("re-pick")),
+        "unexpected error: {:?}",
+        reloaded.last_error
+    );
+    assert!(Pipeline::find(staged.id).await?.is_some());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn intake_drains_15_per_run_until_consumed(_app: Application) -> laravel::Result<()> {
+    let jobs: Vec<String> = (1..=40)
+        .map(|i| format!(r#"{{"title":"Job {i}","url":"https://example.com/jobs/{i}","description":"Desc {i}"}}"#))
+        .collect();
+    let body = format!(r#"{{"jobs":[{}]}}"#, jobs.join(","));
+    let source = insert_source(
+        "https://example.com/jobs.json",
+        Some(SourceKind::Json),
+        Some(json_mapping()),
+        None,
+    )
+    .await?;
+    let fetcher = FakeSourceFetcher::new(vec![
+        Ok(source_fetch(&body, "application/json")),
+        Ok(source_fetch(&body, "application/json")),
+        Ok(source_fetch(&body, "application/json")),
+    ]);
+
+    let first = execute_fetch_source(&source, &fetcher, false).await?;
+    assert_eq!(first.inserted, 15);
+    assert!(ScanSource::find_or_fail(source.id).await?.body_hash.is_none());
+
+    let second_source = ScanSource::find_or_fail(source.id).await?;
+    let second = execute_fetch_source(&second_source, &fetcher, false).await?;
+    assert_eq!(second.inserted, 15);
+    assert!(ScanSource::find_or_fail(source.id).await?.body_hash.is_none());
+
+    let third_source = ScanSource::find_or_fail(source.id).await?;
+    let third = execute_fetch_source(&third_source, &fetcher, false).await?;
+    assert_eq!(third.inserted, 10);
+    assert_eq!(
+        ScanSource::find_or_fail(source.id).await?.body_hash.as_deref(),
+        Some(body_hash(&body).as_str())
+    );
+
+    assert_eq!(source_pipelines(source.id).await?.len(), 40);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn fetches_are_retained_beyond_fifty_without_pruning(_app: Application) -> laravel::Result<()> {
+    let body = html_body(99..=99);
+    let source = insert_source(
+        "https://example.com/listings",
+        Some(SourceKind::Html),
+        Some(html_mapping()),
+        None,
+    )
+    .await?;
+    let now = laravel::now();
+
+    let stale_claimed = insert_pipeline_for(
+        &source,
+        "https://example.com/jobs/stale-claimed",
+        PipelineStatus::Fetched,
+        Some(now.minus(121.minutes()).timestamp()),
+        Some(now.minus(16.minutes()).timestamp()),
+    )
+    .await?;
+    let fresh = insert_pipeline_for(
+        &source,
+        "https://example.com/jobs/fresh",
+        PipelineStatus::Fetched,
+        Some(now.minus(120.minutes()).timestamp()),
+        Some(now.timestamp()),
+    )
+    .await?;
+    let oldest_plain = insert_pipeline_for(
+        &source,
+        "https://example.com/jobs/oldest-plain",
+        PipelineStatus::Fetched,
+        Some(now.minus(119.minutes()).timestamp()),
+        None,
+    )
+    .await?;
+    for i in 0..48 {
+        let url = format!("https://example.com/jobs/seed-{i}");
+        insert_pipeline_for(
+            &source,
+            &url,
+            PipelineStatus::Fetched,
+            Some(now.minus((118 - i).minutes()).timestamp()),
+            None,
+        )
+        .await?;
+    }
+    let evaluated = create!(Pipeline {
+        url: "https://example.com/jobs/evaluated",
+        original_url: "https://example.com/jobs/evaluated",
+        source_url: Some(source.url.clone()),
+        source_id: Some(source.id),
+        status: PipelineStatus::Evaluated,
+        payload: None::<serde_json::Value>,
+        error: None::<String>,
+        fetched_at: Some(now.minus(180.minutes()).timestamp()),
+        evaluated_at: Some(now.timestamp()),
+    })
+    .await?;
+
+    let fetcher = FakeSourceFetcher::new(vec![Ok(source_fetch(&body, "text/html"))]);
+
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+
+    assert_eq!(outcome.inserted, 1);
+    assert!(Pipeline::find(stale_claimed.id).await?.is_some());
+    assert!(Pipeline::find(fresh.id).await?.is_some());
+    assert!(Pipeline::find(evaluated.id).await?.is_some());
+    assert!(Pipeline::find(oldest_plain.id).await?.is_some());
+
+    let fetched = Pipeline::query()
+        .filter(Pipeline::source_id.eq(source.id))
+        .filter(Pipeline::status.eq(PipelineStatus::Fetched))
+        .get()
+        .await?;
+    assert_eq!(fetched.len(), 52);
+    assert!(fetched.iter().any(|p| p.url == "https://example.com/jobs/99"));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn fetch_saves_apply_url_href_and_metadata_into_payload(_app: Application) -> laravel::Result<()> {
+    let body = r#"<html><body><div class="job-card"><h2><a href="/jobs/1">Rust Dev 1</a></h2><span class="company">Acme</span><p class="desc">Desc 1</p><a class="apply" href="/apply/1">Apply now</a><span class="skills">Rust, SQL</span></div></body></html>"#;
+    let mut picked = html_mapping();
+    picked.fields.insert(
+        MappingField::ApplyUrl,
+        FieldMapping {
+            select: "a.apply".into(),
+            attr: Some("href".into()),
+            many: false,
+            index: 0,
+        },
+    );
+    picked.metadata.insert(
+        "skills".into(),
+        FieldMapping {
+            select: ".skills".into(),
+            attr: None,
+            many: false,
+            index: 0,
+        },
+    );
+    let source = insert_source(
+        "https://example.com/listings",
+        Some(SourceKind::Html),
+        Some(picked),
+        None,
+    )
+    .await?;
+    let fetcher = FakeSourceFetcher::new(vec![Ok(source_fetch(body, "text/html"))]);
+
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+
+    assert_eq!(outcome.inserted, 1);
+    let pipeline = Pipeline::first_where(Pipeline::url.eq("https://example.com/jobs/1"))
+        .await?
+        .expect("inserted pipeline");
+    let payload = pipeline.payload.expect("payload");
+    assert_eq!(payload["apply_url"], "https://example.com/apply/1");
+    assert_eq!(payload["skills"], "Rust, SQL");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn fetch_failure_records_error_and_preserves_mapping_and_hash(_app: Application) -> laravel::Result<()> {
+    let previous_hash = body_hash("previous body");
+    let source = insert_source(
+        "https://example.com/listings",
+        Some(SourceKind::Html),
+        Some(html_mapping()),
+        Some(previous_hash.clone()),
+    )
+    .await?;
+    let fetcher = FakeSourceFetcher::new(vec![Err(FetchError::RenderedTooLittle(
+        "Please sign in to continue".into(),
+    ))]);
+
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+
+    assert_eq!(outcome.inserted, 0);
+
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    assert_eq!(reloaded.mapping.as_ref().map(|m| m.0.clone()), Some(html_mapping()));
+    assert_eq!(reloaded.body_hash.as_deref(), Some(previous_hash.as_str()));
+    assert!(reloaded.last_fetched_at.is_some());
+    assert!(
+        reloaded.last_error.as_deref().unwrap_or("").contains("scan:login"),
+        "got: {:?}",
+        reloaded.last_error
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn browser_success_persists_needs_browser(_app: Application) -> laravel::Result<()> {
+    let body = html_body(1..=1);
+    let source = insert_source(
+        "https://example.com/listings",
+        Some(SourceKind::Html),
+        Some(html_mapping()),
+        None,
+    )
+    .await?;
+    let mut fetched = source_fetch(&body, "text/html");
+    fetched.used_browser = true;
+    let fetcher = FakeSourceFetcher::new(vec![Ok(fetched)]);
+
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+
+    assert_eq!(outcome.inserted, 1);
+    assert_eq!(fetcher.calls(), vec![false]);
+
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    assert!(reloaded.needs_browser);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn sources_fetch_dispatches_one_job_per_enabled_source(_app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let enabled = insert_source("https://example.com/enabled", None, None, None).await?;
+    let mut disabled = insert_source("https://example.com/disabled", None, None, None).await?;
+    update!(disabled { enabled: false }).await?;
+
+    let dispatched = dispatch_enabled_sources(false).await?;
+
+    assert_eq!(dispatched, 1);
+    queue.assert_pushed_where::<FetchScanSource>(|job| job.scan_source_id == enabled.id && !job.force_favicon);
+    queue.assert_not_pushed_where::<FetchScanSource>(|job| job.scan_source_id == disabled.id);
+    queue.assert_pushed_times::<FetchScanSource>(1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn known_json_or_xml_kind_suppresses_browser_escalation_on_403(_app: Application) -> laravel::Result<()> {
+    for kind in [SourceKind::Json, SourceKind::Xml] {
+        let http = client::fake().with(
+            "example.com/feed",
+            client::response()
+                .status(403)
+                .header("content-type", "text/plain")
+                .body("forbidden"),
+        );
+        let app_config = laravel::config();
+        let scan_config = ScanConfig {
+            fetcher: "auto".into(),
+            window: "minimized".into(),
+            profile_dir: "storage/browser-profile".into(),
+            executable: None,
+            ws_url: None,
+            debug_port: 7002,
+            timeout_seconds: 30,
+            settle_ms: 1200,
+            no_sandbox: false,
+            user_agent: None,
+        };
+        let fetcher = LiveSourceFetcher::new(&scan_config, &app_config.app.base_path, Some(kind)).unwrap();
+
+        let result = fetcher
+            .fetch_source(&Url::parse("https://example.com/feed").unwrap(), false)
+            .await;
+
+        assert!(
+            matches!(result, Err(FetchError::Status(403))),
+            "kind {kind:?}: got {result:?}"
+        );
+        http.assert_sent_count(1);
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn browser_mode_goes_http_first_for_known_json_or_xml_kind(_app: Application) -> laravel::Result<()> {
+    for (kind, content_type, body) in [
+        (SourceKind::Json, "application/json", r#"{"jobs":[]}"#),
+        (
+            SourceKind::Xml,
+            "application/xml",
+            r#"<?xml version="1.0"?><rss version="2.0"><channel/></rss>"#,
+        ),
+    ] {
+        let http = client::fake().with(
+            "example.com/feed",
+            client::response()
+                .status(200)
+                .header("content-type", content_type)
+                .body(body),
+        );
+        let app_config = laravel::config();
+        let scan_config = ScanConfig {
+            fetcher: "browser".into(),
+            window: "minimized".into(),
+            profile_dir: "storage/browser-profile".into(),
+            executable: None,
+            ws_url: None,
+            debug_port: 7002,
+            timeout_seconds: 30,
+            settle_ms: 1200,
+            no_sandbox: false,
+            user_agent: None,
+        };
+        let fetcher = LiveSourceFetcher::new(&scan_config, &app_config.app.base_path, Some(kind)).unwrap();
+
+        let fetched = fetcher
+            .fetch_source(&Url::parse("https://example.com/feed").unwrap(), false)
+            .await
+            .unwrap_or_else(|error| panic!("kind {kind:?}: expected HTTP fetch, got {error:?}"));
+
+        assert!(!fetched.used_browser, "kind {kind:?}: browser must not be used");
+        assert_eq!(fetched.body, body, "kind {kind:?}");
+        http.assert_sent_count(1);
+    }
+
+    Ok(())
+}
+
+// --- Task 6: manual evaluation dispatch + job ---
+
+fn fake_evaluation() -> Evaluation {
+    Evaluation {
+        score: 4.2,
+        decision: Decision::Apply,
+        archetype: "full_stack".into(),
+        confidence: Confidence::High,
+        summary: "Strong fit".into(),
+        dimensions: vec![],
+        strengths: vec!["Rust".into()],
+        gaps: vec![],
+        red_flags: vec![],
+        requirements: vec![],
+        next_action: "Apply".into(),
+    }
+}
+
+fn staged_payload(description: Option<String>) -> JobPayload {
+    JobPayload {
+        title: Some("Staged Title".into()),
+        company: Some("Staged Co".into()),
+        location: Some("Staged Loc".into()),
+        description,
+        employment_type: None,
+        salary: None,
+        posted_at: None,
+        apply_url: Some("https://example.com/apply".into()),
+        page_type: PageType::Job,
+        raw_text: "staged raw".into(),
+        extra: Default::default(),
+    }
+}
+
+async fn insert_fetched_pipeline(
+    url: &str,
+    status: PipelineStatus,
+    payload: Option<JobPayload>,
+    started_at: Option<Timestamp>,
+    evaluated_at: Option<Timestamp>,
+) -> laravel::Result<Pipeline> {
+    let payload_value = payload.map(|p| serde_json::to_value(p).unwrap());
+
+    create!(Pipeline {
+        url: url,
+        original_url: url,
+        source_url: Some("https://example.com/listings"),
+        status: status,
+        payload: payload_value,
+        error: None::<String>,
+        fetched_at: Some(laravel::now().timestamp()),
+        evaluation_started_at: started_at,
+        evaluated_at: evaluated_at,
+    })
+    .await
+}
+
+struct FakeEvalSource {
+    fetch_calls: AtomicUsize,
+    extract_calls: AtomicUsize,
+    score_calls: AtomicUsize,
+    extraction: StdMutex<PageExtraction>,
+    score_error: StdMutex<Option<String>>,
+    scored_jobs: StdMutex<Vec<JobPayload>>,
+    probe_pipeline_id: StdMutex<Option<i64>>,
+    probed_started_at: StdMutex<Option<Option<Timestamp>>>,
+}
+
+impl FakeEvalSource {
+    fn new(extraction: PageExtraction) -> Self {
+        Self {
+            fetch_calls: AtomicUsize::new(0),
+            extract_calls: AtomicUsize::new(0),
+            score_calls: AtomicUsize::new(0),
+            extraction: StdMutex::new(extraction),
+            score_error: StdMutex::new(None),
+            scored_jobs: StdMutex::new(Vec::new()),
+            probe_pipeline_id: StdMutex::new(None),
+            probed_started_at: StdMutex::new(None),
+        }
+    }
+
+    fn fail_score(&self, message: &str) {
+        *self.score_error.lock().unwrap() = Some(message.into());
+    }
+
+    fn probe_started_at(&self, pipeline_id: i64) {
+        *self.probe_pipeline_id.lock().unwrap() = Some(pipeline_id);
+    }
+
+    fn fetch_calls(&self) -> usize {
+        self.fetch_calls.load(Ordering::SeqCst)
+    }
+
+    fn extract_calls(&self) -> usize {
+        self.extract_calls.load(Ordering::SeqCst)
+    }
+
+    fn score_calls(&self) -> usize {
+        self.score_calls.load(Ordering::SeqCst)
+    }
+
+    fn scored_jobs(&self) -> Vec<JobPayload> {
+        self.scored_jobs.lock().unwrap().clone()
+    }
+
+    fn probed_started_at(&self) -> Option<Option<Timestamp>> {
+        *self.probed_started_at.lock().unwrap()
+    }
+}
+
+impl JobSource for FakeEvalSource {
+    async fn fetch(&self, url: &Url) -> Result<FetchedPage, FetchError> {
+        self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+
+        let probe_pipeline_id = *self.probe_pipeline_id.lock().unwrap();
+        if let Some(pipeline_id) = probe_pipeline_id
+            && let Ok(Some(row)) = Pipeline::find(pipeline_id).await
+        {
+            *self.probed_started_at.lock().unwrap() = Some(row.evaluation_started_at);
+        }
+
+        Ok(FetchedPage {
+            final_url: url.clone(),
+            text: "posting page text".into(),
+            raw: "posting page text".into(),
+            content_type: "text/html".into(),
+        })
+    }
+
+    async fn extract(&self, _text: &str, _source_url: &str) -> Result<PageExtraction, AiError> {
+        self.extract_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.extraction.lock().unwrap().clone())
+    }
+
+    async fn score(&self, _cv: &Cv, job: &JobPayload) -> Result<Evaluation, AiError> {
+        self.score_calls.fetch_add(1, Ordering::SeqCst);
+        self.scored_jobs.lock().unwrap().push(job.clone());
+
+        match self.score_error.lock().unwrap().as_deref() {
+            Some(message) => Err(AiError::Request(message.into())),
+            None => Ok(fake_evaluation()),
+        }
+    }
+
+    fn model_id(&self) -> &str {
+        "test/model"
+    }
+}
+
+fn eval_job_extraction() -> PageExtraction {
+    PageExtraction {
+        page_type: PageType::Job,
+        reason: None,
+        jobs: vec![ExtractedJob {
+            url: None,
+            title: Some("Extracted Title".into()),
+            company: None,
+            location: None,
+            description: Some("extracted description".into()),
+            employment_type: None,
+            salary: None,
+            posted_at: None,
+            apply_url: None,
+            metadata: Default::default(),
+            description_html: None,
+        }],
+    }
+}
+
+#[laravel::test]
+async fn evaluation_scores_from_payload_description_without_fetching(_app: Application) -> laravel::Result<()> {
+    let payload = staged_payload(Some("d".repeat(600)));
+    let pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/rich",
+        PipelineStatus::Fetched,
+        Some(payload),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let source = FakeEvalSource::new(eval_job_extraction());
+
+    execute_evaluate_pipeline(&pipeline, &source).await?;
+
+    assert_eq!(source.fetch_calls(), 0);
+    assert_eq!(source.extract_calls(), 0);
+    assert_eq!(source.score_calls(), 1);
+
+    let reloaded = Pipeline::find_or_fail(pipeline.id).await?;
+    assert_eq!(reloaded.status, PipelineStatus::Evaluated);
+    assert!(reloaded.evaluated_at.is_some());
+    assert!(reloaded.evaluation_started_at.is_none());
+    assert!(reloaded.error.is_none());
+    assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_some());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn evaluation_fetches_extracts_and_scores_thin_payload(_app: Application) -> laravel::Result<()> {
+    let pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/thin",
+        PipelineStatus::Fetched,
+        Some(staged_payload(Some("short snippet".into()))),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let source = FakeEvalSource::new(eval_job_extraction());
+
+    execute_evaluate_pipeline(&pipeline, &source).await?;
+
+    assert_eq!(source.fetch_calls(), 1);
+    assert_eq!(source.extract_calls(), 1);
+    assert_eq!(source.score_calls(), 1);
+
+    let scored = source.scored_jobs();
+    assert_eq!(scored.len(), 1);
+    assert_eq!(scored[0].title.as_deref(), Some("Extracted Title"));
+    assert_eq!(scored[0].company.as_deref(), Some("Staged Co"));
+    assert_eq!(scored[0].description.as_deref(), Some("extracted description"));
+
+    let reloaded = Pipeline::find_or_fail(pipeline.id).await?;
+    assert_eq!(reloaded.status, PipelineStatus::Evaluated);
+    assert!(reloaded.evaluated_at.is_some());
+    assert!(reloaded.evaluation_started_at.is_none());
+    assert_eq!(reloaded.payload.as_ref().unwrap()["title"], "Extracted Title");
+    assert_eq!(reloaded.payload.as_ref().unwrap()["company"], "Staged Co");
+    assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_some());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn not_job_extraction_marks_skipped_and_preserves_payload(_app: Application) -> laravel::Result<()> {
+    let staged = staged_payload(Some("short snippet".into()));
+    let pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/not-a-job",
+        PipelineStatus::Fetched,
+        Some(staged.clone()),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let source = FakeEvalSource::new(PageExtraction {
+        page_type: PageType::NotJob,
+        reason: Some("Company about page".into()),
+        jobs: vec![],
+    });
+
+    execute_evaluate_pipeline(&pipeline, &source).await?;
+
+    let reloaded = Pipeline::find_or_fail(pipeline.id).await?;
+    assert_eq!(reloaded.status, PipelineStatus::Skipped);
+    assert!(reloaded.evaluation_started_at.is_none());
+    assert!(reloaded.evaluated_at.is_none());
+    assert!(
+        reloaded.error.as_deref().unwrap_or("").contains("Company about page"),
+        "got: {:?}",
+        reloaded.error
+    );
+    assert_eq!(reloaded.payload, Some(serde_json::to_value(&staged).unwrap()));
+    assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_none());
+
+    let listing_pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/listing",
+        PipelineStatus::Fetched,
+        Some(staged_payload(Some("short snippet".into()))),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let listing_source = FakeEvalSource::new(PageExtraction {
+        page_type: PageType::Listing,
+        reason: None,
+        jobs: vec![],
+    });
+
+    execute_evaluate_pipeline(&listing_pipeline, &listing_source).await?;
+
+    let listing_reloaded = Pipeline::find_or_fail(listing_pipeline.id).await?;
+    assert_eq!(listing_reloaded.status, PipelineStatus::Skipped);
+    assert!(listing_reloaded.evaluation_started_at.is_none());
+    assert!(
+        listing_reloaded
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("nested listing"),
+        "got: {:?}",
+        listing_reloaded.error
+    );
+    assert_eq!(listing_reloaded.payload.as_ref().unwrap()["title"], "Staged Title");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn score_failure_keeps_row_fetched_and_retryable(_app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let staged = staged_payload(Some("d".repeat(600)));
+    let pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/retryable",
+        PipelineStatus::Fetched,
+        Some(staged.clone()),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let source = FakeEvalSource::new(eval_job_extraction());
+    source.fail_score("provider down");
+
+    execute_evaluate_pipeline(&pipeline, &source).await?;
+
+    let reloaded = Pipeline::find_or_fail(pipeline.id).await?;
+    assert_eq!(reloaded.status, PipelineStatus::Fetched);
+    assert!(reloaded.evaluation_started_at.is_none());
+    assert!(
+        reloaded.error.as_deref().unwrap_or("").contains("provider down"),
+        "got: {:?}",
+        reloaded.error
+    );
+    assert_eq!(reloaded.payload, Some(serde_json::to_value(&staged).unwrap()));
+    assert!(reloaded.evaluated_at.is_none());
+    assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_none());
+
+    let dispatched = dispatch_evaluation(&reloaded).await?;
+    assert_eq!(dispatched, EvalDispatch::Dispatched);
+    queue.assert_pushed_where::<EvaluatePipeline>(|job| job.pipeline_id == pipeline.id);
+    assert!(
+        Pipeline::find_or_fail(pipeline.id)
+            .await?
+            .evaluation_started_at
+            .is_some()
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn dispatch_guard_blocks_fresh_claim_and_allows_stale(_app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let now = laravel::now();
+
+    let fresh = insert_fetched_pipeline(
+        "https://example.com/jobs/fresh-claim",
+        PipelineStatus::Fetched,
+        Some(staged_payload(None)),
+        Some(now.timestamp()),
+        None,
+    )
+    .await?;
+
+    let blocked = dispatch_evaluation(&fresh).await?;
+    assert_eq!(blocked, EvalDispatch::AlreadyEvaluating);
+    queue.assert_nothing_pushed();
+
+    let stale_started = now.minus(16.minutes()).timestamp();
+    let stale = insert_fetched_pipeline(
+        "https://example.com/jobs/stale-claim",
+        PipelineStatus::Fetched,
+        Some(staged_payload(None)),
+        Some(stale_started),
+        None,
+    )
+    .await?;
+
+    let allowed = dispatch_evaluation(&stale).await?;
+    assert_eq!(allowed, EvalDispatch::Dispatched);
+    queue.assert_pushed_where::<EvaluatePipeline>(|job| job.pipeline_id == stale.id);
+
+    let reloaded = Pipeline::find_or_fail(stale.id).await?;
+    assert!(reloaded.evaluation_started_at.is_some_and(|s| s > stale_started));
+
+    let evaluated = insert_fetched_pipeline(
+        "https://example.com/jobs/already-evaluated",
+        PipelineStatus::Evaluated,
+        Some(staged_payload(None)),
+        None,
+        Some(now.timestamp()),
+    )
+    .await?;
+
+    let refused = dispatch_evaluation(&evaluated).await?;
+    assert_eq!(refused, EvalDispatch::AlreadyEvaluated);
+    queue.assert_pushed_times::<EvaluatePipeline>(1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn execution_refreshes_started_at(_app: Application) -> laravel::Result<()> {
+    let stale_started = laravel::now().minus(16.minutes()).timestamp();
+    let pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/refresh-claim",
+        PipelineStatus::Fetched,
+        Some(staged_payload(Some("short snippet".into()))),
+        Some(stale_started),
+        None,
+    )
+    .await?;
+    let source = FakeEvalSource::new(eval_job_extraction());
+    source.probe_started_at(pipeline.id);
+
+    execute_evaluate_pipeline(&pipeline, &source).await?;
+
+    let probed = source
+        .probed_started_at()
+        .expect("fetch should have probed the pipeline row");
+    assert!(
+        probed.is_some_and(|started| started > stale_started),
+        "probed: {probed:?}, stale: {stale_started:?}"
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn missing_cv_profile_is_retryable_error_state(_app: Application) -> laravel::Result<()> {
+    let pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/no-cv",
+        PipelineStatus::Fetched,
+        Some(staged_payload(Some("d".repeat(600)))),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+
+    for cv in Cv::query().get().await? {
+        cv.delete().await?;
+    }
+
+    let source = FakeEvalSource::new(eval_job_extraction());
+    execute_evaluate_pipeline(&pipeline, &source).await?;
+
+    assert_eq!(source.fetch_calls(), 0);
+    assert_eq!(source.score_calls(), 0);
+
+    let reloaded = Pipeline::find_or_fail(pipeline.id).await?;
+    assert_eq!(reloaded.status, PipelineStatus::Fetched);
+    assert!(reloaded.evaluation_started_at.is_none());
+    assert!(
+        reloaded.error.as_deref().unwrap_or("").contains("base CV"),
+        "got: {:?}",
+        reloaded.error
+    );
+    assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_none());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn manual_scan_sets_evaluated_at(_app: Application) -> laravel::Result<()> {
+    let cv = Cv::query()
+        .filter(Cv::cv_type.eq(CvType::FullStackDeveloper))
+        .first_or_fail()
+        .await?;
+    let source = FakeEvalSource::new(eval_job_extraction());
+
+    scan_url(
+        &source,
+        &cv,
+        "https://example.com/jobs/manual",
+        &ScanOptions {
+            force: false,
+            max_jobs: 20,
+        },
+    )
+    .await?;
+
+    let pipeline = Pipeline::first_where(Pipeline::url.eq("https://example.com/jobs/manual"))
+        .await?
+        .unwrap();
+    assert_eq!(pipeline.status, PipelineStatus::Evaluated);
+    assert!(pipeline.evaluated_at.is_some());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn forced_manual_rescore_failure_clears_evaluated_at(_app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let cv = Cv::query()
+        .filter(Cv::cv_type.eq(CvType::FullStackDeveloper))
+        .first_or_fail()
+        .await?;
+    let url = "https://example.com/jobs/manual-retry";
+
+    let ok_source = FakeEvalSource::new(eval_job_extraction());
+    scan_url(
+        &ok_source,
+        &cv,
+        url,
+        &ScanOptions {
+            force: false,
+            max_jobs: 20,
+        },
+    )
+    .await?;
+
+    let pipeline = Pipeline::first_where(Pipeline::url.eq(url)).await?.unwrap();
+    assert_eq!(pipeline.status, PipelineStatus::Evaluated);
+    assert!(pipeline.evaluated_at.is_some());
+    assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_some());
+
+    let failing = FakeEvalSource::new(eval_job_extraction());
+    failing.fail_score("provider down");
+    scan_url(
+        &failing,
+        &cv,
+        url,
+        &ScanOptions {
+            force: true,
+            max_jobs: 20,
+        },
+    )
+    .await?;
+
+    let reloaded = Pipeline::find_or_fail(pipeline.id).await?;
+    assert_eq!(reloaded.status, PipelineStatus::Fetched);
+    assert!(reloaded.evaluated_at.is_none(), "stale evaluated_at must be cleared");
+    assert!(
+        reloaded.error.as_deref().unwrap_or("").contains("provider down"),
+        "got: {:?}",
+        reloaded.error
+    );
+    assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_none());
+
+    let dispatched = dispatch_evaluation(&reloaded).await?;
+    assert_eq!(dispatched, EvalDispatch::Dispatched);
+    queue.assert_pushed_where::<EvaluatePipeline>(|job| job.pipeline_id == pipeline.id);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn batch_evaluate_dispatches_and_counts(_app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+
+    let first = insert_fetched_pipeline(
+        "https://example.com/jobs/batch-1",
+        PipelineStatus::Fetched,
+        Some(staged_payload(None)),
+        None,
+        None,
+    )
+    .await?;
+    let second = insert_fetched_pipeline(
+        "https://example.com/jobs/batch-2",
+        PipelineStatus::Fetched,
+        Some(staged_payload(None)),
+        None,
+        None,
+    )
+    .await?;
+    let evaluating = insert_fetched_pipeline(
+        "https://example.com/jobs/batch-3",
+        PipelineStatus::Fetched,
+        Some(staged_payload(None)),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+
+    let counts = dispatch_evaluations(vec![first.clone(), second.clone(), evaluating]).await?;
+
+    assert_eq!(counts.dispatched, 2);
+    assert_eq!(counts.already_evaluating, 1);
+    assert_eq!(counts.already_evaluated, 0);
+    assert_eq!(counts.failed, 0);
+    queue.assert_pushed_where::<EvaluatePipeline>(|job| job.pipeline_id == first.id);
+    queue.assert_pushed_where::<EvaluatePipeline>(|job| job.pipeline_id == second.id);
+    queue.assert_pushed_times::<EvaluatePipeline>(2);
+
+    Ok(())
+}
+
+// --- Task 7: HTTP layer + dashboard visibility ---
+
+async fn insert_http_source(user: &User, url: &str) -> laravel::Result<ScanSource> {
+    create!(ScanSource {
+        user_id: user.id,
+        url: url,
+    })
+    .await
+}
+
+async fn insert_http_pipeline(
+    source: Option<&ScanSource>,
+    url: &str,
+    status: PipelineStatus,
+    fetched_at: Option<Timestamp>,
+    started_at: Option<Timestamp>,
+    evaluated_at: Option<Timestamp>,
+    company: Option<&str>,
+) -> laravel::Result<Pipeline> {
+    let mut payload = staged_payload(None);
+    payload.company = company.map(str::to_string);
+
+    create!(Pipeline {
+        url: url,
+        original_url: url,
+        source_url: source.map(|s| s.url.clone()),
+        source_id: source.map(|s| s.id),
+        status,
+        payload: Some(serde_json::to_value(payload)?),
+        error: None::<String>,
+        fetched_at,
+        evaluation_started_at: started_at,
+        evaluated_at,
+    })
+    .await
+}
+
+#[laravel::test]
+async fn adding_a_source_normalizes_and_dispatches_first_fetch(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let queue = queue::fake();
+
+    app.post("/admin/scheduled-scans")
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .form([("url", "HTTP://Example.COM/Feed/?utm_source=x#frag")])
+        .await
+        .assert_redirect();
+
+    let source = ScanSource::query().first_or_fail().await?;
+    assert_eq!(source.user_id, user.id);
+    assert_eq!(source.url, "https://example.com/Feed");
+    assert!(source.enabled);
+    queue.assert_pushed_where::<FetchScanSource>(|job| job.scan_source_id == source.id && job.force_favicon);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn adding_invalid_or_nonpublic_url_is_rejected(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let queue = queue::fake();
+
+    app.post("/admin/scheduled-scans")
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .form([("url", "not a url")])
+        .await
+        .assert_redirect_back_with_errors(&["url"]);
+
+    app.post("/admin/scheduled-scans")
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .form([("url", "http://127.0.0.1/feed")])
+        .await
+        .assert_redirect_back_with_errors(&["url"]);
+
+    assert_eq!(ScanSource::query().count().await?, 0);
+    queue.assert_nothing_pushed();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn adding_duplicate_url_for_same_user_is_rejected(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    insert_http_source(&user, "https://example.com/feed").await?;
+    let queue = queue::fake();
+
+    app.post("/admin/scheduled-scans")
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .form([("url", "https://example.com/feed?utm_source=x")])
+        .await
+        .assert_redirect_back_with_errors(&["url"]);
+
+    assert_eq!(ScanSource::query().count().await?, 1);
+    queue.assert_nothing_pushed();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn same_url_for_another_user_is_allowed(app: Application) -> laravel::Result<()> {
+    let first = User::factory().create().await?;
+    let second = User::factory().create().await?;
+    insert_http_source(&first, "https://example.com/feed").await?;
+    let queue = queue::fake();
+
+    app.post("/admin/scheduled-scans")
+        .acting_as(&second)
+        .from("/admin/scheduled-scans")
+        .form([("url", "https://example.com/feed")])
+        .await
+        .assert_redirect();
+
+    assert_eq!(
+        ScanSource::query()
+            .filter(ScanSource::url.eq("https://example.com/feed"))
+            .count()
+            .await?,
+        2
+    );
+    queue.assert_pushed::<FetchScanSource>();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn index_lists_only_own_sources_with_counts(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let other = User::factory().create().await?;
+    let now = laravel::now();
+
+    let first = insert_http_source(&user, "https://example.com/a").await?;
+    insert_http_pipeline(
+        Some(&first),
+        "https://example.com/jobs/a1",
+        PipelineStatus::Fetched,
+        Some(now.timestamp()),
+        None,
+        None,
+        Some("Acme"),
+    )
+    .await?;
+    insert_http_pipeline(
+        Some(&first),
+        "https://example.com/jobs/a2",
+        PipelineStatus::Fetched,
+        Some(now.timestamp()),
+        None,
+        None,
+        Some("Acme"),
+    )
+    .await?;
+    insert_http_pipeline(
+        Some(&first),
+        "https://example.com/jobs/a-old",
+        PipelineStatus::Fetched,
+        Some(now.minus(3.hours()).timestamp()),
+        None,
+        None,
+        Some("Acme"),
+    )
+    .await?;
+    insert_http_pipeline(
+        Some(&first),
+        "https://example.com/jobs/a3",
+        PipelineStatus::Evaluated,
+        Some(now.timestamp()),
+        None,
+        Some(now.timestamp()),
+        Some("Acme"),
+    )
+    .await?;
+    let second = insert_http_source(&user, "https://example.com/b").await?;
+    let foreign = insert_http_source(&other, "https://example.com/c").await?;
+    for i in 0..5 {
+        insert_http_pipeline(
+            Some(&foreign),
+            &format!("https://example.com/jobs/c{i}"),
+            PipelineStatus::Fetched,
+            Some(now.timestamp()),
+            None,
+            None,
+            Some("Acme"),
+        )
+        .await?;
+    }
+
+    let response = app.get("/admin/scheduled-scans").acting_as(&user).await;
+    let page = response.assert_ok().assert_inertia();
+
+    assert_eq!(page.page().component.as_str(), "admin/ScheduledScans");
+    page.has_count("sources", 2)
+        .equals("sources.0.id", first.id)
+        .equals("sources.0.fetched_count", 3)
+        .equals("sources.0.fresh_count", 2)
+        .equals("sources.1.id", second.id)
+        .equals("sources.1.fetched_count", 0)
+        .equals("sources.1.fresh_count", 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn matched_tags_are_computed_server_side_beyond_the_excerpt(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let source = insert_http_source(&user, "https://example.com/feed").await?;
+    create!(ScanSourceSettings {
+        scan_source_id: source.id,
+        start_folded: true,
+        tags: Json(vec!["rust".to_string(), "remote".to_string()]),
+    })
+    .await?;
+
+    let description = format!("{} then Rust at the end", "x ".repeat(200));
+    let make_payload = || JobPayload {
+        title: Some("Dev Role".into()),
+        company: Some("Acme".into()),
+        location: None,
+        description: Some(description.clone()),
+        employment_type: None,
+        salary: None,
+        posted_at: None,
+        apply_url: None,
+        page_type: PageType::Job,
+        raw_text: String::new(),
+        extra: Default::default(),
+    };
+    let now = laravel::now();
+    let scheduled = create!(Pipeline {
+        url: "https://example.com/jobs/deep",
+        original_url: "https://example.com/jobs/deep",
+        source_url: Some(source.url.clone()),
+        source_id: Some(source.id),
+        status: PipelineStatus::Fetched,
+        payload: Some(serde_json::to_value(make_payload())?),
+        error: None::<String>,
+        fetched_at: Some(now.timestamp()),
+        evaluation_started_at: None::<Timestamp>,
+        evaluated_at: None::<Timestamp>,
+    })
+    .await?;
+    let manual = create!(Pipeline {
+        url: "https://example.com/jobs/manual",
+        original_url: "https://example.com/jobs/manual",
+        source_url: None::<String>,
+        source_id: None::<i64>,
+        status: PipelineStatus::Fetched,
+        payload: Some(serde_json::to_value(make_payload())?),
+        error: None::<String>,
+        fetched_at: Some(now.timestamp()),
+        evaluation_started_at: None::<Timestamp>,
+        evaluated_at: None::<Timestamp>,
+    })
+    .await?;
+
+    let items = app
+        .get(format!("/admin/scheduled-scans/{}/items?tab=new", source.id))
+        .acting_as(&user)
+        .await;
+    items.assert_ok();
+    assert_eq!(items.json()["data"][0]["matched_tags"], serde_json::json!(["rust"]));
+
+    let detail = app
+        .get(format!("/admin/pipelines/{}", scheduled.id))
+        .acting_as(&user)
+        .await;
+    detail.assert_ok();
+    assert_eq!(detail.json()["matched_tags"], serde_json::json!(["rust"]));
+
+    let detail = app
+        .get(format!("/admin/pipelines/{}", manual.id))
+        .acting_as(&user)
+        .await;
+    detail.assert_ok();
+    assert_eq!(detail.json()["matched_tags"], serde_json::json!([]));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn items_tabs_separate_fetched_and_evaluated_desc_with_search(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let source = insert_http_source(&user, "https://example.com/feed").await?;
+    let now = laravel::now();
+
+    for i in 0..30 {
+        let company = if i >= 25 { "SpecialCo" } else { "OtherCo" };
+        insert_http_pipeline(
+            Some(&source),
+            &format!("https://example.com/jobs/{i}"),
+            PipelineStatus::Fetched,
+            Some(now.minus(i.minutes()).timestamp()),
+            None,
+            None,
+            Some(company),
+        )
+        .await?;
+    }
+    for i in 0..2 {
+        insert_http_pipeline(
+            Some(&source),
+            &format!("https://example.com/jobs/evaluated-{i}"),
+            PipelineStatus::Evaluated,
+            Some(now.timestamp()),
+            None,
+            Some(now.timestamp()),
+            Some("SpecialCo"),
+        )
+        .await?;
+    }
+
+    let page1 = app
+        .get(format!("/admin/scheduled-scans/{}/items?page=1", source.id))
+        .acting_as(&user)
+        .await;
+    page1.assert_ok();
+    let body = page1.json();
+    assert_eq!(body["total"], 30);
+    assert_eq!(body["page"], 1);
+    assert_eq!(body["per_page"], 25);
+    assert_eq!(body["last_page"], 2);
+    assert_eq!(body["data"].as_array().unwrap().len(), 25);
+    assert_eq!(body["data"][0]["url"], "https://example.com/jobs/0");
+    assert_eq!(body["data"][0]["company"], "OtherCo");
+    assert_eq!(body["data"][0]["status"], "fetched");
+    assert!(body["data"][0]["evaluated_at"].is_null());
+    let urls: Vec<&str> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["url"].as_str().unwrap())
+        .collect();
+    assert!(!urls.iter().any(|url| url.contains("evaluated")));
+
+    let page2 = app
+        .get(format!("/admin/scheduled-scans/{}/items?page=2", source.id))
+        .acting_as(&user)
+        .await;
+    page2.assert_ok();
+    let body = page2.json();
+    assert_eq!(body["total"], 30);
+    assert_eq!(body["data"].as_array().unwrap().len(), 5);
+    let page2_data = body["data"].as_array().unwrap();
+    assert_eq!(page2_data.last().unwrap()["url"], "https://example.com/jobs/29");
+    assert_eq!(page2_data.last().unwrap()["status"], "fetched");
+
+    let evaluated_tab = app
+        .get(format!(
+            "/admin/scheduled-scans/{}/items?tab=evaluated&q=SpecialCo",
+            source.id
+        ))
+        .acting_as(&user)
+        .await;
+    evaluated_tab.assert_ok();
+    let body = evaluated_tab.json();
+    assert_eq!(body["total"], 2);
+    assert_eq!(body["last_page"], 1);
+    assert_eq!(body["data"][0]["url"], "https://example.com/jobs/evaluated-1");
+    assert_eq!(body["data"][0]["status"], "evaluated");
+    assert!(body["data"][0]["evaluated_at"].is_string());
+    assert_eq!(body["data"][1]["url"], "https://example.com/jobs/evaluated-0");
+
+    let search = app
+        .get(format!("/admin/scheduled-scans/{}/items?q=SpecialCo", source.id))
+        .acting_as(&user)
+        .await;
+    search.assert_ok();
+    let body = search.json();
+    assert_eq!(body["total"], 5);
+    assert_eq!(body["last_page"], 1);
+    assert!(
+        body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["company"] == "SpecialCo")
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn source_settings_patch_upserts_and_delete_resets(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let source = insert_http_source(&user, "https://example.com/feed").await?;
+
+    let page = app.get("/admin/scheduled-scans").acting_as(&user).await;
+    page.assert_ok()
+        .assert_inertia()
+        .equals("sources.0.settings.start_folded", true);
+
+    let response = app
+        .patch(format!("/admin/scheduled-scans/{}/settings", source.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .json(serde_json::json!({ "settings": { "start_folded": false, "pinned_at": null } }))
+        .await;
+    response.assert_ok();
+    assert_eq!(response.json()["start_folded"], false);
+    let row = ScanSourceSettings::first_where(ScanSourceSettings::scan_source_id.eq(source.id))
+        .await?
+        .expect("settings row created");
+    assert!(!row.start_folded);
+
+    let response = app
+        .patch(format!("/admin/scheduled-scans/{}/settings", source.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .json(serde_json::json!({ "settings": { "start_folded": true, "pinned_at": null } }))
+        .await;
+    response.assert_ok();
+    let rows = ScanSourceSettings::query()
+        .filter(ScanSourceSettings::scan_source_id.eq(source.id))
+        .get()
+        .await?;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].start_folded);
+
+    let response = app
+        .patch(format!("/admin/scheduled-scans/{}/settings", source.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .json(serde_json::json!({ "settings": { "start_folded": true, "tags": [" Rust ", "rust", "SQL"], "pinned_at": null } }))
+        .await;
+    response.assert_ok();
+    assert_eq!(response.json()["start_folded"], true);
+    assert_eq!(response.json()["tags"], serde_json::json!(["Rust", "SQL"]));
+    let row = ScanSourceSettings::first_where(ScanSourceSettings::scan_source_id.eq(source.id))
+        .await?
+        .expect("settings row");
+    assert_eq!(row.tags.0, vec!["Rust".to_string(), "SQL".to_string()]);
+
+    let page = app.get("/admin/scheduled-scans").acting_as(&user).await;
+    page.assert_ok()
+        .assert_inertia()
+        .equals("sources.0.settings.start_folded", true)
+        .equals("sources.0.settings.tags", serde_json::json!(["Rust", "SQL"]));
+
+    let pinned_at = "2026-12-11T10:00:00.000Z";
+    let response = app
+        .patch(format!("/admin/scheduled-scans/{}/settings", source.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .json(serde_json::json!({ "settings": { "start_folded": true, "tags": ["Rust", "SQL"], "pinned_at": pinned_at } }))
+        .await;
+    response.assert_ok();
+    assert!(
+        response.json()["pinned_at"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("2026-12-11T10:00:00"))
+    );
+    let row = ScanSourceSettings::first_where(ScanSourceSettings::scan_source_id.eq(source.id))
+        .await?
+        .expect("settings row");
+    assert!(row.pinned_at.is_some());
+    let pinned_before = row.pinned_at;
+
+    let response = app
+        .patch(format!("/admin/scheduled-scans/{}/settings", source.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .json(serde_json::json!({ "settings": { "start_folded": true, "tags": ["Rust"], "pinned_at": pinned_at } }))
+        .await;
+    response.assert_ok();
+    let row = ScanSourceSettings::first_where(ScanSourceSettings::scan_source_id.eq(source.id))
+        .await?
+        .expect("settings row");
+    assert_eq!(row.tags.0, vec!["Rust".to_string()]);
+    assert_eq!(row.pinned_at, pinned_before);
+
+    let response = app
+        .patch(format!("/admin/scheduled-scans/{}/settings", source.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .json(serde_json::json!({ "settings": { "start_folded": true, "tags": ["Rust"] } }))
+        .await;
+    response.assert_ok();
+    assert!(
+        response.json()["pinned_at"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("2026-12-11T10:00:00"))
+    );
+    let row = ScanSourceSettings::first_where(ScanSourceSettings::scan_source_id.eq(source.id))
+        .await?
+        .expect("settings row");
+    assert_eq!(row.pinned_at, pinned_before);
+
+    let response = app
+        .patch(format!("/admin/scheduled-scans/{}/settings", source.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .json(serde_json::json!({ "settings": { "start_folded": true, "tags": ["Rust"], "pinned_at": null } }))
+        .await;
+    response.assert_ok();
+    assert!(response.json()["pinned_at"].is_null());
+    let row = ScanSourceSettings::first_where(ScanSourceSettings::scan_source_id.eq(source.id))
+        .await?
+        .expect("settings row");
+    assert!(row.pinned_at.is_none());
+
+    let response = app
+        .delete(format!("/admin/scheduled-scans/{}/settings", source.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .await;
+    response.assert_ok();
+    assert_eq!(response.json()["start_folded"], true);
+    assert_eq!(response.json()["tags"], serde_json::json!([]));
+    assert!(response.json()["pinned_at"].is_null());
+    assert!(
+        ScanSourceSettings::first_where(ScanSourceSettings::scan_source_id.eq(source.id))
+            .await?
+            .is_none()
+    );
+
+    let other = User::factory().create().await?;
+    app.patch(format!("/admin/scheduled-scans/{}/settings", source.id))
+        .acting_as(&other)
+        .from("/admin/scheduled-scans")
+        .json(serde_json::json!({ "settings": { "start_folded": false, "pinned_at": null } }))
+        .await
+        .assert_status(404);
+    app.delete(format!("/admin/scheduled-scans/{}/settings", source.id))
+        .acting_as(&other)
+        .from("/admin/scheduled-scans")
+        .await
+        .assert_status(404);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn pinned_sources_sort_first_newest_first(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let first = insert_http_source(&user, "https://a.example.com/feed").await?;
+    let second = insert_http_source(&user, "https://b.example.com/feed").await?;
+
+    for (source, pinned_at) in [
+        (&first, "2026-12-11T10:00:00.000Z"),
+        (&second, "2026-12-11T11:00:00.000Z"),
+    ] {
+        app.patch(format!("/admin/scheduled-scans/{}/settings", source.id))
+            .acting_as(&user)
+            .from("/admin/scheduled-scans")
+            .json(serde_json::json!({ "settings": { "start_folded": true, "tags": [], "pinned_at": pinned_at } }))
+            .await
+            .assert_ok();
+    }
+
+    let page = app.get("/admin/scheduled-scans").acting_as(&user).await;
+    page.assert_ok()
+        .assert_inertia()
+        .equals("sources.0.id", second.id)
+        .equals("sources.1.id", first.id);
+
+    app.patch(format!("/admin/scheduled-scans/{}/settings", second.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .json(serde_json::json!({ "settings": { "start_folded": true, "tags": [], "pinned_at": null } }))
+        .await
+        .assert_ok();
+
+    let page = app.get("/admin/scheduled-scans").acting_as(&user).await;
+    page.assert_ok()
+        .assert_inertia()
+        .equals("sources.0.id", first.id)
+        .equals("sources.1.id", second.id);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn cross_user_source_routes_404(app: Application) -> laravel::Result<()> {
+    let owner = User::factory().create().await?;
+    let other = User::factory().create().await?;
+    let source = insert_http_source(&owner, "https://example.com/feed").await?;
+
+    app.get(format!("/admin/scheduled-scans/{}/items", source.id))
+        .acting_as(&other)
+        .await
+        .assert_status(404);
+
+    app.get(format!("/admin/scheduled-scans/{}/favicon", source.id))
+        .acting_as(&other)
+        .await
+        .assert_status(404);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn delete_source_cascades_and_redirects(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let cv = Cv::query()
+        .filter(Cv::cv_type.eq(CvType::FullStackDeveloper))
+        .first_or_fail()
+        .await?;
+    let source = insert_http_source(&user, "https://example.com/feed").await?;
+    let pipeline = insert_http_pipeline(
+        Some(&source),
+        "https://example.com/jobs/1",
+        PipelineStatus::Evaluated,
+        Some(laravel::now().timestamp()),
+        None,
+        Some(laravel::now().timestamp()),
+        Some("Acme"),
+    )
+    .await?;
+    let scan = create!(Scan {
+        pipeline_id: pipeline.id,
+        cv_id: cv.id,
+        score: 4.0,
+        decision: Decision::Apply,
+        archetype: "test",
+        confidence: Confidence::High,
+        summary: "test",
+        evaluation: Json(fake_evaluation()),
+        model: "test/model",
+        evaluated_at: laravel::now(),
+    })
+    .await?;
+
+    app.delete(format!("/admin/scheduled-scans/{}", source.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .await
+        .assert_redirect();
+
+    assert!(ScanSource::find(source.id).await?.is_none());
+    assert!(Pipeline::find(pipeline.id).await?.is_none());
+    assert!(Scan::find(scan.id).await?.is_none());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn toggle_refresh_dispatch_expected_jobs(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let source = create!(ScanSource {
+        user_id: user.id,
+        url: "https://example.com/feed",
+        kind: Some(SourceKind::Html),
+        mapping: Some(Json(html_mapping())),
+        body_hash: Some("abc123".to_string()),
+    })
+    .await?;
+    let queue = queue::fake();
+
+    app.patch(format!("/admin/scheduled-scans/{}", source.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .json(serde_json::json!({ "enabled": false }))
+        .await
+        .assert_redirect();
+    assert!(!ScanSource::find_or_fail(source.id).await?.enabled);
+    queue.assert_nothing_pushed();
+
+    app.post(format!("/admin/scheduled-scans/{}/refresh", source.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .await
+        .assert_redirect();
+    queue.assert_pushed_where::<FetchScanSource>(|job| job.scan_source_id == source.id && job.force_favicon);
+
+    queue.assert_pushed_times::<FetchScanSource>(1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn batch_evaluate_counts_foreign_and_manual_pipelines_as_failed(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let other = User::factory().create().await?;
+    let own_source = insert_http_source(&user, "https://example.com/own").await?;
+    let foreign_source = insert_http_source(&other, "https://example.com/foreign").await?;
+    let now = laravel::now();
+
+    let dispatchable = insert_http_pipeline(
+        Some(&own_source),
+        "https://example.com/jobs/own",
+        PipelineStatus::Fetched,
+        Some(now.timestamp()),
+        None,
+        None,
+        Some("Acme"),
+    )
+    .await?;
+    let foreign = insert_http_pipeline(
+        Some(&foreign_source),
+        "https://example.com/jobs/foreign",
+        PipelineStatus::Fetched,
+        Some(now.timestamp()),
+        None,
+        None,
+        Some("Acme"),
+    )
+    .await?;
+    let manual = insert_http_pipeline(
+        None,
+        "https://example.com/jobs/manual",
+        PipelineStatus::Fetched,
+        Some(now.timestamp()),
+        None,
+        None,
+        Some("Acme"),
+    )
+    .await?;
+    let evaluated = insert_http_pipeline(
+        Some(&own_source),
+        "https://example.com/jobs/evaluated",
+        PipelineStatus::Evaluated,
+        Some(now.timestamp()),
+        None,
+        Some(now.timestamp()),
+        Some("Acme"),
+    )
+    .await?;
+    let queue = queue::fake();
+
+    let response = app
+        .post("/admin/scheduled-scans/evaluate")
+        .acting_as(&user)
+        .json(serde_json::json!({
+            "pipeline_ids": [dispatchable.id, foreign.id, manual.id, evaluated.id, dispatchable.id + 1_000_000],
+        }))
+        .await;
+    response.assert_ok();
+    let body = response.json();
+    assert_eq!(body["dispatched"], 1);
+    assert_eq!(body["already_evaluating"], 0);
+    assert_eq!(body["already_evaluated"], 0);
+    assert_eq!(body["failed"], 4);
+
+    queue.assert_pushed_where::<EvaluatePipeline>(|job| job.pipeline_id == dispatchable.id);
+    queue.assert_pushed_times::<EvaluatePipeline>(1);
+    assert!(
+        Pipeline::find_or_fail(dispatchable.id)
+            .await?
+            .evaluation_started_at
+            .is_some()
+    );
+    assert!(
+        Pipeline::find_or_fail(foreign.id)
+            .await?
+            .evaluation_started_at
+            .is_none()
+    );
+    assert!(Pipeline::find_or_fail(manual.id).await?.evaluation_started_at.is_none());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn evaluate_all_dispatches_only_dispatchable_rows(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let source = insert_http_source(&user, "https://example.com/feed").await?;
+    let now = laravel::now();
+
+    for i in 0..2 {
+        insert_http_pipeline(
+            Some(&source),
+            &format!("https://example.com/jobs/plain-{i}"),
+            PipelineStatus::Fetched,
+            Some(now.timestamp()),
+            None,
+            None,
+            Some("Acme"),
+        )
+        .await?;
+    }
+    insert_http_pipeline(
+        Some(&source),
+        "https://example.com/jobs/evaluating",
+        PipelineStatus::Fetched,
+        Some(now.timestamp()),
+        Some(now.timestamp()),
+        None,
+        Some("Acme"),
+    )
+    .await?;
+    insert_http_pipeline(
+        Some(&source),
+        "https://example.com/jobs/stale",
+        PipelineStatus::Fetched,
+        Some(now.timestamp()),
+        Some(now.minus(16.minutes()).timestamp()),
+        None,
+        Some("Acme"),
+    )
+    .await?;
+    insert_http_pipeline(
+        Some(&source),
+        "https://example.com/jobs/evaluated",
+        PipelineStatus::Evaluated,
+        Some(now.timestamp()),
+        None,
+        Some(now.timestamp()),
+        Some("Acme"),
+    )
+    .await?;
+    insert_http_pipeline(
+        Some(&source),
+        "https://example.com/jobs/skipped",
+        PipelineStatus::Skipped,
+        Some(now.timestamp()),
+        None,
+        None,
+        Some("Acme"),
+    )
+    .await?;
+    let queue = queue::fake();
+
+    let response = app
+        .post(format!("/admin/scheduled-scans/{}/evaluate-all", source.id))
+        .acting_as(&user)
+        .await;
+    response.assert_ok();
+    let body = response.json();
+    assert_eq!(body["dispatched"], 3);
+    assert_eq!(body["already_evaluating"], 1);
+    assert_eq!(body["already_evaluated"], 0);
+    assert_eq!(body["failed"], 0);
+    queue.assert_pushed_times::<EvaluatePipeline>(3);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn favicon_serves_generated_svg_with_day_cache_when_missing(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let source = insert_http_source(&user, "https://example.com/feed").await?;
+
+    let response = app
+        .get(format!("/admin/scheduled-scans/{}/favicon", source.id))
+        .acting_as(&user)
+        .await;
+    response.assert_ok();
+    response.assert_header_contains("content-type", "image/svg+xml");
+    response.assert_header_contains("cache-control", "max-age=86400");
+    response.assert_header_missing("content-disposition");
+    assert!(response.text().contains("<svg"), "got: {}", response.text());
+    assert!(response.text().contains(">E<"), "got: {}", response.text());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn favicon_serves_stored_bytes_immutable_when_present(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let relative = format!("storage/app/favicons/task7-test-{unique}.png");
+    let full_path = laravel::config().app.base_path.join(&relative);
+    std::fs::create_dir_all(full_path.parent().unwrap())?;
+    std::fs::write(&full_path, b"fake-png-bytes")?;
+
+    let source = create!(ScanSource {
+        user_id: user.id,
+        url: "https://example.com/feed",
+        favicon_path: Some(relative.clone()),
+        favicon_type: Some("image/png".to_string()),
+    })
+    .await?;
+
+    let response = app
+        .get(format!("/admin/scheduled-scans/{}/favicon", source.id))
+        .acting_as(&user)
+        .await;
+    let _ = std::fs::remove_file(&full_path);
+
+    response.assert_ok();
+    response.assert_header("content-type", "image/png");
+    response.assert_header_contains("cache-control", "max-age=31536000");
+    response.assert_header_contains("cache-control", "immutable");
+    response.assert_header_missing("content-disposition");
+    assert_eq!(response.text(), "fake-png-bytes");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn scan_map_excludes_staged_rows_but_includes_evaluated(_app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let source = insert_http_source(&user, "https://example.com/feed").await?;
+    let day_from: Timestamp = "2026-12-06T00:00:00Z".parse().unwrap();
+    let day_to: Timestamp = "2026-12-07T00:00:00Z".parse().unwrap();
+    let fetched_at: Timestamp = "2026-12-05T10:00:00Z".parse().unwrap();
+    let evaluated_at: Timestamp = "2026-12-06T09:00:00Z".parse().unwrap();
+
+    let staged = create!(Pipeline {
+        url: "https://example.com/jobs/staged",
+        original_url: "https://example.com/jobs/staged",
+        source_url: Some(source.url.clone()),
+        source_id: Some(source.id),
+        status: PipelineStatus::Fetched,
+        payload: None::<serde_json::Value>,
+        error: None::<String>,
+        fetched_at: Some(day_from),
+        updated_at: day_from,
+    })
+    .await?;
+    let evaluated = create!(Pipeline {
+        url: "https://example.com/jobs/evaluated",
+        original_url: "https://example.com/jobs/evaluated",
+        source_url: Some(source.url.clone()),
+        source_id: Some(source.id),
+        status: PipelineStatus::Evaluated,
+        payload: None::<serde_json::Value>,
+        error: None::<String>,
+        fetched_at: Some(fetched_at),
+        evaluated_at: Some(evaluated_at),
+        updated_at: evaluated_at,
+    })
+    .await?;
+
+    let entries = app::services::scan_map::load(day_from, day_to).await?;
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].pipeline_id, evaluated.id);
+    assert_ne!(entries[0].pipeline_id, staged.id);
+    assert_eq!(entries[0].evaluated_at, Some(evaluated_at));
+    assert_eq!(entries[0].display_at, evaluated_at);
+
+    Ok(())
+}
+
+// --- Metadata capture, mapping versioning, and card enrichment ---
+
+#[laravel::test]
+async fn gather_stores_metadata_and_description_in_payload(_app: Application) -> laravel::Result<()> {
+    let mut learned = mapping(
+        SourceKind::Json,
+        "/jobs",
+        &[
+            (MappingField::Title, "/title", None),
+            (MappingField::Url, "/url", None),
+            (MappingField::Description, "/body", None),
+            (MappingField::Salary, "/price", None),
+        ],
+    );
+    learned.metadata.insert(
+        "skills".into(),
+        FieldMapping {
+            select: "/skills".into(),
+            attr: None,
+            many: true,
+            index: 0,
+        },
+    );
+    learned.metadata.insert(
+        "client_location".into(),
+        FieldMapping {
+            select: "/client/location".into(),
+            attr: None,
+            many: false,
+            index: 0,
+        },
+    );
+    let body = r#"{"jobs":[{"title":"Rust Dev","url":"https://example.com/jobs/1","body":"Build APIs.","price":"$90k","skills":["Rust","Tokio"],"client":{"location":"Berlin"}}]}"#;
+    let source = insert_source(
+        "https://example.com/feed.json",
+        Some(SourceKind::Json),
+        Some(learned),
+        None,
+    )
+    .await?;
+    let fetcher = FakeSourceFetcher::new(vec![Ok(source_fetch(body, "application/json"))]);
+
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+
+    assert_eq!(outcome.inserted, 1);
+    let pipelines = source_pipelines(source.id).await?;
+    assert_eq!(pipelines.len(), 1);
+    let payload: JobPayload = serde_json::from_value(pipelines[0].payload.clone().unwrap())?;
+    assert_eq!(payload.description.as_deref(), Some("Build APIs."));
+    assert_eq!(payload.salary.as_deref(), Some("$90k"));
+    assert_eq!(
+        payload.extra.get("skills").and_then(|v| v.as_str()),
+        Some("Rust, Tokio")
+    );
+    assert_eq!(
+        payload.extra.get("client_location").and_then(|v| v.as_str()),
+        Some("Berlin")
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn items_page_exposes_description_salary_and_capped_metadata(_app: Application) -> laravel::Result<()> {
+    let source = insert_source("https://example.com/listings", Some(SourceKind::Html), None, None).await?;
+    let mut extra = serde_json::Map::new();
+    for i in 0..13 {
+        extra.insert(format!("key{i}"), serde_json::Value::String("x".repeat(250)));
+    }
+    extra.insert("count".into(), serde_json::json!(42));
+    let payload = JobPayload {
+        title: Some("Rust Dev".into()),
+        company: Some("Acme".into()),
+        location: None,
+        description: Some("d".repeat(500)),
+        employment_type: None,
+        salary: Some("$90k".into()),
+        posted_at: None,
+        apply_url: None,
+        page_type: PageType::Job,
+        raw_text: String::new(),
+        extra,
+    };
+    let mut pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/meta",
+        PipelineStatus::Fetched,
+        Some(payload),
+        None,
+        None,
+    )
+    .await?;
+    update!(pipeline {
+        source_id: Some(source.id)
+    })
+    .await?;
+
+    let page = app::support::scan_sources::items_page(&source, 1, "", "new").await?;
+
+    assert_eq!(page.data.len(), 1);
+    let card = &page.data[0];
+    assert_eq!(card.description.as_ref().map(|d| d.chars().count()), Some(300));
+    assert_eq!(card.salary.as_deref(), Some("$90k"));
+    assert_eq!(card.metadata.len(), 12);
+    assert!(card.metadata.values().all(|v| v.chars().count() == 200));
+    assert!(!card.metadata.contains_key("count"));
+
+    Ok(())
+}
+
+// --- Edit source URL ---
+
+#[laravel::test]
+async fn editing_source_url_resets_learning_deletes_staged_and_dispatches(_app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let mut source = insert_source(
+        "https://example.com/old",
+        Some(SourceKind::Html),
+        Some(html_mapping()),
+        Some(body_hash("old body")),
+    )
+    .await?;
+    let now = laravel::now().timestamp();
+    insert_pipeline_for(
+        &source,
+        "https://example.com/jobs/staged",
+        PipelineStatus::Fetched,
+        Some(now),
+        None,
+    )
+    .await?;
+    insert_pipeline_for(
+        &source,
+        "https://example.com/jobs/done",
+        PipelineStatus::Evaluated,
+        Some(now),
+        None,
+    )
+    .await?;
+    let user = User::find_or_fail(source.user_id).await?;
+
+    update_source_url(&user, &mut source, "https://example.com/new-feed").await?;
+
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    assert_eq!(reloaded.url, "https://example.com/new-feed");
+    assert!(reloaded.mapping.is_none());
+    assert!(reloaded.body_hash.is_none());
+    assert!(reloaded.kind.is_none());
+    assert!(!reloaded.needs_browser);
+
+    let remaining = source_pipelines(source.id).await?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].status, PipelineStatus::Evaluated);
+
+    queue.assert_pushed_where::<FetchScanSource>(|job| job.scan_source_id == source.id && job.force_favicon);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn editing_source_to_same_url_keeps_staged_rows_and_mapping(_app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let mut source = insert_source(
+        "https://example.com/feed",
+        Some(SourceKind::Json),
+        Some(json_mapping()),
+        Some(body_hash("body")),
+    )
+    .await?;
+    insert_pipeline_for(
+        &source,
+        "https://example.com/jobs/staged",
+        PipelineStatus::Fetched,
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let user = User::find_or_fail(source.user_id).await?;
+
+    update_source_url(&user, &mut source, "https://example.com/feed?utm_source=x").await?;
+
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    assert_eq!(reloaded.url, "https://example.com/feed");
+    assert!(reloaded.mapping.is_some());
+    assert_eq!(reloaded.kind, Some(SourceKind::Json));
+    assert!(reloaded.body_hash.is_none());
+    assert_eq!(source_pipelines(source.id).await?.len(), 1);
+    queue.assert_pushed_where::<FetchScanSource>(|job| job.scan_source_id == source.id);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn editing_source_url_query_only_keeps_mapping_and_staged_rows(_app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let mut source = insert_source(
+        "https://example.com/feed?per_page=10",
+        Some(SourceKind::Html),
+        Some(html_mapping()),
+        Some(body_hash("body")),
+    )
+    .await?;
+    update!(source { needs_browser: true }).await?;
+    insert_pipeline_for(
+        &source,
+        "https://example.com/jobs/staged",
+        PipelineStatus::Fetched,
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let user = User::find_or_fail(source.user_id).await?;
+
+    update_source_url(&user, &mut source, "https://example.com/feed?per_page=50").await?;
+
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    assert_eq!(reloaded.url, "https://example.com/feed?per_page=50");
+    assert!(reloaded.mapping.is_some());
+    assert_eq!(reloaded.kind, Some(SourceKind::Html));
+    assert!(reloaded.needs_browser);
+    assert!(reloaded.body_hash.is_none());
+    assert_eq!(source_pipelines(source.id).await?.len(), 1);
+    queue.assert_pushed_where::<FetchScanSource>(|job| job.scan_source_id == source.id);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn patching_source_url_validates_and_rejects_duplicates(app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let source = insert_source("https://example.com/feed", None, None, None).await?;
+    let other = insert_source("https://example.com/other", None, None, None).await?;
+    let user = User::find_or_fail(source.user_id).await?;
+    // Point `other` at the same user so the duplicate check applies.
+    let mut other = other;
+    update!(other { user_id: user.id }).await?;
+
+    app.patch(format!("/admin/scheduled-scans/{}", other.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .form(vec![("url", "https://example.com/feed")])
+        .await
+        .assert_redirect_back_with_errors(&["url"]);
+
+    app.patch(format!("/admin/scheduled-scans/{}", other.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .form(vec![("url", "http://127.0.0.1/feed")])
+        .await
+        .assert_redirect_back_with_errors(&["url"]);
+
+    app.patch(format!("/admin/scheduled-scans/{}", other.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .form(vec![("url", "https://example.com/edited")])
+        .await
+        .assert_redirect();
+
+    let reloaded = ScanSource::find_or_fail(other.id).await?;
+    assert_eq!(reloaded.url, "https://example.com/edited");
+    queue.assert_pushed_where::<FetchScanSource>(|job| job.scan_source_id == other.id && job.force_favicon);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn saving_picked_mapping_promotes_metadata_fields_and_dispatches(app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let user = User::factory().create().await?;
+    let source = create!(ScanSource {
+        user_id: user.id,
+        url: "https://example.com/feed.json",
+        body_hash: Some("oldhash".to_string()),
+    })
+    .await?;
+
+    let mapping = serde_json::json!({
+        "kind": "json",
+        "list": "/jobs",
+        "fields": {
+            "title": { "select": "/title" },
+            "url": { "select": "/url" }
+        },
+        "metadata": {
+            "description": { "select": "/body" },
+            "salary": { "select": "/price" },
+            "skills": { "select": "/skills", "many": true }
+        },
+        "version": 3
+    });
+    app.post(format!("/admin/scheduled-scans/{}/mapping", source.id))
+        .acting_as(&user)
+        .json(serde_json::json!({ "mapping": mapping }))
+        .await
+        .assert_ok();
+
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    let stored = reloaded.mapping.as_ref().expect("mapping stored").0.clone();
+    assert_eq!(stored.version, PICKED_MAPPING_VERSION);
+    assert_eq!(stored.fields[&MappingField::Description].select, "/body");
+    assert_eq!(stored.fields[&MappingField::Salary].select, "/price");
+    assert!(stored.metadata.contains_key("skills"));
+    assert!(!stored.metadata.contains_key("description"));
+    assert!(reloaded.body_hash.is_none());
+    queue.assert_pushed_where::<FetchScanSource>(|job| job.scan_source_id == source.id && !job.force_favicon);
+
+    let without_url = serde_json::json!({
+        "kind": "json",
+        "list": "/jobs",
+        "fields": { "title": { "select": "/title" } },
+        "metadata": {},
+        "version": 3
+    });
+    app.post(format!("/admin/scheduled-scans/{}/mapping", source.id))
+        .acting_as(&user)
+        .json(serde_json::json!({ "mapping": without_url }))
+        .await
+        .assert_status(422);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn stored_mapping_with_dead_description_selector_is_regrounded_on_replay(
+    _app: Application,
+) -> laravel::Result<()> {
+    let mut stored = mapping(
+        SourceKind::Html,
+        ".job-card",
+        &[
+            (MappingField::Title, "h2 a", None),
+            (MappingField::Url, "h2 a", Some("href")),
+            (MappingField::Description, ".job-tile-description", None),
+        ],
+    );
+    stored.version = CURRENT_MAPPING_VERSION;
+    let body = format!(
+        "<html><body>{}{}{}</body></html>",
+        clamp_card(1),
+        clamp_card(2),
+        clamp_card(3)
+    );
+    let source = insert_source(
+        "https://example.com/listings",
+        Some(SourceKind::Html),
+        Some(stored),
+        Some(body_hash("previous body")),
+    )
+    .await?;
+    let fetcher = FakeSourceFetcher::new(vec![Ok(source_fetch(&body, "text/html"))]);
+
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+
+    assert_eq!(outcome.inserted, 3);
+
+    let payload: JobPayload = serde_json::from_value(source_pipelines(source.id).await?[0].payload.clone().unwrap())?;
+    assert!(
+        payload
+            .description
+            .as_deref()
+            .is_some_and(|d| d.contains("senior developer")),
+        "description missing after regrounding: {payload:?}"
+    );
+
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    let stored = reloaded.mapping.as_ref().expect("mapping stored").0.clone();
+    assert_eq!(
+        stored.fields[&MappingField::Description].select,
+        "div.air3-line-clamp-wrapper.clamp.mb-3"
+    );
+
+    Ok(())
+}
+
+// --- Picker sessions and AI-free gathering ---
+
+#[test]
+fn picker_snapshot_strips_scripts_rewrites_urls_and_injects_picker() {
+    let raw = r#"<html><head><title>Jobs</title><script>evil()</script></head><body><a href="/jobs/1" onclick="evil()">One</a><img src="img/logo.png"><form action="/search"></form></body></html>"#;
+    let base = Url::parse("https://example.com/listings").unwrap();
+
+    let snapshot = app::services::job_scan::mapping::picker_html_snapshot(raw, &base);
+
+    assert!(
+        !snapshot.contains("evil()"),
+        "page script or handler leaked: {snapshot}"
+    );
+    assert!(!snapshot.contains("<script>evil"), "page script leaked: {snapshot}");
+    assert!(
+        snapshot.contains("https://example.com/jobs/1"),
+        "href not absolutized: {snapshot}"
+    );
+    assert!(
+        snapshot.contains("https://example.com/img/logo.png"),
+        "src not absolutized: {snapshot}"
+    );
+    assert!(
+        snapshot.contains("scheduled-picker:pick"),
+        "picker script missing: {snapshot}"
+    );
+}
+
+#[test]
+fn picker_snapshot_handles_deeply_nested_html() {
+    let depth = 5_000;
+    let html = format!(
+        "<html><body>{}<span>deep job</span>{}</body></html>",
+        "<div>".repeat(depth),
+        "</div>".repeat(depth)
+    );
+    let base = Url::parse("https://example.com/listings").unwrap();
+
+    let snapshot = app::services::job_scan::mapping::picker_html_snapshot(&html, &base);
+
+    assert!(snapshot.contains("deep job"));
+    assert!(snapshot.contains("scheduled-picker:pick"));
+}
+
+#[laravel::test]
+async fn source_without_mapping_is_idle_and_asks_for_picked_fields(_app: Application) -> laravel::Result<()> {
+    let body = html_body(1..=2);
+    let source = insert_source("https://example.com/listings", None, None, None).await?;
+    let fetcher = FakeSourceFetcher::new(vec![Ok(source_fetch(&body, "text/html"))]);
+
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+
+    assert_eq!(outcome.inserted, 0);
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    assert!(
+        reloaded
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Pick fields")),
+        "unexpected error: {:?}",
+        reloaded.last_error
+    );
+    assert!(source_pipelines(source.id).await?.is_empty());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn picker_session_serves_html_snapshot_and_json_data(_app: Application) -> laravel::Result<()> {
+    // Support-level test: `client::fake` is scoped to this application, while
+    // the HTTP test client dispatches in a separate scope (repo precedent in
+    // job_scan tests is direct calls for faked transports).
+    let html_body = format!(
+        "<html><body><main>{}</main></body></html>",
+        "<article class=\"job-card\"><h2><a href=\"/jobs/1\">Rust Dev</a></h2></article>".repeat(3)
+            + &"Rust and queues. ".repeat(30)
+    );
+    let _http = client::fake()
+        .with(
+            "example.com/listings",
+            client::response()
+                .header("content-type", "text/html; charset=utf-8")
+                .body(html_body),
+        )
+        .with(
+            "example.com/feed.json",
+            client::response()
+                .header("content-type", "application/json")
+                .body(r#"{"jobs":[{"title":"Rust Dev","url":"https://example.com/jobs/1"}]}"#),
+        );
+
+    let scan_config = ScanConfig {
+        fetcher: "http".into(),
+        window: "minimized".into(),
+        profile_dir: "storage/browser-profile".into(),
+        executable: None,
+        ws_url: None,
+        debug_port: 7002,
+        timeout_seconds: 30,
+        settle_ms: 1200,
+        no_sandbox: false,
+        user_agent: None,
+    };
+    let fetcher = LiveSourceFetcher::new(&scan_config, &laravel::config().app.base_path, None).unwrap();
+
+    let session = app::support::picker::create_session_with("https://example.com/listings", &fetcher)
+        .await
+        .unwrap();
+    assert_eq!(session.kind, SourceKind::Html);
+
+    let page = app::support::picker::load_session_page(&session.id).unwrap();
+    assert!(
+        page.contains("scheduled-picker:pick"),
+        "picker script missing from page"
+    );
+    assert!(
+        page.contains("https://example.com/jobs/1"),
+        "link not absolutized: {page}"
+    );
+
+    let mapping = mapping(
+        SourceKind::Html,
+        ".job-card",
+        &[
+            (MappingField::Title, "h2 a", None),
+            (MappingField::Url, "h2 a", Some("href")),
+        ],
+    );
+    let preview = app::support::picker::preview_mapping(&session.id, &mapping).unwrap();
+    assert_eq!(preview.count, 3);
+    assert_eq!(preview.items[0].title.as_deref(), Some("Rust Dev"));
+
+    let json_session = app::support::picker::create_session_with("https://example.com/feed.json", &fetcher)
+        .await
+        .unwrap();
+    assert_eq!(json_session.kind, SourceKind::Json);
+
+    let data = app::support::picker::load_session_data(&json_session.id).unwrap();
+    assert_eq!(data.kind, SourceKind::Json);
+    assert!(data.body.contains("\"jobs\""));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn browser_mode_unknown_kind_probes_http_for_json_instead_of_chrome(_app: Application) -> laravel::Result<()> {
+    let http = client::fake().with(
+        "example.com/feed.json",
+        client::response()
+            .header("content-type", "application/json")
+            .body(r#"{"jobs":[{"title":"Rust Dev"}]}"#),
+    );
+    let scan_config = ScanConfig {
+        fetcher: "browser".into(),
+        window: "minimized".into(),
+        profile_dir: "storage/browser-profile".into(),
+        executable: None,
+        ws_url: None,
+        debug_port: 7002,
+        timeout_seconds: 30,
+        settle_ms: 1200,
+        no_sandbox: false,
+        user_agent: None,
+    };
+    let fetcher = LiveSourceFetcher::new(&scan_config, &laravel::config().app.base_path, None).unwrap();
+
+    let fetched = fetcher
+        .fetch_source(&Url::parse("https://example.com/feed.json").unwrap(), false)
+        .await?;
+
+    assert!(!fetched.used_browser);
+    assert!(fetched.body.contains("Rust Dev"));
+    http.assert_sent_count(1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn json_embedded_html_description_is_split_into_text_and_sanitized_html(
+    _app: Application,
+) -> laravel::Result<()> {
+    let body = r#"{"jobs":[{"title":"Rust Dev","url":"https://example.com/jobs/1","body":"<p>Hello <strong>world</strong></p><script>evil()</script>"}]}"#;
+    let source = insert_source(
+        "https://example.com/feed.json",
+        Some(SourceKind::Json),
+        Some(json_mapping()),
+        None,
+    )
+    .await?;
+    // json_mapping reads /description; point a copy at /body instead.
+    let mut seeded = mapping(
+        SourceKind::Json,
+        "/jobs",
+        &[
+            (MappingField::Title, "/title", None),
+            (MappingField::Url, "/url", None),
+            (MappingField::Description, "/body", None),
+        ],
+    );
+    seeded.version = CURRENT_MAPPING_VERSION;
+    let mut source = source;
+    update!(source {
+        mapping: Some(Json(seeded))
+    })
+    .await?;
+    let fetcher = FakeSourceFetcher::new(vec![Ok(source_fetch(body, "application/json"))]);
+
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+
+    assert_eq!(outcome.inserted, 1);
+    let payload: JobPayload = serde_json::from_value(source_pipelines(source.id).await?[0].payload.clone().unwrap())?;
+    assert_eq!(payload.description.as_deref(), Some("Hello world"));
+    let html = payload.extra["description_html"].as_str().unwrap_or_default();
+    assert!(
+        html.contains("<strong>world</strong>"),
+        "sanitized html missing: {html}"
+    );
+    assert!(!html.contains("evil"), "script leaked into stored html: {html}");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn replay_backfills_description_html_on_existing_rows(_app: Application) -> laravel::Result<()> {
+    let mut stored = mapping(
+        SourceKind::Html,
+        ".job-card",
+        &[
+            (MappingField::Title, "h2 a", None),
+            (MappingField::Url, "h2 a", Some("href")),
+            (
+                MappingField::Description,
+                "div.air3-line-clamp-wrapper.clamp.mb-3",
+                None,
+            ),
+        ],
+    );
+    stored.version = CURRENT_MAPPING_VERSION;
+    let source = insert_source(
+        "https://example.com/listings",
+        Some(SourceKind::Html),
+        Some(stored),
+        Some(body_hash("previous body")),
+    )
+    .await?;
+
+    let mut existing = insert_pipeline_for(
+        &source,
+        "https://example.com/jobs/1",
+        PipelineStatus::Fetched,
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let legacy_payload = JobPayload {
+        title: Some("Dev 1".into()),
+        company: None,
+        location: None,
+        description: None,
+        employment_type: None,
+        salary: None,
+        posted_at: None,
+        apply_url: None,
+        page_type: PageType::Job,
+        raw_text: String::new(),
+        extra: Default::default(),
+    };
+    update!(existing {
+        payload: Some(serde_json::to_value(&legacy_payload).unwrap())
+    })
+    .await?;
+
+    let body = format!("<html><body>{}</body></html>", clamp_card(1));
+    let fetcher = FakeSourceFetcher::new(vec![Ok(source_fetch(&body, "text/html"))]);
+
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+
+    assert_eq!(outcome.inserted, 0, "existing row must not be duplicated");
+    let reloaded = Pipeline::find_or_fail(existing.id).await?;
+    let payload: JobPayload = serde_json::from_value(reloaded.payload.clone().unwrap())?;
+    assert!(
+        payload
+            .description
+            .as_deref()
+            .is_some_and(|d| d.contains("senior developer")),
+        "description not backfilled: {payload:?}"
+    );
+    assert!(
+        payload.extra["description_html"]
+            .as_str()
+            .is_some_and(|h| h.contains("senior developer")),
+        "description_html not backfilled: {payload:?}"
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn score_prompt_excludes_description_html(_app: Application) -> laravel::Result<()> {
+    let cv = Cv::query().first_or_fail().await?;
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "description_html".into(),
+        serde_json::Value::String("<p>HTMLMARKERXYZ</p>".into()),
+    );
+    let job = JobPayload {
+        title: Some("Dev".into()),
+        company: None,
+        location: None,
+        description: Some("Real description text".into()),
+        employment_type: None,
+        salary: None,
+        posted_at: None,
+        apply_url: None,
+        page_type: PageType::Job,
+        raw_text: "raw".into(),
+        extra,
+    };
+
+    let prompt = app::services::job_scan::ai::score_prompt(&cv, &job);
+
+    assert!(
+        !prompt.contains("HTMLMARKERXYZ"),
+        "description_html leaked into score prompt"
+    );
+    assert!(prompt.contains("Real description text"));
+
+    Ok(())
+}
+
+// --- Picker climbing honesty, candidate previews, save verification ---
+
+fn write_picker_session(id: &str, kind: &str, final_url: &str, body: &str) {
+    let dir = app::config::services::picker_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let meta = serde_json::json!({
+        "kind": kind,
+        "final_url": final_url,
+        "created_at": laravel::now().timestamp().as_second(),
+    });
+    std::fs::write(dir.join(format!("{id}.json")), meta.to_string()).unwrap();
+    std::fs::write(dir.join(format!("{id}.body")), body).unwrap();
+}
+
+fn cleanup_picker_session(id: &str) {
+    let dir = app::config::services::picker_dir();
+    let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+    let _ = std::fs::remove_file(dir.join(format!("{id}.body")));
+}
+
+#[laravel::test]
+async fn picker_preview_counts_only_items_that_capture_a_url(_app: Application) -> laravel::Result<()> {
+    let id = format!("test{}", laravel::str::random(20));
+    let body = r#"<html><body>
+        <article class="card"><h2><a href="/jobs/1">One</a></h2></article>
+        <article class="card"><h2>Two without a link</h2></article>
+    </body></html>"#;
+    write_picker_session(&id, "html", "https://example.com/listings", body);
+
+    let mapping = mapping(
+        SourceKind::Html,
+        ".card",
+        &[
+            (MappingField::Title, "h2 a", None),
+            (MappingField::Url, "h2 a", Some("href")),
+        ],
+    );
+    let preview = app::support::picker::preview_mapping(&id, &mapping).expect("preview");
+
+    assert_eq!(preview.count, 1, "items without URLs must not count as candidates");
+    assert_eq!(preview.items.len(), 1);
+    assert_eq!(preview.items[0].title.as_deref(), Some("One"));
+
+    cleanup_picker_session(&id);
+    Ok(())
+}
+
+#[laravel::test]
+async fn saving_mapping_verifies_against_the_picker_session(app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let user = User::factory().create().await?;
+    let source = create!(ScanSource {
+        user_id: user.id,
+        url: "https://example.com/listings",
+        body_hash: Some("oldhash".to_string()),
+    })
+    .await?;
+    let id = format!("test{}", laravel::str::random(20));
+    write_picker_session(
+        &id,
+        "html",
+        "https://example.com/listings",
+        r#"<html><body>
+            <article class="card"><h2><a href="/jobs/1">One</a></h2></article>
+            <article class="card"><h2><a href="/jobs/2">Two</a></h2></article>
+        </body></html>"#,
+    );
+
+    let broken = serde_json::json!({
+        "mapping": {
+            "kind": "html",
+            "list": "span",
+            "fields": {
+                "title": { "select": "span" },
+                "url": { "select": "a.missing", "attr": "href" }
+            },
+            "metadata": {},
+            "version": 3
+        },
+        "session_id": id,
+    });
+    app.post(format!("/admin/scheduled-scans/{}/mapping", source.id))
+        .acting_as(&user)
+        .json(broken)
+        .await
+        .assert_status(422);
+    assert!(ScanSource::find_or_fail(source.id).await?.mapping.is_none());
+
+    let good = serde_json::json!({
+        "mapping": {
+            "kind": "html",
+            "list": ".card",
+            "fields": {
+                "title": { "select": "h2 a" },
+                "url": { "select": "h2 a", "attr": "href" }
+            },
+            "metadata": {},
+            "version": 3
+        },
+        "session_id": id,
+    });
+    app.post(format!("/admin/scheduled-scans/{}/mapping", source.id))
+        .acting_as(&user)
+        .json(good)
+        .await
+        .assert_ok();
+    queue.assert_pushed_where::<FetchScanSource>(|job| job.scan_source_id == source.id);
+
+    cleanup_picker_session(&id);
+    Ok(())
+}
+
+#[laravel::test]
+async fn url_field_capturing_nothing_reports_a_url_specific_error(_app: Application) -> laravel::Result<()> {
+    let body = html_body(1..=3);
+    let source = insert_source(
+        "https://example.com/listings",
+        Some(SourceKind::Html),
+        Some(mapping(
+            SourceKind::Html,
+            ".job-card",
+            &[
+                (MappingField::Title, "h2 a", None),
+                (MappingField::Url, "a.missing", Some("href")),
+            ],
+        )),
+        Some(body_hash("previous body")),
+    )
+    .await?;
+    let fetcher = FakeSourceFetcher::new(vec![Ok(source_fetch(&body, "text/html"))]);
+
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+
+    assert_eq!(outcome.inserted, 0);
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    assert!(
+        reloaded
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("URL field captures nothing")),
+        "unexpected error: {:?}",
+        reloaded.last_error
+    );
+
+    Ok(())
+}

@@ -1,0 +1,2188 @@
+#![cfg(feature = "standalone")]
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use app::standalone::backup::{self, BackupSummary, Counts, Manifest, MemberDigest, Records};
+use app::standalone::restore::{self, Limits, PendingPreview};
+use app::standalone::settings::Settings;
+use sha2::{Digest as _, Sha256};
+
+type ManifestMutation = Box<dyn Fn(&mut Manifest)>;
+type RecordsMutation = Box<dyn Fn(&mut Records)>;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn valid_records() -> Records {
+    serde_json::from_value(serde_json::json!({
+        "contact": { "name": "Real Applicant", "email": "real@example.com", "phone": null, "onboarding_step": "complete" },
+        "preferences": {
+            "ai_provider": "openrouter", "ai_model": "model-a", "scheduled_scans": true,
+            "notifications": true, "browser_mode": "auto", "browser_window": "minimized",
+            "browser_timeout_seconds": 30, "browser_settle_ms": 1200, "worker_concurrency": 2
+        },
+        "profiles": [
+            {
+                "id": 1,
+                "profile": {
+                    "profile_name": "Main profile", "full_name": "Real Applicant", "role": "Developer",
+                    "location": "Tbilisi", "linkedin_url": "", "github_url": "", "summary": "Summary text",
+                    "work_history": [{ "company": "Acme", "company_url": "", "position": "Dev", "tagline": "", "location": "Remote", "start_date": "2020-01", "end_date": null, "bullets": ["Shipped things"] }],
+                    "skills": [], "projects": [], "education": [], "certificates": []
+                },
+                "cv_type": "full_stack_developer", "active": true, "base_cv_id": null, "pipeline_id": null,
+                "created_at": "2026-01-01 00:00:00", "updated_at": "2026-01-01 00:00:00"
+            },
+            {
+                "id": 2,
+                "profile": {
+                    "profile_name": "Tailored for Acme", "full_name": "Real Applicant", "role": "Developer",
+                    "location": "Tbilisi", "linkedin_url": "", "github_url": "", "summary": "Tailored summary",
+                    "work_history": [], "skills": [], "projects": [], "education": [], "certificates": []
+                },
+                "cv_type": "full_stack_developer", "active": false, "base_cv_id": 1, "pipeline_id": 10,
+                "created_at": "2026-01-02 00:00:00", "updated_at": "2026-01-02 00:00:00"
+            }
+        ],
+        "cover_letters": [{
+            "id": 30, "pipeline_id": 10, "cv_id": 2, "full_name": "Real Applicant", "role": "Developer",
+            "location": "Tbilisi", "linkedin_url": "", "github_url": "",
+            "content": { "greeting": "Hello", "opening": "I saw the role", "highlights": [], "body": ["Body paragraph"], "closing": "Regards" },
+            "created_at": "2026-01-05 02:00:00", "updated_at": "2026-01-05 02:00:00"
+        }],
+        "pipelines": [{
+            "id": 10, "url": "https://jobs.example/10", "original_url": "https://jobs.example/10",
+            "source_url": null, "status": "evaluated",
+            "payload": { "title": "Backend Engineer", "company": "Acme", "description": "Posting text" },
+            "error": null, "applied_at": null, "fetched_at": "2026-01-05 00:00:00", "evaluated_at": "2026-01-05 00:00:00",
+            "source_id": 5, "created_at": "2026-01-05 00:00:00", "updated_at": "2026-01-05 00:00:00"
+        }],
+        "scans": [{
+            "id": 20, "pipeline_id": 10, "cv_id": 2, "score": 82.0, "decision": "apply", "archetype": "backend",
+            "confidence": "high", "summary": "Strong match",
+            "evaluation": { "score": 82.0, "decision": "apply", "archetype": "backend", "confidence": "high", "summary": "Strong match", "dimensions": [], "strengths": ["Rust"], "gaps": [], "red_flags": [], "requirements": [], "next_action": "Apply" },
+            "model": "model-a", "evaluated_at": "2026-01-05 01:00:00", "created_at": "2026-01-05 01:00:00", "updated_at": "2026-01-05 01:00:00"
+        }],
+        "scan_runs": [{
+            "id": 40, "cv_id": 1, "status": "interrupted", "input": ["https://jobs.example/10"], "force": false,
+            "max_jobs": 20, "evaluated": 3, "skipped": 1, "failed": 0, "duplicates": 0, "error": null,
+            "started_at": "2026-01-06 00:00:00", "finished_at": null,
+            "created_at": "2026-01-06 00:00:00", "updated_at": "2026-01-06 00:00:00"
+        }],
+        "sources": [{
+            "id": 5, "url": "https://jobs.example/feed", "enabled": false, "kind": "json", "needs_browser": false,
+            "mapping": null, "last_fetched_at": null, "last_error": null,
+            "created_at": "2026-01-03 00:00:00", "updated_at": "2026-01-03 00:00:00"
+        }],
+        "source_settings": [{
+            "id": 7, "source_id": 5, "start_folded": true, "tags": ["remote"], "pinned_at": null,
+            "created_at": "2026-01-04 00:00:00", "updated_at": "2026-01-04 00:00:00"
+        }],
+        "assistant_messages": [{
+            "id": 50, "role": "assistant", "status": "complete", "content": "Here is what I found.",
+            "activities": [{ "tool": "search_jobs" }],
+            "results": [{ "kind": "scan_run", "run": { "scan_run_id": 40, "cv_id": 1, "status": "failed" } }],
+            "model": "model-a", "created_at": "2026-01-06 01:00:00", "updated_at": "2026-01-06 01:00:00"
+        }],
+        "apply_runs": [{
+            "id": 60, "pipeline_id": 10, "status": "interrupted", "phase": 2, "application_started": true,
+            "message": "Filling the form", "steps": [{ "step": "opened", "at": 1767225600, "url": "https://jobs.example/10" }],
+            "finished_at": null, "created_at": "2026-01-06 02:00:00", "updated_at": "2026-01-06 02:00:00"
+        }]
+    }))
+    .expect("template records parse")
+}
+
+fn documents(records: &Records) -> u64 {
+    records.profiles.len() as u64
+}
+
+/// Writes a well-formed archive for `records` plus `files`, computing
+/// real per-member digests. `mutate` runs on the manifest before it is
+/// written, so fixtures can forge exactly one property at a time.
+fn write_archive(
+    dir: &Path,
+    name: &str,
+    records: &Records,
+    files: &[(&str, &[u8])],
+    mutate: impl FnOnce(&mut Manifest),
+) -> PathBuf {
+    let path = dir.join(name);
+    let records_bytes = serde_json::to_vec_pretty(records).expect("records serialize");
+    let mut entries: Vec<(&str, Vec<u8>)> = vec![("records.json", records_bytes)];
+    for (entry_name, bytes) in files {
+        entries.push((entry_name, bytes.to_vec()));
+    }
+    let mut members: Vec<MemberDigest> = entries
+        .iter()
+        .map(|(entry_name, bytes)| MemberDigest {
+            name: entry_name.to_string(),
+            sha256: sha256_hex(bytes),
+            bytes: bytes.len() as u64,
+        })
+        .collect();
+    members.sort_by(|left, right| left.name.cmp(&right.name));
+    let document_count = files
+        .iter()
+        .filter(|(entry_name, _)| entry_name.starts_with("files/documents/"))
+        .count() as u64;
+    let mut manifest = Manifest {
+        format: backup::FORMAT.to_string(),
+        version: backup::VERSION,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        created_at: "2026-12-14T00:00:00Z".to_string(),
+        counts: Counts {
+            profiles: records.profiles.len() as u64,
+            cover_letters: records.cover_letters.len() as u64,
+            pipelines: records.pipelines.len() as u64,
+            scans: records.scans.len() as u64,
+            scan_runs: records.scan_runs.len() as u64,
+            sources: records.sources.len() as u64,
+            source_settings: records.source_settings.len() as u64,
+            assistant_messages: records.assistant_messages.len() as u64,
+            apply_runs: records.apply_runs.len() as u64,
+            documents: document_count,
+        },
+        uncompressed_size: members.iter().map(|member| member.bytes).sum(),
+        members,
+    };
+    mutate(&mut manifest);
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).expect("manifest serialize");
+
+    let file = std::fs::File::create(&path).expect("archive file");
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (entry_name, bytes) in &entries {
+        zip.start_file(*entry_name, options).expect("zip entry");
+        zip.write_all(bytes).expect("zip bytes");
+    }
+    zip.start_file("manifest.json", options).expect("manifest entry");
+    zip.write_all(&manifest_bytes).expect("manifest bytes");
+    zip.finish().expect("zip finish");
+    path
+}
+
+/// Writes raw entries verbatim (including hostile names, directories,
+/// and symlinks) under a manifest declaring exactly those entries.
+fn write_raw_archive(dir: &Path, name: &str, extra: &[(&str, &[u8])]) -> PathBuf {
+    let records = valid_records();
+    // Start from a well-formed archive, then rebuild with hostile
+    // entries appended under a manifest that declares them honestly:
+    // only member validation may reject these.
+    let base_records = serde_json::to_vec_pretty(&records).expect("records serialize");
+    let mut entries: Vec<(String, Vec<u8>)> = vec![("records.json".into(), base_records)];
+    for (entry_name, bytes) in extra {
+        entries.push((entry_name.to_string(), bytes.to_vec()));
+    }
+    let mut members: Vec<MemberDigest> = entries
+        .iter()
+        .map(|(entry_name, bytes)| MemberDigest {
+            name: entry_name.clone(),
+            sha256: sha256_hex(bytes),
+            bytes: bytes.len() as u64,
+        })
+        .collect();
+    members.sort_by(|left, right| left.name.cmp(&right.name));
+    let manifest = Manifest {
+        format: backup::FORMAT.to_string(),
+        version: backup::VERSION,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        created_at: "2026-12-14T00:00:00Z".to_string(),
+        counts: Counts {
+            profiles: 2,
+            cover_letters: 1,
+            pipelines: 1,
+            scans: 1,
+            scan_runs: 1,
+            sources: 1,
+            source_settings: 1,
+            assistant_messages: 1,
+            apply_runs: 1,
+            documents: extra
+                .iter()
+                .filter(|(entry_name, _)| entry_name.starts_with("files/documents/"))
+                .count() as u64,
+        },
+        uncompressed_size: members.iter().map(|member| member.bytes).sum(),
+        members,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).expect("manifest serialize");
+    let path = dir.join(name);
+    let file = std::fs::File::create(&path).expect("archive file");
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (entry_name, bytes) in &entries {
+        zip.start_file(entry_name.as_str(), options).expect("zip entry");
+        zip.write_all(bytes).expect("zip bytes");
+    }
+    zip.start_file("manifest.json", options).expect("manifest entry");
+    zip.write_all(&manifest_bytes).expect("manifest bytes");
+    zip.finish().expect("zip finish");
+    path
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut table = [[0u32; 256]; 1];
+    for (index, slot) in table[0].iter_mut().enumerate() {
+        let mut crc = index as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                0xedb8_8320 ^ (crc >> 1)
+            } else {
+                crc >> 1
+            };
+        }
+        *slot = crc;
+    }
+    let mut crc = 0xffff_ffffu32;
+    for byte in bytes {
+        crc = table[0][((crc ^ u32::from(*byte)) & 0xff) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xffff_ffff
+}
+
+/// Hand-built stored-method ZIP: the `zip` writer refuses duplicate
+/// entry names, so duplicate/collision fixtures are assembled raw.
+fn write_manual_zip(path: &Path, entries: &[(&str, &[u8])]) {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, bytes) in entries {
+        let crc = crc32(bytes);
+        let offset = out.len() as u32;
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0x0800u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(bytes);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0x81a4_0000u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let cd_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    std::fs::write(path, out).expect("manual zip");
+}
+
+/// Manual-zip fixture for duplicate/case-colliding member names, with
+/// an honest manifest declaring every (colliding) entry.
+fn write_colliding_archive(dir: &Path, name: &str, colliding: &[(&str, &[u8])]) -> PathBuf {
+    let records = valid_records();
+    let records_bytes = serde_json::to_vec_pretty(&records).expect("records serialize");
+    let mut entries: Vec<(&str, Vec<u8>)> = vec![("records.json", records_bytes.clone())];
+    for (entry_name, bytes) in colliding {
+        entries.push((entry_name, bytes.to_vec()));
+    }
+    let mut members: Vec<MemberDigest> = entries
+        .iter()
+        .map(|(entry_name, bytes)| MemberDigest {
+            name: entry_name.to_string(),
+            sha256: sha256_hex(bytes),
+            bytes: bytes.len() as u64,
+        })
+        .collect();
+    members.sort_by(|left, right| left.name.cmp(&right.name));
+    let manifest = Manifest {
+        format: backup::FORMAT.to_string(),
+        version: backup::VERSION,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        created_at: "2026-12-14T00:00:00Z".to_string(),
+        counts: Counts {
+            documents: colliding.len() as u64,
+            ..Counts {
+                profiles: 2,
+                cover_letters: 1,
+                pipelines: 1,
+                scans: 1,
+                scan_runs: 1,
+                sources: 1,
+                source_settings: 1,
+                assistant_messages: 1,
+                apply_runs: 1,
+                documents: 0,
+            }
+        },
+        uncompressed_size: members.iter().map(|member| member.bytes).sum(),
+        members,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).expect("manifest serialize");
+    entries.push(("manifest.json", manifest_bytes));
+    let owned: Vec<(&str, &[u8])> = entries.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    let path = dir.join(name);
+    write_manual_zip(&path, &owned);
+    path
+}
+
+fn ok_files() -> Vec<(&'static str, &'static [u8])> {
+    vec![
+        ("files/documents/resume.txt", b"resume bytes".as_slice()),
+        ("files/documents/sub/notes.txt", b"notes bytes".as_slice()),
+        ("files/intro_media/intro.mp3", b"mp3-bytes".as_slice()),
+    ]
+}
+
+#[test]
+fn preview_is_read_only() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let records = valid_records();
+    let archive = write_archive(dir.path(), "valid.zip", &records, &ok_files(), |_| {});
+    let archive_bytes = std::fs::read(&archive)?;
+
+    // A live-state sentinel standing in for the owner database/settings:
+    // inspection must never touch sibling state.
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(&config)?;
+    Settings::default().write(&config, 0)?;
+    let sentinel = config.join("settings.json");
+    let original = std::fs::read(&sentinel)?;
+    let before_owner = Settings::load(&config)?.revision;
+
+    let valid = restore::inspect(&archive)?;
+    assert_eq!(valid.summary.profiles, 2);
+    assert_eq!(documents(&records), 2);
+    assert_eq!(valid.summary.pipelines, 1);
+    assert_eq!(valid.summary.documents, 2);
+    assert_eq!(valid.version, 1);
+    assert_eq!(valid.digest, sha256_hex(&archive_bytes));
+    assert_eq!(
+        valid.summary.bytes,
+        std::fs::metadata(&archive)?.len(),
+        "summary bytes are the archive size, recomputed from disk"
+    );
+    assert!(
+        valid.warnings.iter().any(|warning| warning.contains("AI key")),
+        "preview warns that secrets must be reconfigured: {:?}",
+        valid.warnings
+    );
+
+    assert_eq!(std::fs::read(&sentinel)?, original);
+    assert_eq!(before_owner, Settings::load(&config)?.revision);
+    assert_eq!(std::fs::read(&archive)?, archive_bytes, "archive bytes untouched");
+    Ok(())
+}
+
+#[test]
+fn reject_untrusted_archive_members() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let sentinel = dir.path().join("sentinel.txt");
+    let original = b"precious live bytes".to_vec();
+    std::fs::write(&sentinel, &original)?;
+
+    let hostile: Vec<&[(&str, &[u8])]> = vec![
+        &[("files/documents/../../evil.txt", b"x")],
+        &[("/absolute/evil.txt", b"x")],
+        &[("files/documents/..\\evil.txt", b"x")],
+        &[("files\\documents\\evil.txt", b"x")],
+        &[("C:/evil.txt", b"x")],
+        &[("C:evil.txt", b"x")],
+        &[("//server/share/evil.txt", b"x")],
+        &[("files/documents/a:b.txt", b"x")],
+        &[("files/documents/CON", b"x")],
+        &[("files/documents/con.txt", b"x")],
+        &[("files/documents/nul.txt", b"x")],
+        &[("files/documents/COM1", b"x")],
+        &[("files/documents/./evil.txt", b"x")],
+        &[("files//documents/evil.txt", b"x")],
+        &[("files/documents/trailingdot.txt.", b"x")],
+        &[("files/documents/", b"")],
+        &[("database.sqlite", b"x")],
+        &[("files/other/evil.txt", b"x")],
+        &[("files/intro_media/evil.mp3.exe", b"x")],
+    ];
+    for (index, extra) in hostile.iter().enumerate() {
+        let bad_zip = write_raw_archive(dir.path(), &format!("bad-{index}.zip"), extra);
+        assert!(
+            restore::inspect(&bad_zip).is_err(),
+            "hostile members case {index} must be rejected: {extra:?}"
+        );
+        assert_eq!(std::fs::read(&sentinel)?, original, "sentinel mutated by case {index}");
+    }
+
+    // Duplicate exact names and case-folded collisions (hand-built
+    // ZIPs: the writer API refuses to emit either).
+    for (label, colliding) in [
+        (
+            "duplicate",
+            vec![
+                ("files/documents/resume.txt", b"one".as_slice()),
+                ("files/documents/resume.txt", b"two".as_slice()),
+            ],
+        ),
+        (
+            "case-collision",
+            vec![
+                ("files/documents/Resume.txt", b"one".as_slice()),
+                ("files/documents/resume.txt", b"two".as_slice()),
+            ],
+        ),
+    ] {
+        let bad_zip = write_colliding_archive(dir.path(), &format!("{label}.zip"), &colliding);
+        assert!(restore::inspect(&bad_zip).is_err(), "{label} rejected");
+        assert_eq!(std::fs::read(&sentinel)?, original);
+    }
+
+    // Symlink member (unix mode marks it non-regular).
+    #[cfg(unix)]
+    {
+        let path = dir.path().join("symlink.zip");
+        let records = valid_records();
+        let records_bytes = serde_json::to_vec_pretty(&records)?;
+        let manifest = Manifest {
+            format: backup::FORMAT.to_string(),
+            version: backup::VERSION,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            created_at: "2026-12-14T00:00:00Z".to_string(),
+            counts: Counts::default(),
+            uncompressed_size: (records_bytes.len() + 4) as u64,
+            members: vec![
+                MemberDigest {
+                    name: "records.json".into(),
+                    sha256: sha256_hex(&records_bytes),
+                    bytes: records_bytes.len() as u64,
+                },
+                MemberDigest {
+                    name: "files/documents/link.txt".into(),
+                    sha256: sha256_hex(b"/etc"),
+                    bytes: 4,
+                },
+            ],
+        };
+        let file = std::fs::File::create(&path)?;
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file("records.json", options)?;
+        zip.write_all(&records_bytes)?;
+        zip.add_symlink("files/documents/link.txt", "/etc", options)?;
+        zip.start_file("manifest.json", options)?;
+        zip.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
+        zip.finish()?;
+        assert!(restore::inspect(&path).is_err(), "symlink member rejected");
+        assert_eq!(std::fs::read(&sentinel)?, original);
+    }
+
+    // Undeclared member: a zip entry the manifest does not declare.
+    {
+        let records = valid_records();
+        let archive = write_archive(dir.path(), "undeclared.zip", &records, &ok_files(), |_| {});
+        let file = std::fs::OpenOptions::new().append(true).open(&archive)?;
+        // Rebuild instead: declared set excludes one real entry.
+        drop(file);
+        let undeclared = write_archive(dir.path(), "undeclared2.zip", &records, &ok_files(), |manifest| {
+            manifest
+                .members
+                .retain(|member| member.name != "files/intro_media/intro.mp3");
+            manifest.uncompressed_size = manifest.members.iter().map(|member| member.bytes).sum();
+        });
+        drop(archive);
+        assert!(restore::inspect(&undeclared).is_err(), "undeclared member rejected");
+    }
+
+    // Declared member missing from the zip.
+    {
+        let records = valid_records();
+        let missing = write_archive(dir.path(), "missing.zip", &records, &ok_files(), |manifest| {
+            manifest.members.push(MemberDigest {
+                name: "files/documents/ghost.txt".into(),
+                sha256: sha256_hex(b"ghost"),
+                bytes: 5,
+            });
+            manifest.uncompressed_size = manifest.members.iter().map(|member| member.bytes).sum();
+        });
+        assert!(restore::inspect(&missing).is_err(), "missing declared member rejected");
+    }
+
+    // Hash mismatch, forged member length, forged counts, unknown version.
+    let forged: Vec<(&str, ManifestMutation)> = vec![
+        (
+            "hash",
+            Box::new(|manifest: &mut Manifest| {
+                manifest.members[0].sha256 = "0".repeat(64);
+            }),
+        ),
+        (
+            "length",
+            Box::new(|manifest: &mut Manifest| {
+                manifest.members[0].bytes += 1;
+                manifest.uncompressed_size = manifest.members.iter().map(|member| member.bytes).sum();
+            }),
+        ),
+        (
+            "counts",
+            Box::new(|manifest: &mut Manifest| {
+                manifest.counts.profiles = 999;
+            }),
+        ),
+        (
+            "version",
+            Box::new(|manifest: &mut Manifest| {
+                manifest.version = 99;
+            }),
+        ),
+        (
+            "format",
+            Box::new(|manifest: &mut Manifest| {
+                manifest.format = "something.else".into();
+            }),
+        ),
+        (
+            "total",
+            Box::new(|manifest: &mut Manifest| {
+                manifest.uncompressed_size += 1;
+            }),
+        ),
+    ];
+    for (label, mutate) in forged {
+        let bad_zip = write_archive(
+            dir.path(),
+            &format!("forged-{label}.zip"),
+            &valid_records(),
+            &ok_files(),
+            mutate,
+        );
+        assert!(restore::inspect(&bad_zip).is_err(), "forged {label} rejected");
+        assert_eq!(std::fs::read(&sentinel)?, original);
+    }
+
+    // No manifest at all, and a non-zip file.
+    {
+        let path = dir.path().join("no-manifest.zip");
+        let file = std::fs::File::create(&path)?;
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("records.json", zip::write::SimpleFileOptions::default())?;
+        zip.write_all(b"{}")?;
+        zip.finish()?;
+        assert!(restore::inspect(&path).is_err(), "missing manifest rejected");
+
+        let text = dir.path().join("not-a-zip.zip");
+        std::fs::write(&text, b"hello")?;
+        assert!(restore::inspect(&text).is_err(), "non-zip rejected");
+        assert!(
+            restore::inspect(&dir.path().join("absent.zip")).is_err(),
+            "absent rejected"
+        );
+    }
+    assert_eq!(std::fs::read(&sentinel)?, original);
+    Ok(())
+}
+
+#[test]
+fn restore_requires_complete_graph() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let cases: Vec<(&str, RecordsMutation)> = vec![
+        (
+            "dangling base",
+            Box::new(|records: &mut Records| records.profiles[1].base_cv_id = Some(999)),
+        ),
+        (
+            "self base",
+            Box::new(|records: &mut Records| records.profiles[0].base_cv_id = Some(1)),
+        ),
+        (
+            "base cycle",
+            Box::new(|records: &mut Records| {
+                records.profiles[0].base_cv_id = Some(2);
+                records.profiles[1].base_cv_id = Some(1);
+            }),
+        ),
+        (
+            "tailored base is itself tailored",
+            Box::new(|records: &mut Records| {
+                records.profiles.push(records.profiles[1].clone());
+                records.profiles[2].id = 3;
+                records.profiles[2].base_cv_id = Some(2);
+            }),
+        ),
+        (
+            "two active profiles",
+            Box::new(|records: &mut Records| records.profiles[1].active = true),
+        ),
+        (
+            "duplicate profile id",
+            Box::new(|records: &mut Records| records.profiles[1].id = 1),
+        ),
+        (
+            "dangling profile pipeline",
+            Box::new(|records: &mut Records| records.profiles[1].pipeline_id = Some(999)),
+        ),
+        (
+            "unknown cv type",
+            Box::new(|records: &mut Records| records.profiles[0].cv_type = "wizard".into()),
+        ),
+        (
+            "javascript linkedin",
+            Box::new(|records: &mut Records| {
+                records.profiles[0].profile.linkedin_url = "javascript:alert(1)".into();
+            }),
+        ),
+        (
+            "dangling scan cv",
+            Box::new(|records: &mut Records| records.scans[0].cv_id = 999),
+        ),
+        (
+            "dangling scan pipeline",
+            Box::new(|records: &mut Records| records.scans[0].pipeline_id = 999),
+        ),
+        (
+            "bad scan decision",
+            Box::new(|records: &mut Records| records.scans[0].decision = "shrug".into()),
+        ),
+        (
+            "dangling cover letter pipeline",
+            Box::new(|records: &mut Records| records.cover_letters[0].pipeline_id = 999),
+        ),
+        (
+            "dangling cover letter cv",
+            Box::new(|records: &mut Records| records.cover_letters[0].cv_id = 999),
+        ),
+        (
+            "script in cover letter",
+            Box::new(|records: &mut Records| {
+                records.cover_letters[0].content.body = vec!["<script>alert(1)</script>".into()];
+            }),
+        ),
+        (
+            "dangling pipeline source",
+            Box::new(|records: &mut Records| records.pipelines[0].source_id = Some(999)),
+        ),
+        (
+            "javascript pipeline url",
+            Box::new(|records: &mut Records| records.pipelines[0].url = "javascript:alert(1)".into()),
+        ),
+        (
+            "non-http pipeline url",
+            Box::new(|records: &mut Records| records.pipelines[0].url = "ftp://jobs.example/10".into()),
+        ),
+        (
+            "unknown pipeline status",
+            Box::new(|records: &mut Records| records.pipelines[0].status = "applied".into()),
+        ),
+        (
+            "dangling scan run cv",
+            Box::new(|records: &mut Records| records.scan_runs[0].cv_id = 999),
+        ),
+        (
+            "running scan run is executable state",
+            Box::new(|records: &mut Records| records.scan_runs[0].status = "running".into()),
+        ),
+        (
+            "running scan run card",
+            Box::new(|records: &mut Records| {
+                records.assistant_messages[0].results[0]["run"]["status"] = serde_json::Value::String("running".into());
+            }),
+        ),
+        (
+            "dangling scan run card",
+            Box::new(|records: &mut Records| {
+                records.assistant_messages[0].results[0]["run"]["scan_run_id"] = serde_json::json!(999);
+            }),
+        ),
+        (
+            "dangling source settings",
+            Box::new(|records: &mut Records| records.source_settings[0].source_id = 999),
+        ),
+        (
+            "duplicate source settings",
+            Box::new(|records: &mut Records| {
+                let mut duplicate = records.source_settings[0].clone();
+                duplicate.id = 8;
+                records.source_settings.push(duplicate);
+            }),
+        ),
+        (
+            "unknown source mapping version",
+            Box::new(|records: &mut Records| {
+                records.sources[0].mapping = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "kind": "json", "list": "$.jobs",
+                        "fields": { "title": { "select": "$.title" } },
+                        "metadata": {}, "version": 99
+                    }))
+                    .expect("mapping template parses"),
+                );
+            }),
+        ),
+        (
+            "queued apply run is executable state",
+            Box::new(|records: &mut Records| records.apply_runs[0].status = "queued".into()),
+        ),
+        (
+            "dangling apply run pipeline",
+            Box::new(|records: &mut Records| records.apply_runs[0].pipeline_id = 999),
+        ),
+        (
+            "streaming assistant message",
+            Box::new(|records: &mut Records| records.assistant_messages[0].status = "streaming".into()),
+        ),
+        (
+            "unknown browser mode",
+            Box::new(|records: &mut Records| {
+                if let Some(preferences) = &mut records.preferences {
+                    preferences.browser_mode = "teleport".into();
+                }
+            }),
+        ),
+        (
+            "unknown ai provider",
+            Box::new(|records: &mut Records| {
+                if let Some(preferences) = &mut records.preferences {
+                    preferences.ai_provider = Some("skynet".into());
+                }
+            }),
+        ),
+    ];
+    for (label, mutate) in &cases {
+        let mut records = valid_records();
+        mutate(&mut records);
+        let bad_zip = write_archive(dir.path(), "graph.zip", &records, &ok_files(), |_| {});
+        assert!(
+            restore::inspect(&bad_zip).is_err(),
+            "graph case must be rejected: {label}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn inspect_enforces_limits_on_declared_and_actual_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let records = valid_records();
+    let archive = write_archive(dir.path(), "valid.zip", &records, &ok_files(), |_| {});
+
+    // Member-count cap.
+    assert!(
+        restore::inspect_with_limits(
+            &archive,
+            &Limits {
+                members: 2,
+                ..Limits::default()
+            }
+        )
+        .is_err(),
+        "member count cap"
+    );
+    // Total uncompressed cap (declared).
+    assert!(
+        restore::inspect_with_limits(
+            &archive,
+            &Limits {
+                total_bytes: 64,
+                ..Limits::default()
+            }
+        )
+        .is_err(),
+        "declared total cap"
+    );
+    // Manifest cap.
+    assert!(
+        restore::inspect_with_limits(
+            &archive,
+            &Limits {
+                manifest_bytes: 8,
+                ..Limits::default()
+            }
+        )
+        .is_err(),
+        "manifest cap"
+    );
+    // Records cap.
+    assert!(
+        restore::inspect_with_limits(
+            &archive,
+            &Limits {
+                records_bytes: 8,
+                ..Limits::default()
+            }
+        )
+        .is_err(),
+        "records cap"
+    );
+
+    // Deflate bomb with small caps: 256 KiB of zeros compresses tiny;
+    // a small total cap must stop it while reading, allocating little.
+    let zeros = vec![0u8; 256 * 1024];
+    let bomb = write_archive(
+        dir.path(),
+        "bomb.zip",
+        &records,
+        &[("files/documents/zeros.bin", zeros.as_slice())],
+        |_| {},
+    );
+    let compressed = std::fs::metadata(&bomb)?.len();
+    assert!(
+        compressed < zeros.len() as u64 / 4,
+        "fixture actually compresses: {compressed}"
+    );
+    assert!(
+        restore::inspect_with_limits(
+            &bomb,
+            &Limits {
+                total_bytes: 8 * 1024,
+                ..Limits::default()
+            }
+        )
+        .is_err(),
+        "bomb stopped by total cap"
+    );
+    assert!(
+        restore::inspect_with_limits(
+            &bomb,
+            &Limits {
+                max_expansion_ratio: 10,
+                ..Limits::default()
+            }
+        )
+        .is_err(),
+        "bomb stopped by expansion ratio"
+    );
+
+    // Staging-space check: a demand beyond any real disk fails, a
+    // byte-sized demand passes.
+    assert!(restore::free_bytes(dir.path()).is_ok());
+    assert!(restore::ensure_staging_space(dir.path(), u64::MAX).is_err());
+    restore::ensure_staging_space(dir.path(), 1)?;
+    Ok(())
+}
+
+// Rewrites the declared uncompressed size of `records.json` (local
+// + central headers) to `small`, leaving the deflate stream, CRC,
+// compressed size, and the honest manifest untouched: the exact
+// forged-header shape that must not bypass the actually-read cap.
+fn patch_records_declared_size(path: &Path, small: u32) {
+    let mut bytes = std::fs::read(path).expect("archive bytes");
+    let eocd = bytes
+        .windows(4)
+        .rposition(|window| window == b"PK\x05\x06")
+        .expect("end of central directory");
+    let read_u32 = |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("u32"));
+    let write_u32 = |bytes: &mut [u8], offset: usize, value: u32| {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    let mut offset = read_u32(eocd + 16) as usize;
+    loop {
+        assert_eq!(&bytes[offset..offset + 4], b"PK\x01\x02", "central entry signature");
+        let name_len = u16::from_le_bytes(bytes[offset + 28..offset + 30].try_into().expect("u16")) as usize;
+        let extra_len = u16::from_le_bytes(bytes[offset + 30..offset + 32].try_into().expect("u16")) as usize;
+        let comment_len = u16::from_le_bytes(bytes[offset + 32..offset + 34].try_into().expect("u16")) as usize;
+        let local_offset = read_u32(offset + 42) as usize;
+        let name = std::str::from_utf8(&bytes[offset + 46..offset + 46 + name_len]).expect("entry name");
+        if name == "records.json" {
+            write_u32(&mut bytes, offset + 24, small);
+            assert_eq!(
+                &bytes[local_offset..local_offset + 4],
+                b"PK\x03\x04",
+                "local header signature"
+            );
+            write_u32(&mut bytes, local_offset + 22, small);
+            break;
+        }
+        offset += 46 + name_len + extra_len + comment_len;
+    }
+    std::fs::write(path, bytes).expect("rewrite archive");
+}
+
+#[test]
+fn forged_records_header_cannot_bypass_read_cap() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let mut records = valid_records();
+    // Genuine, parseable records whose payload is far over the
+    // injected 4 KiB records cap (300 KiB of repeated text deflates
+    // to almost nothing, so the fixture itself stays tiny).
+    records.contact.name = Some("a".repeat(300 * 1024));
+    let archive = write_archive(dir.path(), "forged-records.zip", &records, &ok_files(), |_| {});
+    patch_records_declared_size(&archive, 16);
+
+    let limits = Limits {
+        records_bytes: 4096,
+        ..Limits::default()
+    };
+    let result = restore::inspect_with_limits(&archive, &limits);
+    assert!(
+        matches!(result, Err(app::standalone::StandaloneError::ArchiveTooLarge)),
+        "forged small declared size must not bypass the actually-read records cap: {result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn pending_preview_binds_owner_digest_and_revision() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let generation_dir = dir.path().join("generations").join("gen-1");
+    std::fs::create_dir_all(&generation_dir)?;
+
+    let pending = PendingPreview::new(
+        dir.path().join("chosen.zip"),
+        "a".repeat(64),
+        1,
+        app::standalone::backup::BackupSummary {
+            profiles: 2,
+            pipelines: 1,
+            documents: 2,
+            bytes: 1234,
+        },
+        "2026-12-14T00:00:00Z".to_string(),
+        vec!["watch out".to_string()],
+        7,
+        42,
+        4096,
+    )?;
+    assert_eq!(pending.preview_id.len(), 32, "server-derived preview id");
+    assert_ne!(
+        pending.preview_id,
+        "0".repeat(32),
+        "preview id is never the degenerate zero id"
+    );
+    let second = PendingPreview::new(
+        pending.source.clone(),
+        pending.digest.clone(),
+        1,
+        pending.summary.clone(),
+        pending.created_at.clone(),
+        pending.warnings.clone(),
+        7,
+        42,
+        4096,
+    )?;
+    assert_ne!(second.preview_id, pending.preview_id, "each preview gets a fresh id");
+    restore::store_pending(&generation_dir, &pending)?;
+
+    let loaded = restore::load_pending(&generation_dir)?.expect("pending stored");
+    assert_eq!(loaded.digest, pending.digest);
+    assert_eq!(loaded.source, pending.source);
+    assert_eq!(loaded.preview_id, pending.preview_id);
+
+    // Exact owner + revision verifies; any drift fails closed.
+    restore::verify_pending(&generation_dir, 42, 7)?;
+    assert!(restore::verify_pending(&generation_dir, 43, 7).is_err(), "wrong owner");
+    assert!(
+        restore::verify_pending(&generation_dir, 42, 8).is_err(),
+        "stale revision"
+    );
+
+    // Token/digest tampering in the stored file fails verification when
+    // the caller compares against the preview it presented.
+    let mut tampered = pending.clone();
+    tampered.digest = "b".repeat(64);
+    assert_ne!(tampered.digest, loaded.digest);
+
+    // Clearing removes the binding entirely.
+    restore::clear_pending(&generation_dir)?;
+    assert!(restore::load_pending(&generation_dir)?.is_none());
+    assert!(restore::verify_pending(&generation_dir, 42, 7).is_err());
+    Ok(())
+}
+
+// ---- HTTP binding: authenticated preview, enum-only control plane ----
+
+use laravel::testing::prelude::Application;
+
+const HTTP_ORIGIN: &str = "http://127.0.0.1:7000";
+const HTTP_GENERATION: &str = "test-generation-0001";
+
+fn http_config_dir() -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "cv-restore-http-{}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&dir).expect("http fixture config dir");
+    dir
+}
+
+fn http_app(dir: &Path) -> Application {
+    Settings::default().write(dir, 0).expect("initial settings");
+    app::standalone::settings::ensure_installation(dir).expect("installation marker fixture");
+    let apply_dir = dir.join("apply-fixture");
+    std::fs::create_dir_all(&apply_dir).expect("apply fixture dir");
+    app::testing::configure()
+        .with_env("APP_URL", HTTP_ORIGIN)
+        .with_env("STANDALONE_CONFIG_DIR", dir.to_string_lossy().into_owned())
+        .with_env("STANDALONE_GENERATION", HTTP_GENERATION)
+        .with_env("CV_DISABLE_STARTUP_REGISTRATION", "1")
+        .with_env("STANDALONE_APPLY_DIR", apply_dir.to_string_lossy().into_owned())
+        .with_env("SESSION_COOKIE", "cv_restore_testfixture")
+        .with_env("SESSION_SAME_SITE", "strict")
+        .with_env("SESSION_EXPIRE_ON_CLOSE", "true")
+        .with_env("SESSION_DRIVER", "database")
+        .create()
+}
+
+fn plant_generation(dir: &Path) {
+    let gen_dir = dir.join("generations").join(HTTP_GENERATION);
+    std::fs::create_dir_all(gen_dir.join("inbox")).expect("generation inbox");
+    let system = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+    )
+    .expect("sysinfo");
+    let started = system
+        .process(sysinfo::Pid::from(std::process::id() as usize))
+        .expect("own process")
+        .start_time();
+    std::fs::write(
+        gen_dir.join("generation.json"),
+        serde_json::json!({
+            "version": 1, "generation": HTTP_GENERATION,
+            "owner_pid": std::process::id(), "owner_started": started,
+        })
+        .to_string(),
+    )
+    .expect("generation marker");
+    std::fs::write(dir.join("active-generation"), format!("{HTTP_GENERATION}\n")).expect("active marker");
+}
+
+fn inbox_messages(dir: &Path) -> Vec<String> {
+    let inbox = dir.join("generations").join(HTTP_GENERATION).join("inbox");
+    let mut names: Vec<_> = std::fs::read_dir(&inbox)
+        .expect("inbox")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+        .iter()
+        .filter_map(|name| std::fs::read_to_string(inbox.join(name)).ok())
+        .collect()
+}
+
+#[laravel::test(app = restore_http_app)]
+async fn preview_is_authenticated_and_bound_to_digest_and_revision(app: Application) -> laravel::Result<()> {
+    use laravel::db;
+    use laravel::testing::prelude::*;
+
+    let owner = app::models::User::factory().admin().create().await?;
+    let user_id = owner.id;
+    let now = laravel::now();
+    db::query!(
+        "INSERT INTO local_workspaces (id, user_id, password_enabled, session_epoch, onboarding_step, created_at, updated_at) VALUES (1, {user_id}, true, 0, 'complete', {now}, {now})"
+    )
+    .insert()
+    .await?;
+    let dir = restore_http_dir();
+    let revision = Settings::load(&dir).expect("settings").revision;
+    let gen_dir = dir.join("generations").join(HTTP_GENERATION);
+
+    // Unauthenticated preview access is refused.
+    app.get("/admin/service-actions/restore-preview")
+        .await
+        .assert_redirect_to("/admin/login");
+
+    // No pending preview yet: honest 404 the panel polls through.
+    app.get("/admin/service-actions/restore-preview")
+        .header("origin", HTTP_ORIGIN)
+        .acting_as(&owner)
+        .await
+        .assert_status(404);
+
+    // Native selection is requested enum-only: no path can travel.
+    let accepted = app
+        .post("/admin/service-actions")
+        .header("origin", HTTP_ORIGIN)
+        .acting_as(&owner)
+        .json(serde_json::json!({ "action": "inspect-workspace", "destination": "/attacker/evil.zip" }))
+        .await;
+    accepted.assert_ok().assert_json_path("action", "inspect-workspace");
+    let messages = inbox_messages(&dir);
+    assert!(
+        messages.iter().any(|m| m.contains("\"inspect_workspace\"")),
+        "{messages:?}"
+    );
+    assert!(
+        messages.iter().all(|m| !m.contains("attacker")),
+        "no caller path in control message"
+    );
+
+    // Supervisor-side pending preview (planted): served without path.
+    let source = dir.join("chosen-archive.zip");
+    let digest = "a".repeat(64);
+    let pending = PendingPreview::new(
+        source.clone(),
+        digest.clone(),
+        1,
+        BackupSummary {
+            profiles: 2,
+            pipelines: 1,
+            documents: 2,
+            bytes: 999,
+        },
+        "2026-12-14T00:00:00Z".to_string(),
+        vec!["watch out".to_string()],
+        revision,
+        owner.id,
+        4096,
+    )
+    .expect("pending preview");
+    let preview_id = pending.preview_id.clone();
+    restore::store_pending(&gen_dir, &pending).expect("store pending");
+
+    let shown = app
+        .get("/admin/service-actions/restore-preview")
+        .header("origin", HTTP_ORIGIN)
+        .acting_as(&owner)
+        .await;
+    shown.assert_ok().assert_json_path("digest", digest.as_str());
+    assert!(shown.text().contains(&preview_id), "server-issued id shown");
+    assert!(!shown.text().contains("chosen-archive.zip"), "source path never shown");
+    assert!(
+        !shown.text().contains(&dir.to_string_lossy().into_owned()),
+        "no server paths shown"
+    );
+
+    // Wrong digest: refused, and no confirmation reaches the supervisor.
+    let before = inbox_messages(&dir).len();
+    app.post("/admin/service-actions")
+        .header("origin", HTTP_ORIGIN)
+        .acting_as(&owner)
+        .json(serde_json::json!({
+            "action": "confirm-restore", "preview_id": preview_id, "digest": "b".repeat(64), "revision": revision,
+            "current_password": "password"
+        }))
+        .await
+        .assert_status(409);
+    assert_eq!(inbox_messages(&dir).len(), before, "no confirm sent on digest mismatch");
+
+    // Password confirmation is required while protection is on (the
+    // HTTP fixture owner has password_enabled = true): a missing or
+    // wrong password refuses before anything reaches the supervisor.
+    assert_ne!(inbox_messages(&dir).len(), 0, "inspect message present");
+    let before_password = inbox_messages(&dir).len();
+    app.post("/admin/service-actions")
+        .header("origin", HTTP_ORIGIN)
+        .acting_as(&owner)
+        .json(serde_json::json!({
+            "action": "confirm-restore", "preview_id": preview_id, "digest": digest, "revision": revision
+        }))
+        .await
+        .assert_status(422);
+    app.post("/admin/service-actions")
+        .header("origin", HTTP_ORIGIN)
+        .acting_as(&owner)
+        .json(serde_json::json!({
+            "action": "confirm-restore", "preview_id": preview_id, "digest": digest, "revision": revision,
+            "current_password": "wrong-password"
+        }))
+        .await
+        .assert_status(422);
+    assert_eq!(
+        inbox_messages(&dir).len(),
+        before_password,
+        "no confirm sent without the current password"
+    );
+
+    // Exact binding + current password: accepted as an enum-only confirmation.
+    let confirmed = app
+        .post("/admin/service-actions")
+        .header("origin", HTTP_ORIGIN)
+        .acting_as(&owner)
+        .json(serde_json::json!({
+            "action": "confirm-restore", "preview_id": preview_id, "digest": digest, "revision": revision,
+            "current_password": "password"
+        }))
+        .await;
+    confirmed.assert_ok().assert_json_path("action", "confirm-restore");
+    let messages = inbox_messages(&dir);
+    assert!(
+        messages.iter().any(|m| m.contains("\"confirm_restore\"")),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .all(|m| !m.contains("chosen-archive") && !m.contains(&"a".repeat(64))),
+        "control message carries no path or digest"
+    );
+
+    // Settings drift invalidates the preview: 409 until re-previewed.
+    let mut bumped = Settings::load(&dir).expect("settings");
+    bumped.notifications = false;
+    bumped.write(&dir, revision)?;
+    app.get("/admin/service-actions/restore-preview")
+        .header("origin", HTTP_ORIGIN)
+        .acting_as(&owner)
+        .await
+        .assert_status(409);
+
+    Ok(())
+}
+
+fn restore_http_dir() -> PathBuf {
+    laravel::config()
+        .section::<app::config::services::RuntimePaths>()
+        .standalone_config_dir
+        .clone()
+        .map(PathBuf::from)
+        .expect("config dir env")
+}
+
+fn restore_http_app() -> Application {
+    let dir = http_config_dir();
+    plant_generation(&dir);
+    http_app(&dir)
+}
+
+// ---- staged restore (Task 3): apply, journal recovery, import child ----
+
+use std::time::Duration as _StdDuration;
+
+use app::standalone::child::ChildConfig;
+use app::standalone::database;
+use app::standalone::restore::RestoreStage;
+use app::standalone::{Paths, Roots};
+
+struct DestFixture {
+    _dir: tempfile::TempDir,
+    roots: Roots,
+    paths: Paths,
+    child: ChildConfig,
+    owner_id: u64,
+    generation_dir: PathBuf,
+}
+
+fn dest_open(path: &Path) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .expect("open db");
+    conn.busy_timeout(_StdDuration::from_millis(5000)).expect("busy");
+    conn
+}
+
+fn dest_child(paths: &Paths) -> ChildConfig {
+    let runtime = app::standalone::assets::prepare(&paths.data).expect("runtime assets");
+    let secrets = app::standalone::settings::InstallationSecrets::load(&paths.config).expect("secrets");
+    ChildConfig {
+        executable: PathBuf::from(env!("CARGO_BIN_EXE_cv-rust")),
+        runtime,
+        config_file: paths.config.join("child.json"),
+        overrides: vec![("APP_KEY".to_string(), secrets.app_key)],
+    }
+}
+
+/// A destination workspace on its own temp root, initialized through the
+/// real Plan 03 bootstrap, then customized: owner id shifted to 42,
+/// password protection on, destination-only profile + session, AI prefs
+/// with a credential ref. Returns the fixture (owner 42).
+fn dest_fixture() -> DestFixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("dest home");
+    let roots = Roots {
+        config: home.join("config"),
+        data: home.join("data"),
+        cache: home.join("cache"),
+        logs: home.join("logs"),
+    };
+    let paths = Paths::resolve(&roots, &Settings::default()).expect("resolve");
+    app::standalone::settings::ensure_installation(&paths.config).expect("installation");
+    let child = dest_child(&paths);
+    database::initialize(&paths, &child).expect("destination bootstrap");
+    for folder in [&paths.documents, &paths.media, &paths.backups] {
+        std::fs::create_dir_all(folder).expect("dirs");
+    }
+    let generation_dir = paths.config.join("generations").join("restore-test-gen");
+    std::fs::create_dir_all(&generation_dir).expect("generation dir");
+
+    let conn = dest_open(&paths.database);
+    conn.execute("PRAGMA foreign_keys = OFF", [])
+        .expect("defer fk for owner shift");
+    // Shift the owner id (source fixtures use id 1) and pin dest security.
+    conn.execute(
+        "UPDATE users SET id = 42, password = 'dest-password-hash' WHERE id = 1",
+        [],
+    )
+    .expect("shift owner");
+    conn.execute(
+        "UPDATE local_workspaces SET user_id = 42, password_enabled = 1, session_epoch = 3, \
+         contact_name = 'Dest Person', contact_email = 'dest@example.com', contact_phone = NULL, \
+         onboarding_step = 'complete' WHERE id = 1",
+        [],
+    )
+    .expect("dest workspace");
+    conn.execute(
+        "INSERT INTO cvs (cv_type, profile_name, base_cv_id, full_name, role, location, linkedin_url, github_url, \
+         summary, work_history, skills, projects, education, certificates, status, pipeline_id, created_at, updated_at) \
+         VALUES ('full_stack_developer', 'DEST ONLY', NULL, 'Dest Person', 'Dev', 'Here', '', '', 'dest only', \
+         '[]', '[]', '[]', '[]', '[]', 1, NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [],
+    )
+    .expect("dest only cv");
+    conn.execute(
+        "INSERT INTO sessions (id, user_id, payload, last_activity) VALUES ('dest-session', 42, 'payload', 1767225600)",
+        [],
+    )
+    .expect("dest session");
+    drop(conn);
+
+    let mut settings = Settings::load(&paths.config).expect("settings");
+    settings.scheduled_scans = true;
+    settings.ai = Some(app::standalone::settings::AiPreferences {
+        provider: app::config::services::AiProvider::Anthropic,
+        model: "dest-model".to_string(),
+        endpoint: Some("https://dest-endpoint.example/v1".to_string()),
+        effort: None,
+        session_id: Some("dest-session-id".to_string()),
+        credential_ref: Some("dest-credential-ref".to_string()),
+    });
+    settings
+        .write(&paths.config, settings.revision)
+        .expect("write settings");
+
+    DestFixture {
+        _dir: dir,
+        roots,
+        paths,
+        child,
+        owner_id: 42,
+        generation_dir,
+    }
+}
+
+fn dest_owner_id(db: &Path) -> u64 {
+    dest_open(db)
+        .query_row("SELECT user_id FROM local_workspaces WHERE id = 1", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .expect("owner") as u64
+}
+
+fn approve(dir: &Path, archive: &Path, paths: &Paths) -> Result<PendingPreview, Box<dyn std::error::Error>> {
+    let preview = restore::inspect(archive)?;
+    let owner = dest_owner_id(&paths.database);
+    let revision = Settings::load(&paths.config)?.revision;
+    let pending = PendingPreview::new(
+        archive.to_path_buf(),
+        preview.digest.clone(),
+        preview.version,
+        preview.summary.clone(),
+        preview.created_at.clone(),
+        preview.warnings.clone(),
+        revision,
+        owner,
+        preview.uncompressed_size,
+    )?;
+    restore::store_pending(dir, &pending)?;
+    Ok(restore::approve_pending(dir, owner, revision)?)
+}
+
+/// Drive apply to the provisional switch, then simulate the healthy new
+/// generation: durable cutover in `restore::cutover`, journal cleared by
+/// the boot-time `recover` convergence for the healthy stage.
+fn apply_and_commit(fixture: &DestFixture, archive: &Path) -> Result<Paths, Box<dyn std::error::Error>> {
+    approve(&fixture.generation_dir, archive, &fixture.paths)?;
+    restore::apply(&fixture.generation_dir, &fixture.paths, &fixture.child)?;
+    let mut settings = Settings::load(&fixture.paths.config)?;
+    restore::cutover(&fixture.paths.config, &mut settings)?;
+    restore::recover(&fixture.paths.config)?;
+    assert!(
+        !restore::journal_present(&fixture.paths.config),
+        "journal cleared after healthy cutover"
+    );
+    Ok(Paths::resolve(&fixture.roots, &Settings::load(&fixture.paths.config)?)?)
+}
+
+fn profile_by_name(db: &Path, name: &str) -> (u64, Option<u64>, Option<i64>, i64) {
+    let (id, base, pipeline, status): (i64, Option<i64>, Option<i64>, i64) = dest_open(db)
+        .query_row(
+            "SELECT id, base_cv_id, pipeline_id, status FROM cvs WHERE profile_name = ?1",
+            [name],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("profile by name");
+    (id as u64, base.map(|value| value as u64), pipeline, status)
+}
+
+fn scalar_i64(db: &Path, sql: &str) -> i64 {
+    dest_open(db)
+        .query_row(sql, [], |row| row.get::<_, i64>(0))
+        .expect("scalar")
+}
+
+/// Builds a genuine source workspace on a *different* temp root, exports
+/// it with the Task 1 engine, and returns the archive path. The source
+/// carries every executable-looking state the restore must neutralize:
+/// enabled source, ready apply run, running scan run, streaming
+/// assistant, scheduled scans on, AI credential ref present.
+fn source_archive(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let home = dir.join("source-other-user");
+    let roots = Roots {
+        config: home.join("config"),
+        data: home.join("data"),
+        cache: home.join("cache"),
+        logs: home.join("logs"),
+    };
+    let paths = Paths::resolve(&roots, &Settings::default())?;
+    app::standalone::settings::ensure_installation(&paths.config)?;
+    let child = dest_child(&paths);
+    database::initialize(&paths, &child)?;
+    for folder in [&paths.documents, &paths.media] {
+        std::fs::create_dir_all(folder)?;
+    }
+    let mut settings = Settings::load(&paths.config)?;
+    settings.scheduled_scans = true;
+    settings.ai = Some(app::standalone::settings::AiPreferences {
+        provider: app::config::services::AiProvider::OpenRouter,
+        model: "canary-model".to_string(),
+        endpoint: Some("https://custom-endpoint-canary.example/v1".to_string()),
+        effort: Some("high".to_string()),
+        session_id: Some("ai-session-canary".to_string()),
+        credential_ref: Some("source-credential-ref-canary".to_string()),
+    });
+    settings.write(&paths.config, settings.revision)?;
+
+    let conn = dest_open(&paths.database);
+    conn.execute(
+        "UPDATE local_workspaces SET password_enabled = 1, session_epoch = 5, contact_name = 'Real Applicant', \
+         contact_email = 'real@example.com', contact_phone = '+995 555 000 000', onboarding_step = 'complete' WHERE id = 1",
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO scan_sources (user_id, url, enabled, kind, needs_browser, created_at, updated_at) \
+         VALUES (1, 'https://jobs.example/feed', 1, 'json', 0, '2026-01-03 00:00:00', '2026-01-03 00:00:00')",
+        [],
+    )?;
+    let source_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO pipelines (url, original_url, source_url, status, payload, fetched_at, evaluated_at, source_id, created_at, updated_at) \
+         VALUES ('https://jobs.example/10', 'https://jobs.example/10', NULL, 'evaluated', ?1, '2026-01-05 00:00:00', '2026-01-05 00:00:00', ?2, '2026-01-05 00:00:00', '2026-01-05 00:00:00')",
+        rusqlite::params![
+            serde_json::json!({ "title": "Backend Engineer", "company": "Acme", "apply_url": "https://jobs.example/apply" }).to_string(),
+            source_id
+        ],
+    )?;
+    let pipeline_id = conn.last_insert_rowid();
+    let work = serde_json::json!([{ "company": "Acme", "company_url": "", "position": "Dev", "tagline": "", "location": "Remote", "start_date": "2020-01", "end_date": null, "bullets": ["Shipped things"] }]).to_string();
+    conn.execute(
+        "INSERT INTO cvs (cv_type, profile_name, base_cv_id, full_name, role, location, linkedin_url, github_url, summary, work_history, skills, projects, education, certificates, status, pipeline_id, created_at, updated_at) \
+         VALUES ('full_stack_developer', 'Main profile', NULL, 'Real Applicant', 'Developer', 'Tbilisi', '', '', 'Summary text', ?1, '[]', '[]', '[]', '[]', 1, NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [work],
+    )?;
+    let base_id = conn.last_insert_rowid() as u64;
+    conn.execute(
+        "INSERT INTO cvs (cv_type, profile_name, base_cv_id, full_name, role, location, linkedin_url, github_url, summary, work_history, skills, projects, education, certificates, status, pipeline_id, created_at, updated_at) \
+         VALUES ('full_stack_developer', 'Tailored for Acme', ?1, 'Real Applicant', 'Developer', 'Tbilisi', '', '', 'Tailored summary', '[]', '[]', '[]', '[]', '[]', 0, ?2, '2026-01-02 00:00:00', '2026-01-02 00:00:00')",
+        rusqlite::params![base_id as i64, pipeline_id],
+    )?;
+    let tailored_id = conn.last_insert_rowid() as u64;
+    let evaluation = serde_json::json!({ "score": 82.0, "decision": "apply", "archetype": "backend", "confidence": "high", "summary": "Strong match", "dimensions": [], "strengths": ["Rust"], "gaps": [], "red_flags": [], "requirements": [], "next_action": "Apply" }).to_string();
+    conn.execute(
+        "INSERT INTO scans (pipeline_id, cv_id, score, decision, archetype, confidence, summary, evaluation, model, evaluated_at, created_at, updated_at) \
+         VALUES (?1, ?2, 82.0, 'apply', 'backend', 'high', 'Strong match', ?3, 'canary-model', '2026-01-05 01:00:00', '2026-01-05 01:00:00', '2026-01-05 01:00:00')",
+        rusqlite::params![pipeline_id, tailored_id as i64, evaluation],
+    )?;
+    conn.execute(
+        "INSERT INTO cover_letters (pipeline_id, cv_id, full_name, role, location, linkedin_url, github_url, content, created_at, updated_at) \
+         VALUES (?1, ?2, 'Real Applicant', 'Developer', 'Tbilisi', '', '', ?3, '2026-01-05 02:00:00', '2026-01-05 02:00:00')",
+        rusqlite::params![
+            pipeline_id,
+            tailored_id as i64,
+            serde_json::json!({ "greeting": "Hello", "opening": "I saw the role", "highlights": [], "body": ["Body paragraph"], "closing": "Regards" }).to_string()
+        ],
+    )?;
+    conn.execute(
+        "INSERT INTO scan_runs (user_id, cv_id, status, input, force, max_jobs, evaluated, skipped, failed, duplicates, error, started_at, finished_at, created_at, updated_at) \
+         VALUES (1, ?1, 'running', '[\"https://jobs.example/10\"]', 0, 20, 3, 1, 0, 0, NULL, '2026-01-06 00:00:00', NULL, '2026-01-06 00:00:00', '2026-01-06 00:00:00')",
+        [base_id as i64],
+    )?;
+    let scan_run_id = conn.last_insert_rowid();
+    let results = serde_json::json!([
+        { "kind": "scan_run", "run": { "scan_run_id": scan_run_id, "cv_id": base_id, "status": "running", "input": ["https://jobs.example/10"], "force": false, "max_jobs": 20, "counts": { "evaluated": 3, "skipped": 1, "failed": 0, "duplicates": 0 }, "error": null, "created_at": "2026-01-06 00:00:00", "started_at": "2026-01-06 00:00:00", "finished_at": null } },
+        { "kind": "pipelines", "items": [{ "pipeline_id": pipeline_id }] },
+        { "kind": "tailored_cv", "cv_id": tailored_id, "label": "Tailored for Acme", "active": false }
+    ]).to_string();
+    conn.execute(
+        "INSERT INTO assistant_messages (user_id, role, status, content, reasoning, activities, results, model, error, created_at, updated_at) \
+         VALUES (1, 'assistant', 'streaming', 'Here is what I found.', 'reasoning-canary', '[{\"tool\":\"search_jobs\",\"input\":{},\"output\":null,\"error\":null}]', ?1, 'canary-model', NULL, '2026-01-06 01:00:00', '2026-01-06 01:00:00')",
+        [results],
+    )?;
+    conn.execute(
+        "INSERT INTO apply_runs (user_id, pipeline_id, workflow_run_id, status, phase, current_url, target_id, application_started, message, error, steps, finished_at, created_at, updated_at) \
+         VALUES (1, ?1, NULL, 'ready', 1, NULL, NULL, 0, 'Ready to apply', NULL, '[{\"step\":\"opened\",\"at\":1767225600,\"url\":\"https://jobs.example/10\"}]', NULL, '2026-01-06 02:00:00', '2026-01-06 02:00:00')",
+        [pipeline_id],
+    )?;
+    drop(conn);
+
+    std::fs::write(paths.documents.join("resume.txt"), b"persistent resume bytes")?;
+    std::fs::create_dir_all(paths.documents.join("sub"))?;
+    std::fs::write(paths.documents.join("sub/notes.txt"), b"notes bytes")?;
+    std::fs::write(paths.media.join("intro.mp3"), b"mp3-bytes")?;
+
+    let destination = dir.join("exports").join("cv-workspace-2026-12-14.zip");
+    std::fs::create_dir_all(destination.parent().expect("parent"))?;
+    backup::export(&paths, &destination)?;
+    Ok(destination)
+}
+
+#[test]
+fn cross_account_restore_preserves_destination_security() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = dest_fixture();
+    let source_dir = tempfile::tempdir()?;
+    let archive = source_archive(source_dir.path())?;
+
+    let live_before = std::fs::read(&fixture.paths.database)?;
+    let resolved = apply_and_commit(&fixture, &archive)?;
+
+    // The live destination database file itself was never rewritten by
+    // the import: the switch is a settings generation pointer swap.
+    assert_eq!(
+        std::fs::read(&fixture.paths.database)?,
+        live_before,
+        "live DB untouched until supervisor switch; staging carries the restore"
+    );
+
+    // Destination owner/security transferred locally, no archive involvement.
+    let conn = dest_open(&resolved.database);
+    let (owner_id, owner_password_enabled): (i64, i64) = conn
+        .query_row(
+            "SELECT user_id, password_enabled FROM local_workspaces WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("owner row");
+    let restored_password: String = conn
+        .query_row("SELECT password FROM users WHERE id = ?1", [owner_id], |row| row.get(0))
+        .expect("owner user");
+    assert!(owner_password_enabled != 0, "password protection preserved");
+    assert_eq!(owner_id as u64, fixture.owner_id);
+    assert_eq!(
+        restored_password, "dest-password-hash",
+        "destination password hash preserved"
+    );
+    drop(conn);
+
+    // Brief assertions (verbatim relationships on the restored workspace).
+    let (base_id, _base_base, base_pipeline, base_status) = profile_by_name(&resolved.database, "Main profile");
+    assert_eq!(
+        base_status, 1,
+        "the one active profile stays the single active selection"
+    );
+    let (tailored_id, tailored_base, tailored_pipeline, _) = profile_by_name(&resolved.database, "Tailored for Acme");
+    assert_eq!(tailored_base, Some(base_id));
+    assert!(base_pipeline.is_none());
+    let restored_pipeline: i64 = dest_open(&resolved.database)
+        .query_row(
+            "SELECT id FROM pipelines WHERE url = 'https://jobs.example/10'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("restored pipeline");
+    assert_eq!(tailored_pipeline, Some(restored_pipeline));
+    assert_eq!(
+        scalar_i64(&resolved.database, "SELECT COUNT(*) FROM cvs WHERE status = 1"),
+        1
+    );
+    assert_eq!(
+        scalar_i64(
+            &resolved.database,
+            "SELECT COUNT(*) FROM cvs WHERE profile_name = 'DEST ONLY'"
+        ),
+        0
+    );
+
+    // Nothing executable survives: no jobs, no sessions, sources disabled.
+    assert_eq!(
+        scalar_i64(&resolved.database, "SELECT COUNT(*) FROM jobs"),
+        0,
+        "active_jobs == 0"
+    );
+    assert_eq!(scalar_i64(&resolved.database, "SELECT COUNT(*) FROM sessions"), 0);
+    assert_eq!(
+        scalar_i64(
+            &resolved.database,
+            "SELECT COUNT(*) FROM scan_sources WHERE enabled != 0"
+        ),
+        0,
+        "enabled_sources == 0 even though the archive source was enabled"
+    );
+    assert_eq!(
+        scalar_i64(&resolved.database, "SELECT user_id FROM scan_sources"),
+        fixture.owner_id as i64,
+        "source ownership sits on the destination owner"
+    );
+
+    // Contact/onboarding come from the archive; security fields do not.
+    let (contact_name, contact_email, onboarding): (String, String, String) = dest_open(&resolved.database)
+        .query_row(
+            "SELECT contact_name, contact_email, onboarding_step FROM local_workspaces WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("contact");
+    assert_eq!(contact_name, "Real Applicant");
+    assert_eq!(contact_email, "real@example.com");
+    assert_eq!(onboarding, "complete");
+
+    // Documents/media staged on the destination volumes, byte-identical.
+    assert_eq!(
+        std::fs::read(resolved.documents.join("resume.txt"))?,
+        b"persistent resume bytes"
+    );
+    assert_eq!(std::fs::read(resolved.documents.join("sub/notes.txt"))?, b"notes bytes");
+    assert_eq!(std::fs::read(resolved.media.join("intro.mp3"))?, b"mp3-bytes");
+
+    // Settings: scheduled scans forced off, archive provider/model
+    // carried over, but no credential reference is invented.
+    let settings = Settings::load(&resolved.config)?;
+    assert!(
+        !settings.scheduled_scans,
+        "scheduled scans never auto-run after restore"
+    );
+    let ai = settings.ai.expect("ai preferences carried over");
+    assert_eq!(ai.provider.slug(), "openrouter");
+    assert_eq!(ai.model, "canary-model");
+    assert_eq!(
+        ai.credential_ref, None,
+        "no credential_ref invention; key must be reconfigured"
+    );
+    assert_eq!(ai.session_id, None);
+
+    // Originals preserved: pre-restore destination DB still on disk with
+    // its DEST ONLY profile (rescue/rollback evidence, never deleted).
+    assert_eq!(profile_by_name(&fixture.paths.database, "DEST ONLY").3, 1);
+
+    // The approved record was consumed: a replay cannot re-apply.
+    assert!(restore::load_pending(&fixture.generation_dir)?.is_none());
+    assert!(
+        restore::apply(&fixture.generation_dir, &fixture.paths, &fixture.child).is_err(),
+        "consumed approval must not replay"
+    );
+
+    let _ = tailored_id;
+    Ok(())
+}
+
+#[test]
+fn interrupted_swap_recovers_one_complete_generation() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = dest_fixture();
+    let source_dir = tempfile::tempdir()?;
+    let archive = source_archive(source_dir.path())?;
+    let observed_old = || -> Result<bool, Box<dyn std::error::Error>> {
+        // true = old generation (DEST ONLY present), false = new.
+        let settings = Settings::load(&fixture.paths.config)?;
+        let resolved = Paths::resolve(&fixture.roots, &settings)?;
+        Ok(scalar_i64(
+            &resolved.database,
+            "SELECT COUNT(*) FROM cvs WHERE profile_name = 'DEST ONLY'",
+        ) == 1)
+    };
+
+    // (a) Power loss after the settings/DB switch, before startup health:
+    // boot recovery converges back to the previous complete workspace.
+    approve(&fixture.generation_dir, &archive, &fixture.paths)?;
+    restore::apply(&fixture.generation_dir, &fixture.paths, &fixture.child)?;
+    assert!(restore::journal_present(&fixture.paths.config));
+    restore::recover(&fixture.paths.config)?;
+    assert!(!restore::journal_present(&fixture.paths.config));
+    assert!(observed_old()?, "switched-but-unhealthy converges to previous");
+
+    // (b) Simulated failed update: apply reaches the switched stage,
+    // then the candidate proves corrupt at validation. Recovery must
+    // roll back to the previous complete workspace, never mix roots.
+    approve(&fixture.generation_dir, &archive, &fixture.paths)?;
+    restore::apply(&fixture.generation_dir, &fixture.paths, &fixture.child)?;
+    let switched = Settings::load(&fixture.paths.config)?;
+    let candidate_db = switched.paths.database.clone().expect("candidate db override");
+    std::fs::write(&candidate_db, b"not a database")?;
+    assert!(
+        restore::validate_provisional(&fixture.paths.config).is_err(),
+        "corrupt candidate refused"
+    );
+    restore::recover(&fixture.paths.config)?;
+    assert!(observed_old()?, "failed update rolls back to previous generation");
+
+    // (c) Power loss after the success marker (healthy cutover) but
+    // before journal clearing: the new complete generation stays live.
+    approve(&fixture.generation_dir, &archive, &fixture.paths)?;
+    restore::apply(&fixture.generation_dir, &fixture.paths, &fixture.child)?;
+    let mut settings = Settings::load(&fixture.paths.config)?;
+    restore::cutover(&fixture.paths.config, &mut settings)?;
+    restore::recover(&fixture.paths.config)?;
+    assert!(!observed_old()?, "healthy marker converges to the restored generation");
+    assert!(
+        !restore::journal_present(&fixture.paths.config),
+        "journal cleared by boot recovery"
+    );
+
+    // (d) Power loss during staging (prepared journal, settings still
+    // previous): previous workspace untouched, journal cleared.
+    let mut journal = restore::RestoreJournal {
+        version: 1,
+        stage: RestoreStage::Prepared,
+        previous: Settings::load(&fixture.paths.config)?.paths.clone(),
+        candidate: {
+            let mut candidate = Settings::load(&fixture.paths.config)?.paths.clone();
+            let stamp = "f".repeat(32);
+            candidate.database = Some(
+                fixture
+                    .paths
+                    .database
+                    .parent()
+                    .expect("db parent")
+                    .join(format!(".cv-restore-{stamp}"))
+                    .join("database.sqlite"),
+            );
+            candidate.documents = Some(
+                fixture
+                    .paths
+                    .documents
+                    .parent()
+                    .expect("docs parent")
+                    .join(format!(".cv-restore-{stamp}-documents")),
+            );
+            candidate.media = Some(
+                fixture
+                    .paths
+                    .media
+                    .parent()
+                    .expect("media parent")
+                    .join(format!(".cv-restore-{stamp}-media")),
+            );
+            candidate
+        },
+        digest: "a".repeat(64),
+        staging_id: "f".repeat(32),
+    };
+    restore::store_journal(&fixture.paths.config, &journal)?;
+    let before = Settings::load(&fixture.paths.config)?.paths.clone();
+    restore::recover(&fixture.paths.config)?;
+    assert_eq!(
+        Settings::load(&fixture.paths.config)?.paths,
+        before,
+        "prepared crash changes nothing"
+    );
+    assert!(!restore::journal_present(&fixture.paths.config));
+
+    // (e) Tampered journal (forged digest + out-of-pattern candidate
+    // paths) fails closed to the previous workspace and deletes
+    // nothing the journal points at.
+    journal.digest = "not-a-digest".to_string();
+    journal.stage = RestoreStage::Switched;
+    journal.candidate.documents = Some(PathBuf::from("/tmp/cv-restore-evil-target"));
+    let sentinel_parent = PathBuf::from("/tmp/cv-restore-evil-target");
+    std::fs::create_dir_all(&sentinel_parent)?;
+    std::fs::write(sentinel_parent.join("keep.txt"), b"keep")?;
+    restore::store_journal(&fixture.paths.config, &journal)?;
+    restore::recover(&fixture.paths.config)?;
+    assert_eq!(
+        std::fs::read(sentinel_parent.join("keep.txt"))?,
+        b"keep",
+        "tampered journal deletes nothing"
+    );
+    assert!(!restore::journal_present(&fixture.paths.config));
+    let _ = std::fs::remove_dir_all(&sentinel_parent);
+
+    Ok(())
+}
+
+#[test]
+fn restore_never_replays_browser_work() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = dest_fixture();
+    let dir = tempfile::tempdir()?;
+    let mut records = valid_records();
+    records.sources[0].enabled = true;
+    records.apply_runs[0].status = "ready".to_string();
+    records.assistant_messages[0].results = serde_json::json!([
+        { "kind": "scan_run", "run": { "scan_run_id": 40, "cv_id": 1, "status": "interrupted" } },
+        { "kind": "pipelines", "items": [{ "pipeline_id": 10 }] },
+        { "kind": "tailored_cv", "cv_id": 2, "label": "Tailored for Acme", "active": false }
+    ])
+    .as_array()
+    .expect("results array")
+    .clone();
+    let archive = write_archive(dir.path(), "browser-work.zip", &records, &ok_files(), |_| {});
+
+    let resolved = apply_and_commit(&fixture, &archive)?;
+    let db = &resolved.database;
+
+    // No queued/running/ready work of any kind, no execution handles.
+    for (label, sql) in [
+        ("jobs", "SELECT COUNT(*) FROM jobs"),
+        ("sessions", "SELECT COUNT(*) FROM sessions"),
+        (
+            "live apply runs",
+            "SELECT COUNT(*) FROM apply_runs WHERE status IN ('queued','running','needs_human','ready')",
+        ),
+        (
+            "live scan runs",
+            "SELECT COUNT(*) FROM scan_runs WHERE status IN ('queued','running')",
+        ),
+        (
+            "streaming assistant",
+            "SELECT COUNT(*) FROM assistant_messages WHERE status = 'streaming'",
+        ),
+        (
+            "enabled sources",
+            "SELECT COUNT(*) FROM scan_sources WHERE enabled != 0",
+        ),
+        (
+            "apply execution handles",
+            "SELECT COUNT(*) FROM apply_runs WHERE workflow_run_id IS NOT NULL OR current_url IS NOT NULL OR target_id IS NOT NULL",
+        ),
+    ] {
+        assert_eq!(scalar_i64(db, sql), 0, "{label}");
+    }
+    assert!(!Settings::load(&resolved.config)?.scheduled_scans);
+
+    // History is preserved inertly, with card references remapped onto
+    // the restored rows.
+    let (scan_run_id,): (i64,) = dest_open(db)
+        .query_row("SELECT id FROM scan_runs", [], |row| Ok((row.get(0)?,)))
+        .expect("restored scan run");
+    let (base_id, _, _, _) = profile_by_name(db, "Main profile");
+    let (tailored_id, _, _, _) = profile_by_name(db, "Tailored for Acme");
+    let (pipeline_id,): (i64,) = dest_open(db)
+        .query_row(
+            "SELECT id FROM pipelines WHERE url = 'https://jobs.example/10'",
+            [],
+            |row| Ok((row.get(0)?,)),
+        )
+        .expect("restored pipeline");
+    let results: serde_json::Value = dest_open(db)
+        .query_row("SELECT results FROM assistant_messages", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .expect("results")
+        .parse()
+        .expect("results json");
+    assert_eq!(results[0]["run"]["scan_run_id"], scan_run_id);
+    assert_eq!(results[0]["run"]["cv_id"], base_id);
+    assert_eq!(
+        results[0]["run"]["status"], "failed",
+        "interrupted card status normalized inert"
+    );
+    assert_eq!(results[1]["items"][0]["pipeline_id"], pipeline_id);
+    assert_eq!(results[2]["cv_id"], tailored_id);
+    Ok(())
+}
+
+#[test]
+fn apply_rejects_stale_binding_without_mutating_live() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = dest_fixture();
+    let source_dir = tempfile::tempdir()?;
+    let archive = source_archive(source_dir.path())?;
+    let sha = |path: &Path| sha256_hex(&std::fs::read(path).expect("read file"));
+
+    // Settings revision drifts after approval: apply must refuse, live
+    // settings/DB byte-identical, and the consumed record must not replay.
+    approve(&fixture.generation_dir, &archive, &fixture.paths)?;
+    let mut bumped = Settings::load(&fixture.paths.config)?;
+    bumped.notifications = false;
+    bumped.write(&fixture.paths.config, bumped.revision)?;
+    let settings_before = sha(&fixture.paths.config.join("settings.json"));
+    let db_before = sha(&fixture.paths.database);
+    assert!(restore::apply(&fixture.generation_dir, &fixture.paths, &fixture.child).is_err());
+    assert_eq!(sha(&fixture.paths.config.join("settings.json")), settings_before);
+    assert_eq!(sha(&fixture.paths.database), db_before);
+    assert!(
+        restore::load_pending(&fixture.generation_dir)?.is_none(),
+        "approval consumed on attempt"
+    );
+    assert!(!restore::journal_present(&fixture.paths.config));
+
+    // Archive bytes change after approval: fresh re-inspection at apply
+    // time must catch the digest drift before anything is staged live.
+    approve(&fixture.generation_dir, &archive, &fixture.paths)?;
+    {
+        let mut bytes = std::fs::read(&archive)?;
+        bytes.extend_from_slice(b"drift");
+        std::fs::write(&archive, bytes)?;
+    }
+    assert!(restore::apply(&fixture.generation_dir, &fixture.paths, &fixture.child).is_err());
+    assert_eq!(sha(&fixture.paths.config.join("settings.json")), settings_before);
+    assert_eq!(sha(&fixture.paths.database), db_before);
+    assert!(restore::load_pending(&fixture.generation_dir)?.is_none());
+    assert!(!restore::journal_present(&fixture.paths.config));
+    Ok(())
+}
+
+#[test]
+fn corrupt_journal_without_pending_is_cleared_by_recover() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = dest_fixture();
+    // Unparseable journal, no provisional switch in settings: recovery
+    // must clear it instead of orphaning it (it would otherwise block
+    // every future restore and storage move).
+    std::fs::write(fixture.paths.config.join("restore-journal.json"), b"not json at all")?;
+    restore::recover(&fixture.paths.config)?;
+    assert!(
+        !restore::journal_present(&fixture.paths.config),
+        "corrupt journal cleared when no rollback was pending"
+    );
+    // Storage idle checks pass again, and a fresh restore applies.
+    app::standalone::storage::clear_cache(&fixture.paths)?;
+    let source_dir = tempfile::tempdir()?;
+    let archive = source_archive(source_dir.path())?;
+    let resolved = apply_and_commit(&fixture, &archive)?;
+    assert_eq!(scalar_i64(&resolved.database, "SELECT COUNT(*) FROM cvs"), 2);
+    Ok(())
+}
+
+#[test]
+fn apply_consumes_approval_before_archive_load() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = dest_fixture();
+    let source_dir = tempfile::tempdir()?;
+    let archive = source_archive(source_dir.path())?;
+
+    // Fresh inspection fails (archive truncated after approval): the
+    // approved record must already be spent — no replay possible.
+    approve(&fixture.generation_dir, &archive, &fixture.paths)?;
+    let bytes = std::fs::read(&archive)?;
+    std::fs::write(&archive, &bytes[..bytes.len() / 2])?;
+    assert!(restore::apply(&fixture.generation_dir, &fixture.paths, &fixture.child).is_err());
+    assert!(
+        restore::load_pending(&fixture.generation_dir)?.is_none(),
+        "approval consumed even when fresh inspection fails"
+    );
+    assert!(!restore::journal_present(&fixture.paths.config));
+
+    // Owner read fails (live DB missing) after approval: also consumed.
+    // Re-export a valid archive and re-approve, then hide the live DB.
+    let archive2 = source_archive(source_dir.path().join("second").as_path())?;
+    approve(&fixture.generation_dir, &archive2, &fixture.paths)?;
+    let hidden = fixture.paths.database.with_extension("sqlite.hidden");
+    std::fs::rename(&fixture.paths.database, &hidden)?;
+    let result = restore::apply(&fixture.generation_dir, &fixture.paths, &fixture.child);
+    std::fs::rename(&hidden, &fixture.paths.database)?;
+    assert!(result.is_err());
+    assert!(
+        restore::load_pending(&fixture.generation_dir)?.is_none(),
+        "approval consumed even when the owner read fails"
+    );
+    Ok(())
+}
+
+/// Lib-level simulation of the apply post-swap failure cleanup: while
+/// settings still point at the candidate (rollback could not land),
+/// cleanup must preserve the candidate dirs and journal so boot
+/// recovery can converge; once settings are back at previous, cleanup
+/// removes them. (Proves the cleanup decision + recover convergence;
+/// the supervisor in-session retry itself mirrors `storage_restart`
+/// and has no lib-level harness.)
+#[test]
+fn failed_stage_cleanup_keeps_candidate_while_settings_point_at_it() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = dest_fixture();
+    let source_dir = tempfile::tempdir()?;
+    let archive = source_archive(source_dir.path())?;
+    approve(&fixture.generation_dir, &archive, &fixture.paths)?;
+    restore::apply(&fixture.generation_dir, &fixture.paths, &fixture.child)?; // Switched state
+
+    let switched = Settings::load(&fixture.paths.config)?;
+    let candidate_database = switched.paths.database.clone().expect("candidate db");
+    let candidate_documents = switched.paths.documents.clone().expect("candidate documents");
+    let candidate_media = switched.paths.media.clone().expect("candidate media");
+
+    // Cleanup with settings still pointing at the candidate: preserve.
+    restore::cleanup_stage_failure(
+        &fixture.paths.config,
+        &candidate_database,
+        &candidate_documents,
+        &candidate_media,
+    );
+    assert!(
+        candidate_database.is_file(),
+        "live candidate DB must not be deleted under live settings"
+    );
+    assert!(candidate_documents.is_dir());
+    assert!(
+        restore::journal_present(&fixture.paths.config),
+        "journal kept for boot recovery"
+    );
+
+    // Boot recovery converges to the previous complete workspace, and
+    // the in-session retry sequence (recover, then rollback_pending)
+    // is a safe no-op afterwards.
+    restore::recover(&fixture.paths.config)?;
+    assert!(!restore::journal_present(&fixture.paths.config));
+    assert!(
+        !restore::rollback_pending(&fixture.paths.config)?,
+        "nothing left to roll back"
+    );
+    let resolved = Paths::resolve(&fixture.roots, &Settings::load(&fixture.paths.config)?)?;
+    assert_eq!(
+        scalar_i64(
+            &resolved.database,
+            "SELECT COUNT(*) FROM cvs WHERE profile_name = 'DEST ONLY'"
+        ),
+        1,
+        "previous workspace usable after convergence"
+    );
+
+    // With settings back at previous, cleanup now removes the orphans.
+    restore::cleanup_stage_failure(
+        &fixture.paths.config,
+        &candidate_database,
+        &candidate_documents,
+        &candidate_media,
+    );
+    assert!(
+        !candidate_database.exists(),
+        "orphaned candidate removed once settings moved away"
+    );
+    assert!(!candidate_documents.exists());
+    Ok(())
+}
+
+/// Watcher-thread simulation of the real chain: the Prepared journal
+/// lands, then the journal path is replaced by a directory so the
+/// post-swap Switched store fails. Apply's internal rollback must
+/// restore the previous settings in-session; staged dirs are cleaned
+/// up only because settings no longer point at them. (The directory
+/// left at the journal path is a sabotage artifact no real IO failure
+/// produces; the test removes it before asserting boot recovery.)
+#[test]
+fn post_swap_journal_write_failure_rolls_back_to_previous() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = dest_fixture();
+    let source_dir = tempfile::tempdir()?;
+    let archive = source_archive(source_dir.path())?;
+    approve(&fixture.generation_dir, &archive, &fixture.paths)?;
+
+    let journal_path = fixture.paths.config.join("restore-journal.json");
+    let watcher_path = journal_path.clone();
+    let watcher = std::thread::spawn(move || {
+        while !watcher_path.is_file() {
+            std::hint::spin_loop();
+        }
+        let _ = std::fs::remove_file(&watcher_path);
+        let _ = std::fs::create_dir(&watcher_path);
+    });
+
+    let result = restore::apply(&fixture.generation_dir, &fixture.paths, &fixture.child);
+    watcher.join().expect("watcher");
+    assert!(
+        result.is_err(),
+        "apply must fail when the Switched journal cannot be persisted"
+    );
+
+    let settings = Settings::load(&fixture.paths.config)?;
+    assert!(
+        settings.pending_storage.is_none(),
+        "internal rollback cleared the provisional pointer"
+    );
+    assert_eq!(settings.paths.database, None, "settings back at previous overrides");
+    let leftovers: Vec<_> = std::fs::read_dir(&fixture.paths.data)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".cv-restore-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "staged dirs cleaned once settings moved away: {leftovers:?}"
+    );
+
+    // Remove the sabotage artifact; boot recovery then converges clean.
+    let _ = std::fs::remove_dir(&journal_path);
+    restore::recover(&fixture.paths.config)?;
+    let resolved = Paths::resolve(&fixture.roots, &Settings::load(&fixture.paths.config)?)?;
+    assert_eq!(
+        scalar_i64(
+            &resolved.database,
+            "SELECT COUNT(*) FROM cvs WHERE profile_name = 'DEST ONLY'"
+        ),
+        1,
+        "previous workspace usable in-session after the failed swap"
+    );
+    Ok(())
+}
+
+#[test]
+fn workspace_import_child_inserts_only_into_staging() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = dest_fixture();
+    let dir = tempfile::tempdir()?;
+    let mut records = valid_records();
+    records.sources[0].enabled = true;
+    let archive = write_archive(dir.path(), "import.zip", &records, &ok_files(), |_| {});
+    let preview = restore::inspect(&archive)?;
+
+    // Bootstrap the staging database through the same fresh-file path
+    // the supervisor uses, then run the marked one-shot import child.
+    let staging = dir.path().join("staging").join("database.sqlite");
+    let mut staging_paths = fixture.paths.clone();
+    staging_paths.database = staging.clone();
+    database::bootstrap_fresh_at(&staging_paths, &fixture.child)?;
+
+    let pair = |key: &str, value: &Path| (key.to_string(), value.to_string_lossy().into_owned());
+    let secrets = app::standalone::settings::InstallationSecrets::load(&fixture.paths.config)?;
+    let config = ChildConfig {
+        executable: fixture.child.executable.clone(),
+        runtime: fixture.child.runtime.clone(),
+        config_file: dir.path().join("import-child.json"),
+        overrides: vec![
+            ("APP_KEY".to_string(), secrets.app_key),
+            ("DATABASE_URL".to_string(), database::url(&staging, false)?),
+            pair("STANDALONE_CONFIG_DIR", &fixture.paths.config),
+            pair("STANDALONE_DATA_DIR", &fixture.paths.data),
+            pair("STANDALONE_CACHE_DIR", &fixture.paths.cache),
+            pair("STANDALONE_LOGS_DIR", &fixture.paths.logs),
+            pair("STANDALONE_DATABASE_PATH", &staging),
+            pair("STANDALONE_BACKUPS_DIR", &fixture.paths.backups),
+            pair("STANDALONE_DOCUMENTS_DIR", &fixture.paths.documents),
+            pair("BROWSER_PROFILE_DIR", &fixture.paths.browser_profile),
+            pair("CV_MEDIA_PATH", &fixture.paths.media),
+        ],
+    };
+    let live_before = sha256_hex(&std::fs::read(&fixture.paths.database)?);
+    let mut child = app::standalone::child::run(
+        "workspace:import",
+        &[
+            "--source",
+            &archive.to_string_lossy(),
+            "--staging-database",
+            &staging.to_string_lossy(),
+            "--live-database",
+            &fixture.paths.database.to_string_lossy(),
+            "--digest",
+            &preview.digest,
+        ],
+        &config,
+    )?;
+    let status = child.wait()?;
+    assert!(status.success(), "import child failed: {status}");
+    assert_eq!(
+        sha256_hex(&std::fs::read(&fixture.paths.database)?),
+        live_before,
+        "live DB untouched by workspace:import"
+    );
+
+    assert_eq!(scalar_i64(&staging, "SELECT COUNT(*) FROM cvs"), 2);
+    assert_eq!(
+        scalar_i64(&staging, "SELECT COUNT(*) FROM scan_sources WHERE enabled != 0"),
+        0
+    );
+    assert_eq!(dest_owner_id(&staging), fixture.owner_id);
+    database::verify_snapshot(&staging)?;
+    Ok(())
+}

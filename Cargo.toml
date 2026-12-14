@@ -1,0 +1,176 @@
+[package]
+name = "cv-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+# Keep `app` as the library name when renaming the package.
+[lib]
+name = "app"
+
+[features]
+default = []
+standalone = [
+    "dep:sha2",
+    "dep:serde_json",
+    "dep:directories",
+    "dep:getrandom",
+    "dep:base64",
+    "dep:rusqlite",
+    "dep:keyring",
+    "dep:interprocess",
+    "dep:libc",
+    "dep:tray-icon",
+    "dep:muda",
+    "dep:tao",
+    "dep:auto-launch",
+    "dep:notify-rust",
+    "dep:objc2-app-kit",
+    "dep:objc2-foundation",
+    "dep:windows",
+    "dep:zbus",
+    "dep:rfd",
+    "dep:zip",
+    "dep:semver",
+    "dep:reqwest",
+]
+
+[dependencies]
+ammonia = "4.2.5"
+base64 = { version = "0.22", optional = true }
+directories = { version = "6", optional = true }
+getrandom = { version = "0.3", optional = true }
+ironpress = "1.7"
+# Standalone AI credentials: real OS stores only (macOS Keychain, Windows
+# Credential Manager, Linux Secret Service via sync-secret-service +
+# keyutils). crypto-rust avoids an OpenSSL system dependency on Linux.
+keyring = { version = "3", default-features = false, features = [
+    "apple-native",
+    "windows-native",
+    "linux-native-sync-persistent",
+    "sync-secret-service",
+    "crypto-rust",
+], optional = true }
+interprocess = { version = "2", optional = true }
+# Native tray stack (standalone only). tray-icon 0.28 pairs muda 0.22 +
+# tao 0.38; on Linux both need GTK 3 and libappindicator at build/run time
+# (verified headlessly here; Linux CI verification is plan 06). notify-rust
+# talks to the desktop notification service over D-Bus on Linux (no
+# libnotify link), auto-launch registers per-user login startup natively.
+tray-icon = { version = "0.28", optional = true }
+rfd = { version = "0.15", optional = true }
+muda = { version = "0.22", optional = true }
+tao = { version = "0.38", optional = true }
+auto-launch = { version = "0.6", optional = true }
+notify-rust = { version = "4", optional = true }
+laravel-rust = { version = "0.3", features = ["database-sqlite", "database-postgres", "redis", "sqs", "reverb"] }
+lopdf = "0.47.0"
+# Same version/features laravel-rust already resolves (bundled libsqlite3-sys
+# 0.40), plus `backup` for pre-upgrade snapshots — one SQLite build total.
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache", "backup"], optional = true }
+mimalloc = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Runtime boot-proof digest (standalone feature); the build script uses
+# its own build-dependency copy below.
+sha2 = { version = "0.10", optional = true }
+schemars = "1"
+url = "2"
+scraper = "0.29"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+ego-tree = "0.11"
+aisdk = { version = "0.6", features = ["openaicompatible", "openai", "anthropic", "google"] }
+async-trait = "0.1"
+chromiumoxide = "0.9"
+futures = "0.3"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "sync", "time"] }
+tracing = "0.1"
+quick-xml = "0.42.0"
+# Workspace archives (standalone only): ZIP with deflate compression only —
+# no shell archiver, no bzip2/lzma/zstd codecs at runtime.
+zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
+# Update checks (standalone only): semver for stable-tag comparison and the
+# same reqwest 0.13 line laravel-rust-client already resolves, used only for
+# its redirect Policy type in the GitHub release fetch. No auth ever.
+semver = { version = "1", optional = true }
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls-no-provider",
+    "multipart",
+    "stream",
+], optional = true }
+
+# Unix peer-owner check for the credential IPC client (geteuid).
+# Same 0.2 line the lockfile already resolves transitively.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+# Native URL/path openers (no helper argv — ticket URLs carry secrets):
+# NSWorkspace on macOS, ShellExecuteW on Windows, xdg-desktop-portal
+# OpenURL over D-Bus on other Unix. No argument-based fallback exists.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", optional = true }
+objc2-foundation = { version = "0.3", optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus = { version = "=4.4.0", optional = true }
+
+[build-dependencies]
+sha2 = { version = "0.10", optional = true }
+serde_json = { version = "1", optional = true }
+
+[[test]]
+name = "standalone_services"
+required-features = ["standalone"]
+harness = false
+
+[[test]]
+name = "tray_controls"
+required-features = ["standalone"]
+
+[dev-dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
+libtest-mimic = "0.8"
+tungstenite = "0.29"
+hmac = "0.13"
+sha2-11 = { package = "sha2", version = "0.11" }
+tempfile = "3"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache", "backup"] }
+
+# Test-only: the Windows child probe computes expected LocalAppData via
+# SHGetKnownFolderPath directly, independent of the `directories` code under
+# test. Same version/features `dirs-sys` already resolves.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_UI_Shell",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_Com",
+] }
+
+# Pinned local aisdk 0.6.20: refuses HTTP redirects on both shared reqwest
+# clients so credentials are never forwarded to a redirected origin.
+# See patches/README.md before upgrading or dropping this patch.
+[patch.crates-io]
+aisdk = { path = "patches/aisdk" }
+
+# Release artifacts ship stripped (no symbol/debug sidecars to leak paths).
+[profile.release]
+strip = true
+
+# Line tables keep panic and backtrace locations while making builds faster and binaries smaller.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
