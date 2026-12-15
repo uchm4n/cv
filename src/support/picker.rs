@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use laravel::config;
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,7 @@ pub struct PickerSessionView {
     pub id: String,
     pub kind: SourceKind,
     pub final_url: String,
+    pub used_browser: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -24,6 +26,8 @@ struct PickerMeta {
     kind: SourceKind,
     final_url: String,
     created_at: i64,
+    #[serde(default)]
+    used_browser: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -61,11 +65,21 @@ fn valid_session_id(id: &str) -> bool {
     !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-pub async fn create_session(raw_url: &str) -> Result<PickerSessionView, String> {
+pub async fn create_session(raw_url: &str, kind: Option<SourceKind>) -> Result<PickerSessionView, String> {
     let app_config = config();
-    let fetcher = LiveSourceFetcher::new(app_config.section::<ScanConfig>(), &app_config.app.base_path, None)?;
-
-    create_session_with(raw_url, &fetcher).await
+    let mut config = app_config.section::<ScanConfig>().clone();
+    config.window = "visible".into();
+    let fetcher = LiveSourceFetcher::new(&config, &app_config.app.base_path, kind)?;
+    // Unknown sources can spend up to 20 seconds probing for JSON/XML first.
+    let budget = Duration::from_secs(config.timeout_seconds.clamp(1, 120) + 20);
+    let result = tokio::time::timeout(budget, create_session_with(raw_url, &fetcher)).await;
+    if tokio::time::timeout(Duration::from_secs(3), fetcher.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!("timed out closing the picker tab");
+    }
+    result.map_err(|_| "The picker timed out. Check the automation browser and retry.".to_string())?
 }
 
 pub async fn create_session_with<S: SourceFetcher>(raw_url: &str, fetcher: &S) -> Result<PickerSessionView, String> {
@@ -77,8 +91,12 @@ pub async fn create_session_with<S: SourceFetcher>(raw_url: &str, fetcher: &S) -
 
     cleanup_stale_sessions();
 
+    // The picker is an interactive mapping view: HTML pages should be
+    // fetched through the dedicated browser profile so logged-in
+    // sessions are visible. LiveSourceFetcher still probes JSON/XML
+    // feeds over HTTP before touching the browser.
     let fetched = fetcher
-        .fetch_source(&parsed, false)
+        .fetch_source(&parsed, true)
         .await
         .map_err(|error| error.to_string())?;
 
@@ -91,6 +109,7 @@ pub async fn create_session_with<S: SourceFetcher>(raw_url: &str, fetcher: &S) -
         kind,
         final_url: fetched.final_url.to_string(),
         created_at: laravel::now().timestamp().as_second(),
+        used_browser: fetched.used_browser,
     };
     let meta_json = serde_json::to_string(&meta).map_err(|error| error.to_string())?;
     std::fs::write(dir.join(format!("{id}.json")), &meta_json).map_err(|error| error.to_string())?;
@@ -105,7 +124,14 @@ pub async fn create_session_with<S: SourceFetcher>(raw_url: &str, fetcher: &S) -
         id,
         kind,
         final_url: fetched.final_url.to_string(),
+        used_browser: fetched.used_browser,
     })
+}
+
+/// Whether the picker session was captured through the dedicated browser
+/// (and therefore needs the browser profile for future scheduled fetches).
+pub fn session_used_browser(id: &str) -> bool {
+    load_session(id).is_some_and(|(meta, _)| meta.used_browser)
 }
 
 pub fn load_session_data(id: &str) -> Option<PickerData> {

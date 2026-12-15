@@ -20,6 +20,7 @@ use super::paths::Paths;
 use super::ports::Ports;
 use super::settings::{self, InstallationSecrets};
 use super::{Control, Roots, Settings, startup, storage, tray};
+use crate::services::browser::{BrowserHandle, BrowserSettings, BrowserWindow};
 
 const ACCOUNT_LOCK_FILE: &str = "supervisor.lock";
 const LOG_FILE: &str = "supervisor.log";
@@ -858,6 +859,10 @@ impl Supervisor {
                 }
                 Ok(())
             }
+            Action::OpenBrowser => {
+                self.open_automation_browser();
+                Ok(())
+            }
             Action::OpenData => {
                 if tray::open_path(&self.paths.data).is_err() {
                     append_log(&self.paths.logs, &self.secrets, "data folder could not be opened");
@@ -1480,6 +1485,57 @@ impl Supervisor {
 
     pub fn is_draining(&self) -> bool {
         self.drain.is_some()
+    }
+
+    fn automation_browser_settings(&self) -> Result<BrowserSettings, String> {
+        settings::automation_browser_settings(
+            &self.loaded_settings(),
+            self.paths.browser_profile.clone(),
+            self.ports.chrome,
+        )
+    }
+
+    /// Open the dedicated automation browser on a side thread so supervision
+    /// stays responsive: shared profile, effective Chrome debug port, and
+    /// the app's configured browser executable/window. An existing owned
+    /// browser is brought to front instead of spawning a second window.
+    fn open_automation_browser(&mut self) {
+        let browser = match self.automation_browser_settings() {
+            Ok(browser) => browser,
+            Err(error) => {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    &format!("automation browser settings unavailable: {error}"),
+                );
+                return;
+            }
+        };
+        let logs = self.paths.logs.clone();
+        let secrets = self.secrets.clone();
+        let reveal_window = browser.window != BrowserWindow::Headless;
+        std::thread::spawn(move || {
+            let outcome: Result<(), String> = (|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| "browser runtime could not start".to_string())?;
+                runtime.block_on(async {
+                    let handle = BrowserHandle::open(&browser).await?;
+                    if reveal_window {
+                        handle.show_existing_or_blank().await?;
+                    }
+                    Ok(())
+                })
+            })();
+            if let Err(error) = outcome {
+                append_log(
+                    &logs,
+                    &secrets,
+                    &format!("automation browser could not be opened: {error}"),
+                );
+            }
+        });
     }
 
     fn can_open_destination(&self) -> bool {
@@ -3642,6 +3698,32 @@ mod tests {
             "draining supervisor never opens a doomed ticket URL"
         );
         supervisor.force_quit();
+    }
+
+    #[test]
+    fn automation_browser_settings_use_effective_debug_port_and_profile() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let mut supervisor = start_fake(roots, FakeLauncher::new()).expect("fake start");
+        supervisor.ports = Ports {
+            chrome: 51_234,
+            ..supervisor.ports.clone()
+        };
+        let browser = supervisor.automation_browser_settings().expect("browser settings");
+        assert_eq!(
+            browser.debug_port, 51_234,
+            "tray automation browser must use the effective Chrome debug port"
+        );
+        assert_eq!(
+            browser.profile_dir, supervisor.paths.browser_profile,
+            "tray automation browser must share the app browser profile"
+        );
+        assert_ne!(
+            supervisor.loaded_settings().ports.chrome,
+            51_234,
+            "effective fallback port differs from the stored preference"
+        );
+        supervisor.shutdown().expect("shutdown");
     }
 
     #[test]

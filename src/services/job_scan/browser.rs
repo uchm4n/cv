@@ -88,28 +88,25 @@ impl BrowserFetcher {
         let mut guard = self.page.lock().await;
 
         if guard.is_none() {
-            let page = handle.new_page("about:blank").await.map_err(FetchError::Request)?;
-
-            if self.settings.window == BrowserWindow::Visible
-                && let Err(error) = handle.show(&page).await
-            {
-                tracing::warn!("could not show Chrome window: {error}");
-            }
-
-            if self.settings.window == BrowserWindow::Minimized
-                && let Err(error) = handle.minimize(&page).await
-            {
-                tracing::warn!("could not minimize Chrome window: {error}");
+            // Register the tab before further awaits so a timed-out picker can still close it.
+            let page = guard.insert(handle.new_page("about:blank").await.map_err(FetchError::Request)?);
+            let window = match self.settings.window {
+                BrowserWindow::Visible => handle.show(page).await,
+                // A headless scan can reuse the headed profile opened by the picker.
+                BrowserWindow::Minimized | BrowserWindow::Headless => handle.minimize(page).await,
+            };
+            if let Err(error) = window {
+                tracing::warn!("could not set Chrome window state: {error}");
             }
 
             if let Some(user_agent) = &self.settings.user_agent
                 && let Err(error) = page.set_user_agent(user_agent.as_str()).await
             {
-                page.close().await.ok();
+                if let Some(page) = guard.take() {
+                    page.close().await.ok();
+                }
                 return Err(FetchError::Request(error.to_string()));
             }
-
-            *guard = Some(page);
         }
 
         Ok(guard)

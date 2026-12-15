@@ -1868,6 +1868,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rfd",
  "rusqlite",
+ "rustls",
  "schemars",
  "scraper",
  "semver",

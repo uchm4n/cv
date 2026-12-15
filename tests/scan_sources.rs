@@ -3387,13 +3387,14 @@ async fn score_prompt_excludes_description_html(_app: Application) -> laravel::R
 
 // --- Picker climbing honesty, candidate previews, save verification ---
 
-fn write_picker_session(id: &str, kind: &str, final_url: &str, body: &str) {
+fn write_picker_session(id: &str, kind: &str, final_url: &str, body: &str, used_browser: bool) {
     let dir = app::config::services::picker_dir();
     std::fs::create_dir_all(&dir).unwrap();
     let meta = serde_json::json!({
         "kind": kind,
         "final_url": final_url,
         "created_at": laravel::now().timestamp().as_second(),
+        "used_browser": used_browser,
     });
     std::fs::write(dir.join(format!("{id}.json")), meta.to_string()).unwrap();
     std::fs::write(dir.join(format!("{id}.body")), body).unwrap();
@@ -3412,7 +3413,7 @@ async fn picker_preview_counts_only_items_that_capture_a_url(_app: Application) 
         <article class="card"><h2><a href="/jobs/1">One</a></h2></article>
         <article class="card"><h2>Two without a link</h2></article>
     </body></html>"#;
-    write_picker_session(&id, "html", "https://example.com/listings", body);
+    write_picker_session(&id, "html", "https://example.com/listings", body, false);
 
     let mapping = mapping(
         SourceKind::Html,
@@ -3428,6 +3429,397 @@ async fn picker_preview_counts_only_items_that_capture_a_url(_app: Application) 
     assert_eq!(preview.items.len(), 1);
     assert_eq!(preview.items[0].title.as_deref(), Some("One"));
 
+    cleanup_picker_session(&id);
+    Ok(())
+}
+
+#[laravel::test]
+async fn picker_session_prefers_browser_and_records_used_browser(_app: Application) -> laravel::Result<()> {
+    let body = format!(
+        "<html><body><main>{}</main></body></html>",
+        "<article class=\"job-card\"><h2><a href=\"/jobs/1\">Rust Dev</a></h2></article>".repeat(3)
+            + &"Rust and queues. ".repeat(30)
+    );
+    let mut fetched = source_fetch(&body, "text/html");
+    fetched.used_browser = true;
+    let fake = FakeSourceFetcher::new(vec![Ok(fetched)]);
+
+    let session = app::support::picker::create_session_with("https://example.com/listings", &fake)
+        .await
+        .unwrap();
+
+    assert_eq!(fake.calls(), vec![true], "picker must request the browser-first fetch");
+    assert!(session.used_browser);
+    assert!(app::support::picker::session_used_browser(&session.id));
+    cleanup_picker_session(&session.id);
+    Ok(())
+}
+
+// The browser connection is shared by all tests in this process.
+static PICKER_BROWSER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[laravel::test]
+async fn picker_known_html_does_not_probe_the_anonymous_page() -> laravel::Result<()> {
+    let _serial = PICKER_BROWSER.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let app = app::testing::configure()
+        .with_env("SCAN_FETCHER", "auto")
+        .with_env("BROWSER_PROFILE_DIR", dir.path().join("profile").display().to_string())
+        .with_env("BROWSER_PATH", dir.path().join("missing-chrome").display().to_string())
+        .with_env("BROWSER_WS_URL", "")
+        .create();
+    app.scope(async || {
+        let user = User::factory().create().await?;
+        let http = client::fake().with("example.com/jobs", client::response().body("Sign in"));
+        let response = app
+            .post("/admin/scheduled-scans/picker-sessions")
+            .acting_as(&user)
+            .json(serde_json::json!({"url": "https://example.com/jobs", "kind": "html"}))
+            .await;
+        response.assert_status(400).assert_see("Chrome");
+        http.assert_nothing_sent();
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+#[ignore = "holds a Chrome connection across the default 30-second HTTP deadline"]
+async fn picker_returns_an_actionable_browser_timeout_in_production() -> laravel::Result<()> {
+    let _serial = PICKER_BROWSER.lock().await;
+    // The TCP connection succeeds, but Chrome never completes the WebSocket handshake.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let app = app::testing::configure()
+        .with_env("APP_DEBUG", "false")
+        .with_env("SCAN_FETCHER", "auto")
+        .with_env(
+            "BROWSER_WS_URL",
+            format!("ws://{}/devtools/browser/slow", listener.local_addr().unwrap()),
+        )
+        .with_env("BROWSER_TIMEOUT_SECONDS", "31")
+        .create();
+    app.scope(async || {
+        let user = User::factory().create().await?;
+        let _http = client::fake().with("example.com/jobs", client::response().body("Sign in"));
+        let response = app
+            .post("/admin/scheduled-scans/picker-sessions")
+            .acting_as(&user)
+            .json(serde_json::json!({"url": "https://example.com/jobs"}))
+            .await;
+        assert_eq!(response.status(), 400, "{}", response.text());
+        let message = response.json()["message"].as_str().unwrap().to_lowercase();
+        assert!(
+            message.contains("timed out") && message.contains("browser"),
+            "{message}"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome, a display and openssl; uses a disposable profile and local HTTPS site"]
+async fn picker_renders_logged_in_html_and_replays_it_minimized() -> laravel::Result<()> {
+    use chromiumoxide::cdp::browser_protocol::browser::{GetWindowForTargetParams, WindowState};
+    use chromiumoxide::cdp::browser_protocol::target::GetTargetsParams;
+    use chromiumoxide::{Browser, BrowserConfig};
+    use futures::StreamExt;
+    use std::process::{Command, Stdio};
+
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let _serial = PICKER_BROWSER.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let url = format!("https://picker.test:{}/jobs.html", address.port());
+    std::fs::write(
+        dir.path().join("jobs.html"),
+        r#"<!doctype html><body><script>
+        const signedIn = document.cookie.includes('signedIn=1');
+        document.cookie = 'signedIn=1; path=/; secure';
+        document.body.innerHTML = '<article><a href="/job">' +
+            (signedIn ? 'Member role' : 'First visit') + '</a></article>' + 'Job description '.repeat(20);
+    </script>"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("empty.html"), "<body></body>").unwrap();
+    assert!(
+        Command::new("openssl")
+            .current_dir(dir.path())
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-subj",
+                "/CN=picker.test",
+                "-keyout",
+                "key.pem",
+                "-out",
+                "cert.pem",
+                "-days",
+                "1"
+            ])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _server = Server(
+        Command::new("openssl")
+            .current_dir(dir.path())
+            .args([
+                "s_server",
+                "-quiet",
+                "-WWW",
+                "-accept",
+                &address.to_string(),
+                "-key",
+                "key.pem",
+                "-cert",
+                "cert.pem",
+            ])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    let debug_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let chrome = BrowserConfig::builder()
+        .with_head()
+        .user_data_dir(&profile)
+        .port(debug_port)
+        .arg(("host-resolver-rules", "MAP picker.test 127.0.0.1"))
+        .arg("no-proxy-server")
+        .arg("ignore-certificate-errors")
+        .env("AI_API_KEY", "")
+        .build()
+        .unwrap();
+    let (mut browser, mut handler) = Browser::launch(chrome).await.unwrap();
+    tokio::spawn(async move { while handler.next().await.is_some() {} });
+    let tabs = async || {
+        browser
+            .execute(GetTargetsParams::default())
+            .await
+            .unwrap()
+            .result
+            .target_infos
+            .into_iter()
+            .filter(|t| t.r#type == "page")
+            .map(|t| t.target_id)
+            .collect::<Vec<_>>()
+    };
+    let original = tabs().await;
+    assert_eq!(original.len(), 1);
+    let window = async || {
+        browser
+            .execute(
+                GetWindowForTargetParams::builder()
+                    .target_id(original[0].clone())
+                    .build(),
+            )
+            .await
+            .unwrap()
+            .result
+            .bounds
+            .window_state
+            .unwrap()
+    };
+    let app = app::testing::configure()
+        .with_env("SCAN_FETCHER", "auto")
+        .with_env("BROWSER_PROFILE_DIR", profile.display().to_string())
+        .with_env("BROWSER_WS_URL", "")
+        .with_env(
+            "BROWSER_PATH",
+            dir.path().join("no-second-launch").display().to_string(),
+        )
+        .with_env("BROWSER_DEBUG_PORT", debug_port.to_string())
+        .with_env("BROWSER_WINDOW", "minimized")
+        .with_env("BROWSER_TIMEOUT_SECONDS", "4")
+        .with_env("BROWSER_SETTLE_MS", "350")
+        .create();
+    let result = app
+        .scope(async || {
+            let queue = queue::fake();
+            let http = client::fake().with("*", client::response().body("Sign in"));
+            let user = User::factory().create().await?;
+            let source = create!(ScanSource {
+                user_id: user.id,
+                url: url.clone(),
+                favicon_attempted_at: Some(laravel::now().timestamp()),
+            })
+            .await?;
+            let capture = async |url: &str| {
+                app.post("/admin/scheduled-scans/picker-sessions")
+                    .acting_as(&user)
+                    .json(serde_json::json!({"url": url, "kind": "html"}))
+                    .await
+            };
+            for title in ["First visit", "Member role"] {
+                let response = capture(&url).await;
+                response.assert_ok().assert_json_path("used_browser", true);
+                let id = response.json()["id"].as_str().unwrap().to_owned();
+                app.get(format!("/admin/scheduled-scans/picker-sessions/{id}/page"))
+                    .acting_as(&user)
+                    .await
+                    .assert_ok()
+                    .assert_see(title)
+                    .assert_see("scheduled-picker:pick");
+                assert_eq!(window().await, WindowState::Normal);
+                assert_eq!(tabs().await, original, "only the picker tab should close");
+                if title == "Member role" {
+                    app.post(format!("/admin/scheduled-scans/{}/mapping", source.id))
+                        .acting_as(&user)
+                        .json(serde_json::json!({
+                            "session_id": id,
+                            "mapping": {"kind":"html", "list":"article", "fields": {
+                                "title":{"select":"a"}, "url":{"select":"a","attr":"href"}
+                            }}
+                        }))
+                        .await
+                        .assert_ok();
+                }
+                cleanup_picker_session(&id);
+            }
+            queue.assert_pushed_where::<FetchScanSource>(|job| job.scan_source_id == source.id);
+            app.job(FetchScanSource {
+                scan_source_id: source.id,
+                force_favicon: false,
+                scheduled: true,
+                ai_revision: None,
+            })
+            .await
+            .assert_succeeded();
+            let job = Pipeline::first_where(Pipeline::source_id.eq(source.id))
+                .await?
+                .expect("gathered job");
+            assert_eq!(job.payload.unwrap()["title"], "Member role");
+            assert_eq!(window().await, WindowState::Minimized);
+            assert_eq!(tabs().await, original);
+            capture(&url.replace("jobs.html", "empty.html"))
+                .await
+                .assert_status(400);
+            assert_eq!(tabs().await, original, "failed capture must close its tab too");
+            // A headless worker may inherit the headed Chrome that the picker started.
+            let config = laravel::config();
+            let mut scan = config.section::<ScanConfig>().clone();
+            scan.window = "headless".into();
+            let worker = LiveSourceFetcher::new(&scan, &config.app.base_path, Some(SourceKind::Html)).unwrap();
+            worker.fetch_source(&Url::parse(&url).unwrap(), true).await.unwrap();
+            worker.close().await;
+            assert_eq!(window().await, WindowState::Minimized);
+            http.assert_nothing_sent();
+            Ok(())
+        })
+        .await;
+    let _ = browser.close().await;
+    browser.wait().await.unwrap();
+    result
+}
+
+#[laravel::test]
+async fn picker_json_feed_stays_on_http_in_auto_mode(_app: Application) -> laravel::Result<()> {
+    let http = client::fake().with(
+        "example.com/feed.json",
+        client::response()
+            .header("content-type", "application/json")
+            .body(r#"{"jobs":[{"title":"Rust Dev","url":"https://example.com/jobs/1"}]}"#),
+    );
+    let scan_config = ScanConfig {
+        fetcher: "auto".into(),
+        window: "minimized".into(),
+        profile_dir: "storage/browser-profile".into(),
+        executable: None,
+        ws_url: None,
+        debug_port: 49739,
+        timeout_seconds: 30,
+        settle_ms: 1200,
+        no_sandbox: false,
+        user_agent: None,
+    };
+    let fetcher = LiveSourceFetcher::new(&scan_config, &laravel::config().app.base_path, None).unwrap();
+
+    let session = app::support::picker::create_session_with("https://example.com/feed.json", &fetcher)
+        .await
+        .unwrap();
+
+    assert_eq!(session.kind, SourceKind::Json);
+    assert!(!session.used_browser);
+    assert!(!app::support::picker::session_used_browser(&session.id));
+    http.assert_sent_count(1);
+    cleanup_picker_session(&session.id);
+    Ok(())
+}
+
+#[laravel::test]
+async fn saving_mapping_from_browser_session_marks_source_needs_browser(app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let user = User::factory().create().await?;
+    let source = create!(ScanSource {
+        user_id: user.id,
+        url: "https://example.com/listings",
+        body_hash: Some("oldhash".to_string()),
+    })
+    .await?;
+    assert!(!source.needs_browser);
+
+    let id = format!("test{}", laravel::str::random(20));
+    write_picker_session(
+        &id,
+        "html",
+        "https://example.com/listings",
+        r#"<html><body>
+            <article class="card"><h2><a href="/jobs/1">One</a></h2></article>
+            <article class="card"><h2><a href="/jobs/2">Two</a></h2></article>
+        </body></html>"#,
+        true,
+    );
+    let good = serde_json::json!({
+        "mapping": {
+            "kind": "html",
+            "list": ".card",
+            "fields": {
+                "title": { "select": "h2 a" },
+                "url": { "select": "h2 a", "attr": "href" }
+            },
+            "metadata": {},
+            "version": 3
+        },
+        "session_id": id,
+    });
+
+    app.post(format!("/admin/scheduled-scans/{}/mapping", source.id))
+        .acting_as(&user)
+        .json(good)
+        .await
+        .assert_ok();
+
+    let saved = ScanSource::find_or_fail(source.id).await?;
+    assert!(
+        saved.needs_browser,
+        "browser-sourced mapping keeps using the logged-in browser"
+    );
+    assert_eq!(
+        saved.kind,
+        Some(SourceKind::Html),
+        "replay must skip the anonymous HTTP probe"
+    );
+    queue.assert_pushed_where::<FetchScanSource>(|job| job.scan_source_id == source.id);
     cleanup_picker_session(&id);
     Ok(())
 }
@@ -3451,6 +3843,7 @@ async fn saving_mapping_verifies_against_the_picker_session(app: Application) ->
             <article class="card"><h2><a href="/jobs/1">One</a></h2></article>
             <article class="card"><h2><a href="/jobs/2">Two</a></h2></article>
         </body></html>"#,
+        false,
     );
 
     let broken = serde_json::json!({

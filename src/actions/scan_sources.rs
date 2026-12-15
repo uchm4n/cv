@@ -275,17 +275,22 @@ pub async fn update_source_url(user: &User, source: &mut ScanSource, raw_url: &s
 pub async fn save_picked_mapping(
     source: &mut ScanSource,
     mut mapping: crate::models::SourceMapping,
+    used_browser: bool,
 ) -> laravel::Result<()> {
     crate::services::job_scan::mapping::normalize_mapping(&mut mapping);
     mapping.version = crate::models::PICKED_MAPPING_VERSION;
 
+    let kind = Some(mapping.kind);
     let mapping = Some(laravel::db::Json(mapping));
     let body_hash: Option<String> = None;
     let last_error: Option<String> = None;
+    let needs_browser = source.needs_browser || used_browser;
     update!(source {
+        kind,
         mapping,
         body_hash,
-        last_error
+        last_error,
+        needs_browser
     })
     .await?;
 

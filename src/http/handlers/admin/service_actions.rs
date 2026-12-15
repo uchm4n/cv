@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use laravel::prelude::*;
 use laravel::validation::InvalidInput;
 use serde::Serialize;
@@ -8,7 +6,7 @@ use crate::config::services::{RuntimePaths, local_config_dir, local_generation};
 use crate::http::handlers::admin::requests::settings::ServiceAction;
 use crate::http::handlers::admin::settings::resolved_paths;
 use crate::models::{LocalWorkspace, User};
-use crate::services::browser::{BrowserHandle, BrowserSettings, BrowserWindow, owned_browser};
+use crate::services::browser::{BrowserHandle, BrowserSettings, owned_browser};
 use crate::standalone::backup::BackupSummary;
 use crate::standalone::control::{Action, Control};
 use crate::standalone::restore;
@@ -47,19 +45,9 @@ fn detected() -> Option<std::path::PathBuf> {
 fn browser_settings(settings: &Settings) -> laravel::Result<BrowserSettings> {
     let runtime = laravel::config().section::<RuntimePaths>().clone();
     let paths = resolved_paths(settings, &runtime);
-    let executable = settings.browser_executable.clone().or_else(detected);
-    Ok(BrowserSettings {
-        window: BrowserWindow::parse(settings.browser_window.as_str())
-            .map_err(|message| laravel::Error::new(500, std::io::Error::other(message)))?,
-        profile_dir: paths.browser_profile,
-        executable,
-        ws_url: None,
-        debug_port: settings.ports.chrome,
-        timeout: Duration::from_secs(settings.browser_timeout_seconds.max(1) as u64),
-        settle: Duration::from_millis(settings.browser_settle_ms as u64),
-        no_sandbox: false,
-        user_agent: None,
-    })
+    let debug_port = laravel::config().section::<crate::config::services::Scan>().debug_port;
+    crate::standalone::settings::automation_browser_settings(settings, paths.browser_profile, debug_port)
+        .map_err(|message| laravel::Error::new(500, std::io::Error::other(message)))
 }
 
 async fn browser_action(action: &str, settings: &Settings) -> laravel::Result<Json<ServiceActionAccepted>> {
@@ -108,13 +96,7 @@ async fn browser_action(action: &str, settings: &Settings) -> laravel::Result<Js
             match BrowserHandle::open(&browser).await {
                 Ok(handle) => {
                     let message = match action {
-                        "open-browser" => match handle.new_page("about:blank").await {
-                            Ok(page) => {
-                                let _ = handle.show(&page).await;
-                                None
-                            }
-                            Err(error) => Some(format!("Browser opened but the profile page failed: {error}")),
-                        },
+                        "open-browser" => handle.show_existing_or_blank().await.err(),
                         _ => match handle.pages().await {
                             Ok(_) => None,
                             Err(error) => Some(format!("Browser connected but listing pages failed: {error}")),

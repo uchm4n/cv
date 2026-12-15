@@ -14,7 +14,7 @@ pub async fn create_session(
     Authenticated(_user): Authenticated<User>,
     Valid(form): Valid<CreatePickerSession>,
 ) -> laravel::Result<Json<PickerSessionView>> {
-    match picker::create_session(&form.url).await {
+    match picker::create_session(&form.url, form.kind).await {
         Ok(session) => Ok(Json(session)),
         Err(message) => Err(laravel::abort_with(400, message)),
     }

@@ -128,7 +128,7 @@ async fn browser_missing_preserves_http_mode() {
 
 #[cfg(unix)]
 const STUB_CHROME: &str = r##"#!/usr/bin/env python3
-import base64, hashlib, json, socketserver, struct, sys
+import base64, hashlib, json, os, socketserver, struct, sys
 
 COUNT_FILE = __COUNT_FILE__
 LOG_FILE = __LOG_FILE__
@@ -239,8 +239,11 @@ class Handler(socketserver.BaseRequestHandler):
                 "WebKit-Version": "537",
                 "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/browser/{BROWSER_ID}",
             }).encode()
-            resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body
+            resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
             self.request.sendall(resp)
+            # Chrome keeps the socket open even when the request says Connection: close.
+            if os.path.exists(COUNT_FILE + ".keep-alive"):
+                self.request.recv(1)
             return
         if headers.get("upgrade", "").lower() == "websocket":
             key = headers.get("sec-websocket-key", "")
@@ -273,6 +276,32 @@ fn stub_chrome(dir: &Path) -> PathBuf {
             &serde_json::to_string(&dir.join("methods").to_string_lossy()).unwrap(),
         )
         .replace("__BROWSER_ID__", &serde_json::to_string(STUB_ID).unwrap());
+    std::fs::write(&script, text).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[cfg(unix)]
+fn slow_chrome(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = dir.join("slow-chrome.py");
+    let text = r##"#!/usr/bin/env python3
+import os, time
+with open(__COUNT_FILE__, "a") as f:
+    f.write("launch\n")
+with open(__PID_FILE__, "a") as f:
+    f.write(str(os.getpid()) + "\n")
+time.sleep(30)
+"##
+    .replace(
+        "__COUNT_FILE__",
+        &serde_json::to_string(&dir.join("launches").to_string_lossy()).unwrap(),
+    )
+    .replace(
+        "__PID_FILE__",
+        &serde_json::to_string(&dir.join("slow.pid").to_string_lossy()).unwrap(),
+    );
     std::fs::write(&script, text).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     script
@@ -317,6 +346,92 @@ fn tamper_identity(dir: &Path, mutate: impl Fn(&mut BrowserIdentity)) -> Browser
 
 #[cfg(unix)]
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires Chrome"]
+async fn reconnect_finds_existing_chrome_tab_before_opening_another() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let initial = settings(profile, None, free_port());
+    let handle = BrowserHandle::open(&initial).await.unwrap();
+    let page = handle.new_page("about:blank").await.unwrap();
+    let identity = owned_browser(&initial).await.unwrap().unwrap();
+    let direct = BrowserSettings {
+        ws_url: Some(format!(
+            "ws://127.0.0.1:{}/devtools/browser/{}",
+            identity.port, identity.browser_id
+        )),
+        ..initial.clone()
+    };
+    let handle = BrowserHandle::open(&direct).await.unwrap();
+    let pages = handle.pages().await.unwrap();
+    let found = pages.iter().any(|tab| tab.target_id() == page.target_id());
+    std::fs::remove_file(identity_file(dir.path())).unwrap();
+    let next = BrowserSettings {
+        debug_port: free_port(),
+        ..initial
+    };
+    let reconnected = BrowserHandle::open(&next).await.unwrap();
+    reconnected.show_existing_or_blank().await.unwrap();
+    reconnected.show_existing_or_blank().await.unwrap();
+    let after = reconnected.pages().await.unwrap();
+    let adopted = owned_browser(&next).await;
+    BrowserHandle::shutdown().await.unwrap();
+    assert!(found, "the first tab lookup missed an existing Chrome tab");
+    assert_eq!(after.len(), pages.len());
+    assert_eq!(adopted.unwrap(), Some(identity));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn chrome_version_with_a_persistent_connection_is_recognized() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings(dir.path().join("profile"), Some(stub_chrome(dir.path())), free_port());
+    BrowserHandle::open(&settings).await.unwrap();
+    let initial = owned_browser(&settings).await.unwrap().unwrap();
+    std::fs::write(dir.path().join("launches.keep-alive"), "").unwrap();
+    let running = owned_browser(&settings).await;
+    BrowserHandle::shutdown().await.unwrap();
+    kill(initial.pid);
+    assert_eq!(running.unwrap(), Some(initial));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn occupied_profile_without_a_debug_port_is_not_relaunched() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let executable = slow_chrome(dir.path());
+    let settings = BrowserSettings {
+        timeout: Duration::from_millis(500),
+        ..settings(dir.path().join("profile"), Some(executable.clone()), free_port())
+    };
+    let mut chrome = std::process::Command::new("python3")
+        .args(["-c", "import time; time.sleep(30)"])
+        .arg(executable)
+        .arg(format!("--user-data-dir={}", settings.profile_dir.display()))
+        .spawn()
+        .unwrap();
+    let result = BrowserHandle::open(&settings).await;
+    let _ = chrome.kill();
+    chrome.wait().unwrap();
+    stop_slow_browsers(dir.path());
+    assert_eq!(launched_browsers(&dir.path().join("launches")), 0);
+    assert!(result.err().unwrap().contains("close"));
+}
+
+#[cfg(unix)]
+fn stop_slow_browsers(dir: &Path) {
+    for pid in std::fs::read_to_string(dir.join("slow.pid"))
+        .unwrap_or_default()
+        .lines()
+    {
+        kill(pid.parse().unwrap());
+    }
+}
 
 #[cfg(unix)]
 #[tokio::test]
@@ -369,6 +484,86 @@ async fn owned_profile_reconnects_after_restart() {
 
     BrowserHandle::shutdown().await.unwrap();
     kill(identity.pid);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn adopts_owned_browser_on_previous_generation_port() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let executable = stub_chrome(dir.path());
+    let initial = settings(profile.clone(), Some(executable.clone()), free_port());
+
+    BrowserHandle::open(&initial).await.unwrap();
+    let identity = owned_browser(&initial).await.unwrap().expect("owned browser");
+    let original_port = identity.port;
+    BrowserHandle::shutdown().await.unwrap();
+
+    // Simulate an orphaned owned Chrome: no identity record, and the new
+    // generation selected a different effective debug port.
+    std::fs::remove_file(identity_file(dir.path())).unwrap();
+    let mut new_port = free_port();
+    while new_port == original_port {
+        new_port = free_port();
+    }
+    let new_settings = settings(profile, Some(executable), new_port);
+
+    // Renderers inherit both flags. Only the browser process owns the profile.
+    let mut renderer = std::process::Command::new("python3")
+        .args(["-c", "import time; time.sleep(30)"])
+        .arg(initial.executable.as_ref().unwrap())
+        .args(app::services::browser::detached_args(&initial))
+        .arg("--type=renderer")
+        .spawn()
+        .unwrap();
+    let result = BrowserHandle::open(&new_settings).await;
+    let _ = renderer.kill();
+    renderer.wait().unwrap();
+    if result.is_err() {
+        kill(identity.pid);
+    }
+    result.unwrap();
+    assert_eq!(
+        launched_browsers(&dir.path().join("launches")),
+        1,
+        "existing owned Chrome must be adopted instead of spawning a duplicate"
+    );
+    let adopted = owned_browser(&new_settings).await.unwrap().expect("adopted browser");
+    assert_eq!(adopted.port, original_port, "actual running port is recorded");
+    assert_ne!(adopted.port, new_port);
+    assert_eq!(adopted.browser_id, STUB_ID);
+
+    BrowserHandle::shutdown().await.unwrap();
+    kill(adopted.pid);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_timeout_with_live_chrome_does_not_spawn_duplicate() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let settings = BrowserSettings {
+        timeout: Duration::from_millis(700),
+        ..settings(profile, Some(slow_chrome(dir.path())), free_port())
+    };
+
+    let error = match BrowserHandle::open(&settings).await {
+        Ok(_) => panic!("launch times out"),
+        Err(error) => error,
+    };
+    assert!(error.contains("timed out waiting for Chrome"), "{error}");
+    let retry = BrowserHandle::open(&settings).await;
+    stop_slow_browsers(dir.path());
+    assert!(retry.is_err());
+    assert_eq!(
+        launched_browsers(&dir.path().join("launches")),
+        1,
+        "a still-alive Chrome must not be duplicated on a fallback port"
+    );
 }
 
 #[cfg(unix)]

@@ -1,6 +1,7 @@
 use laravel::auth::{Authenticate, RedirectIfAuthenticated};
-use laravel::http::middleware::LimitUploads;
+use laravel::http::middleware::{LimitUploads, Timeout};
 use laravel::prelude::*;
+use laravel::time::ToSpan;
 
 use crate::http::handlers::{admin, cv, cv_pdf, intro};
 
@@ -88,7 +89,10 @@ pub fn routes(route: &mut Router) {
                 "/scheduled-scans/{scan_source}/mapping",
                 admin::scan_sources::save_mapping,
             );
-            route.post("/scheduled-scans/picker-sessions", admin::picker::create_session);
+            // Let the picker return its own timeout and close the tab before the HTTP deadline.
+            route
+                .post("/scheduled-scans/picker-sessions", admin::picker::create_session)
+                .middleware(Timeout::after(3.minutes()));
             route.get("/scheduled-scans/picker-sessions/{id}/page", admin::picker::page);
             route.get("/scheduled-scans/picker-sessions/{id}/data", admin::picker::data);
             route.post("/scheduled-scans/picker-sessions/{id}/preview", admin::picker::preview);

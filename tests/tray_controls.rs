@@ -40,6 +40,7 @@ fn locked_menu_blocks_sensitive_actions() {
     assert!(locked.allowed(Action::Quit));
     for action in [
         Action::OpenCv,
+        Action::OpenBrowser,
         Action::OpenSettings,
         Action::ToggleScheduled,
         Action::OpenData,
@@ -58,7 +59,7 @@ fn locked_menu_blocks_sensitive_actions() {
     }
 
     let open = tray::MenuModel::new(status(false));
-    for action in [Action::OpenDashboard, Action::ToggleStartup] {
+    for action in [Action::OpenDashboard, Action::OpenBrowser, Action::ToggleStartup] {
         assert!(open.allowed(action), "{action:?} allowed while unlocked");
     }
 }
@@ -218,7 +219,7 @@ fn menu_reflects_status_preferences_and_port() {
     );
     assert!(!items[1].enabled);
     assert!(items.iter().any(|item| item.label == "Dashboard"));
-    assert!(!items.iter().any(|item| item.label.contains("Automation Browser")));
+    assert!(items.iter().any(|item| item.label == "Open Automation Browser"));
     let actions: Vec<Option<Action>> = items.iter().map(|item| item.action).collect();
     assert_eq!(
         actions,
@@ -228,6 +229,7 @@ fn menu_reflects_status_preferences_and_port() {
             None,
             Some(Action::OpenDashboard),
             Some(Action::OpenCv),
+            Some(Action::OpenBrowser),
             Some(Action::ToggleScheduled),
             None,
             Some(Action::OpenData),

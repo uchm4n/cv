@@ -168,7 +168,11 @@ pub async fn save_mapping(
         ));
     }
 
-    scan_sources::save_picked_mapping(&mut scan_source, mapping).await?;
+    let used_browser = form
+        .session_id
+        .as_deref()
+        .is_some_and(crate::support::picker::session_used_browser);
+    scan_sources::save_picked_mapping(&mut scan_source, mapping, used_browser).await?;
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }

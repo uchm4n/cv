@@ -2,12 +2,13 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 pub use crate::services::browser::BrowserIdentity;
+use crate::services::browser::{BrowserSettings, BrowserWindow};
 
 use crate::config::services::AiProvider;
 
@@ -342,6 +343,34 @@ impl From<SettingsApplyError> for super::StandaloneError {
             SettingsApplyError::Io(source) => super::StandaloneError::Io(source),
         }
     }
+}
+
+/// Browser settings for standalone automation, shared by the tray
+/// automation-browser action and the web "open-browser" service action.
+/// `debug_port` must be the effective Chrome debug port for the current
+/// generation (including any fallback), not just the stored preference.
+pub fn automation_browser_settings(
+    settings: &Settings,
+    profile_dir: PathBuf,
+    debug_port: u16,
+) -> Result<BrowserSettings, String> {
+    let window = BrowserWindow::parse(settings.browser_window.as_str())?;
+    let executable = settings
+        .browser_executable
+        .clone()
+        .filter(|path| path.is_absolute())
+        .or_else(|| chromiumoxide::detection::default_executable(Default::default()).ok());
+    Ok(BrowserSettings {
+        window,
+        profile_dir,
+        executable,
+        ws_url: None,
+        debug_port,
+        timeout: Duration::from_secs(settings.browser_timeout_seconds.max(1) as u64),
+        settle: Duration::from_millis(settings.browser_settle_ms as u64),
+        no_sandbox: false,
+        user_agent: None,
+    })
 }
 
 /// The field a port preference set violates first: range in http, reverb,

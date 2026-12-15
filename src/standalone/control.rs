@@ -33,6 +33,8 @@ pub enum Action {
     /// Flip the scheduled-scans preference through the settings
     /// revision API (tray check item; the scheduler reads the file).
     ToggleScheduled,
+    /// Open the dedicated automation browser profile.
+    OpenBrowser,
     Restart,
     OpenData,
     OpenLogs,

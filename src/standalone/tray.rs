@@ -153,6 +153,7 @@ impl MenuModel {
             separator(),
             item(Action::OpenDashboard, "Dashboard"),
             item(Action::OpenCv, "Open CV"),
+            item(Action::OpenBrowser, "Open Automation Browser"),
             scheduled,
         ];
         if let Some(label) = self.last_checked_text() {
@@ -532,6 +533,7 @@ fn action_id(action: Action) -> &'static str {
         Action::OpenCv => "open_cv",
         Action::OpenSettings => "open_settings",
         Action::ToggleScheduled => "toggle_scheduled",
+        Action::OpenBrowser => "open_browser",
         Action::Restart => "restart",
         Action::OpenData => "open_data",
         Action::OpenLogs => "open_logs",
@@ -559,6 +561,7 @@ fn action_from_id(id: &str) -> Option<Action> {
         "open_cv" => Action::OpenCv,
         "open_settings" => Action::OpenSettings,
         "toggle_scheduled" => Action::ToggleScheduled,
+        "open_browser" => Action::OpenBrowser,
         "restart" => Action::Restart,
         "open_data" => Action::OpenData,
         "open_logs" => Action::OpenLogs,

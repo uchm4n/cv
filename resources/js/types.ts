@@ -128,6 +128,7 @@ export interface PickerSession {
     id: string;
     kind: SourceKind;
     final_url: string;
+    used_browser: boolean;
 }
 
 export interface PickerPreviewItem {

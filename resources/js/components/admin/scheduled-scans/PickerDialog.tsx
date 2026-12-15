@@ -79,8 +79,8 @@ async function postJson<T>(url: string, body: unknown): Promise<T> {
     });
 
     if (!response.ok) {
-        const text = await response.text().catch(() => '');
-        throw new Error(text.slice(0, 240) || `Request failed (${response.status})`);
+        const error = (await response.json().catch(() => null)) as { message?: string } | null;
+        throw new Error(error?.message ?? `Request failed (${response.status})`);
     }
 
     return response.json() as Promise<T>;
@@ -327,6 +327,8 @@ export default function PickerDialog({ open, onOpenChange, source, onSaved }: Pi
     const [expanded, setExpanded] = useState<Set<string>>(new Set());
     const iframeRef = useRef<HTMLIFrameElement | null>(null);
     const previewSeq = useRef(0);
+    const sourceKindRef = useRef(source.kind);
+    sourceKindRef.current = source.kind;
 
     const toggleExpanded = useCallback((key: string) => {
         setExpanded((prev) => {
@@ -355,6 +357,7 @@ export default function PickerDialog({ open, onOpenChange, source, onSaved }: Pi
         try {
             const created = await postJson<PickerSession>('/admin/scheduled-scans/picker-sessions', {
                 url: source.url,
+                kind: sourceKindRef.current,
             });
             setSession(created);
 
@@ -689,19 +692,7 @@ export default function PickerDialog({ open, onOpenChange, source, onSaved }: Pi
         setSaving(true);
         setSaveError(null);
         try {
-            const response = await fetch(`/admin/scheduled-scans/${source.id}/mapping`, {
-                method: 'POST',
-                headers: {
-                    Accept: 'application/json',
-                    'Content-Type': 'application/json',
-                    'X-XSRF-TOKEN': xsrfToken(),
-                },
-                body: JSON.stringify({ mapping, session_id: session.id }),
-            });
-            if (!response.ok) {
-                const text = await response.text().catch(() => '');
-                throw new Error(text.slice(0, 240) || `Save failed (${response.status})`);
-            }
+            await postJson(`/admin/scheduled-scans/${source.id}/mapping`, { mapping, session_id: session.id });
             onSaved();
             onOpenChange(false);
         } catch (error) {

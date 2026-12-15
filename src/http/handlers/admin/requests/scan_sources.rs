@@ -29,6 +29,7 @@ pub struct EvaluatePipelines {
 pub struct CreatePickerSession {
     #[validate(required)]
     pub url: String,
+    pub kind: Option<crate::models::SourceKind>,
 }
 
 #[laravel::query]
