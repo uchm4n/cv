@@ -21,7 +21,7 @@
         "check:fix": "vp check --fix",
         "schedule": "cargo run --quiet -- schedule:work",
         "deploy": "git pull && cargo build --release && npm ci && npm run build && ./target/release/cv-rust migrate --force && sudo supervisorctl restart cv-rust",
-        "chrome": "open -na \"Google Chrome\" --args --remote-debugging-port=7002 --user-data-dir=\"storage/browser-profile\" --no-first-run --no-default-browser-check"
+        "chrome": "open -na \"Google Chrome\" --args --remote-debugging-port=49739 --user-data-dir=\"storage/browser-profile\" --no-first-run --no-default-browser-check"
     },
     "dependencies": {
         "@inertiajs/react": "^3.8.0",

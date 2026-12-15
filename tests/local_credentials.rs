@@ -292,7 +292,7 @@ fn endpoint_policy_runs_before_key_resolution() {
         (AiProvider::Custom, Some("http://example.com/v1")),
         (AiProvider::Custom, Some("http://localhost:11434/v1")),
         (AiProvider::Custom, Some("https://example.com/v1/chat/completions")),
-        (AiProvider::Custom, Some("https://example.com:7001/v1")),
+        (AiProvider::Custom, Some("https://example.com:49737/v1")),
     ] {
         let mut bad = submission(provider, "model-a", current.revision);
         bad.endpoint = endpoint.map(str::to_string);

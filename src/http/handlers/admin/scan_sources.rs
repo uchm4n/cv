@@ -82,7 +82,7 @@ pub async fn toggle(
 
     if let Some(raw_url) = &form.url {
         return match scan_sources::update_source_url(&user, &mut scan_source, raw_url).await {
-            Ok(()) => Ok(Redirect::back()),
+            Ok(()) => Ok(Redirect::back().status(303)),
             Err(CreateSourceError::InvalidUrl(message)) => {
                 invalid!(url => message)
             }
@@ -97,7 +97,7 @@ pub async fn toggle(
         update!(scan_source { enabled }).await?;
     }
 
-    Ok(Redirect::back())
+    Ok(Redirect::back().status(303))
 }
 
 pub async fn update_settings(

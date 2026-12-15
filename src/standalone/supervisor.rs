@@ -826,7 +826,7 @@ impl Supervisor {
             // password-protected). Never an implicit launch: only an
             // explicit action reaches the opener after validated boot.
             Action::OpenDashboard | Action::OpenCv | Action::OpenSettings => {
-                if self.stopped && self.drain.is_none() {
+                if !self.can_open_destination() {
                     return Ok(());
                 }
                 self._pending_open = true;
@@ -938,6 +938,9 @@ impl Supervisor {
             // tray item and this action both open it. Nothing is ever
             // downloaded or executed from here.
             Action::ShowUpdate => {
+                if !self.can_open_destination() {
+                    return Ok(());
+                }
                 self.opener.open_destination(
                     &self.paths.config,
                     &self.generation,
@@ -1477,6 +1480,13 @@ impl Supervisor {
 
     pub fn is_draining(&self) -> bool {
         self.drain.is_some()
+    }
+
+    fn can_open_destination(&self) -> bool {
+        !self.stopped
+            && self.drain.is_none()
+            && !self.pending_restart
+            && self.services.iter().any(|(role, _)| *role == Role::Http)
     }
 
     fn revoke_attempt(&self) {
@@ -3611,6 +3621,30 @@ mod tests {
     }
 
     #[test]
+    fn open_actions_refused_while_draining() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let (opener, calls) = counting_opener();
+        let mut supervisor =
+            Supervisor::start_inner(roots, Box::new(FakeLauncher::new()), opener, fast_opts()).expect("fake start");
+        supervisor.begin_drain();
+        for action in [
+            Action::OpenDashboard,
+            Action::OpenCv,
+            Action::OpenSettings,
+            Action::ShowUpdate,
+        ] {
+            supervisor.dispatch(action).expect("refused open");
+        }
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "draining supervisor never opens a doomed ticket URL"
+        );
+        supervisor.force_quit();
+    }
+
+    #[test]
     fn open_dashboard_uses_stub_opener_and_failed_boot_never_opens() {
         let _guard = unit_guard();
         let (_dir, roots) = temp_roots();
@@ -4577,7 +4611,7 @@ grep -q "\"role\":\"queue:restart\",\"pid\":$$," pids.json
         let (_dir, roots) = temp_roots();
         let mut held = None;
         let mut triple = None;
-        for base in (7200..7600).step_by(3) {
+        for base in (50100..50500).step_by(3) {
             if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", base)) {
                 held = Some(listener);
                 triple = Some(Ports {

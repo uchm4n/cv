@@ -17,7 +17,7 @@ pub(super) fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
 }
 
 pub(super) fn free_triple() -> Ports {
-    for base in (7200..7600).step_by(3) {
+    for base in (50100..50500).step_by(3) {
         let ports = Ports {
             http: base,
             reverb: base + 1,

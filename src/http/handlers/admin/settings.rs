@@ -646,7 +646,7 @@ async fn update_ai(
         // re-derives the AI child env. Until it lands, pinned jobs fail
         // closed on the stale worker instead of calling either origin.
         let queued = sequence_restart(config);
-        Ok(Redirect::to("/admin/settings").with(
+        Ok(Redirect::to("/admin/settings").status(303).with(
             "status",
             if queued {
                 "AI settings saved. Restarting services to activate the new AI destination."
@@ -655,7 +655,9 @@ async fn update_ai(
             },
         ))
     } else {
-        Ok(Redirect::to("/admin/settings").with("status", "AI settings saved."))
+        Ok(Redirect::to("/admin/settings")
+            .status(303)
+            .with("status", "AI settings saved."))
     }
 }
 
@@ -744,10 +746,7 @@ pub async fn update(
                 chrome: input.chrome_port.unwrap_or(current.ports.chrome),
             };
             if let Some(field) = port_field_error(&ports) {
-                return Err(field_error(
-                    field,
-                    "Ports must be distinct, within 7000-7999, and not the reserved port 7003.",
-                ));
+                return Err(field_error(field, "Ports must be distinct and within 49152-65535."));
             }
             let change = SettingsChange::Network {
                 ports,

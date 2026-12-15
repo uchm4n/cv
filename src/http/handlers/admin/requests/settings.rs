@@ -42,11 +42,11 @@ pub struct UpdateSettings {
     #[validate(max_value(10000))]
     pub browser_settle_ms: Option<u32>,
     // Network & services.
-    #[validate(min_value(7000), max_value(7999))]
+    #[validate(min_value(49152), max_value(65535))]
     pub http_port: Option<u16>,
-    #[validate(min_value(7000), max_value(7999))]
+    #[validate(min_value(49152), max_value(65535))]
     pub reverb_port: Option<u16>,
-    #[validate(min_value(7000), max_value(7999))]
+    #[validate(min_value(49152), max_value(65535))]
     pub chrome_port: Option<u16>,
     pub port_fallback: Option<bool>,
     #[validate(min_value(1), max_value(8))]

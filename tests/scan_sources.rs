@@ -2406,7 +2406,8 @@ async fn toggle_refresh_dispatch_expected_jobs(app: Application) -> laravel::Res
         .from("/admin/scheduled-scans")
         .json(serde_json::json!({ "enabled": false }))
         .await
-        .assert_redirect();
+        .assert_status(303)
+        .assert_redirect_to("/admin/scheduled-scans");
     assert!(!ScanSource::find_or_fail(source.id).await?.enabled);
     queue.assert_nothing_pushed();
 

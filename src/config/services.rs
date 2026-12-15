@@ -247,7 +247,7 @@ pub fn validate_standalone_endpoint(provider: AiProvider, endpoint: Option<&str>
         return Err("AI endpoint must not contain a query or fragment".to_string());
     }
     if let Some(port) = url.port()
-        && (port == 0 || (7000..=7999).contains(&port))
+        && (port == 0 || (49152..=65535).contains(&port))
     {
         return Err("AI endpoint port is not allowed".to_string());
     }
@@ -342,7 +342,7 @@ pub struct Scan {
     pub executable: Option<String>,
     #[env("BROWSER_WS_URL")]
     pub ws_url: Option<String>,
-    #[env("BROWSER_DEBUG_PORT", default = 7002)]
+    #[env("BROWSER_DEBUG_PORT", default = 49739)]
     pub debug_port: u16,
     #[env("BROWSER_TIMEOUT_SECONDS", default = 30)]
     pub timeout_seconds: u64,

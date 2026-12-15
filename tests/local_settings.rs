@@ -273,9 +273,9 @@ async fn settings_validate_distinct_ports(app: Application) -> laravel::Result<(
         .acting_as(&owner)
         .form([
             ("revision", revision.to_string().as_str()),
-            ("http_port", "7200"),
-            ("reverb_port", "7201"),
-            ("chrome_port", "7200"),
+            ("http_port", "50100"),
+            ("reverb_port", "50101"),
+            ("chrome_port", "50100"),
             ("port_fallback", "true"),
             ("worker_concurrency", "2"),
         ])
@@ -288,8 +288,8 @@ async fn settings_validate_distinct_ports(app: Application) -> laravel::Result<(
         .acting_as(&owner)
         .form([
             ("revision", revision.to_string().as_str()),
-            ("http_port", "7200"),
-            ("reverb_port", "7201"),
+            ("http_port", "50100"),
+            ("reverb_port", "50101"),
             ("chrome_port", "7003"),
             ("port_fallback", "true"),
             ("worker_concurrency", "2"),
@@ -310,16 +310,16 @@ async fn stale_settings_do_not_overwrite(app: Application) -> laravel::Result<()
         .acting_as(&owner)
         .form([
             ("revision", previous.to_string().as_str()),
-            ("http_port", "7200"),
-            ("reverb_port", "7201"),
-            ("chrome_port", "7202"),
+            ("http_port", "50100"),
+            ("reverb_port", "50101"),
+            ("chrome_port", "50102"),
             ("port_fallback", "false"),
             ("worker_concurrency", "3"),
         ])
         .await
         .assert_redirect();
     assert_eq!(settings().revision, previous + 1);
-    assert_eq!(settings().ports.http, 7200);
+    assert_eq!(settings().ports.http, 50100);
 
     // Replaying the same payload with the old revision conflicts and
     // leaves the committed settings untouched.
@@ -329,9 +329,9 @@ async fn stale_settings_do_not_overwrite(app: Application) -> laravel::Result<()
         .acting_as(&owner)
         .form([
             ("revision", previous.to_string().as_str()),
-            ("http_port", "7300"),
-            ("reverb_port", "7301"),
-            ("chrome_port", "7302"),
+            ("http_port", "50200"),
+            ("reverb_port", "50201"),
+            ("chrome_port", "50202"),
             ("port_fallback", "true"),
             ("worker_concurrency", "2"),
         ])
@@ -339,7 +339,7 @@ async fn stale_settings_do_not_overwrite(app: Application) -> laravel::Result<()
     stale.assert_conflict();
     let current = settings();
     assert_eq!(current.revision, previous + 1);
-    assert_eq!(current.ports.http, 7200);
+    assert_eq!(current.ports.http, 50100);
     assert_eq!(current.worker_concurrency, 3);
 
     Ok(())
@@ -434,10 +434,13 @@ async fn ai_save_sequences_supervisor_restart(app: Application) -> laravel::Resu
             ("allow_session", "false"),
         ])
         .await;
-    saved_response.assert_redirect().assert_session_has(
-        "status",
-        "AI settings saved. Restarting services to activate the new AI destination.",
-    );
+    saved_response
+        .assert_status(303)
+        .assert_redirect_to("/admin/settings")
+        .assert_session_has(
+            "status",
+            "AI settings saved. Restarting services to activate the new AI destination.",
+        );
 
     // AI save must sequence a supervisor Restart so the next generation
     // re-derives the child env (worker pin is fail-closed meanwhile).
@@ -446,6 +449,35 @@ async fn ai_save_sequences_supervisor_restart(app: Application) -> laravel::Resu
         actions.iter().any(|message| message.contains("\"restart\"")),
         "expected a restart control message, got {actions:?}"
     );
+    server.stop();
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
+async fn ai_save_json_patch_returns_see_other(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let backend = Arc::new(FakeBackend::new());
+    let server = start_credentials(backend);
+
+    let response = app
+        .patch("/admin/settings/ai")
+        .header("origin", ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({
+            "revision": settings().revision,
+            "provider": "openrouter",
+            "model": "openai/gpt-4o-mini",
+            "endpoint": "",
+            "effort": "",
+            "session_id": "",
+            "api_key": "secret-canary",
+            "clear_key": false,
+            "allow_session": false,
+        }))
+        .await;
+    response.assert_status(303).assert_redirect_to("/admin/settings");
+    assert!(settings().ai.is_some());
     server.stop();
     Ok(())
 }
@@ -475,10 +507,13 @@ async fn ai_save_without_live_supervisor_says_restart_app(app: Application) -> l
             ("allow_session", "false"),
         ])
         .await;
-    response.assert_redirect().assert_session_has(
-        "status",
-        "AI settings saved. Restart the app to apply the new AI destination.",
-    );
+    response
+        .assert_status(303)
+        .assert_redirect_to("/admin/settings")
+        .assert_session_has(
+            "status",
+            "AI settings saved. Restart the app to apply the new AI destination.",
+        );
     assert!(settings().ai.is_some(), "settings commit stands despite queue failure");
     server.stop();
     Ok(())

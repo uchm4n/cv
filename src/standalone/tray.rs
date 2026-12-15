@@ -92,13 +92,31 @@ impl MenuModel {
         !self.status.locked || action.allowed_when_locked()
     }
 
+    fn open_available(&self) -> bool {
+        !self.status.busy
+            && self
+                .status
+                .services
+                .iter()
+                .any(|service| service.name == "http" && service.running)
+    }
+
     pub fn items(&self) -> Vec<MenuItemModel> {
-        let item = |action: Action, label: &str| MenuItemModel {
-            action: Some(action),
-            label: label.to_string(),
-            checked: false,
-            enabled: self.allowed(action),
-            separator: false,
+        let item = |action: Action, label: &str| {
+            let mut enabled = self.allowed(action);
+            if matches!(
+                action,
+                Action::OpenDashboard | Action::OpenCv | Action::OpenSettings | Action::ShowUpdate
+            ) {
+                enabled &= self.open_available();
+            }
+            MenuItemModel {
+                action: Some(action),
+                label: label.to_string(),
+                checked: false,
+                enabled,
+                separator: false,
+            }
         };
         let separator = || MenuItemModel {
             action: None,

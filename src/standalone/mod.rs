@@ -62,12 +62,10 @@ pub enum StandaloneError {
     MigrationFailed,
     #[error("standalone database is invalid")]
     InvalidDatabase,
-    #[error(
-        "invalid standalone port preferences: managed ports must be distinct, within 7000-7999, and not the reserved Vite port 7003"
-    )]
+    #[error("invalid standalone port preferences: managed ports must be distinct and within 49152-65535")]
     InvalidPorts,
     #[error(
-        "no free managed port in 7000-7999: close the conflicting application, or choose different preferred ports"
+        "no free managed port in 49152-65535: close the conflicting application, or choose different preferred ports"
     )]
     PortsExhausted,
     #[error("a standalone supervisor is already running for this account")]
@@ -131,7 +129,7 @@ impl From<StandaloneError> for std::io::Error {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid port preferences")
             }
             StandaloneError::PortsExhausted => {
-                std::io::Error::new(std::io::ErrorKind::AddrInUse, "no free managed port in 7000-7999")
+                std::io::Error::new(std::io::ErrorKind::AddrInUse, "no free managed port in 49152-65535")
             }
             StandaloneError::AlreadyRunning => std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,

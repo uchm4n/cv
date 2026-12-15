@@ -460,28 +460,24 @@ async fn observed_browser_id_waiting(port: u16, timeout: Duration) -> Option<(St
 // managed preference retries only free ports inside it. Hosted/ephemeral
 // preferences stay as configured; only a busy one falls back to a fresh
 // ephemeral port.
-const MANAGED_FIRST: u16 = 7000;
-const MANAGED_LAST: u16 = 7999;
-const RESERVED_PORT: u16 = 7003;
-const FALLBACK_FIRST: u16 = 7004;
+const MANAGED_FIRST: u16 = 49152;
+const MANAGED_LAST: u16 = 65535;
+
+fn port_available(port: u16) -> bool {
+    let loopback_ok = TcpListener::bind(("127.0.0.1", port)).is_ok();
+    let wildcard_ok = TcpListener::bind(("0.0.0.0", port)).is_ok();
+    loopback_ok && wildcard_ok
+}
 
 fn choose_free_port(preferred: u16) -> Option<u16> {
     let managed = (MANAGED_FIRST..=MANAGED_LAST).contains(&preferred);
-    // The reserved Vite port is never a candidate, even as a preference.
-    let mut candidates = Vec::new();
-    if preferred != RESERVED_PORT {
-        candidates.push(preferred);
-    }
+    let mut candidates = vec![preferred];
 
     if managed {
-        candidates.extend((FALLBACK_FIRST..=MANAGED_LAST).filter(|port| *port != RESERVED_PORT && *port != preferred));
-        candidates.extend((MANAGED_FIRST..FALLBACK_FIRST).filter(|port| *port != RESERVED_PORT && *port != preferred));
+        candidates.extend((MANAGED_FIRST..=MANAGED_LAST).filter(|port| *port != preferred));
     }
 
-    if let Some(port) = candidates
-        .into_iter()
-        .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
-    {
+    if let Some(port) = candidates.into_iter().find(|port| port_available(*port)) {
         return Some(port);
     }
 
@@ -958,9 +954,17 @@ mod tests {
     }
 
     #[test]
-    fn fallback_port_excludes_reserved_vite_port() {
-        let port = choose_free_port(7003).expect("a free managed port");
-        assert_ne!(port, 7003);
-        assert!((7000..=7999).contains(&port));
+    fn fallback_port_stays_in_managed_range() {
+        let holder = (MANAGED_FIRST..=MANAGED_LAST)
+            .find_map(|port| {
+                TcpListener::bind(("127.0.0.1", port))
+                    .ok()
+                    .map(|listener| (port, listener))
+            })
+            .expect("a free managed port");
+        let port = choose_free_port(holder.0).expect("a free managed port");
+        assert_ne!(port, holder.0);
+        assert!((MANAGED_FIRST..=MANAGED_LAST).contains(&port));
+        drop(holder.1);
     }
 }

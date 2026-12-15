@@ -97,12 +97,13 @@ cargo run
 Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` before `db:seed`. To seed development
 profiles.
 
-Open `http://127.0.0.1:7000` to view the active CV.
+Open `http://127.0.0.1:49737` to view the active CV.
 
-Local services use managed loopback ports in the 7000–7999 range: HTTP 7000,
-Reverb 7001, Chrome DevTools 7002, and the Vite dev server 7003 (fixed; Vite
-fails with a clear error if 7003 is taken). Upgrading an existing `.env`:
-update only the port and host lines to match `.env.example`
+Local services use managed loopback ports in the dynamic/private range
+49152–65535: HTTP 49737, Reverb 49738, and Chrome DevTools 49739. The Vite dev
+server uses 7003 (development only; fixed; Vite fails with a clear error if 7003
+is taken). Upgrading an existing `.env`: update only the port and host lines to
+match `.env.example`
 
 ### Desktop app build
 

@@ -5,13 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use super::StandaloneError;
 
-/// First and last managed listener ports (7000-7999 inclusive).
-pub const FIRST: u16 = 7000;
-pub const LAST: u16 = 7999;
-/// Vite's development-server port; reserved, never handed to another service.
-pub const RESERVED_VITE: u16 = 7003;
-/// Fallback assignment starts here after all preferred ports are reserved.
-pub const FALLBACK_FIRST: u16 = 7004;
+/// First and last managed listener ports: the IANA dynamic/private range,
+/// which carries no registered internet services.
+pub const FIRST: u16 = 49152;
+pub const LAST: u16 = 65535;
 
 /// Preferred managed ports, persisted in settings. Effective ports (after
 /// fallback for busy preferences) are never written back over these.
@@ -25,9 +22,9 @@ pub struct Ports {
 impl Default for Ports {
     fn default() -> Self {
         Self {
-            http: 7000,
-            reverb: 7001,
-            chrome: 7002,
+            http: 49737,
+            reverb: 49738,
+            chrome: 49739,
         }
     }
 }
@@ -37,11 +34,18 @@ impl Ports {
         [self.http, self.reverb, self.chrome]
     }
 
+    /// Upgrade the pre-49737 default triple once on load so existing
+    /// installations leave the AirPlay-conflicted port 7000 automatically.
+    pub(crate) fn migrate_legacy_defaults(&mut self) {
+        if (self.http, self.reverb, self.chrome) == (7000, 7001, 7002) {
+            *self = Self::default();
+        }
+    }
+
     /// Pick effective ports deterministically: every free preference is kept
     /// (and reserved first); a busy preference fails unless `fallback` is on,
-    /// in which case it receives the first free port from 7004 upward, then
-    /// the unused lower ports, never the reserved Vite port or another
-    /// service's chosen port.
+    /// in which case it receives the first free managed port from 49152
+    /// upward, never another service's chosen port.
     pub fn select(preferred: Ports, fallback: bool, unavailable: &BTreeSet<u16>) -> Result<Ports, StandaloneError> {
         preferred.validate()?;
 
@@ -100,7 +104,7 @@ impl Ports {
     pub(crate) fn validate(&self) -> Result<(), StandaloneError> {
         let ports = self.all();
         for port in ports {
-            if !(FIRST..=LAST).contains(&port) || port == RESERVED_VITE {
+            if !(FIRST..=LAST).contains(&port) {
                 return Err(StandaloneError::InvalidPorts);
             }
         }
@@ -112,21 +116,24 @@ impl Ports {
     }
 }
 
-/// Fallback candidates in assignment order: 7004 upward, then the unused
-/// lower ports, excluding the reserved Vite port.
+/// Fallback candidates in assignment order.
 fn fallback_candidates() -> impl Iterator<Item = u16> {
-    (FALLBACK_FIRST..=LAST)
-        .chain(FIRST..FALLBACK_FIRST)
-        .filter(|port| *port != RESERVED_VITE)
+    FIRST..=LAST
 }
 
-/// The subset of `ports` that cannot be bound on loopback right now. Any
-/// bind failure counts as unavailable; this is a point-in-time probe, not a
-/// reservation.
+/// Both loopback and wildcard IPv4 binds must succeed: a wildcard listener
+/// such as macOS AirPlay Receiver on 7000 can coexist with a loopback bind
+/// while answering request that land on the port when no loopback listener
+/// is active.
+fn port_available(port: u16) -> bool {
+    let loopback_ok = TcpListener::bind(("127.0.0.1", port)).is_ok();
+    let wildcard_ok = TcpListener::bind(("0.0.0.0", port)).is_ok();
+    loopback_ok && wildcard_ok
+}
+
+/// The subset of `ports` that cannot be bound on loopback and wildcard IPv4
+/// right now. Any bind failure counts as unavailable; this is a
+/// point-in-time probe, not a reservation.
 pub fn probe_unavailable(ports: &[u16]) -> BTreeSet<u16> {
-    ports
-        .iter()
-        .copied()
-        .filter(|port| TcpListener::bind(("127.0.0.1", *port)).is_err())
-        .collect()
+    ports.iter().copied().filter(|port| !port_available(*port)).collect()
 }

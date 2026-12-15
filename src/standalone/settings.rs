@@ -344,9 +344,9 @@ impl From<SettingsApplyError> for super::StandaloneError {
     }
 }
 
-/// The field a port preference set violates first: range/reserved in
-/// http, reverb, chrome order, then duplicates (chrome wins ties so a
-/// chrome port colliding with any other port blames `chrome_port`).
+/// The field a port preference set violates first: range in http, reverb,
+/// chrome order, then duplicates (chrome wins ties so a chrome port
+/// colliding with any other port blames `chrome_port`).
 pub fn port_field_error(ports: &Ports) -> Option<&'static str> {
     let fields = [
         ("http_port", ports.http),
@@ -354,7 +354,7 @@ pub fn port_field_error(ports: &Ports) -> Option<&'static str> {
         ("chrome_port", ports.chrome),
     ];
     for (field, port) in fields {
-        if !(super::ports::FIRST..=super::ports::LAST).contains(&port) || port == super::ports::RESERVED_VITE {
+        if !(super::ports::FIRST..=super::ports::LAST).contains(&port) {
             return Some(field);
         }
     }
@@ -495,11 +495,12 @@ impl Settings {
 
 fn read_settings(path: &Path) -> io::Result<Settings> {
     let text = fs::read_to_string(path)?;
-    let settings: Settings =
+    let mut settings: Settings =
         serde_json::from_str(&text).map_err(|_| io::Error::new(ErrorKind::InvalidData, "settings are invalid"))?;
     if settings.version != SETTINGS_VERSION {
         return Err(io::Error::new(ErrorKind::InvalidData, "unsupported settings version"));
     }
+    settings.ports.migrate_legacy_defaults();
     Ok(settings)
 }
 

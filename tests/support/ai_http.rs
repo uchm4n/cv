@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -10,12 +11,29 @@ pub struct CapturedRequest {
     pub body: serde_json::Value,
 }
 
+/// Loopback listeners for AI fake upstreams must stay outside the app's
+/// managed port range (49152-65535) so endpoint-policy tests exercise a
+/// valid custom destination.
+fn test_listener() -> std::net::TcpListener {
+    static NEXT: AtomicU16 = AtomicU16::new(20_000);
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+        if !(20_000..30_000).contains(&port) {
+            NEXT.store(20_000, Ordering::Relaxed);
+            continue;
+        }
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            return listener;
+        }
+    }
+}
+
 pub fn serve_ok(body: String) -> (String, Receiver<CapturedRequest>) {
     serve_json(200, body)
 }
 
 pub fn serve_json(status: u16, body: String) -> (String, Receiver<CapturedRequest>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = test_listener();
     let address = listener.local_addr().unwrap();
     let (sender, receiver) = channel();
 
@@ -35,7 +53,7 @@ pub fn serve_dynamic<F>(handler: F) -> (String, Receiver<CapturedRequest>)
 where
     F: Fn(&serde_json::Value) -> (u16, &'static str, String) + Send + 'static,
 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = test_listener();
     let address = listener.local_addr().unwrap();
     let (sender, receiver) = channel();
 
@@ -59,7 +77,7 @@ where
 /// Serves each SSE body in order, one per connection. Requests beyond the script
 /// are still captured (so tests can count replays) and answered with an empty 500.
 pub fn serve_sse_sequence(bodies: Vec<String>) -> (String, Receiver<CapturedRequest>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = test_listener();
     let address = listener.local_addr().unwrap();
     let (sender, receiver) = channel();
 
@@ -86,7 +104,7 @@ pub fn serve_sse_sequence(bodies: Vec<String>) -> (String, Receiver<CapturedRequ
 /// Serves each `(status, content-type, body)` in order, one per connection.
 /// Requests beyond the script are captured and answered with an empty 500.
 pub fn serve_responses(responses: Vec<(u16, &'static str, String)>) -> (String, Receiver<CapturedRequest>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = test_listener();
     let address = listener.local_addr().unwrap();
     let (sender, receiver) = channel();
 
@@ -112,7 +130,7 @@ pub fn serve_responses(responses: Vec<(u16, &'static str, String)>) -> (String, 
 
 /// Answers every request with a 307 redirect to `target`, capturing requests.
 pub fn serve_redirect(target: String) -> (String, Receiver<CapturedRequest>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = test_listener();
     let address = listener.local_addr().unwrap();
     let (sender, receiver) = channel();
 
@@ -137,7 +155,7 @@ pub fn serve_redirect(target: String) -> (String, Receiver<CapturedRequest>) {
 
 /// Captures one request then holds the connection open without responding.
 pub fn serve_hang() -> (String, Receiver<CapturedRequest>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = test_listener();
     let address = listener.local_addr().unwrap();
     let (sender, receiver) = channel();
 

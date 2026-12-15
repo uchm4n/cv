@@ -301,8 +301,8 @@ function NetworkPanel({ settings, runtimeStatus }: { settings: SettingsView; run
             <Input
                 id={id}
                 type="number"
-                min={7000}
-                max={7999}
+                min={49152}
+                max={65535}
                 value={form.data[id]}
                 onChange={(event) => form.setData(id, Number(event.target.value))}
                 aria-invalid={Boolean(form.errors[id])}
@@ -318,8 +318,8 @@ function NetworkPanel({ settings, runtimeStatus }: { settings: SettingsView; run
                 <CardHeader>
                     <CardTitle>Network &amp; services</CardTitle>
                     <CardDescription>
-                        Managed loopback ports (7000–7999, never 7003). Preferred ports are what you choose; effective
-                        ports are what this generation actually bound.
+                        Managed loopback ports (49152–65535). Preferred ports are what you choose; effective ports are
+                        what this generation actually bound.
                     </CardDescription>
                 </CardHeader>
                 <CardContent>

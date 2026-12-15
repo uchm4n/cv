@@ -281,6 +281,48 @@ fn menu_reflects_status_preferences_and_port() {
 }
 
 #[test]
+fn open_actions_disable_while_busy_or_http_down() {
+    let enabled = |model: &tray::MenuModel, action: Action| {
+        model
+            .items()
+            .into_iter()
+            .find(|item| item.action == Some(action))
+            .expect("menu item")
+            .enabled
+    };
+    let open_actions = [
+        Action::OpenDashboard,
+        Action::OpenCv,
+        Action::OpenSettings,
+        Action::ShowUpdate,
+    ];
+    let normal = tray::MenuModel::new(status(false));
+    for action in open_actions {
+        assert!(enabled(&normal, action), "{action:?} enabled while serving");
+    }
+
+    let mut busy = status(false);
+    busy.busy = true;
+    let busy_model = tray::MenuModel::new(busy);
+    for action in open_actions {
+        assert!(!enabled(&busy_model, action), "{action:?} disabled while busy");
+    }
+    assert!(enabled(&busy_model, Action::Quit));
+
+    let mut down = status(false);
+    for service in &mut down.services {
+        if service.name == "http" {
+            service.running = false;
+        }
+    }
+    let down_model = tray::MenuModel::new(down);
+    for action in open_actions {
+        assert!(!enabled(&down_model, action), "{action:?} disabled while HTTP is down");
+    }
+    assert!(enabled(&down_model, Action::OpenData));
+}
+
+#[test]
 fn scheduled_scan_last_checked_line_is_muted_and_conditional() {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

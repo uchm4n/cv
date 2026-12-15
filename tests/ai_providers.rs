@@ -277,8 +277,8 @@ fn standalone_endpoint_policy_accepts_only_preset_or_explicit_custom() {
         "https://example.com/v1/chat/completions",
         "https://example.com/v1/messages",
         "https://example.com/v1beta/models/m:generateContent",
-        "https://example.com:7001/v1",
-        "https://example.com:7999/v1",
+        "https://example.com:49737/v1",
+        "https://example.com:65535/v1",
         "ftp://example.com/v1",
     ] {
         let error = validate_standalone_endpoint(AiProvider::Custom, Some(endpoint)).unwrap_err();

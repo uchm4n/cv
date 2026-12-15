@@ -245,8 +245,8 @@ impl ChildConfig {
     /// the effective ports: HTTP server and `APP_URL`, Reverb server bind
     /// and publish endpoint, the browser origin allowlist, the Reverb
     /// request-size limit, and the effective Chrome debugging port.
-    /// The full managed-port contract is enforced here: 7000-7999,
-    /// distinct, never the reserved Vite port 7003.
+    /// The full managed-port contract is enforced here: 49152-65535 and
+    /// distinct.
     pub fn try_with_ports(mut self, ports: &Ports) -> Result<Self, StandaloneError> {
         ports.validate()?;
         self.set_override("SERVER_HOST", "127.0.0.1");
