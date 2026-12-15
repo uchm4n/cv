@@ -9,7 +9,7 @@ You always press the final submit button.
 
 ## Demo
 
-<!-- TODO(maintainer): add a short demo GIF or screenshots of the interface and key flows here. -->
+<video src="demo.webm" controls width="640" autoplay></video>
 
 ## Download
 
