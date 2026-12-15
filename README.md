@@ -12,7 +12,7 @@ https://github.com/user-attachments/assets/91bafa38-8e54-43eb-8128-7bf94357b368
 
 ## Download
 
-Grab the latest release from the [Releases page](releases) — one self-contained
+Grab the latest release from the [Releases page](https://github.com/uchm4n/cv/releases) — one self-contained
 app per platform, no runtime, database server, or installer to manage:
 
 | Platform | Download |
