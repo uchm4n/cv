@@ -34,5 +34,3 @@ docs/
 .superpowers/
 .agents/
 __pycache__/
-scripts
-packaging/
