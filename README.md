@@ -8,7 +8,7 @@ cover letter for the jobs worth pursuing, and have AI fill out the application f
 You always press the final submit button.
 
 ## Demo
-[![Watch demo](demo.png)](demo.webm)
+[![Watch demo](demo.png)](demo.mp4)
 
 ## Download
 
