@@ -18,11 +18,8 @@ const kinds = args.filter((arg) => arg !== '--dry-run');
 const kind = kinds[0] ?? 'patch';
 const explicitVersion = /^\d+\.\d+\.\d+$/.test(kind) ? kind : null;
 
-if (
-    !explicitVersion &&
-    (!['major', 'minor', 'patch'].includes(kind) || kinds.length > 1)
-) {
-    console.error('Usage: node scripts/release.mjs [major|minor|patch|X.Y.Z] [--dry-run]');
+if (!explicitVersion && (!['major', 'minor', 'patch'].includes(kind) || kinds.length > 1)) {
+    console.error('Usage: node packaging/scripts/release.mjs [major|minor|patch|X.Y.Z] [--dry-run]');
     process.exit(1);
 }
 
@@ -44,7 +41,7 @@ let packageVersionIndex = -1;
 let current = null;
 for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (/^\[/.test(line)) {
+    if (line.startsWith('[')) {
         inPackage = line.trim() === '[package]';
         continue;
     }
@@ -105,10 +102,7 @@ const remoteTag = git('ls-remote', '--tags', 'origin', `refs/tags/${tag}`);
 if (remoteTag) fail(`tag ${tag} already exists on origin.`);
 
 // --- bump Cargo.toml [package] version ---
-lines[packageVersionIndex] = lines[packageVersionIndex].replace(
-    /^\s*version\s*=\s*"[^"]+"/,
-    `version = "${next}"`,
-);
+lines[packageVersionIndex] = lines[packageVersionIndex].replace(/^\s*version\s*=\s*"[^"]+"/, `version = "${next}"`);
 writeFileSync(cargoTomlPath, lines.join('\n'));
 
 // --- bump the cv-rust entry in Cargo.lock ---
@@ -135,5 +129,3 @@ execFileSync('git', ['push', 'origin', 'main', tag], { cwd: root, stdio: 'inheri
 
 console.log(`\nReleased ${tag}: version bump committed, tagged, and pushed.`);
 console.log('Next: approve the `release` environment deployment in GitHub Actions when prompted.');
-
-
