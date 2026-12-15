@@ -8,7 +8,9 @@ cover letter for the jobs worth pursuing, and have AI fill out the application f
 You always press the final submit button.
 
 ## Demo
-[![Watch demo](demo.png)](demo.mp4)
+<video controls width="100%" poster="demo.png">
+  <source src="https://github.com/uchm4n/cv/raw/refs/heads/main/demo.mp4" type="video/mp4">
+</video>
 
 ## Download
 
