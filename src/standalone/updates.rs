@@ -1,5 +1,6 @@
 use std::io;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,28 @@ pub enum Failure {
     Location,
     Backup,
     Install,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    #[default]
+    Idle,
+    Checking,
+    Downloading {
+        id: String,
+        received: u64,
+        total: Option<u64>,
+    },
+    Ready(Stage),
+    Failed(Failure),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DownloadJob {
+    pub slug: String,
+    pub target: Target,
+    pub version: String,
 }
 
 /// A release target. `asset_name()` values are the exact packaging contract
@@ -137,6 +160,8 @@ pub struct UpdateState {
     pub dismissed_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<UpdateNotice>,
+    #[serde(default)]
+    pub phase: Phase,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,13 +222,26 @@ fn valid_slug_part(part: &str) -> bool {
 /// (`CV_RELEASE_REPOSITORY` at compile time) wins, then a runtime value
 /// the caller supplies (supervisor process env, or the `RuntimePaths`
 /// section in web children). Unset or malformed means unavailable.
+pub fn compiled_repository() -> Option<String> {
+    option_env!("CV_RELEASE_REPOSITORY").and_then(validate_slug)
+}
+
+pub(super) fn download_repository() -> Option<String> {
+    let test_fixture = {
+        #[cfg(test)]
+        {
+            validate_slug("owner/cv")
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    };
+    compiled_repository().or(test_fixture)
+}
+
 pub fn configured_repository(runtime: Option<&str>) -> Option<String> {
-    if let Some(baked) = option_env!("CV_RELEASE_REPOSITORY")
-        && let Some(slug) = validate_slug(baked)
-    {
-        return Some(slug);
-    }
-    runtime.and_then(validate_slug)
+    compiled_repository().or_else(|| runtime.and_then(validate_slug))
 }
 
 pub fn repository() -> Option<String> {
@@ -292,7 +330,13 @@ pub(super) fn canonical_notice(
     })
 }
 
-pub fn load_state(config: &Path) -> UpdateState {
+static STATE_LOCK: Mutex<()> = Mutex::new(());
+
+fn state_guard() -> MutexGuard<'static, ()> {
+    STATE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn load_state_unlocked(config: &Path) -> UpdateState {
     let text = match std::fs::read_to_string(config.join(UPDATES_FILE)) {
         Ok(text) => text,
         Err(_) => return UpdateState::default(),
@@ -300,13 +344,203 @@ pub fn load_state(config: &Path) -> UpdateState {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
-pub fn save_state(config: &Path, state: &UpdateState) -> io::Result<()> {
+fn save_state_unlocked(config: &Path, state: &UpdateState) -> io::Result<()> {
     let mut stored = state.clone();
     stored.version = STATE_VERSION;
     let mut bytes = serde_json::to_vec_pretty(&stored)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "update state is invalid"))?;
     bytes.push(b'\n');
     write_private_atomic(&config.join(UPDATES_FILE), &bytes)
+}
+
+pub fn load_state(config: &Path) -> UpdateState {
+    let _guard = state_guard();
+    load_state_unlocked(config)
+}
+
+pub fn save_state(config: &Path, state: &UpdateState) -> io::Result<()> {
+    let _guard = state_guard();
+    save_state_unlocked(config, state)
+}
+
+pub(super) fn begin_download(config: &Path, key: ReleaseKey, id: &str) -> io::Result<Option<DownloadJob>> {
+    let _guard = state_guard();
+    if !settings_enabled(config) {
+        return Ok(None);
+    }
+    let Some(slug) = download_repository() else {
+        return Ok(None);
+    };
+    let Some(current) = current_version() else {
+        return Ok(None);
+    };
+    let Some(target) = Target::current() else {
+        return Ok(None);
+    };
+    let mut state = load_state_unlocked(config);
+    let Some(notice) = available_notice(&state, &slug, &current, target) else {
+        return Ok(None);
+    };
+    if release_key(&notice.version) != Some(key) {
+        return Ok(None);
+    }
+    if !retry_allows(&state, now_secs()) {
+        return Ok(None);
+    }
+    if !matches!(state.phase, Phase::Idle | Phase::Failed(_)) {
+        return Ok(None);
+    }
+    state.phase = Phase::Downloading {
+        id: id.to_owned(),
+        received: 0,
+        total: None,
+    };
+    state.dismissed_version = None;
+    save_state_unlocked(config, &state)?;
+    Ok(Some(DownloadJob {
+        slug,
+        target,
+        version: notice.version,
+    }))
+}
+
+pub(super) fn download_authorized(config: &Path, key: ReleaseKey, id: &str, version: &str) -> bool {
+    let _guard = state_guard();
+    if !settings_enabled(config) {
+        return false;
+    }
+    let Some(slug) = download_repository() else {
+        return false;
+    };
+    let Some(current) = current_version() else {
+        return false;
+    };
+    let Some(target) = Target::current() else {
+        return false;
+    };
+    let state = load_state_unlocked(config);
+    let Some(notice) = available_notice(&state, &slug, &current, target) else {
+        return false;
+    };
+    if notice.version != version || release_key(&notice.version) != Some(key) {
+        return false;
+    }
+    retry_allows(&state, now_secs()) && matches!(&state.phase, Phase::Downloading { id: active, .. } if active == id)
+}
+
+pub(super) fn save_download_progress(config: &Path, id: &str, received: u64, total: Option<u64>) -> io::Result<bool> {
+    let _guard = state_guard();
+    let mut state = load_state_unlocked(config);
+    if !matches!(&state.phase, Phase::Downloading { id: active, .. } if active == id) {
+        return Ok(false);
+    }
+    state.phase = Phase::Downloading {
+        id: id.to_owned(),
+        received,
+        total,
+    };
+    save_state_unlocked(config, &state)?;
+    Ok(true)
+}
+
+pub(super) fn finish_download(config: &Path, id: &str, stage: Stage) -> io::Result<bool> {
+    let _guard = state_guard();
+    let mut state = load_state_unlocked(config);
+    if !matches!(&state.phase, Phase::Downloading { id: active, .. } if active == id) {
+        return Ok(false);
+    }
+    state.phase = Phase::Ready(stage);
+    save_state_unlocked(config, &state)?;
+    Ok(true)
+}
+
+pub(super) fn fail_download(config: &Path, id: &str, failure: Failure) -> io::Result<bool> {
+    let _guard = state_guard();
+    let mut state = load_state_unlocked(config);
+    if !matches!(&state.phase, Phase::Downloading { id: active, .. } if active == id) {
+        return Ok(false);
+    }
+    state.phase = Phase::Failed(failure);
+    save_state_unlocked(config, &state)?;
+    Ok(true)
+}
+
+pub(super) fn cancel_download(config: &Path, id: &str) -> io::Result<bool> {
+    let _guard = state_guard();
+    let mut state = load_state_unlocked(config);
+    if !matches!(&state.phase, Phase::Downloading { id: active, .. } if active == id) {
+        return Ok(false);
+    }
+    state.phase = Phase::Idle;
+    save_state_unlocked(config, &state)?;
+    Ok(true)
+}
+
+pub(super) fn recover_on_boot(config: &Path, exe: &Path) -> io::Result<()> {
+    let _guard = state_guard();
+    let mut state = load_state_unlocked(config);
+    let mut changed = false;
+    match state.phase.clone() {
+        Phase::Checking => {
+            state.phase = Phase::Idle;
+            changed = true;
+        }
+        Phase::Downloading { id, .. } => {
+            remove_abandoned_partial(exe, &id);
+            state.phase = Phase::Idle;
+            changed = true;
+        }
+        Phase::Ready(stage) => {
+            if let Some(failure) = ready_failure(&state, &stage, exe) {
+                remove_abandoned_partial(exe, &stage.id);
+                state.phase = Phase::Failed(failure);
+                changed = true;
+            }
+        }
+        Phase::Idle | Phase::Failed(_) => {}
+    }
+    if changed {
+        save_state_unlocked(config, &state)?;
+    }
+    Ok(())
+}
+
+fn ready_failure(state: &UpdateState, stage: &Stage, exe: &Path) -> Option<Failure> {
+    let Some(target) = Target::current() else {
+        return Some(Failure::Location);
+    };
+    let Some(current) = current_version() else {
+        return Some(Failure::Integrity);
+    };
+    let Some(slug) = download_repository() else {
+        return Some(Failure::Integrity);
+    };
+    let Some(notice) = available_notice(state, &slug, &current, target) else {
+        return Some(Failure::Integrity);
+    };
+    if notice.version != stage.version {
+        return Some(Failure::Integrity);
+    }
+    match super::update_download::verify_staged(exe, target, stage) {
+        Ok(_) => None,
+        Err(Failure::Location) => Some(Failure::Integrity),
+        Err(failure) => Some(failure),
+    }
+}
+
+fn remove_abandoned_partial(exe: &Path, id: &str) {
+    let Some(target) = Target::current() else {
+        return;
+    };
+    let Ok(dir) = super::update_download::stage_dir(exe, target, id) else {
+        return;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+        return;
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The notice to surface: the selected one unless the user dismissed
@@ -333,13 +567,29 @@ pub fn visible_notice(state: &UpdateState) -> Option<UpdateNotice> {
 
 /// Dismiss the currently selected notice until a newer version appears.
 pub fn dismiss(config: &Path) -> io::Result<Option<String>> {
-    let mut state = load_state(config);
+    let _guard = state_guard();
+    let mut state = load_state_unlocked(config);
     let version = state.notice.as_ref().map(|notice| notice.version.clone());
     if let Some(version) = &version {
         state.dismissed_version = Some(version.clone());
-        save_state(config, &state)?;
+        save_state_unlocked(config, &state)?;
     }
     Ok(version)
+}
+
+/// Dismiss only when the caller named the currently cached release version.
+pub(super) fn dismiss_key(config: &Path, key: ReleaseKey) -> io::Result<Option<String>> {
+    let _guard = state_guard();
+    let mut state = load_state_unlocked(config);
+    let Some(version) = state.notice.as_ref().map(|notice| notice.version.clone()) else {
+        return Ok(None);
+    };
+    if release_key(&version) != Some(key) {
+        return Ok(None);
+    }
+    state.dismissed_version = Some(version.clone());
+    save_state_unlocked(config, &state)?;
+    Ok(Some(version))
 }
 
 /// Whether the server retry deadline (if any) permits a request at `now`.
@@ -366,6 +616,12 @@ pub fn background_due(config: &Path, now: i64) -> bool {
         return false;
     }
     let state = load_state(config);
+    if matches!(
+        state.phase,
+        Phase::Checking | Phase::Downloading { .. } | Phase::Ready(_)
+    ) {
+        return false;
+    }
     retry_allows(&state, now) && due(now, state.last_attempt, true)
 }
 
@@ -453,23 +709,34 @@ pub async fn check_with(
     if !enabled {
         return CheckOutcome::Disabled;
     }
-    let mut state = load_state(config);
+    let state = load_state(config);
     if !retry_allows(&state, now) {
         return CheckOutcome::RetryAfter;
     }
     if !manual && !due(now, state.last_attempt, true) {
         return CheckOutcome::NotDue;
     }
-
-    state.last_attempt = Some(now);
-    if state.retry_after.is_some_and(|deadline| now >= deadline) {
-        state.retry_after = None;
+    if matches!(
+        state.phase,
+        Phase::Checking | Phase::Downloading { .. } | Phase::Ready(_)
+    ) {
+        return CheckOutcome::NotDue;
     }
-    // The attempt must be durably recorded before any request leaves:
-    // if it cannot be persisted, abort with zero requests sent rather
-    // than risk an unthrottled retry loop on the next poll.
-    if save_state(config, &state).is_err() {
-        return CheckOutcome::Failed;
+
+    {
+        let _guard = state_guard();
+        let mut state = load_state_unlocked(config);
+        state.last_attempt = Some(now);
+        if state.retry_after.is_some_and(|deadline| now >= deadline) {
+            state.retry_after = None;
+        }
+        state.phase = Phase::Checking;
+        // The attempt must be durably recorded before any request leaves:
+        // if it cannot be persisted, abort with zero requests sent rather
+        // than risk an unthrottled retry loop on the next poll.
+        if save_state_unlocked(config, &state).is_err() {
+            return CheckOutcome::Failed;
+        }
     }
 
     let url = format!("https://api.github.com/repos/{slug}/releases/latest");
@@ -491,7 +758,7 @@ pub async fn check_with(
 
     let response = match response {
         Ok(response) => response,
-        Err(_) => return CheckOutcome::Failed,
+        Err(_) => return fail_check(config, manual),
     };
 
     // Fail closed on any redirect or unexpected final origin: with the
@@ -503,26 +770,31 @@ pub async fn check_with(
             .as_ref()
             .is_none_or(|url| url.scheme() != "https" || url.host_str() != Some("api.github.com"))
     {
-        return CheckOutcome::Failed;
+        return fail_check(config, manual);
     }
 
     if response.status() == 403 || response.status() == 429 {
         let wait = retry_after_seconds(&response).unwrap_or(3600).min(MAX_RETRY_SECONDS);
+        let _guard = state_guard();
+        let mut state = load_state_unlocked(config);
         state.retry_after = Some(now.saturating_add(wait.max(0)));
-        let _ = save_state(config, &state);
+        if state.phase == Phase::Checking {
+            state.phase = Phase::Idle;
+        }
+        let _ = save_state_unlocked(config, &state);
         return CheckOutcome::RateLimited;
     }
     if !response.successful() {
-        return CheckOutcome::Failed;
+        return fail_check(config, manual);
     }
     let (body, complete) = read_bounded(response.chunks(), MAX_RESPONSE_BYTES, deadline).await;
     if !complete {
-        return CheckOutcome::Failed;
+        return fail_check(config, manual);
     }
 
     let release: Release = match serde_json::from_slice(&body) {
         Ok(release) => release,
-        Err(_) => return CheckOutcome::Failed,
+        Err(_) => return fail_check(config, manual),
     };
     // The release must belong to the configured repository, not merely
     // to some well-formed GitHub tag URL.
@@ -534,15 +806,36 @@ pub async fn check_with(
         .as_deref()
         .is_some_and(|release_slug| release_slug.eq_ignore_ascii_case(slug.as_str()))
     {
-        return CheckOutcome::Failed;
+        return fail_check(config, manual);
     }
 
     let selected = target.and_then(|target| select(current, target, &release));
-    state.notice = selected.clone();
-    state.last_success = Some(now);
-    state.retry_after = None;
-    let _ = save_state(config, &state);
+    {
+        let _guard = state_guard();
+        let mut state = load_state_unlocked(config);
+        state.notice = selected.clone();
+        state.last_success = Some(now);
+        state.retry_after = None;
+        if state.phase == Phase::Checking {
+            state.phase = Phase::Idle;
+        }
+        let _ = save_state_unlocked(config, &state);
+    }
     CheckOutcome::Checked(selected)
+}
+
+fn fail_check(config: &Path, manual: bool) -> CheckOutcome {
+    let _guard = state_guard();
+    let mut state = load_state_unlocked(config);
+    if state.phase == Phase::Checking {
+        state.phase = if manual {
+            Phase::Failed(Failure::Check)
+        } else {
+            Phase::Idle
+        };
+        let _ = save_state_unlocked(config, &state);
+    }
+    CheckOutcome::Failed
 }
 
 fn retry_after_seconds(response: &laravel::http::client::StreamedResponse) -> Option<i64> {

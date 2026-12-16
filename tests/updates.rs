@@ -5,8 +5,8 @@ use std::io::{Cursor, Write};
 
 use app::standalone::update_download::{allowed_cdn, expected_digest, install_unit, prepare, stage_dir, verify_staged};
 use app::standalone::updates::{
-    Failure, Release, Target, UpdateState, available_notice, check_with, dismiss, due, load_state, read_bounded,
-    release_key, save_state, select, settings_enabled, visible_notice,
+    CheckOutcome, Failure, Phase, Release, Stage, Target, UPDATES_FILE, UpdateState, available_notice, check_with,
+    dismiss, due, load_state, read_bounded, release_key, save_state, select, settings_enabled, visible_notice,
 };
 use laravel::http::client;
 use laravel::testing::prelude::*;
@@ -526,6 +526,65 @@ async fn mac_bundle_is_closed_and_rechecked(_app: Application) -> laravel::Resul
 }
 
 #[test]
+fn legacy_state_without_phase_loads_idle_and_phase_is_snake_case() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config");
+    fs::create_dir_all(&config)?;
+    fs::write(
+        config.join(UPDATES_FILE),
+        br#"{"version":1,"dismissed_version":"1.9.0"}"#,
+    )?;
+    let legacy = load_state(&config);
+    assert_eq!(legacy.phase, Phase::Idle);
+    assert_eq!(legacy.dismissed_version.as_deref(), Some("1.9.0"));
+
+    let stage = Stage {
+        id: "a".repeat(32),
+        version: "1.10.0".into(),
+        asset: "cv-linux-x64".into(),
+        sha256: [1; 32],
+    };
+    let downloading = Phase::Downloading {
+        id: "a".repeat(32),
+        received: 5,
+        total: Some(10),
+    };
+    let state = UpdateState {
+        phase: downloading.clone(),
+        ..Default::default()
+    };
+    save_state(&config, &state)?;
+    let raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(config.join(UPDATES_FILE))?)?;
+    assert_eq!(
+        raw["phase"],
+        json!({"downloading": {"id": "a".repeat(32), "received": 5, "total": 10}})
+    );
+    assert_eq!(load_state(&config).phase, downloading);
+    assert_eq!(
+        serde_json::to_value(Phase::Downloading {
+            id: "a".repeat(32),
+            received: 1,
+            total: None,
+        })?,
+        json!({"downloading": {"id": "a".repeat(32), "received": 1, "total": null}})
+    );
+    assert_eq!(
+        serde_json::to_value(Phase::Ready(stage.clone()))?,
+        json!({"ready": stage})
+    );
+    assert_eq!(
+        serde_json::to_value(Phase::Failed(Failure::Network))?,
+        json!({"failed": "network"})
+    );
+    assert_eq!(serde_json::from_value::<Phase>(json!("idle"))?, Phase::Idle);
+    assert_eq!(
+        serde_json::from_value::<Phase>(json!({"failed": "integrity"}))?,
+        Phase::Failed(Failure::Integrity)
+    );
+    Ok(())
+}
+
+#[test]
 fn daily_check_boundaries() {
     assert!(!due(86_399, Some(0), true));
     assert!(due(86_400, Some(0), true));
@@ -558,6 +617,79 @@ fn dismiss_persists_per_version() {
     let mut state = state;
     state.notice = Some(notice("1.11.0"));
     assert!(visible_notice(&state).is_some(), "a newer version surfaces again");
+}
+
+#[laravel::test]
+async fn check_publishes_checking_and_clears_it_on_every_outcome(_app: Application) -> laravel::Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config");
+    let current: semver::Version = "1.9.0".parse()?;
+    let seen = Arc::new(Mutex::new(None));
+    let seen_by_fake = seen.clone();
+    let state_config = config.clone();
+    let http = client::fake().with(
+        "api.github.com/repos/owner/cv-releases/releases/latest",
+        move |_request: &client::Request| {
+            *seen_by_fake.lock().expect("lock") = Some(load_state(&state_config).phase.clone());
+            release_json("v1.10.0", "cv-macos-arm64.zip")
+        },
+    );
+    let outcome = check_with(
+        &config,
+        Some("owner/cv-releases"),
+        true,
+        true,
+        100_000,
+        &current,
+        Some(Target::MacArm64),
+    )
+    .await;
+    assert!(matches!(outcome, CheckOutcome::Checked(Some(_))));
+    assert_eq!(*seen.lock().expect("lock"), Some(Phase::Checking));
+    assert_eq!(load_state(&config).phase, Phase::Idle);
+    drop(http);
+
+    let http = client::fake().with(
+        "api.github.com/repos/owner/cv-releases/releases/latest",
+        client::failed_connection(),
+    );
+    let outcome = check_with(
+        &config,
+        Some("owner/cv-releases"),
+        true,
+        false,
+        190_000,
+        &current,
+        Some(Target::MacArm64),
+    )
+    .await;
+    assert!(matches!(outcome, CheckOutcome::Failed));
+    assert_eq!(
+        load_state(&config).phase,
+        Phase::Idle,
+        "a failed background check must not surface a failure phase"
+    );
+    drop(http);
+
+    let _http = client::fake().with(
+        "api.github.com/repos/owner/cv-releases/releases/latest",
+        client::failed_connection(),
+    );
+    let outcome = check_with(
+        &config,
+        Some("owner/cv-releases"),
+        true,
+        true,
+        190_001,
+        &current,
+        Some(Target::MacArm64),
+    )
+    .await;
+    assert!(matches!(outcome, CheckOutcome::Failed));
+    assert_eq!(load_state(&config).phase, Phase::Failed(Failure::Check));
+    Ok(())
 }
 
 #[laravel::test]

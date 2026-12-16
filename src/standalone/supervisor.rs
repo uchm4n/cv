@@ -255,6 +255,8 @@ pub(crate) struct SupervisorOpts {
     skip_database_initialize: bool,
     generation_attempts: usize,
     old_children_timeout: Duration,
+    #[cfg(test)]
+    executable: Option<PathBuf>,
 }
 
 impl Default for SupervisorOpts {
@@ -277,6 +279,8 @@ impl Default for SupervisorOpts {
             skip_database_initialize: false,
             generation_attempts: MAX_GENERATION_ATTEMPTS,
             old_children_timeout: Duration::from_secs(10),
+            #[cfg(test)]
+            executable: None,
         }
     }
 }
@@ -388,8 +392,10 @@ pub struct Supervisor {
     password_enabled: bool,
     locked: bool,
     last_scan_checked_at: Option<i64>,
-    /// At most one update check (background or manual) runs at a time.
+    /// At most one update check or download runs at a time.
     update_check_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    test_update_app: Option<laravel::Application>,
 }
 
 enum StorageOperation {
@@ -581,13 +587,27 @@ impl Supervisor {
             ("STANDALONE_CREDENTIAL_TOKEN".to_string(), credential_token.clone()),
         ];
 
-        let executable = match std::env::current_exe() {
-            Ok(executable) => executable,
-            Err(error) => {
-                clear_active_generation(&roots.config, &generation);
-                return Err(StandaloneError::Io(error));
-            }
+        #[cfg(test)]
+        let override_exe = opts.executable.clone();
+        #[cfg(not(test))]
+        let override_exe: Option<PathBuf> = None;
+        let executable = match override_exe {
+            Some(executable) => executable,
+            None => match std::env::current_exe() {
+                Ok(executable) => executable,
+                Err(error) => {
+                    clear_active_generation(&roots.config, &generation);
+                    return Err(StandaloneError::Io(error));
+                }
+            },
         };
+        if super::updates::recover_on_boot(&paths.config, &executable).is_err() {
+            append_log(
+                &paths.logs,
+                &secret_values,
+                "update state could not be reconciled on startup",
+            );
+        }
         let base_child = ChildConfig {
             executable,
             runtime,
@@ -732,6 +752,8 @@ impl Supervisor {
             locked: false,
             last_scan_checked_at: None,
             update_check_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            test_update_app: None,
             generation_liveness: att_handles,
             generation_liveness_fd: Some(att_liveness),
         };
@@ -930,8 +952,20 @@ impl Supervisor {
                 self.start_update_check(true);
                 Ok(())
             }
-            Action::DismissUpdate => {
-                match super::updates::dismiss(&self.paths.config) {
+            Action::DownloadUpdate(key) => {
+                self.start_download(key);
+                Ok(())
+            }
+            Action::DismissUpdate(key) => {
+                if self.stopped
+                    || self.is_draining()
+                    || self.pending_restart
+                    || !super::updates::settings_enabled(&self.paths.config)
+                    || !workspace_unlocked(&self.paths.database)
+                {
+                    return Ok(());
+                }
+                match super::updates::dismiss_key(&self.paths.config, key) {
                     Ok(Some(_)) => append_log(&self.paths.logs, &self.secrets, "update notice dismissed"),
                     Ok(None) => {}
                     Err(_) => append_log(&self.paths.logs, &self.secrets, "update notice could not be dismissed"),
@@ -1012,6 +1046,9 @@ impl Supervisor {
     /// started. The check itself re-gates inside `updates::check`.
     fn start_update_check(&self, manual: bool) -> bool {
         use std::sync::atomic::Ordering;
+        if self.stopped || self.is_draining() || self.pending_restart {
+            return false;
+        }
         if self.update_check_running.swap(true, Ordering::SeqCst) {
             return false;
         }
@@ -1025,7 +1062,14 @@ impl Supervisor {
         // must never re-enable checks behind the opt-out.
         let update_enabled = super::updates::settings_enabled(&config_dir);
         let state = super::updates::load_state(&config_dir);
-        let allowed = super::updates::repository().is_some()
+        let blocked = matches!(
+            state.phase,
+            super::updates::Phase::Checking
+                | super::updates::Phase::Downloading { .. }
+                | super::updates::Phase::Ready(_)
+        );
+        let allowed = !blocked
+            && super::updates::repository().is_some()
             && update_enabled
             && super::updates::retry_allows(&state, now)
             && (manual || super::updates::due(now, state.last_attempt, true));
@@ -1062,6 +1106,83 @@ impl Supervisor {
                     );
                 }
                 None => append_log(&logs, &[], "update check could not run"),
+            }
+        });
+        true
+    }
+
+    /// Start one background download for the displayed release version.
+    /// The synchronous gate binds the key to a freshly derived notice,
+    /// the compiled release repository, the current target and settings,
+    /// persists `Downloading` with a fresh ID, then hands transfer work
+    /// to a side thread. Returns whether a download was started.
+    pub fn start_download(&self, key: super::updates::ReleaseKey) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.stopped
+            || self.is_draining()
+            || self.pending_restart
+            || self.pending_storage.is_some()
+            || self.pending_restore
+        {
+            return false;
+        }
+        if self.locked || !workspace_unlocked(&self.paths.database) {
+            return false;
+        }
+        if self.update_check_running.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let release = |running: &std::sync::Arc<std::sync::atomic::AtomicBool>| {
+            running.store(false, Ordering::SeqCst);
+        };
+        let config_dir = self.paths.config.clone();
+        let id = match random_hex(16) {
+            Ok(id) => id,
+            Err(_) => {
+                release(&self.update_check_running);
+                return false;
+            }
+        };
+        let job = match super::updates::begin_download(&config_dir, key, &id) {
+            Ok(Some(job)) => job,
+            Ok(None) | Err(_) => {
+                release(&self.update_check_running);
+                return false;
+            }
+        };
+        let http_config = self
+            .role_configs
+            .iter()
+            .find(|(role, _)| *role == Role::Http)
+            .map(|(_, config)| config.clone())
+            .unwrap_or_else(|| self.base_child.clone());
+        let task = DownloadTask {
+            config: config_dir,
+            database: self.paths.database.clone(),
+            exe: self.base_child.executable.clone(),
+            key,
+            id,
+            job,
+        };
+        let running = self.update_check_running.clone();
+        let logs = self.paths.logs.clone();
+        #[cfg(test)]
+        let test_app = self.test_update_app.clone();
+        std::thread::spawn(move || {
+            let _guard = UpdateCheckGuard(running);
+            let outcome = run_update_download_via_app(
+                &http_config,
+                task,
+                #[cfg(test)]
+                test_app,
+            );
+            match outcome {
+                Some(DownloadOutcome::Ready) => append_log(&logs, &[], "update download ready"),
+                Some(DownloadOutcome::Failed(failure)) => {
+                    append_log(&logs, &[], &format!("update download failed: {failure}"));
+                }
+                Some(DownloadOutcome::Ignored) => {}
+                None => append_log(&logs, &[], "update download could not run"),
             }
         });
         true
@@ -2244,6 +2365,37 @@ impl Drop for UpdateCheckGuard {
     }
 }
 
+struct DownloadTask {
+    config: PathBuf,
+    database: PathBuf,
+    exe: PathBuf,
+    key: super::updates::ReleaseKey,
+    id: String,
+    job: super::updates::DownloadJob,
+}
+
+enum DownloadOutcome {
+    Ready,
+    Failed(super::updates::Failure),
+    Ignored,
+}
+
+fn workspace_unlocked(database: &Path) -> bool {
+    tray::read_lock_state(database).is_some_and(|state| !state.password_enabled || state.valid_owner_sessions > 0)
+}
+
+fn update_app(http_config: &ChildConfig) -> laravel::Application {
+    let env = http_config.overrides.iter().cloned().collect();
+    crate::configure()
+        .replace_env(env)
+        .with_env("APP_BASE_PATH", http_config.runtime.to_string_lossy().into_owned())
+        .create()
+}
+
+fn update_runtime() -> Option<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().ok()
+}
+
 /// Run one update check in a short-lived framework scope built from a
 /// serving child's environment (mirrors `lock_owner_via_app`). The
 /// check performs at most one bounded metadata GET and writes only the
@@ -2254,19 +2406,95 @@ fn run_update_check_via_app(
     config_dir: &Path,
     manual: bool,
 ) -> Option<super::updates::CheckOutcome> {
-    let env = http_config.overrides.iter().cloned().collect();
-    let app = crate::configure()
-        .replace_env(env)
-        .with_env("APP_BASE_PATH", http_config.runtime.to_string_lossy().into_owned())
-        .create();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
+    let app = update_app(http_config);
+    let runtime = update_runtime()?;
     let config_dir = config_dir.to_path_buf();
     Some(runtime.block_on(
         app.scope(async move || super::updates::check(&config_dir, manual, super::updates::now_secs()).await),
     ))
+}
+
+fn run_update_download_via_app(
+    http_config: &ChildConfig,
+    task: DownloadTask,
+    #[cfg(test)] test_app: Option<laravel::Application>,
+) -> Option<DownloadOutcome> {
+    let runtime = update_runtime()?;
+    #[cfg(test)]
+    let app = test_app.unwrap_or_else(|| update_app(http_config));
+    #[cfg(not(test))]
+    let app = update_app(http_config);
+    Some(runtime.block_on(app.scope(async move || download_update(task).await)))
+}
+
+async fn download_update(task: DownloadTask) -> DownloadOutcome {
+    use super::updates::{self, Failure};
+
+    if !workspace_unlocked(&task.database)
+        || !updates::download_authorized(&task.config, task.key, &task.id, &task.job.version)
+    {
+        let _ = updates::cancel_download(&task.config, &task.id);
+        return DownloadOutcome::Ignored;
+    }
+    let mut last_progress: Option<(u64, Option<u64>)> = None;
+    let prepared = super::update_download::prepare(
+        &task.exe,
+        &task.job.slug,
+        task.job.target,
+        &task.job.version,
+        &task.id,
+        |received, total| {
+            if last_progress == Some((received, total)) {
+                return Ok(());
+            }
+            last_progress = Some((received, total));
+            // prepare already reports progress at most once per second plus completion.
+            match updates::save_download_progress(&task.config, &task.id, received, total) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(Failure::Check),
+                Err(_) => Err(Failure::Location),
+            }
+        },
+    )
+    .await;
+    match prepared {
+        Ok(stage) => {
+            if let Err(failure) = super::update_download::verify_staged(&task.exe, task.job.target, &stage) {
+                remove_stage_dir(&task.exe, task.job.target, &task.id);
+                return fail_download_state(&task, failure);
+            }
+            match updates::finish_download(&task.config, &task.id, stage) {
+                Ok(true) => DownloadOutcome::Ready,
+                Ok(false) => DownloadOutcome::Ignored,
+                Err(_) => {
+                    remove_stage_dir(&task.exe, task.job.target, &task.id);
+                    let _ = updates::fail_download(&task.config, &task.id, Failure::Location);
+                    DownloadOutcome::Failed(Failure::Location)
+                }
+            }
+        }
+        Err(failure) => fail_download_state(&task, failure),
+    }
+}
+
+fn fail_download_state(task: &DownloadTask, failure: super::updates::Failure) -> DownloadOutcome {
+    match super::updates::fail_download(&task.config, &task.id, failure) {
+        Ok(true) => DownloadOutcome::Failed(failure),
+        Ok(false) => DownloadOutcome::Ignored,
+        Err(_) => DownloadOutcome::Failed(failure),
+    }
+}
+
+fn remove_stage_dir(exe: &Path, target: super::updates::Target, id: &str) {
+    let Ok(dir) = super::update_download::stage_dir(exe, target, id) else {
+        return;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+        return;
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn load_settings(config: &Path) -> Result<Settings, StandaloneError> {
@@ -3436,6 +3664,7 @@ pub fn run() -> ExitCode {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::standalone::updates;
     use std::process::Command as ProcCommand;
 
     /// Boot-using unit tests serialize: descendant-confirmation scans
@@ -3445,6 +3674,395 @@ mod tests {
 
     fn unit_guard() -> std::sync::MutexGuard<'static, ()> {
         UNIT_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn update_install_fixture(root: &Path, original: &[u8]) -> laravel::Result<(PathBuf, Vec<u8>)> {
+        use crate::standalone::updates::Target;
+        use std::io::{Cursor, Write as _};
+
+        let target = Target::current().expect("supported target");
+        let parent = root.canonicalize()?.join("CV test #1");
+        if matches!(target, Target::MacArm64 | Target::MacX64) {
+            const MAC_EXE: &str = "CV.app/Contents/MacOS/cv-rust";
+            const MAC_FILES: [&str; 5] = [
+                MAC_EXE,
+                "CV.app/Contents/Info.plist",
+                "CV.app/Contents/Resources/CV.icns",
+                "CV.app/Contents/Resources/LICENSE.md",
+                "CV.app/Contents/Resources/THIRD_PARTY_NOTICES.md",
+            ];
+            let exe = parent.join(MAC_EXE);
+            std::fs::create_dir_all(exe.parent().expect("parent"))?;
+            std::fs::write(&exe, original)?;
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for name in MAC_FILES {
+                let mode = if name == MAC_EXE { 0o755 } else { 0o644 };
+                zip.start_file(name, zip::write::SimpleFileOptions::default().unix_permissions(mode))?;
+                zip.write_all(name.as_bytes())?;
+            }
+            let mut bytes = zip.finish()?.into_inner();
+            for i in 0..bytes.len().saturating_sub(4) {
+                if &bytes[i..i + 4] == b"PK\x01\x02" {
+                    bytes[i + 41] &= 0x0f;
+                }
+            }
+            Ok((exe, bytes))
+        } else {
+            let exe = parent.join("cv");
+            std::fs::create_dir_all(&parent)?;
+            std::fs::write(&exe, original)?;
+            Ok((exe, b"new\nprogram\nbytes".to_vec()))
+        }
+    }
+
+    fn update_notice(asset: &str) -> updates::UpdateNotice {
+        updates::UpdateNotice {
+            version: "1.10.0".into(),
+            notes_url: "https://github.com/owner/cv/releases/tag/v1.10.0".into(),
+            download_url: format!("https://github.com/owner/cv/releases/download/v1.10.0/{asset}"),
+        }
+    }
+
+    fn update_fake_http(
+        asset: &str,
+        payload: &[u8],
+        response: impl Into<laravel::http::client::FakeHandler>,
+    ) -> laravel::http::client::HttpFake {
+        use sha2::{Digest as _, Sha256};
+        let base = "https://github.com/owner/cv/releases/download/v1.10.0";
+        laravel::http::client::fake()
+            .with(
+                &format!("{base}/SHA256SUMS"),
+                format!("{:x}  {asset}\n", Sha256::digest(payload)),
+            )
+            .with(&format!("{base}/{asset}"), response)
+            .prevent_stray_requests()
+    }
+
+    fn wait_for_update_phase(config: &Path, done: impl Fn(&updates::Phase) -> bool) -> updates::Phase {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let phase = updates::load_state(config).phase;
+            if done(&phase) {
+                return phase;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for update phase: {phase:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[laravel::test(app = crate::testing::create)]
+    async fn download_is_single_flight_and_version_bound(app: laravel::Application) -> laravel::Result<()> {
+        use crate::standalone::updates::{self, Phase, Target};
+        use std::sync::{Arc, Mutex};
+
+        let _guard = unit_guard();
+        let (dir, roots) = temp_roots();
+        create_unlocked_workspace_db(&roots);
+        Settings::default().write(&roots.config, 0)?;
+
+        let original = b"installed".to_vec();
+        let (exe, payload) = update_install_fixture(dir.path(), &original)?;
+        let asset = Target::current().expect("target").asset_name();
+        let key = updates::release_key("1.10.0").expect("key");
+        let stale_key = [1, 9, 0];
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(entered_tx));
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let body = payload.clone();
+        let _http = update_fake_http(asset, &payload, move |_: &laravel::http::client::Request| {
+            let _ = entered_tx.lock().expect("entered").send(());
+            let _ = release_rx
+                .lock()
+                .expect("release")
+                .recv_timeout(Duration::from_secs(10));
+            laravel::http::client::response().body(body.clone())
+        });
+
+        let mut opts = fast_opts();
+        opts.executable = Some(exe.clone());
+        let mut supervisor = start_fake_opts(roots.clone(), FakeLauncher::new(), opts).expect("fake start");
+        supervisor.test_update_app = Some(app.clone());
+        let config = supervisor.paths.config.clone();
+
+        updates::save_state(
+            &config,
+            &updates::UpdateState {
+                notice: Some(update_notice(asset)),
+                dismissed_version: Some("1.10.0".into()),
+                ..Default::default()
+            },
+        )?;
+        assert!(!supervisor.start_download(stale_key));
+        assert_eq!(updates::load_state(&config).phase, Phase::Idle);
+
+        let current = Settings::load(&config)?;
+        let mut disabled = current.clone();
+        disabled.update_checks_enabled = false;
+        disabled.write(&config, current.revision)?;
+        supervisor
+            .dispatch(Action::DownloadUpdate(key))
+            .expect("disabled dispatch ignored");
+        assert_eq!(updates::load_state(&config).phase, Phase::Idle);
+        assert_eq!(
+            updates::load_state(&config).dismissed_version.as_deref(),
+            Some("1.10.0")
+        );
+        let disabled = Settings::load(&config)?;
+        let mut enabled = disabled.clone();
+        enabled.update_checks_enabled = true;
+        enabled.write(&config, disabled.revision)?;
+
+        supervisor.locked = true;
+        supervisor
+            .dispatch(Action::DownloadUpdate(key))
+            .expect("locked dispatch ignored");
+        supervisor
+            .dispatch(Action::DismissUpdate(key))
+            .expect("locked dismiss ignored");
+        supervisor.locked = false;
+        let locked_state = updates::load_state(&config);
+        assert_eq!(locked_state.phase, Phase::Idle);
+        assert_eq!(locked_state.dismissed_version.as_deref(), Some("1.10.0"));
+
+        assert!(supervisor.start_download(key));
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first asset request held");
+        let downloading = updates::load_state(&config);
+        let id = match &downloading.phase {
+            Phase::Downloading {
+                id,
+                received: 0,
+                total: None,
+            } => {
+                assert_eq!(id.len(), 32);
+                assert!(id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+                id.clone()
+            }
+            other => panic!("expected downloading phase, got {other:?}"),
+        };
+        assert_eq!(downloading.dismissed_version, None);
+
+        assert!(!supervisor.start_download(stale_key));
+        assert!(!supervisor.start_download(key)); // duplicate while first is in flight
+        assert!(!supervisor.start_update_check(false));
+        assert!(!updates::background_due(&config, updates::now_secs()));
+        assert!(!Action::DownloadUpdate(key).allowed_when_locked());
+
+        Control::new(config.clone())
+            .send(Action::DownloadUpdate(key))
+            .expect("tab one");
+        Control::new(config.clone())
+            .send(Action::DownloadUpdate(key))
+            .expect("tab two");
+        supervisor.process_pending().expect("duplicate tabs ignored");
+        supervisor.locked = true;
+        supervisor
+            .dispatch(Action::DownloadUpdate(key))
+            .expect("locked download ignored");
+        supervisor
+            .dispatch(Action::DismissUpdate(key))
+            .expect("locked dismiss ignored");
+        supervisor.locked = false;
+        supervisor
+            .dispatch(Action::DismissUpdate(stale_key))
+            .expect("stale dismiss ignored");
+        let in_flight = updates::load_state(&config);
+        assert_eq!(in_flight.dismissed_version, None);
+        assert!(matches!(&in_flight.phase, Phase::Downloading { id: active, .. } if active == &id));
+
+        release_tx.send(()).expect("release asset response");
+        let ready = wait_for_update_phase(&config, |phase| matches!(phase, Phase::Ready(_)));
+        assert!(matches!(ready, Phase::Ready(_)));
+        assert_eq!(std::fs::read(&exe)?, original);
+        assert!(!supervisor.start_update_check(false), "checks do not start over Ready");
+
+        supervisor.locked = true;
+        supervisor
+            .dispatch(Action::DownloadUpdate(key))
+            .expect("locked ready ignored");
+        supervisor
+            .dispatch(Action::DismissUpdate(key))
+            .expect("locked ready dismiss ignored");
+        supervisor.locked = false;
+        assert_eq!(updates::load_state(&config).phase, ready);
+        assert_eq!(updates::load_state(&config).dismissed_version, None);
+
+        supervisor
+            .dispatch(Action::DismissUpdate(stale_key))
+            .expect("stale dismiss ignored");
+        assert_eq!(updates::load_state(&config).dismissed_version, None);
+        supervisor
+            .dispatch(Action::DismissUpdate(key))
+            .expect("current dismiss");
+        let dismissed = updates::load_state(&config);
+        assert_eq!(dismissed.dismissed_version.as_deref(), Some("1.10.0"));
+        assert_eq!(dismissed.phase, ready, "Later changes only dismissed_version");
+        supervisor.shutdown().expect("shutdown");
+        Ok(())
+    }
+
+    #[laravel::test(app = crate::testing::create)]
+    async fn staged_release_survives_relaunch(app: laravel::Application) -> laravel::Result<()> {
+        use crate::standalone::update_download;
+        use crate::standalone::updates::{self, Phase, Target};
+
+        let _guard = unit_guard();
+        let legacy_dir = tempfile::tempdir()?;
+        let legacy_config = legacy_dir.path().join("config");
+        std::fs::create_dir_all(&legacy_config)?;
+        std::fs::write(
+            legacy_config.join(updates::UPDATES_FILE),
+            br#"{"version":1,"dismissed_version":"1.9.0"}"#,
+        )?;
+        let legacy = updates::load_state(&legacy_config);
+        assert_eq!(legacy.phase, Phase::Idle);
+
+        let (dir, roots) = temp_roots();
+        create_unlocked_workspace_db(&roots);
+        Settings::default().write(&roots.config, 0)?;
+        let original = b"installed".to_vec();
+        let (exe, payload) = update_install_fixture(dir.path(), &original)?;
+        let target = Target::current().expect("target");
+        let asset = target.asset_name();
+        let key = updates::release_key("1.10.0").expect("key");
+        let _http = update_fake_http(asset, &payload, laravel::http::client::response().body(payload.clone()));
+
+        let mut opts = fast_opts();
+        opts.executable = Some(exe.clone());
+        let mut supervisor = start_fake_opts(roots.clone(), FakeLauncher::new(), opts.clone()).expect("start");
+        supervisor.test_update_app = Some(app.clone());
+        let config = supervisor.paths.config.clone();
+        updates::save_state(
+            &config,
+            &updates::UpdateState {
+                notice: Some(update_notice(asset)),
+                last_attempt: Some(updates::now_secs()),
+                ..Default::default()
+            },
+        )?;
+        assert!(supervisor.start_download(key));
+        let ready = wait_for_update_phase(&config, |phase| matches!(phase, Phase::Ready(_)));
+        let stage = match ready {
+            Phase::Ready(stage) => stage,
+            other => panic!("expected ready phase, got {other:?}"),
+        };
+        assert_eq!(stage.version, "1.10.0");
+        assert_eq!(std::fs::read(&exe)?, original);
+        let stage_path = update_download::stage_dir(&exe, target, &stage.id)?;
+        assert!(stage_path.is_dir(), "staged release prepared on disk");
+
+        supervisor
+            .dispatch(Action::DismissUpdate(key))
+            .expect("dismiss current release");
+        let dismissed = updates::load_state(&config);
+        assert_eq!(dismissed.dismissed_version.as_deref(), Some("1.10.0"));
+        assert!(matches!(dismissed.phase, Phase::Ready(_)));
+        supervisor.shutdown().expect("shutdown");
+        drop(supervisor);
+
+        let mut relaunched = start_fake_opts(roots.clone(), FakeLauncher::new(), opts.clone()).expect("relaunch");
+        relaunched.test_update_app = Some(app.clone());
+        let reloaded = updates::load_state(&config);
+        assert_eq!(reloaded.dismissed_version.as_deref(), Some("1.10.0"));
+        match reloaded.phase {
+            Phase::Ready(staged) => assert_eq!(staged, stage),
+            other => panic!("ready release must survive relaunch, got {other:?}"),
+        }
+        assert!(stage_path.is_dir(), "valid staging survives relaunch");
+        assert_eq!(std::fs::read(&exe)?, original, "startup never installs from Ready");
+        relaunched.shutdown().expect("shutdown");
+        drop(relaunched);
+
+        std::fs::write(stage_path.join("asset"), b"damaged")?;
+        let mut damaged = start_fake_opts(roots.clone(), FakeLauncher::new(), opts.clone()).expect("damaged boot");
+        assert!(matches!(updates::load_state(&config).phase, Phase::Failed(_)));
+        assert!(!stage_path.exists(), "damaged staging discarded for Retry");
+        assert_eq!(std::fs::read(&exe)?, original);
+        damaged.shutdown().expect("shutdown");
+        drop(damaged);
+
+        let partial_id = "a".repeat(32);
+        let other_id = "b".repeat(32);
+        let partial_path = update_download::stage_dir(&exe, target, &partial_id)?;
+        let other_path = update_download::stage_dir(&exe, target, &other_id)?;
+        std::fs::create_dir_all(&partial_path)?;
+        std::fs::write(partial_path.join("asset.part"), b"partial")?;
+        std::fs::create_dir_all(&other_path)?;
+        std::fs::write(other_path.join("keep"), b"keep")?;
+        updates::save_state(
+            &config,
+            &updates::UpdateState {
+                notice: Some(update_notice(asset)),
+                phase: Phase::Downloading {
+                    id: partial_id.clone(),
+                    received: 7,
+                    total: Some(100),
+                },
+                ..Default::default()
+            },
+        )?;
+        let mut recovered = start_fake_opts(roots.clone(), FakeLauncher::new(), opts.clone()).expect("recover boot");
+        assert_eq!(updates::load_state(&config).phase, Phase::Idle);
+        assert!(!partial_path.exists(), "matching abandoned partial removed");
+        assert!(other_path.join("keep").is_file(), "unrelated staging untouched");
+        recovered.shutdown().expect("shutdown");
+        drop(recovered);
+
+        updates::save_state(
+            &config,
+            &updates::UpdateState {
+                notice: Some(update_notice(asset)),
+                phase: Phase::Checking,
+                ..Default::default()
+            },
+        )?;
+        let mut cleared = start_fake_opts(roots, FakeLauncher::new(), opts).expect("clear checking boot");
+        assert_eq!(updates::load_state(&config).phase, Phase::Idle);
+        assert_eq!(std::fs::read(&exe)?, original);
+        cleared.shutdown().expect("shutdown");
+        Ok(())
+    }
+
+    #[laravel::test(app = crate::testing::create)]
+    async fn failed_download_persists_failure_reason(app: laravel::Application) -> laravel::Result<()> {
+        use crate::standalone::updates::{self, Failure, Phase, Target};
+
+        let _guard = unit_guard();
+        let (dir, roots) = temp_roots();
+        create_unlocked_workspace_db(&roots);
+        Settings::default().write(&roots.config, 0)?;
+        let original = b"installed".to_vec();
+        let (exe, payload) = update_install_fixture(dir.path(), &original)?;
+        let asset = Target::current().expect("target").asset_name();
+        let key = updates::release_key("1.10.0").expect("key");
+        let _http = update_fake_http(asset, &payload, "corrupt");
+
+        let mut opts = fast_opts();
+        opts.executable = Some(exe.clone());
+        let mut supervisor = start_fake_opts(roots, FakeLauncher::new(), opts.clone()).expect("start");
+        supervisor.test_update_app = Some(app.clone());
+        let config = supervisor.paths.config.clone();
+        updates::save_state(
+            &config,
+            &updates::UpdateState {
+                notice: Some(update_notice(asset)),
+                last_attempt: Some(updates::now_secs()),
+                ..Default::default()
+            },
+        )?;
+        assert!(supervisor.start_download(key));
+        let failed = wait_for_update_phase(&config, |phase| matches!(phase, Phase::Failed(_)));
+        assert_eq!(failed, Phase::Failed(Failure::Integrity));
+        assert_eq!(std::fs::read(&exe)?, original);
+        supervisor.shutdown().expect("shutdown");
+        Ok(())
     }
 
     #[test]
@@ -3621,6 +4239,7 @@ mod tests {
             skip_database_initialize: true,
             generation_attempts: 3,
             old_children_timeout: Duration::from_millis(300),
+            executable: None,
         }
     }
 

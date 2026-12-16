@@ -47,6 +47,8 @@ fn locked_menu_blocks_sensitive_actions() {
         Action::OpenLogs,
         Action::ToggleStartup,
         Action::ShowUpdate,
+        Action::DownloadUpdate([1, 10, 0]),
+        Action::DismissUpdate([1, 10, 0]),
     ] {
         assert!(!locked.allowed(action), "{action:?} must be blocked while locked");
     }
@@ -62,6 +64,36 @@ fn locked_menu_blocks_sensitive_actions() {
     for action in [Action::OpenDashboard, Action::OpenBrowser, Action::ToggleStartup] {
         assert!(open.allowed(action), "{action:?} allowed while unlocked");
     }
+}
+
+#[test]
+fn update_commands_are_version_bound_and_settings_only() -> Result<(), Box<dyn std::error::Error>> {
+    let key = [1, 10, 0];
+    assert_eq!(
+        serde_json::to_value(Action::DownloadUpdate(key))?,
+        serde_json::json!({"download_update": [1, 10, 0]})
+    );
+    assert_eq!(
+        serde_json::to_value(Action::DismissUpdate(key))?,
+        serde_json::json!({"dismiss_update": [1, 10, 0]})
+    );
+    assert_eq!(
+        serde_json::from_value::<Action>(serde_json::json!({"download_update": [1, 10, 0]}))?,
+        Action::DownloadUpdate(key)
+    );
+    assert_eq!(
+        serde_json::from_value::<Action>(serde_json::json!({"dismiss_update": [1, 10, 0]}))?,
+        Action::DismissUpdate(key)
+    );
+    let model = tray::MenuModel::new(status(false));
+    assert!(
+        model
+            .items()
+            .iter()
+            .all(|item| !matches!(item.action, Some(Action::DownloadUpdate(_) | Action::DismissUpdate(_)))),
+        "versioned update commands are settings-only, never tray menu items"
+    );
+    Ok(())
 }
 
 #[test]
