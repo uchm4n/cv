@@ -92,6 +92,8 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
 
     const viewRef = useRef<UpdateView | null>(initial ?? null);
     const pendingRef = useRef<PendingAction | null>(null);
+    const pendingTokenRef = useRef(0);
+    const pendingAcceptedRef = useRef(false);
     const pendingSinceRef = useRef(0);
     const pendingBaselineRef = useRef('');
     const stoppedRef = useRef(false);
@@ -101,7 +103,10 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
     const inFlightRef = useRef(false);
 
     const clearPending = useCallback(() => {
+        pendingTokenRef.current += 1;
         pendingRef.current = null;
+        pendingAcceptedRef.current = false;
+        pendingSinceRef.current = 0;
         setPending(null);
         pendingBaselineRef.current = '';
     }, []);
@@ -124,6 +129,11 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
 
             const waiting = pendingRef.current;
             if (!waiting) {
+                return;
+            }
+            // Until the command POST is accepted, polls must not clear pending
+            // or a duplicate click could start a second command.
+            if (!pendingAcceptedRef.current) {
                 return;
             }
             if (nextKey !== pendingBaselineRef.current) {
@@ -167,6 +177,7 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
                     return;
                 }
                 if (isAuthFailure(reason) || httpStatus(reason) === 404) {
+                    clearPending();
                     stoppedRef.current = true;
                     setStopped(true);
                     return;
@@ -182,7 +193,7 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
                 }
             }
         },
-        [applyView, isRestarting],
+        [applyView, clearPending, isRestarting],
     );
 
     const runAction = useCallback(
@@ -195,8 +206,10 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
             if (action !== 'check-updates' && !version) {
                 return;
             }
+            const token = ++pendingTokenRef.current;
             pendingRef.current = action;
-            pendingSinceRef.current = Date.now();
+            pendingAcceptedRef.current = false;
+            pendingSinceRef.current = 0;
             pendingBaselineRef.current = current ? JSON.stringify(current) : '';
             setPending(action);
             setActionError(null);
@@ -207,7 +220,7 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
                     await serviceAction(action, { update_version: version! });
                 }
             } catch (reason) {
-                if (!mountedRef.current) {
+                if (!mountedRef.current || pendingTokenRef.current !== token) {
                     return;
                 }
                 clearPending();
@@ -219,9 +232,11 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
                 setActionError(actionErrorMessage(reason));
                 return;
             }
-            if (!mountedRef.current) {
+            if (!mountedRef.current || pendingTokenRef.current !== token) {
                 return;
             }
+            pendingAcceptedRef.current = true;
+            pendingSinceRef.current = Date.now();
             await refresh(true);
         },
         [clearPending, refresh],
