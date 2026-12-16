@@ -1646,14 +1646,157 @@ mod handoff {
         laravel::testing::__run(app.scope(async move || cv_import::parse_profile(&bytes).await))
     }
 
-    fn generation_owner(config: &Path, generation: &str) -> Result<u32, Box<dyn std::error::Error>> {
+    fn generation_owner(config: &Path, generation: &str) -> Result<(u32, u64), Box<dyn std::error::Error>> {
         let marker: serde_json::Value = serde_json::from_slice(&fs::read(
             generations_dir(config).join(generation).join("generation.json"),
         )?)?;
-        marker["owner_pid"]
+        let pid = marker["owner_pid"]
             .as_u64()
             .and_then(|pid| u32::try_from(pid).ok())
-            .ok_or_else(|| "generation owner pid is missing".into())
+            .filter(|pid| *pid != 0)
+            .ok_or("generation owner pid is missing")?;
+        let started = marker["owner_started"]
+            .as_u64()
+            .filter(|started| *started != 0)
+            .ok_or("generation owner start time is missing")?;
+        Ok((pid, started))
+    }
+
+    fn process_started_now(pid: u32) -> Option<u64> {
+        let system = sysinfo::System::new_with_specifics(
+            sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+        )
+        .ok()?;
+        let started = system.process(sysinfo::Pid::from(pid as usize))?.start_time();
+        (started != 0).then_some(started)
+    }
+
+    fn process_matches(pid: u32, started: u64) -> bool {
+        started != 0 && process_started_now(pid) == Some(started)
+    }
+
+    fn wait_process_gone(pid: u32, started: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !process_matches(pid, started) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn kill_process(pid: u32, started: u64) {
+        if !process_matches(pid, started) {
+            return;
+        }
+        // SAFETY: only the process just confirmed to match this test's
+        // recorded pid and start time is signalled.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+
+    fn installing_helper(config: &Path) -> Option<(u32, u64)> {
+        match updates::load_state(config).phase {
+            updates::Phase::Installing {
+                helper_pid,
+                helper_started,
+                ..
+            } => Some((helper_pid, helper_started)),
+            _ => None,
+        }
+    }
+
+    struct OwnerGuard {
+        config: PathBuf,
+        generation: String,
+        pid: u32,
+        started: u64,
+        armed: bool,
+    }
+
+    impl OwnerGuard {
+        fn new(config: &Path, generation: &str, pid: u32, started: u64) -> Self {
+            Self {
+                config: config.to_path_buf(),
+                generation: generation.to_owned(),
+                pid,
+                started,
+                armed: true,
+            }
+        }
+
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        fn started(&self) -> u64 {
+            self.started
+        }
+
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+
+    impl Drop for OwnerGuard {
+        fn drop(&mut self) {
+            if !self.armed || !process_matches(self.pid, self.started) {
+                return;
+            }
+            let active = fs::read_to_string(self.config.join("active-generation"))
+                .ok()
+                .map(|text| text.trim().to_owned());
+            if active.as_deref() == Some(self.generation.as_str()) {
+                let _ = Control::new(self.config.clone()).send(Action::ForceQuit);
+            }
+            if wait_process_gone(self.pid, self.started, Duration::from_secs(10)) {
+                return;
+            }
+            kill_process(self.pid, self.started);
+            let _ = wait_process_gone(self.pid, self.started, Duration::from_secs(5));
+        }
+    }
+
+    struct HelperGuard {
+        pid: u32,
+        started: u64,
+        armed: bool,
+    }
+
+    impl HelperGuard {
+        fn new(pid: u32, started: u64) -> Self {
+            Self {
+                pid,
+                started,
+                armed: true,
+            }
+        }
+
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        fn started(&self) -> u64 {
+            self.started
+        }
+
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+
+    impl Drop for HelperGuard {
+        fn drop(&mut self) {
+            if !self.armed || !process_matches(self.pid, self.started) {
+                return;
+            }
+            kill_process(self.pid, self.started);
+            let _ = wait_process_gone(self.pid, self.started, Duration::from_secs(5));
+        }
     }
 
     #[cfg(unix)]
@@ -1676,6 +1819,17 @@ mod handoff {
         let applications = fixture.home.join("Applications");
         fs::create_dir_all(&applications)?;
         let installed = copy_install_unit(&old_exe, target, &applications)?;
+
+        // Stage and seed Ready before launching: the fixture enables update
+        // checks, so no supervisor may run before Ready plus a recent
+        // last_attempt blocks background GitHub requests.
+        let success_id = "1".repeat(32);
+        let stage = stage_packaged_release(&installed, &slug, target, &next_version, &success_id, &next_bytes)?;
+        assert_eq!(stage.version, next_version);
+        assert_eq!(stage.asset, target.asset_name());
+        assert_eq!(stage.sha256, <[u8; 32]>::from(Sha256::digest(&next_bytes)));
+        seed_ready_update(&fixture, &slug, &next_version, &stage)?;
+
         let mut old = launch(&fixture, &installed);
         wait_serving(&fixture);
         let old_generation = active_generation(&fixture.roots.config);
@@ -1691,13 +1845,6 @@ mod handoff {
         let manual_backup = fixture.paths.backups.join("manual-backup.sqlite");
         database::snapshot(&fixture.paths.database, &manual_backup)?;
         let manual_backup_bytes = fs::read(&manual_backup)?;
-
-        let success_id = "1".repeat(32);
-        let stage = stage_packaged_release(&installed, &slug, target, &next_version, &success_id, &next_bytes)?;
-        assert_eq!(stage.version, next_version);
-        assert_eq!(stage.asset, target.asset_name());
-        assert_eq!(stage.sha256, <[u8; 32]>::from(Sha256::digest(&next_bytes)));
-        seed_ready_update(&fixture, &slug, &next_version, &stage)?;
 
         let edit = rehearsal_db(&fixture)?;
         edit.execute(
@@ -1718,11 +1865,20 @@ mod handoff {
             supervisor_log(&fixture)
         );
         let successful_recovery = fixture.paths.backups.join("update").join(&success_id);
+        let mut updated_owner: Option<OwnerGuard> = None;
         assert!(
             poll_until(|| {
                 let active = fs::read_to_string(fixture.roots.config.join("active-generation"))
                     .ok()
                     .map(|text| text.trim().to_owned());
+                if updated_owner.is_none()
+                    && let Some(generation) = active
+                        .as_deref()
+                        .filter(|generation| *generation != old_generation.as_str())
+                    && let Ok((pid, started)) = generation_owner(&fixture.roots.config, generation)
+                {
+                    updated_owner = Some(OwnerGuard::new(&fixture.roots.config, generation, pid, started));
+                }
                 active.is_some_and(|generation| generation != old_generation) && status_text(&fixture).is_some() && {
                     let state = updates::load_state(&fixture.roots.config);
                     matches!(
@@ -1736,6 +1892,7 @@ mod handoff {
             updates::load_state(&fixture.roots.config),
             supervisor_log(&fixture)
         );
+        let mut updated_owner = updated_owner.ok_or("updated generation owner marker was not observed")?;
         let (http, reverb) = wait_serving(&fixture);
         let new_generation = active_generation(&fixture.roots.config);
         assert_ne!(new_generation, old_generation);
@@ -1746,11 +1903,12 @@ mod handoff {
             "successful update removes its recovery files"
         );
 
-        let new_owner = generation_owner(&fixture.roots.config, &new_generation)?;
+        let new_owner = updated_owner.pid();
+        let new_owner_started = updated_owner.started();
         Control::new(fixture.roots.config.clone()).send(Action::Quit)?;
         assert!(
             poll_until(|| {
-                !super::pid_alive(new_owner)
+                !process_matches(new_owner, new_owner_started)
                     && !connects(http)
                     && !connects(reverb)
                     && !fixture.roots.config.join("active-generation").exists()
@@ -1758,6 +1916,16 @@ mod handoff {
             "updated supervisor exits cleanly after Quit; log:\n{}",
             supervisor_log(&fixture)
         );
+        updated_owner.disarm();
+        drop(updated_owner);
+
+        // Stage and seed the wrong-version attempt before relaunching the
+        // updated build so its background poll also starts blocked by Ready.
+        let wrong_id = "2".repeat(32);
+        let wrong_key = updates::release_key(&wrong_version).ok_or("wrong version must be stable semver")?;
+        let wrong_stage = stage_packaged_release(&installed, &slug, target, &wrong_version, &wrong_id, &next_bytes)?;
+        assert_eq!(wrong_stage.version, wrong_version);
+        seed_ready_update(&fixture, &slug, &wrong_version, &wrong_stage)?;
 
         let mut reopened = launch(&fixture, &installed);
         wait_serving(&fixture);
@@ -1773,11 +1941,6 @@ mod handoff {
         assert_eq!(reopened_profile.summary, "Saved while waiting");
         assert!(manual_backup.is_file());
 
-        let wrong_id = "2".repeat(32);
-        let wrong_key = updates::release_key(&wrong_version).ok_or("wrong version must be stable semver")?;
-        let wrong_stage = stage_packaged_release(&installed, &slug, target, &wrong_version, &wrong_id, &next_bytes)?;
-        assert_eq!(wrong_stage.version, wrong_version);
-        seed_ready_update(&fixture, &slug, &wrong_version, &wrong_stage)?;
         let edit = rehearsal_db(&fixture)?;
         edit.execute(
             "UPDATE cvs SET summary = ?1, updated_at = ?2 WHERE id = ?3",
@@ -1786,8 +1949,16 @@ mod handoff {
         drop(edit);
 
         Control::new(fixture.roots.config.clone()).send(Action::InstallUpdate(wrong_key))?;
+        let mut helper_guard: Option<HelperGuard> = None;
         assert!(
-            poll_until(|| reopened.exited()),
+            poll_until(|| {
+                if helper_guard.is_none()
+                    && let Some((helper_pid, helper_started)) = installing_helper(&fixture.roots.config)
+                {
+                    helper_guard = Some(HelperGuard::new(helper_pid, helper_started));
+                }
+                reopened.exited()
+            }),
             "reopened supervisor exits for wrong-version update helper; log:\n{}",
             supervisor_log(&fixture)
         );
@@ -1796,17 +1967,38 @@ mod handoff {
             "reopened supervisor hands off cleanly; log:\n{}",
             supervisor_log(&fixture)
         );
-        let helper_pid = match updates::load_state(&fixture.roots.config).phase {
-            updates::Phase::Installing { helper_pid, .. } => helper_pid,
+        let mut helper_guard = helper_guard.ok_or("wrong-version helper was not observed")?;
+        let (helper_pid, helper_started) = match updates::load_state(&fixture.roots.config).phase {
+            updates::Phase::Installing {
+                helper_pid,
+                helper_started,
+                ..
+            } => {
+                assert_eq!(
+                    helper_pid,
+                    helper_guard.pid(),
+                    "wrong-version helper state matches observed process"
+                );
+                assert_eq!(
+                    helper_started,
+                    helper_guard.started(),
+                    "wrong-version helper identity matches state"
+                );
+                (helper_pid, helper_started)
+            }
             other => panic!("wrong-version handoff stays Installing, got {other:?}"),
         };
         let failed_recovery = fixture.paths.backups.join("update").join(&wrong_id);
         let failure_log = format!("Recovery folder: {}", failed_recovery.display());
         assert!(
-            poll_until(|| { supervisor_log(&fixture).contains(&failure_log) && !super::pid_alive(helper_pid) }),
+            poll_until(|| {
+                supervisor_log(&fixture).contains(&failure_log) && !process_matches(helper_pid, helper_started)
+            }),
             "wrong expected version reports failed startup and keeps recovery; log:\n{}",
             supervisor_log(&fixture)
         );
+        helper_guard.disarm();
+        drop(helper_guard);
         assert!(manual_backup.is_file());
         assert!(
             !successful_recovery.exists(),

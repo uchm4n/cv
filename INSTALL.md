@@ -71,8 +71,8 @@ workspace backup from the app before upgrading.
 
 People on older builds without the updater must perform the first
 updater-enabled upgrade manually: download the asset for your platform,
-verify it against `SHA256SUMS`, and replace the old app or binary. Your
-data stays in its storage roots.
+verify it against `SHA256SUMS`, quit CV completely, and replace the old
+app or binary. Your data stays in its storage roots.
 
 Once a packaged build contains the updater and its configured release
 repository, CV checks at most once a day and Settings → About & updates
@@ -86,12 +86,13 @@ installs an update; only **Restart to finish** does.
 If update checks are disabled, the build has no configured release
 repository, or the installation location is not writable, use the manual
 download link in Settings or on the release page, verify `SHA256SUMS`,
-and replace the old app or binary by hand.
+quit CV completely, and replace the old app or binary by hand.
 
 ## 5. Recovery and storage roots
 
 Before replacing the installation, an update attempt keeps a recovery
-folder under `<data root>/backups/update/<attempt-id>/` with a local SQLite
+folder under the backups root (by default
+`<data root>/backups/update/<attempt-id>/`) with a local SQLite
 copy `database.sqlite` and one importable `profiles/profile-<id>.json` per
 saved CV. CV never rolls back automatically; successful updates clean up
 only their generated files and keep your own backups and exports.
@@ -101,7 +102,8 @@ If an update or startup fails:
 1. Quit CV if it is still running, and copy the recovery folder to a safe
    place. The native failure message also shows the recovery folder path
    and a **Download CV** link.
-2. Reinstall CV from the release page, verifying `SHA256SUMS`.
+2. Quit CV if it is still running, then reinstall CV from the release
+   page, verifying `SHA256SUMS`.
 3. If an interrupted database migration still blocks startup after
    reinstalling, quit CV and move the old configuration root and data root
    intact to a safe location, along with any custom storage folders listed
