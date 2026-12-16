@@ -319,6 +319,122 @@ fn snapshot_includes_wal() {
     assert_eq!(owner_id(&paths.database), owner_before);
 }
 
+fn snapshot_files(root: &Path) -> usize {
+    fn walk(dir: &Path, count: &mut usize) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, count);
+            } else if path.extension().is_some_and(|extension| extension == "sqlite") {
+                *count += 1;
+            }
+        }
+    }
+    let mut count = 0;
+    walk(root, &mut count);
+    count
+}
+
+#[test]
+fn self_update_reuses_only_its_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, paths, child) = fixture();
+    database::initialize(&paths, &child)?;
+    let owner_before = owner_id(&paths.database);
+    simulate_older_schema(&paths.database);
+
+    let snapshot_name = "11111111111111111111111111111111";
+    let snapshot = paths.backups.join("update").join(snapshot_name).join("database.sqlite");
+    database::snapshot(&paths.database, &snapshot)?;
+    let unrelated_snapshot = paths.backups.join("manual-unrelated.sqlite");
+    database::snapshot(&paths.database, &unrelated_snapshot)?;
+
+    let before_snapshot_count = snapshot_files(&paths.backups);
+    database::initialize_for_update(&paths, &child, &snapshot)?;
+    let after_snapshot_count = snapshot_files(&paths.backups);
+
+    assert_eq!(after_snapshot_count, before_snapshot_count);
+    assert_eq!(database::recorded_snapshot(&paths)?, Some(snapshot.clone())); // migrated
+    assert_eq!(owner_id(&paths.database), owner_before);
+    assert!(unrelated_snapshot.is_file());
+
+    // A reference to another snapshot is left alone.
+    database::forget_update_snapshot(&paths, &unrelated_snapshot)?;
+    assert_eq!(database::recorded_snapshot(&paths)?, Some(snapshot.clone()));
+    assert!(unrelated_snapshot.is_file());
+
+    // Already current schema: still verifies the supplied snapshot and takes no second copy.
+    database::initialize_for_update(&paths, &child, &snapshot)?;
+    assert_eq!(snapshot_files(&paths.backups), before_snapshot_count);
+    assert_eq!(database::recorded_snapshot(&paths)?, Some(snapshot.clone()));
+    assert_eq!(owner_id(&paths.database), owner_before);
+
+    // A corrupt copy is refused even with no migrations pending.
+    let corrupt_copy = paths.data.join("corrupt-update.sqlite");
+    std::fs::copy(&snapshot, &corrupt_copy)?;
+    std::fs::write(&corrupt_copy, b"not a sqlite database")?;
+    let corrupt_snapshot_result = database::initialize_for_update(&paths, &child, &corrupt_copy);
+    assert!(corrupt_snapshot_result.is_err());
+    assert_eq!(owner_id(&paths.database), owner_before);
+
+    // Forgetting after completion only clears the matching snapshot reference and preserves old_version.
+    let recovery_path = paths.backups.join(database::RECOVERY_FILE);
+    let before_forget: serde_json::Value = serde_json::from_slice(&std::fs::read(&recovery_path)?)?;
+    database::forget_update_snapshot(&paths, &snapshot)?;
+    assert_eq!(database::recorded_snapshot(&paths)?, None);
+    let after_forget: serde_json::Value = serde_json::from_slice(&std::fs::read(&recovery_path)?)?;
+    assert_eq!(after_forget["old_version"], before_forget["old_version"]);
+    assert_eq!(after_forget["state"], "complete");
+    assert!(snapshot.is_file(), "forget never deletes the snapshot");
+
+    // A migration error keeps its recorded copy; unfinished recovery is not cleared.
+    simulate_older_schema(&paths.database);
+    let mut failing_child = child.clone();
+    failing_child.executable = paths.data.join("missing-child");
+    let migration_error = database::initialize_for_update(&paths, &failing_child, &snapshot);
+    assert!(migration_error.is_err());
+    assert_eq!(database::recorded_snapshot(&paths)?, Some(snapshot.clone()));
+    database::forget_update_snapshot(&paths, &snapshot)?;
+    assert_eq!(database::recorded_snapshot(&paths)?, Some(snapshot.clone()));
+    assert!(snapshot.is_file());
+    assert!(unrelated_snapshot.is_file());
+    Ok(())
+}
+
+#[test]
+fn self_update_never_bootstraps_missing_data() -> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, paths, child) = fixture();
+    database::initialize(&paths, &child)?;
+    let snapshot = paths
+        .backups
+        .join("update")
+        .join("22222222222222222222222222222222")
+        .join("database.sqlite");
+    database::snapshot(&paths.database, &snapshot)?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let sibling = PathBuf::from(format!("{}{suffix}", paths.database.display()));
+        if sibling.exists() {
+            std::fs::remove_file(sibling)?;
+        }
+    }
+
+    let missing_result = database::initialize_for_update(&paths, &child, &snapshot);
+    assert!(matches!(missing_result, Err(StandaloneError::DatabaseMissing)));
+    assert!(!paths.database.exists(), "update never bootstraps a blank database");
+    assert!(snapshot.is_file());
+
+    // A fresh, non-ready installation also refuses update initialization instead of bootstrapping.
+    let (_new_dir, new_paths, new_child) = fixture();
+    assert!(!new_paths.database.exists());
+    let fresh_result = database::initialize_for_update(&new_paths, &new_child, &snapshot);
+    assert!(matches!(fresh_result, Err(StandaloneError::DatabaseMissing)));
+    assert!(!new_paths.database.exists(), "update never bootstraps a fresh database");
+    assert!(snapshot.is_file());
+    Ok(())
+}
+
 #[test]
 fn failed_upgrade_stops_boot() {
     let (_dir, paths, child) = fixture();
