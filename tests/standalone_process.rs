@@ -481,3 +481,579 @@ fn readonly_cwd_with_hostile_env_and_bare_path_still_serves() {
         supervisor_log(&fixture)
     );
 }
+
+#[cfg(unix)]
+mod handoff {
+    use super::*;
+    use app::standalone::settings;
+    use app::standalone::update_download::{stage_dir, verify_staged};
+    use app::standalone::updates::{self, Stage, Target, UPDATES_FILE};
+    use sha2::{Digest as _, Sha256};
+    use std::fs::{self, OpenOptions};
+    use std::io::Cursor;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, ExitStatus};
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    const MAC_EXE: &str = "CV.app/Contents/MacOS/cv-rust";
+    const MAC_FILES: [&str; 5] = [
+        MAC_EXE,
+        "CV.app/Contents/Info.plist",
+        "CV.app/Contents/Resources/CV.icns",
+        "CV.app/Contents/Resources/LICENSE.md",
+        "CV.app/Contents/Resources/THIRD_PARTY_NOTICES.md",
+    ];
+    const NEW_SCRIPT: &[u8] = b"#!/bin/sh\nexit 0\n";
+    const NEW_PLIST: &[u8] = b"<plist>new version</plist>";
+
+    struct Layout {
+        stage: Stage,
+        installed: PathBuf,
+        helper: PathBuf,
+        installation_id: String,
+        new_bytes: Vec<u8>,
+    }
+
+    fn configure_env(fixture: &Fixture, command: &mut Command) {
+        command
+            .current_dir(&fixture.home)
+            .env_clear()
+            .env("CV_SUPPRESS_BROWSER_OPEN", "1")
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &fixture.home)
+            .env("XDG_CONFIG_HOME", fixture.home.join("xdg-config"))
+            .env("XDG_DATA_HOME", fixture.home.join("xdg-data"))
+            .env("XDG_CACHE_HOME", fixture.home.join("xdg-cache"))
+            .env("XDG_STATE_HOME", fixture.home.join("xdg-state"))
+            .env("LOCALAPPDATA", fixture.home.join("AppData/Local"))
+            .env("TMPDIR", &fixture.home);
+    }
+
+    fn helper_command(fixture: &Fixture, path: &Path) -> Command {
+        let mut command = Command::new(path);
+        configure_env(fixture, &mut command);
+        command.env("CV_STANDALONE_UPDATER", "1");
+        command
+    }
+
+    fn output_briefly(
+        mut command: Command,
+        input: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn()?;
+        let mut stdin = child.stdin.take().expect("helper stdin");
+        if let Some(bytes) = input {
+            stdin.write_all(bytes)?;
+        }
+        drop(stdin);
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("helper invocation timed out".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut stdout = Vec::new();
+        if let Some(mut out) = child.stdout.take() {
+            out.read_to_end(&mut stdout)?;
+        }
+        let mut stderr = Vec::new();
+        if let Some(mut err) = child.stderr.take() {
+            err.read_to_end(&mut stderr)?;
+        }
+        Ok(std::process::Output { status, stdout, stderr })
+    }
+
+    fn wait_for_exit(child: &mut Child, timeout: Duration) -> Result<Option<ExitStatus>, Box<dyn std::error::Error>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn started(pid: u32) -> u64 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let system = sysinfo::System::new_with_specifics(
+                sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+            )
+            .expect("sysinfo");
+            if let Some(started) = system
+                .process(sysinfo::Pid::from(pid as usize))
+                .map(|process| process.start_time())
+                && started != 0
+            {
+                return started;
+            }
+            assert!(Instant::now() < deadline, "process start time unavailable");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn applied_migrations(database: &Path) -> usize {
+        if !database.exists() {
+            return 0;
+        }
+        let Ok(conn) = rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        else {
+            return 0;
+        };
+        conn.query_row("SELECT COUNT(*) FROM migrations", [], |row| row.get::<_, i64>(0))
+            .ok()
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(0)
+    }
+
+    fn create_snapshot(snapshot: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        fs::create_dir_all(snapshot.parent().expect("snapshot parent"))?;
+        let conn = rusqlite::Connection::open(snapshot)?;
+        conn.execute_batch("CREATE TABLE snapshot_marker (id INTEGER); INSERT INTO snapshot_marker VALUES (1);")?;
+        drop(conn);
+        Ok(())
+    }
+
+    fn mac_member(name: &str, new_executable: &[u8], new_plist: &[u8]) -> Vec<u8> {
+        if name == MAC_EXE {
+            new_executable.to_vec()
+        } else if name == "CV.app/Contents/Info.plist" {
+            new_plist.to_vec()
+        } else {
+            format!("new {name}").into_bytes()
+        }
+    }
+
+    fn write_bundle_files(
+        root: &Path,
+        new_executable: Option<&[u8]>,
+        new_plist: Option<&[u8]>,
+        old_plist: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for name in MAC_FILES {
+            let relative = name.strip_prefix("CV.app/").expect("bundle relative path");
+            let path = root.join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mode = if name == MAC_EXE { 0o755 } else { 0o644 };
+            let contents = match (new_executable, new_plist) {
+                (Some(executable), Some(plist)) => mac_member(name, executable, plist),
+                _ if name == MAC_EXE => fs::read(env!("CARGO_BIN_EXE_cv-rust"))?,
+                _ if name == "CV.app/Contents/Info.plist" => old_plist.to_vec(),
+                _ => format!("old {name}").into_bytes(),
+            };
+            fs::write(&path, contents)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    }
+
+    fn prepare(fixture: &Fixture) -> Result<Layout, Box<dyn std::error::Error>> {
+        let target = Target::current().ok_or("unsupported target")?;
+        settings::ensure_installation(&fixture.roots.config)?;
+        settings::mark_installation_ready(&fixture.roots.config)?;
+        let installation_id = settings::installation_id(&fixture.roots.config)?;
+        let parent = fixture.home.join("Applications").join("CV Ünïcode #1 space");
+        fs::create_dir_all(&parent)?;
+        let binary = PathBuf::from(env!("CARGO_BIN_EXE_cv-rust"));
+        let new_bytes = NEW_SCRIPT.to_vec();
+        create_snapshot(&fixture.paths.backups.join("update").join(ID).join("database.sqlite"))?;
+
+        if matches!(target, Target::MacArm64 | Target::MacX64) {
+            let bundle = parent.join("CV.app");
+            let installed_exe = bundle.join("Contents/MacOS/cv-rust");
+            let old_plist = b"<plist>old version</plist>".to_vec();
+            let new_plist = NEW_PLIST.to_vec();
+            write_bundle_files(&bundle, None, None, &old_plist)?;
+
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for name in MAC_FILES {
+                let mode = if name == MAC_EXE { 0o755 } else { 0o644 };
+                zip.start_file(name, zip::write::SimpleFileOptions::default().unix_permissions(mode))?;
+                let contents = mac_member(name, &new_bytes, &new_plist);
+                zip.write_all(&contents)?;
+            }
+            let mut asset_bytes = zip.finish()?.into_inner();
+            for i in 0..asset_bytes.len().saturating_sub(4) {
+                if &asset_bytes[i..i + 4] == b"PK\x01\x02" {
+                    asset_bytes[i + 41] &= 0x0f;
+                }
+            }
+            let stage_dir = stage_dir(&installed_exe, target, ID)?;
+            fs::create_dir(&stage_dir)?;
+            fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700))?;
+            fs::write(stage_dir.join("asset"), &asset_bytes)?;
+            write_bundle_files(
+                &stage_dir.join("CV.app"),
+                Some(&new_bytes),
+                Some(&new_plist),
+                &old_plist,
+            )?;
+
+            let stage = Stage {
+                id: ID.to_owned(),
+                version: "1.10.0".to_owned(),
+                asset: target.asset_name().to_owned(),
+                sha256: Sha256::digest(&asset_bytes).into(),
+            };
+            verify_staged(&installed_exe, target, &stage)?;
+            let helper = stage_dir.join("helper");
+            fs::copy(&binary, &helper)?;
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o755))?;
+            Ok(Layout {
+                stage,
+                installed: installed_exe,
+                helper,
+                installation_id,
+                new_bytes,
+            })
+        } else {
+            let installed = parent.join("CV renamed ünïcode file");
+            fs::copy(&binary, &installed)?;
+            fs::set_permissions(&installed, fs::Permissions::from_mode(0o755))?;
+            let stage_dir = stage_dir(&installed, target, ID)?;
+            fs::create_dir(&stage_dir)?;
+            fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700))?;
+            fs::write(stage_dir.join("asset"), &new_bytes)?;
+            fs::set_permissions(stage_dir.join("asset"), fs::Permissions::from_mode(0o755))?;
+            let stage = Stage {
+                id: ID.to_owned(),
+                version: "1.10.0".to_owned(),
+                asset: target.asset_name().to_owned(),
+                sha256: Sha256::digest(&new_bytes).into(),
+            };
+            verify_staged(&installed, target, &stage)?;
+            let helper = stage_dir.join("helper");
+            fs::copy(&binary, &helper)?;
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o755))?;
+            Ok(Layout {
+                stage,
+                installed,
+                helper,
+                installation_id,
+                new_bytes,
+            })
+        }
+    }
+
+    fn write_installing(
+        fixture: &Fixture,
+        layout: &Layout,
+        owner_pid: u32,
+        owner_started: u64,
+        helper_pid: u32,
+        helper_started: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let state = serde_json::json!({
+            "version": 1,
+            "phase": {
+                "installing": {
+                    "install": {
+                        "stage": serde_json::to_value(&layout.stage)?,
+                        "executable": &layout.installed,
+                        "installation_id": &layout.installation_id,
+                        "database": &fixture.paths.database,
+                        "backups": &fixture.paths.backups,
+                        "owner_pid": owner_pid,
+                        "owner_started": owner_started,
+                    },
+                    "helper_pid": helper_pid,
+                    "helper_started": helper_started,
+                }
+            }
+        });
+        fs::write(
+            fixture.roots.config.join(UPDATES_FILE),
+            serde_json::to_vec_pretty(&state)?,
+        )?;
+        Ok(())
+    }
+
+    fn spawn_helper(fixture: &Fixture, path: &Path) -> Result<Child, Box<dyn std::error::Error>> {
+        let mut command = helper_command(fixture, path);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Ok(command.spawn()?)
+    }
+
+    fn send_helper_id(child: &mut Child, id: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let mut stdin = child.stdin.take().ok_or("helper stdin unavailable")?;
+        stdin.write_all(id.as_bytes())?;
+        drop(stdin);
+        Ok(())
+    }
+
+    fn write_mismatched_installing(fixture: &Fixture) -> Result<(), Box<dyn std::error::Error>> {
+        let stage_id = "a".repeat(32);
+        let stage = Stage {
+            id: stage_id,
+            version: "1.10.0".to_owned(),
+            asset: Target::current().ok_or("unsupported target")?.asset_name().to_owned(),
+            sha256: [0; 32],
+        };
+        let state = serde_json::json!({
+            "version": 1,
+            "phase": {
+                "installing": {
+                    "install": {
+                        "stage": serde_json::to_value(&stage)?,
+                        "executable": fixture.home.join("CV"),
+                        "installation_id": "unbound",
+                        "database": &fixture.paths.database,
+                        "backups": &fixture.paths.backups,
+                        "owner_pid": 1,
+                        "owner_started": 1,
+                    },
+                    "helper_pid": 1,
+                    "helper_started": 1,
+                }
+            }
+        });
+        fs::write(
+            fixture.roots.config.join(UPDATES_FILE),
+            serde_json::to_vec_pretty(&state)?,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn helper_rejects_unbound_invocation() -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = serial_guard();
+        let fixture = fixture();
+        let binary = Path::new(env!("CARGO_BIN_EXE_cv-rust"));
+
+        let unbound = output_briefly(
+            helper_command(&fixture, binary),
+            Some(ID.as_bytes()),
+            Duration::from_secs(10),
+        )?;
+        assert!(!unbound.status.success());
+
+        let mut with_args = helper_command(&fixture, binary);
+        with_args.arg("serve");
+        let with_args = output_briefly(with_args, None, Duration::from_secs(10))?;
+        assert!(!with_args.status.success());
+
+        let mut mixed = helper_command(&fixture, binary);
+        mixed.env(app::standalone::child::CHILD_MARKER_ENV, "1");
+        let mixed = output_briefly(mixed, None, Duration::from_secs(10))?;
+        assert!(!mixed.status.success());
+
+        write_mismatched_installing(&fixture)?;
+        let invalid = output_briefly(
+            helper_command(&fixture, binary),
+            Some(b"not-a-valid-id"),
+            Duration::from_secs(10),
+        )?;
+        assert!(!invalid.status.success());
+
+        let mismatched_id = "b".repeat(32);
+        let mismatched = output_briefly(
+            helper_command(&fixture, binary),
+            Some(mismatched_id.as_bytes()),
+            Duration::from_secs(10),
+        )?;
+        assert!(!mismatched.status.success());
+        assert_eq!(updates::load_state(&fixture.roots.config).version, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn helper_waits_for_owner_exit() -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = serial_guard();
+        let fixture = fixture();
+        let layout = prepare(&fixture)?;
+        let old_bytes = fs::read(&layout.installed)?;
+
+        let mut owner = KillOnDrop(
+            Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+        let owner_pid = owner.0.id();
+        let owner_started = started(owner_pid);
+
+        let mut helper = KillOnDrop(spawn_helper(&fixture, &layout.helper)?);
+        let helper_started = started(helper.0.id());
+        write_installing(
+            &fixture,
+            &layout,
+            owner_pid,
+            owner_started,
+            helper.0.id(),
+            helper_started,
+        )?;
+        send_helper_id(&mut helper.0, &layout.stage.id)?;
+
+        let observe_until = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < observe_until {
+            if let Some(status) = helper.0.try_wait()? {
+                panic!("helper exited before owner exit: {status}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let bytes_while_owner_alive = fs::read(&layout.installed)?;
+        assert_eq!(bytes_while_owner_alive, old_bytes);
+
+        let mut competing = KillOnDrop(
+            Command::new(env!("CARGO_BIN_EXE_cv-rust"))
+                .arg("--login-startup")
+                .current_dir(&fixture.home)
+                .env_clear()
+                .env("CV_SUPPRESS_BROWSER_OPEN", "1")
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", &fixture.home)
+                .env("XDG_CONFIG_HOME", fixture.home.join("xdg-config"))
+                .env("XDG_DATA_HOME", fixture.home.join("xdg-data"))
+                .env("XDG_CACHE_HOME", fixture.home.join("xdg-cache"))
+                .env("XDG_STATE_HOME", fixture.home.join("xdg-state"))
+                .env("LOCALAPPDATA", fixture.home.join("AppData/Local"))
+                .env("TMPDIR", &fixture.home)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+        let competing_status = wait_for_exit(&mut competing.0, Duration::from_secs(5))?;
+        let competing_status = match competing_status {
+            Some(status) => status,
+            None => {
+                let _ = competing.0.kill();
+                let _ = competing.0.wait();
+                panic!("competing ordinary launch must exit via AlreadyRunning");
+            }
+        };
+        assert!(
+            competing_status.success(),
+            "competing ordinary launch follows existing AlreadyRunning path; log:\n{}",
+            supervisor_log(&fixture)
+        );
+        let competing_boot_migrations = applied_migrations(&fixture.paths.database);
+        assert_eq!(competing_boot_migrations, 0);
+
+        let mut unmatched_command = Command::new(env!("CARGO_BIN_EXE_cv-rust"));
+        configure_env(&fixture, &mut unmatched_command);
+        unmatched_command
+            .arg("--login-startup")
+            .env("CV_UPDATE_ATTEMPT", "c".repeat(32))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut unmatched = KillOnDrop(unmatched_command.spawn()?);
+        let unmatched_status = wait_for_exit(&mut unmatched.0, Duration::from_secs(5))?;
+        let unmatched_status = match unmatched_status {
+            Some(status) => status,
+            None => {
+                let _ = unmatched.0.kill();
+                let _ = unmatched.0.wait();
+                panic!("unmatched CV_UPDATE_ATTEMPT must be rejected before boot");
+            }
+        };
+        assert!(!unmatched_status.success(), "unmatched update attempt rejected");
+        assert_eq!(applied_migrations(&fixture.paths.database), 0);
+        assert!(helper.0.try_wait()?.is_none(), "helper is still waiting for the owner");
+
+        let helper_status = {
+            let lock_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(fixture.roots.config.join("supervisor.lock"))?;
+            lock_file.lock()?;
+            owner.0.kill().expect("stop owner process");
+            owner.0.wait()?;
+            wait_for_exit(&mut helper.0, Duration::from_secs(10))?
+        };
+        let helper_status = match helper_status {
+            Some(status) => status,
+            None => {
+                let _ = helper.0.kill();
+                let _ = helper.0.wait();
+                panic!("helper must abort when the account lock is occupied");
+            }
+        };
+        assert!(!helper_status.success(), "occupied account lock aborts helper");
+        let bytes_after_rejected_swap = fs::read(&layout.installed)?;
+        assert_eq!(bytes_after_rejected_swap, old_bytes);
+
+        let mut retry = KillOnDrop(spawn_helper(&fixture, &layout.helper)?);
+        let retry_started = started(retry.0.id());
+        write_installing(&fixture, &layout, owner_pid, owner_started, retry.0.id(), retry_started)?;
+        send_helper_id(&mut retry.0, &layout.stage.id)?;
+        let retry_status = match wait_for_exit(&mut retry.0, Duration::from_secs(20))? {
+            Some(status) => status,
+            None => {
+                let _ = retry.0.kill();
+                let _ = retry.0.wait();
+                panic!("helper retry must finish");
+            }
+        };
+        assert!(
+            retry_status.success(),
+            "helper replaces the stopped installation and relaunches; log:\n{}",
+            supervisor_log(&fixture)
+        );
+        assert_eq!(std::fs::read(&layout.installed)?, layout.new_bytes);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            std::fs::read(layout.installed.parent().unwrap().parent().unwrap().join("Info.plist"))?,
+            NEW_PLIST
+        );
+
+        let mut orphan_command = Command::new(env!("CARGO_BIN_EXE_cv-rust"));
+        configure_env(&fixture, &mut orphan_command);
+        orphan_command
+            .arg("--login-startup")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut orphan = KillOnDrop(orphan_command.spawn()?);
+        let orphan_status = match wait_for_exit(&mut orphan.0, Duration::from_secs(10))? {
+            Some(status) => status,
+            None => {
+                let _ = orphan.0.kill();
+                let _ = orphan.0.wait();
+                panic!("ordinary launch with orphaned Installing state must fail closed or finish boot");
+            }
+        };
+        assert!(!orphan_status.success(), "fixture has no live database to boot");
+        assert_eq!(
+            updates::load_state(&fixture.roots.config).phase,
+            updates::Phase::Failed(updates::Failure::Install)
+        );
+        let recovery_location = fixture.paths.backups.join("update").join(ID);
+        assert!(
+            recovery_location.join("database.sqlite").is_file(),
+            "recovery snapshot retained"
+        );
+        let log = supervisor_log(&fixture);
+        assert!(
+            log.contains(&recovery_location.display().to_string()),
+            "orphan guard reports recovery location in log: {log}"
+        );
+        assert_eq!(std::fs::read(&layout.installed)?, layout.new_bytes);
+        Ok(())
+    }
+}

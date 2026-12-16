@@ -11,6 +11,10 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> ExitCode {
     #[cfg(feature = "standalone")]
+    if let Some(code) = app::standalone::update_install::try_main() {
+        return code;
+    }
+    #[cfg(feature = "standalone")]
     if let Some(code) = app::standalone::child::try_main() {
         return code;
     }

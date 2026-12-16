@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use super::settings::{Settings, write_private_atomic};
+use super::update_install::Install;
 
 pub const UPDATES_FILE: &str = "updates.json";
 const STATE_VERSION: u32 = 1;
@@ -49,6 +50,15 @@ pub enum Phase {
     },
     Ready(Stage),
     Failed(Failure),
+    Installing {
+        install: Install,
+        helper_pid: u32,
+        helper_started: u64,
+    },
+    Installed {
+        id: String,
+        version: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -497,7 +507,7 @@ pub(super) fn recover_on_boot(config: &Path, exe: &Path) -> io::Result<()> {
                 changed = true;
             }
         }
-        Phase::Idle | Phase::Failed(_) => {}
+        Phase::Idle | Phase::Failed(_) | Phase::Installing { .. } | Phase::Installed { .. } => {}
     }
     if changed {
         save_state_unlocked(config, &state)?;
@@ -607,7 +617,11 @@ pub fn background_due(config: &Path, now: i64) -> bool {
     let state = load_state(config);
     if matches!(
         state.phase,
-        Phase::Checking | Phase::Downloading { .. } | Phase::Ready(_)
+        Phase::Checking
+            | Phase::Downloading { .. }
+            | Phase::Ready(_)
+            | Phase::Installing { .. }
+            | Phase::Installed { .. }
     ) {
         return false;
     }
@@ -707,7 +721,11 @@ pub async fn check_with(
     }
     if matches!(
         state.phase,
-        Phase::Checking | Phase::Downloading { .. } | Phase::Ready(_)
+        Phase::Checking
+            | Phase::Downloading { .. }
+            | Phase::Ready(_)
+            | Phase::Installing { .. }
+            | Phase::Installed { .. }
     ) {
         return CheckOutcome::NotDue;
     }

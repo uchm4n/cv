@@ -467,6 +467,7 @@ impl Supervisor {
     ) -> Result<Self, StandaloneError> {
         settings::ensure_private_dir(&roots.config).map_err(StandaloneError::Io)?;
         let lock = acquire_account_lock(&roots.config)?;
+        guard_update_handoff(&roots)?;
         Self::boot(roots, launcher, opener, opts, lock)
     }
 
@@ -1067,6 +1068,8 @@ impl Supervisor {
             super::updates::Phase::Checking
                 | super::updates::Phase::Downloading { .. }
                 | super::updates::Phase::Ready(_)
+                | super::updates::Phase::Installing { .. }
+                | super::updates::Phase::Installed { .. }
         );
         let allowed = !blocked
             && super::updates::repository().is_some()
@@ -2516,7 +2519,62 @@ fn map_installation_error(error: io::Error) -> StandaloneError {
     }
 }
 
-fn acquire_account_lock(config: &Path) -> Result<File, StandaloneError> {
+fn guard_update_handoff(roots: &Roots) -> Result<(), StandaloneError> {
+    let attempt = std::env::var_os(super::update_install::UPDATE_ATTEMPT_ENV);
+    let attempt_present = attempt.is_some();
+    let attempt = attempt.and_then(|value| value.into_string().ok());
+    let state = super::updates::load_state(&roots.config);
+    match state.phase.clone() {
+        super::updates::Phase::Installing {
+            install,
+            helper_pid,
+            helper_started,
+        } => {
+            if helper_pid == 0 || helper_started == 0 {
+                return Err(StandaloneError::BootFailed);
+            }
+            let helper = process_state(helper_pid, helper_started);
+            if attempt_present {
+                if !super::update_download::valid_id(&install.stage.id)
+                    || attempt.as_deref() != Some(install.stage.id.as_str())
+                    || helper == ProcessState::Unknown
+                {
+                    return Err(StandaloneError::BootFailed);
+                }
+                return Ok(());
+            }
+            match helper {
+                ProcessState::Alive => Err(StandaloneError::AlreadyRunning),
+                ProcessState::Unknown => Err(StandaloneError::BootFailed),
+                ProcessState::Dead => {
+                    let location = if super::update_download::valid_id(&install.stage.id) {
+                        install.backups.join("update").join(&install.stage.id)
+                    } else {
+                        install.backups.join("update")
+                    };
+                    let mut failed = state;
+                    failed.phase = super::updates::Phase::Failed(super::updates::Failure::Install);
+                    super::updates::save_state(&roots.config, &failed).map_err(StandaloneError::Io)?;
+                    append_log(
+                        &roots.logs,
+                        &[],
+                        &format!("interrupted update recovery retained at {}", location.display()),
+                    );
+                    Ok(())
+                }
+            }
+        }
+        _ => {
+            if attempt_present {
+                Err(StandaloneError::BootFailed)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+pub(super) fn acquire_account_lock(config: &Path) -> Result<File, StandaloneError> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -3071,13 +3129,13 @@ fn write_pid_records(generation_dir: &Path, generation: &str, records: &[PidReco
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProcessState {
+pub(super) enum ProcessState {
     Dead,
     Alive,
     Unknown,
 }
 
-fn process_state(pid: u32, started: u64) -> ProcessState {
+pub(super) fn process_state(pid: u32, started: u64) -> ProcessState {
     match process_started_result(pid) {
         Err(()) => ProcessState::Unknown,
         Ok(None) => ProcessState::Dead,
@@ -3235,7 +3293,7 @@ fn read_bounded_text(path: &Path, max: usize) -> Result<String, StandaloneError>
     String::from_utf8(bytes).map_err(|_| StandaloneError::BootFailed)
 }
 
-fn process_started(pid: u32) -> u64 {
+pub(super) fn process_started(pid: u32) -> u64 {
     process_started_result(pid).ok().flatten().unwrap_or(0)
 }
 
