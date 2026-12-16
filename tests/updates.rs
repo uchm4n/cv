@@ -1,8 +1,9 @@
 #![cfg(feature = "standalone")]
 
+use app::standalone::update_download::{allowed_cdn, expected_digest};
 use app::standalone::updates::{
-    Release, Target, UpdateState, check_with, dismiss, due, load_state, read_bounded, save_state, select,
-    settings_enabled, visible_notice,
+    Failure, Release, Target, UpdateState, available_notice, check_with, dismiss, due, load_state, read_bounded,
+    release_key, save_state, select, settings_enabled, visible_notice,
 };
 use laravel::http::client;
 use laravel::testing::prelude::*;
@@ -75,7 +76,7 @@ fn stable_release_matches_exact_target() {
         "equal version yields no notice"
     );
 
-    for tag in ["1.10.0", "v1.10", "release-1.10.0", "vX.Y.Z"] {
+    for tag in ["1.10.0", "v1.10", "release-1.10.0", "vX.Y.Z", "v1.10.0+local"] {
         let malformed = release(tag, "cv-macos-arm64.zip");
         assert!(select(&current, target, &malformed).is_none(), "malformed tag {tag}");
     }
@@ -123,6 +124,87 @@ fn update_links_are_repo_scoped() {
     // at minimum stay on github.com with that exact repository.
     let selected = select(&current, Target::MacArm64, &evil_path).expect("github-scoped");
     assert!(selected.notes_url.starts_with("https://github.com/owner/other-repo/"));
+}
+
+#[test]
+fn pinned_release_ignores_cached_urls_and_dismissal() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(release_key("1.10.0"), Some([1, 10, 0]));
+    assert_eq!(release_key("1.10.0+local"), None);
+
+    let current = "1.9.0".parse()?;
+    let mut notice = select(&current, Target::LinuxX64, &release("v1.10.0", "cv-linux-x64")).unwrap();
+    notice.notes_url = "https://evil.example/notes".into();
+    notice.download_url = "https://evil.example/download".into();
+    let config = tempfile::tempdir()?;
+    let state = UpdateState {
+        notice: Some(notice),
+        ..Default::default()
+    };
+    save_state(config.path(), &state)?;
+    dismiss(config.path())?;
+
+    let mut state = load_state(config.path());
+    let pinned = available_notice(&state, "owner/cv", &current, Target::LinuxX64).unwrap();
+    assert_eq!(
+        pinned.download_url,
+        "https://github.com/owner/cv/releases/download/v1.10.0/cv-linux-x64"
+    );
+    assert_eq!(pinned.notes_url, "https://github.com/owner/cv/releases/tag/v1.10.0");
+    assert!(visible_notice(&state).is_none());
+    assert!(available_notice(&state, "../cv", &current, Target::LinuxX64).is_none());
+    for version in ["1.8.0", "1.9.0", "v1.10.0", "1.10.0-beta.1", "1.10.0+local"] {
+        state.notice.as_mut().unwrap().version = version.into();
+        assert!(
+            available_notice(&state, "owner/cv", &current, Target::LinuxX64).is_none(),
+            "{version}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn checksum_and_cdn_are_exact() -> Result<(), Box<dyn std::error::Error>> {
+    let sums = format!("{}  cv-linux-x64\n", "ab".repeat(32));
+    assert_eq!(expected_digest(sums.as_bytes(), Target::LinuxX64).unwrap(), [0xab; 32]);
+    assert!(expected_digest(sums.repeat(2).as_bytes(), Target::LinuxX64).is_err());
+    assert!(expected_digest(sums.as_bytes(), Target::LinuxArm64).is_err());
+
+    let other = format!("{}  cv-linux-arm64\n", "01".repeat(32));
+    let both = format!("{other}{sums}");
+    assert_eq!(expected_digest(both.as_bytes(), Target::LinuxX64)?, [0xab; 32]);
+    assert_eq!(expected_digest(both.as_bytes(), Target::LinuxArm64)?, [0x01; 32]);
+    for invalid in [
+        other.repeat(2),
+        other.replace("01", "AB"),
+        other.replace("01", "gg"),
+        other[1..].to_string(),
+        other.replace("  ", " "),
+        other.replace("arm64", "x64.bak"),
+        "\n".to_string(),
+    ] {
+        assert_eq!(
+            expected_digest(format!("{sums}{invalid}").as_bytes(), Target::LinuxX64),
+            Err(Failure::Integrity),
+            "{invalid:?}"
+        );
+    }
+
+    assert!(allowed_cdn(
+        &"https://release-assets.githubusercontent.com/a?sig=abc".parse()?
+    ));
+    assert!(!allowed_cdn(
+        &"https://release-assets.githubusercontent.com.example.org/a".parse()?
+    ));
+    for url in [
+        "http://release-assets.githubusercontent.com/a",
+        "https://release-assets.githubusercontent.com:8443/a",
+        "https://user@release-assets.githubusercontent.com/a",
+        "https://:pass@release-assets.githubusercontent.com/a",
+        "https://release-assets.githubusercontent.com/a#fragment",
+    ] {
+        assert!(!allowed_cdn(&url.parse()?), "{url}");
+    }
+    Ok(())
 }
 
 #[test]

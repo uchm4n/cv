@@ -12,6 +12,21 @@ const DAY_SECONDS: i64 = 86_400;
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_RETRY_SECONDS: i64 = 7 * DAY_SECONDS;
 
+pub type ReleaseKey = [u64; 3];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+#[error("update failed: {self:?}")]
+pub enum Failure {
+    Check,
+    Network,
+    Integrity,
+    Package,
+    Location,
+    Backup,
+    Install,
+}
+
 /// A release target. `asset_name()` values are the exact packaging contract
 /// Task 5 (`packaging/package.py`) must produce verbatim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +39,14 @@ pub enum Target {
 }
 
 impl Target {
+    pub(super) const ALL: [Self; 5] = [
+        Self::MacArm64,
+        Self::MacX64,
+        Self::WindowsX64,
+        Self::LinuxX64,
+        Self::LinuxArm64,
+    ];
+
     pub const fn asset_name(self) -> &'static str {
         match self {
             Self::MacArm64 => "cv-macos-arm64.zip",
@@ -179,6 +202,16 @@ pub fn current_version() -> Option<semver::Version> {
     semver::Version::parse(env!("CARGO_PKG_VERSION")).ok()
 }
 
+pub fn release_key(version: &str) -> Option<ReleaseKey> {
+    let version = stable_version(version)?;
+    Some([version.major, version.minor, version.patch])
+}
+
+fn stable_version(version: &str) -> Option<semver::Version> {
+    let version = semver::Version::parse(version).ok()?;
+    (version.pre.is_empty() && version.build.is_empty()).then_some(version)
+}
+
 fn slug_from_release_url(html_url: &str, tag: &str) -> Option<String> {
     let url = url::Url::parse(html_url).ok()?;
     if url.scheme() != "https"
@@ -204,20 +237,34 @@ pub fn select(current: &semver::Version, target: Target, release: &Release) -> O
     if release.draft || release.prerelease {
         return None;
     }
-    let version = semver::Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
-    if !version.pre.is_empty() || version <= *current {
-        return None;
-    }
     if !release.assets.iter().any(|asset| asset.name == target.asset_name()) {
         return None;
     }
+    let version = release.tag_name.strip_prefix('v')?;
     let slug = slug_from_release_url(release.html_url.as_deref()?, &release.tag_name)?;
+    canonical_notice(version, &slug, current, target)
+}
+
+/// Dismissal hides the prompt, but only the cached version identifies the update.
+pub fn available_notice(
+    state: &UpdateState,
+    slug: &str,
+    current: &semver::Version,
+    target: Target,
+) -> Option<UpdateNotice> {
+    let version = &state.notice.as_ref()?.version;
+    canonical_notice(version, &validate_slug(slug)?, current, target)
+}
+
+fn canonical_notice(version: &str, slug: &str, current: &semver::Version, target: Target) -> Option<UpdateNotice> {
+    if stable_version(version)? <= *current {
+        return None;
+    }
     Some(UpdateNotice {
         version: version.to_string(),
-        notes_url: format!("https://github.com/{slug}/releases/tag/{}", release.tag_name),
+        notes_url: format!("https://github.com/{slug}/releases/tag/v{version}"),
         download_url: format!(
-            "https://github.com/{slug}/releases/download/{}/{}",
-            release.tag_name,
+            "https://github.com/{slug}/releases/download/v{version}/{}",
             target.asset_name()
         ),
     })
