@@ -545,6 +545,7 @@ fn action_id(action: Action) -> &'static str {
         | Action::ConfirmRestore
         | Action::CheckUpdates
         | Action::DownloadUpdate(_)
+        | Action::InstallUpdate(_)
         | Action::DismissUpdate(_) => {
             unreachable!("settings-only actions")
         }

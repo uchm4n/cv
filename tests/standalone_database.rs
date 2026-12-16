@@ -436,6 +436,109 @@ fn self_update_never_bootstraps_missing_data() -> Result<(), Box<dyn std::error:
 }
 
 #[test]
+fn update_cleanup_releases_matching_snapshot_reference() -> Result<(), Box<dyn std::error::Error>> {
+    use app::standalone::update_download;
+    use app::standalone::update_install;
+    use app::standalone::updates::{self, Phase, Stage, Target, UpdateNotice, UpdateState};
+
+    let (_dir, paths, child) = fixture();
+    database::initialize(&paths, &child)?;
+    let target = Target::current().ok_or("unsupported target")?;
+    let id = "ab".repeat(16);
+    let installed = if matches!(target, Target::MacArm64 | Target::MacX64) {
+        paths.data.join("Applications/CV.app/Contents/MacOS/cv-rust")
+    } else {
+        paths.data.join("Applications/CV")
+    };
+    std::fs::create_dir_all(installed.parent().expect("install parent"))?;
+    std::fs::copy(env!("CARGO_BIN_EXE_cv-rust"), &installed)?;
+    let stage_dir = update_download::stage_dir(&installed, target, &id)?;
+    std::fs::create_dir_all(&stage_dir)?;
+    let recovery_dir = paths.backups.join("update").join(&id);
+    let profiles = recovery_dir.join("profiles");
+    std::fs::create_dir_all(&profiles)?;
+    let snapshot = recovery_dir.join("database.sqlite");
+    database::snapshot(&paths.database, &snapshot)?;
+    std::fs::write(profiles.join("profile-1.json"), b"{}")?;
+    let manual_backup = paths.backups.join("manual-backup.sqlite");
+    let manual_json = paths.backups.join("manual-export.json");
+    let sentinel = paths.data.join("sentinel.txt");
+    std::fs::write(&manual_backup, b"manual backup")?;
+    std::fs::write(&manual_json, b"manual json")?;
+    std::fs::write(&sentinel, b"sentinel")?;
+    std::fs::write(
+        paths.backups.join(database::RECOVERY_FILE),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "state": "complete",
+            "old_version": "0.1.2",
+            "database": paths.database,
+            "snapshot": snapshot,
+        }))?,
+    )?;
+
+    let stage = Stage {
+        id: id.clone(),
+        version: repo_version(),
+        asset: target.asset_name().to_owned(),
+        sha256: [0; 32],
+    };
+    let install: update_install::Install = serde_json::from_value(serde_json::json!({
+        "stage": stage,
+        "executable": installed,
+        "installation_id": app::standalone::settings::installation_id(&paths.config)?,
+        "database": paths.database,
+        "backups": paths.backups,
+        "owner_pid": 1,
+        "owner_started": 1,
+    }))?;
+    updates::save_state(
+        &paths.config,
+        &UpdateState {
+            version: 1,
+            notice: Some(UpdateNotice {
+                version: "1.10.0".into(),
+                notes_url: "https://github.com/owner/cv/releases/tag/v1.10.0".into(),
+                download_url: "https://github.com/owner/cv/releases/download/v1.10.0/asset".into(),
+            }),
+            phase: Phase::Installing {
+                install: install.clone(),
+                helper_pid: 1,
+                helper_started: 1,
+            },
+            ..Default::default()
+        },
+    )?;
+
+    update_install::complete(&paths, &install)?;
+
+    let state = updates::load_state(&paths.config);
+    assert_eq!(
+        state.phase,
+        Phase::Installed {
+            id: id.clone(),
+            version: repo_version(),
+        }
+    );
+    assert_eq!(state.cleanup, None);
+    assert_eq!(state.notice, None, "obsolete update notice cleared");
+    assert_eq!(database::recorded_snapshot(&paths)?, None);
+    let recovery: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(paths.backups.join(database::RECOVERY_FILE))?)?;
+    assert_eq!(recovery["old_version"], "0.1.2");
+    assert_eq!(recovery["state"], "complete");
+    assert!(!stage_dir.exists());
+    assert!(!recovery_dir.exists());
+    assert!(!paths.backups.join("update").exists());
+    assert!(manual_backup.is_file() && manual_json.is_file() && sentinel.is_file());
+    Ok(())
+}
+
+fn repo_version() -> String {
+    env!("CARGO_PKG_VERSION").to_owned()
+}
+
+#[test]
 fn failed_upgrade_stops_boot() {
     let (_dir, paths, child) = fixture();
     database::initialize(&paths, &child).expect("first boot");

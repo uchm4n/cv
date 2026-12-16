@@ -379,6 +379,7 @@ pub struct Supervisor {
     generation_liveness: LivenessHandles,
     generation_liveness_fd: Option<Liveness>,
     drain: Option<Drain>,
+    pending_update: Option<super::updates::Stage>,
     pending_restart: bool,
     pending_storage: Option<StorageOperation>,
     pending_restore: bool,
@@ -468,6 +469,19 @@ impl Supervisor {
         settings::ensure_private_dir(&roots.config).map_err(StandaloneError::Io)?;
         let lock = acquire_account_lock(&roots.config)?;
         guard_update_handoff(&roots)?;
+        if std::env::var_os(super::update_install::UPDATE_ATTEMPT_ENV).is_some() {
+            let loaded = load_settings(&roots.config)?;
+            let paths = Paths::resolve(&roots, &loaded).map_err(StandaloneError::Io)?;
+            #[cfg(test)]
+            let override_exe = opts.executable.clone();
+            #[cfg(not(test))]
+            let override_exe: Option<PathBuf> = None;
+            let executable = match override_exe {
+                Some(executable) => executable,
+                None => std::env::current_exe().map_err(StandaloneError::Io)?,
+            };
+            update_boot_handoff(&paths, &executable)?;
+        }
         Self::boot(roots, launcher, opener, opts, lock)
     }
 
@@ -602,6 +616,7 @@ impl Supervisor {
                 }
             },
         };
+        let update_snapshot = update_boot_handoff(&paths, &executable).map_err(fail)?;
         if super::updates::recover_on_boot(&paths.config, &executable).is_err() {
             append_log(
                 &paths.logs,
@@ -615,6 +630,13 @@ impl Supervisor {
             config_file: generation_dir.join("child.json"),
             overrides: base_overrides(&secrets, &paths, &apply_dir, &marker.installation_id, &settings),
         };
+        if let Err(error) = super::update_install::retry_pending_cleanup(&paths) {
+            append_log(
+                &paths.logs,
+                &secret_values,
+                &format!("update cleanup retry failed; will retry on next launch: {error}"),
+            );
+        }
 
         child::set_liveness(Some(gen_liveness.clone()));
         let pid_records: PidRecords = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -634,6 +656,8 @@ impl Supervisor {
         })));
         let initialized = if opts.skip_database_initialize {
             Ok(())
+        } else if let Some(snapshot) = &update_snapshot {
+            database::initialize_for_update(&paths, &base_child, snapshot)
         } else {
             database::initialize(&paths, &base_child)
         };
@@ -744,6 +768,7 @@ impl Supervisor {
             stopped: false,
             _pending_open: false,
             drain: None,
+            pending_update: None,
             pending_restart: false,
             pending_storage: None,
             pending_restore: false,
@@ -842,6 +867,24 @@ impl Supervisor {
             return Ok(());
         }
         if (self.pending_storage.is_some() || self.pending_restore) && !action.allowed_when_locked() {
+            return Ok(());
+        }
+        if self.pending_update.is_some()
+            && matches!(
+                action,
+                Action::InstallUpdate(_)
+                    | Action::Restart
+                    | Action::OpenBrowser
+                    | Action::ExportWorkspace
+                    | Action::InspectWorkspace
+                    | Action::ConfirmRestore
+                    | Action::Relocate(_)
+                    | Action::ClearCache
+                    | Action::CheckUpdates
+                    | Action::DownloadUpdate(_)
+                    | Action::DismissUpdate(_)
+            )
+        {
             return Ok(());
         }
         match action {
@@ -957,6 +1000,10 @@ impl Supervisor {
                 self.start_download(key);
                 Ok(())
             }
+            Action::InstallUpdate(key) => {
+                self.start_install(key);
+                Ok(())
+            }
             Action::DismissUpdate(key) => {
                 if self.stopped
                     || self.is_draining()
@@ -1012,6 +1059,10 @@ impl Supervisor {
                 self.pending_storage = None;
                 self.pending_restore = false;
                 self.pending_restart = false;
+                if self.pending_update.take().is_some() {
+                    self.update_check_running
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
                 self.begin_drain();
                 Ok(())
             }
@@ -1019,6 +1070,10 @@ impl Supervisor {
                 self.pending_storage = None;
                 self.pending_restore = false;
                 self.pending_restart = false;
+                if self.pending_update.take().is_some() {
+                    self.update_check_running
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
                 self.force_quit();
                 Ok(())
             }
@@ -1063,14 +1118,7 @@ impl Supervisor {
         // must never re-enable checks behind the opt-out.
         let update_enabled = super::updates::settings_enabled(&config_dir);
         let state = super::updates::load_state(&config_dir);
-        let blocked = matches!(
-            state.phase,
-            super::updates::Phase::Checking
-                | super::updates::Phase::Downloading { .. }
-                | super::updates::Phase::Ready(_)
-                | super::updates::Phase::Installing { .. }
-                | super::updates::Phase::Installed { .. }
-        );
+        let blocked = state.checks_blocked();
         let allowed = !blocked
             && super::updates::repository().is_some()
             && update_enabled
@@ -1189,6 +1237,203 @@ impl Supervisor {
             }
         });
         true
+    }
+
+    /// Explicit owner authorization to install the prepared release. Every
+    /// readiness, identity, write-access, unlocked-owner and single-flight
+    /// condition is rechecked here; only then does an update queued behind
+    /// the normal graceful drain become installable. Ordinary restarts,
+    /// quits, downloads and checks never set this pending stage.
+    fn start_install(&mut self, key: super::updates::ReleaseKey) {
+        if self.stopped
+            || self.is_draining()
+            || self.pending_restart
+            || self.pending_update.is_some()
+            || self.pending_storage.is_some()
+            || self.pending_restore
+        {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "update installation rejected: another operation is in progress",
+            );
+            return;
+        }
+        self.poll_lock_state();
+        if self.locked || !workspace_unlocked(&self.paths.database) {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "update installation rejected: workspace owner is locked",
+            );
+            return;
+        }
+        if self.update_check_running.load(std::sync::atomic::Ordering::SeqCst) {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "update installation rejected: an update operation is already active",
+            );
+            return;
+        }
+        let stage = match self.check_install_prerequisites(Some(key), None) {
+            Ok(stage) => stage,
+            Err(reason) => {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    &format!("update installation rejected: {reason}"),
+                );
+                return;
+            }
+        };
+        self.update_check_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.pending_update = Some(stage);
+        self.pending_restart = true;
+        self.begin_drain();
+    }
+
+    fn check_install_prerequisites(
+        &self,
+        key: Option<super::updates::ReleaseKey>,
+        expected: Option<&super::updates::Stage>,
+    ) -> Result<super::updates::Stage, String> {
+        if !super::updates::settings_enabled(&self.paths.config) {
+            return Err("update checks are disabled".to_owned());
+        }
+        let Some(slug) = super::updates::download_repository() else {
+            return Err("release repository is unavailable".to_owned());
+        };
+        let state = super::updates::load_state(&self.paths.config);
+        let ready = match &state.phase {
+            super::updates::Phase::Ready(stage) => stage.clone(),
+            _ => return Err("update is not ready".to_owned()),
+        };
+        if let Some(key) = key
+            && super::updates::release_key(&ready.version) != Some(key)
+        {
+            return Err("update version does not match".to_owned());
+        }
+        if let Some(expected) = expected
+            && &ready != expected
+        {
+            return Err("prepared update changed".to_owned());
+        }
+        if super::updates::release_key(&ready.version).is_none() {
+            return Err("update version is invalid".to_owned());
+        }
+        let current = super::updates::current_version().ok_or_else(|| "current version is unavailable".to_owned())?;
+        let target = super::updates::Target::current().ok_or_else(|| "unsupported update target".to_owned())?;
+        let notice = super::updates::available_notice(&state, &slug, &current, target)
+            .ok_or_else(|| "update notice is no longer current".to_owned())?;
+        if notice.version != ready.version {
+            return Err("update notice version changed".to_owned());
+        }
+        if super::update_download::verify_staged(&self.base_child.executable, target, &ready).is_err() {
+            return Err("staged update bytes are invalid".to_owned());
+        }
+        let installation_id = settings::installation_id(&self.paths.config)
+            .map_err(|_| "installation identity is unavailable".to_owned())?;
+        if installation_id != self.installation_id {
+            return Err("installation identity changed".to_owned());
+        }
+        probe_install_write_access(&self.base_child.executable, target, &ready.id)?;
+        Ok(ready)
+    }
+
+    fn record_install_failure(&mut self, failure: super::updates::Failure, step: &str, reason: &str) {
+        let mut state = super::updates::load_state(&self.paths.config);
+        state.phase = super::updates::Phase::Failed(failure);
+        let saved = super::updates::save_state(&self.paths.config, &state);
+        append_log(
+            &self.paths.logs,
+            &self.secrets,
+            &format!(
+                "update install stopped before replacement during {step}: {reason}; recovery files preserved if any"
+            ),
+        );
+        if saved.is_err() {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "update failure state could not be saved",
+            );
+        }
+    }
+
+    fn resume_after_failed_update(&mut self) -> Result<bool, StandaloneError> {
+        self.pending_update = None;
+        self.pending_restart = false;
+        self.update_check_running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.spawn_next_generation()?;
+        Ok(false)
+    }
+
+    /// Execute the drained update handoff. `true` exits the supervisor for
+    /// the waiting helper; `false` resumes the current install after a
+    /// pre-replacement failure. Only explicit owner-authorized drains reach
+    /// here.
+    pub fn finish_update(&mut self, stage: super::updates::Stage) -> Result<bool, StandaloneError> {
+        if !await_descendants_gone(self.gen_started, &[], self.opts.descendant_grace) {
+            self.record_install_failure(
+                super::updates::Failure::Install,
+                "drain",
+                "previous services did not exit",
+            );
+            self.pending_update = None;
+            self.pending_restart = false;
+            self.update_check_running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            return Err(StandaloneError::BootFailed);
+        }
+        self.poll_lock_state();
+        if self.locked || !workspace_unlocked(&self.paths.database) {
+            self.record_install_failure(super::updates::Failure::Install, "lock", "workspace owner is locked");
+            return self.resume_after_failed_update();
+        }
+        if let Err(reason) = self.check_install_prerequisites(None, Some(&stage)) {
+            self.record_install_failure(super::updates::Failure::Install, "preflight", &reason);
+            return self.resume_after_failed_update();
+        }
+        let owner_pid = std::process::id();
+        let owner_started = process_started(owner_pid);
+        if owner_started == 0 {
+            self.record_install_failure(
+                super::updates::Failure::Install,
+                "preflight",
+                "owner process identity is unavailable",
+            );
+            return self.resume_after_failed_update();
+        }
+        let install = super::update_install::Install {
+            stage: stage.clone(),
+            executable: self.base_child.executable.clone(),
+            installation_id: self.installation_id.clone(),
+            database: self.paths.database.clone(),
+            backups: self.paths.backups.clone(),
+            owner_pid,
+            owner_started,
+        };
+        let http_config = self
+            .role_configs
+            .iter()
+            .find(|(role, _)| *role == Role::Http)
+            .map(|(_, config)| config.clone())
+            .unwrap_or_else(|| self.base_child.clone());
+        let backup = run_save_recovery_via_app(&http_config, &self.paths, &stage.id);
+        if let Err(error) = backup {
+            self.record_install_failure(super::updates::Failure::Backup, "backup", &error.to_string());
+            return self.resume_after_failed_update();
+        }
+        match super::update_install::launch(&self.paths, &install) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                self.record_install_failure(super::updates::Failure::Install, "helper launch", &error.to_string());
+                self.resume_after_failed_update()
+            }
+        }
     }
 
     /// Respawn every service that is not running (deliberate user
@@ -1821,6 +2066,10 @@ impl Supervisor {
     /// the drain. Returns true when fully stopped.
     fn finish_or_restart(&mut self) -> Result<bool, StandaloneError> {
         self.finish_stop();
+        if let Some(stage) = self.pending_update.take() {
+            self.pending_restart = false;
+            return self.finish_update(stage);
+        }
         if self.pending_restart {
             self.pending_restart = false;
             if let Some(operation) = self.pending_storage.take() {
@@ -1985,6 +2234,10 @@ impl Supervisor {
             return Ok(());
         }
         self.pending_restart = false;
+        if self.pending_update.take().is_some() {
+            self.update_check_running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         self.begin_drain();
         while !self.poll_drain()? {
             std::thread::sleep(Duration::from_millis(25));
@@ -2387,6 +2640,39 @@ fn workspace_unlocked(database: &Path) -> bool {
     tray::read_lock_state(database).is_some_and(|state| !state.password_enabled || state.valid_owner_sessions > 0)
 }
 
+fn probe_writable_dir(dir: &Path) -> Result<(), String> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let probe = dir.join(format!(".cv-write-probe-{}-{nanos}", std::process::id()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&probe)
+        .map_err(|_| "installation location is not writable".to_owned())?;
+    drop(file);
+    std::fs::remove_file(&probe).map_err(|_| "installation location is not writable".to_owned())
+}
+
+fn probe_install_write_access(executable: &Path, target: super::updates::Target, id: &str) -> Result<(), String> {
+    let unit = super::update_download::install_unit(executable, target)
+        .map_err(|_| "installation location is unavailable".to_owned())?;
+    let parent = unit
+        .parent()
+        .ok_or_else(|| "installation location is unavailable".to_owned())?;
+    probe_writable_dir(parent)?;
+    let stage = super::update_download::stage_dir(executable, target, id)
+        .map_err(|_| "staging location is unavailable".to_owned())?;
+    probe_writable_dir(&stage)?;
+    Ok(())
+}
+
 fn update_app(http_config: &ChildConfig) -> laravel::Application {
     let env = http_config.overrides.iter().cloned().collect();
     crate::configure()
@@ -2415,6 +2701,14 @@ fn run_update_check_via_app(
     Some(runtime.block_on(
         app.scope(async move || super::updates::check(&config_dir, manual, super::updates::now_secs()).await),
     ))
+}
+
+fn run_save_recovery_via_app(http_config: &ChildConfig, paths: &Paths, id: &str) -> Result<PathBuf, StandaloneError> {
+    let app = update_app(http_config);
+    let runtime = update_runtime().ok_or(StandaloneError::BootFailed)?;
+    let paths = paths.clone();
+    let id = id.to_owned();
+    runtime.block_on(app.scope(async move || super::update_install::save_recovery(&paths, &id).await))
 }
 
 fn run_update_download_via_app(
@@ -2517,6 +2811,54 @@ fn map_installation_error(error: io::Error) -> StandaloneError {
         io::ErrorKind::InvalidData => StandaloneError::InvalidSettings(Box::new(error)),
         _ => StandaloneError::Io(error),
     }
+}
+
+/// Only an ID-matched Installing handoff launched with the expected target
+/// version, executable path, installation identity and original database and
+/// backups paths may reuse `initialize_for_update`. Everything else is
+/// rejected before either database initializer runs.
+fn update_boot_handoff(paths: &Paths, executable: &Path) -> Result<Option<PathBuf>, StandaloneError> {
+    let Some(attempt) = std::env::var_os(super::update_install::UPDATE_ATTEMPT_ENV) else {
+        return Ok(None);
+    };
+    let attempt = attempt.into_string().map_err(|_| StandaloneError::BootFailed)?;
+    if !super::update_download::valid_id(&attempt) {
+        return Err(StandaloneError::BootFailed);
+    }
+    let state = super::updates::load_state(&paths.config);
+    let super::updates::Phase::Installing { install, .. } = state.phase else {
+        return Err(StandaloneError::BootFailed);
+    };
+    if install.stage.id != attempt {
+        return Err(StandaloneError::BootFailed);
+    }
+    let current = super::updates::current_version().ok_or(StandaloneError::BootFailed)?;
+    if current.to_string() != install.stage.version {
+        return Err(StandaloneError::BootFailed);
+    }
+    let target = super::updates::Target::current().ok_or(StandaloneError::BootFailed)?;
+    if install.stage.asset != target.asset_name() {
+        return Err(StandaloneError::BootFailed);
+    }
+    let expected_executable = storage::checked(executable).map_err(|_| StandaloneError::BootFailed)?;
+    let installed_executable = storage::checked(&install.executable).map_err(|_| StandaloneError::BootFailed)?;
+    if expected_executable != installed_executable {
+        return Err(StandaloneError::BootFailed);
+    }
+    let installation_id = settings::installation_id(&paths.config).map_err(|_| StandaloneError::BootFailed)?;
+    if installation_id != install.installation_id {
+        return Err(StandaloneError::BootFailed);
+    }
+    if install.database != paths.database || install.backups != paths.backups {
+        return Err(StandaloneError::BootFailed);
+    }
+    let snapshot = paths.backups.join("update").join(&attempt).join("database.sqlite");
+    let checked = storage::checked(&snapshot).map_err(|_| StandaloneError::BootFailed)?;
+    let metadata = std::fs::symlink_metadata(&checked).map_err(|_| StandaloneError::BootFailed)?;
+    if !metadata.is_file() {
+        return Err(StandaloneError::BootFailed);
+    }
+    Ok(Some(snapshot))
 }
 
 fn guard_update_handoff(roots: &Roots) -> Result<(), StandaloneError> {
@@ -3488,7 +3830,7 @@ fn restart_failed(
     error
 }
 
-fn append_log(logs: &Path, secrets: &[String], line: &str) {
+pub(super) fn append_log(logs: &Path, secrets: &[String], line: &str) {
     let _ = settings::ensure_private_dir(logs);
     let path = logs.join(LOG_FILE);
     rotate_log(&path);
@@ -3689,6 +4031,25 @@ pub fn run() -> ExitCode {
     // login-startup launch (auto-open policy lives in the tray
     // module so tests can assert it without a display).
     let mut supervisor = supervisor;
+    // Only a validated update handoff reaching a real serving generation may
+    // confirm installation. An unrelated launch never touches Installed state.
+    if let Some(attempt) = std::env::var_os(super::update_install::UPDATE_ATTEMPT_ENV)
+        && let Ok(attempt) = attempt.into_string()
+    {
+        let state = super::updates::load_state(&supervisor.paths.config);
+        if let super::updates::Phase::Installing { install, .. } = &state.phase
+            && install.stage.id == attempt
+        {
+            let install = install.clone();
+            if let Err(error) = super::update_install::complete(&supervisor.paths, &install) {
+                append_log(
+                    &supervisor.paths.logs,
+                    &supervisor.secrets,
+                    &format!("update completion cleanup incomplete; will retry on next launch: {error}"),
+                );
+            }
+        }
+    }
     let loaded = supervisor.loaded_settings();
     // Boot refresh runs under the shared transition lock and re-reads
     // the preference fresh inside it (never the stale snapshot
@@ -3809,6 +4170,131 @@ mod tests {
                 "timed out waiting for update phase: {phase:?}"
             );
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn ready_update_fixture(root: &Path) -> laravel::Result<(PathBuf, updates::Stage, PathBuf, Vec<u8>)> {
+        use crate::standalone::update_download;
+        use crate::standalone::updates::Target;
+        use sha2::{Digest as _, Sha256};
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let target =
+            Target::current().ok_or_else(|| laravel::Error::new(500, std::io::Error::other("unsupported target")))?;
+        let original = b"installed".to_vec();
+        let (exe, payload) = update_install_fixture(root, &original)?;
+        let id = "0123456789abcdef0123456789abcdef".to_owned();
+        let stage_dir = update_download::stage_dir(&exe, target, &id)
+            .map_err(|_| laravel::Error::new(500, std::io::Error::other("stage dir")))?;
+        std::fs::create_dir_all(&stage_dir)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700))?;
+        if matches!(target, Target::MacArm64 | Target::MacX64) {
+            const MAC_FILES: [&str; 5] = [
+                "CV.app/Contents/MacOS/cv-rust",
+                "CV.app/Contents/Info.plist",
+                "CV.app/Contents/Resources/CV.icns",
+                "CV.app/Contents/Resources/LICENSE.md",
+                "CV.app/Contents/Resources/THIRD_PARTY_NOTICES.md",
+            ];
+            std::fs::write(stage_dir.join("asset"), &payload)?;
+            for name in MAC_FILES {
+                let path = stage_dir.join(name);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&path, name.as_bytes())?;
+                #[cfg(unix)]
+                std::fs::set_permissions(
+                    &path,
+                    std::fs::Permissions::from_mode(if name.ends_with("MacOS/cv-rust") { 0o755 } else { 0o644 }),
+                )?;
+            }
+        } else {
+            std::fs::write(stage_dir.join("asset"), &payload)?;
+            #[cfg(unix)]
+            if matches!(target, Target::LinuxX64 | Target::LinuxArm64) {
+                std::fs::set_permissions(stage_dir.join("asset"), std::fs::Permissions::from_mode(0o755))?;
+            }
+        }
+        let stage = updates::Stage {
+            id,
+            version: "1.10.0".to_owned(),
+            asset: target.asset_name().to_owned(),
+            sha256: Sha256::digest(&payload).into(),
+        };
+        assert!(
+            update_download::verify_staged(&exe, target, &stage).is_ok(),
+            "staged fixture must verify"
+        );
+        Ok((exe, stage, stage_dir, payload))
+    }
+
+    fn add_backup_profiles(roots: &Roots, oversized: bool) {
+        let paths = Paths::resolve(roots, &Settings::default()).expect("paths");
+        let conn = rusqlite::Connection::open(&paths.database).expect("open backup db");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cvs (id INTEGER PRIMARY KEY, cv_type TEXT, profile_name TEXT, \
+             base_cv_id INTEGER, full_name TEXT, role TEXT, location TEXT, linkedin_url TEXT, github_url TEXT, \
+             summary TEXT, work_history TEXT, skills TEXT, projects TEXT, education TEXT, certificates TEXT, \
+             status INTEGER, pipeline_id INTEGER, created_at TEXT, updated_at TEXT);",
+        )
+        .expect("cvs schema");
+        conn.execute(
+            "INSERT OR REPLACE INTO cvs VALUES (1, 'full_stack_developer', 'Same profile', NULL, 'Real Applicant', 'Developer', 'Tbilisi', '', '', ?1, '[]', '[]', '[]', '[]', '[]', 1, NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+            rusqlite::params!["Saved after download"],
+        )
+        .expect("first profile");
+        let second_summary = if oversized {
+            "x".repeat(crate::services::cv_import::MAX_BYTES)
+        } else {
+            "Tailored summary".to_owned()
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO cvs VALUES (2, 'full_stack_developer', 'Same profile', 1, 'Real Applicant', 'Developer', 'Tbilisi', '', '', ?1, '[]', '[]', '[]', '[]', '[]', 0, NULL, '2026-01-02 00:00:00', '2026-01-02 00:00:00')",
+            rusqlite::params![second_summary],
+        )
+        .expect("second profile");
+    }
+
+    struct UpdateDrainFixture {
+        _dir: tempfile::TempDir,
+        roots: Roots,
+        executable: PathBuf,
+        stage: updates::Stage,
+        stage_dir: PathBuf,
+    }
+
+    impl UpdateDrainFixture {
+        fn new() -> laravel::Result<Self> {
+            let (dir, roots) = temp_roots();
+            create_unlocked_workspace_db(&roots);
+            Settings::default().write(&roots.config, 0)?;
+            let (executable, stage, stage_dir, _payload) = ready_update_fixture(dir.path())?;
+            let asset = updates::Target::current().expect("target").asset_name();
+            updates::save_state(
+                &roots.config,
+                &updates::UpdateState {
+                    version: 1,
+                    notice: Some(update_notice(asset)),
+                    phase: updates::Phase::Ready(stage.clone()),
+                    ..Default::default()
+                },
+            )?;
+            Ok(Self {
+                _dir: dir,
+                roots,
+                executable,
+                stage,
+                stage_dir,
+            })
+        }
+
+        fn start(&self) -> Result<Supervisor, StandaloneError> {
+            let mut opts = fast_opts();
+            opts.executable = Some(self.executable.clone());
+            start_fake_opts(self.roots.clone(), FakeLauncher::new(), opts)
         }
     }
 
@@ -4119,6 +4605,359 @@ mod tests {
         let failed = wait_for_update_phase(&config, |phase| matches!(phase, Phase::Failed(_)));
         assert_eq!(failed, Phase::Failed(Failure::Integrity));
         assert_eq!(std::fs::read(&exe)?, original);
+        supervisor.shutdown().expect("shutdown");
+        Ok(())
+    }
+
+    #[test]
+    fn only_install_drains_for_an_update() {
+        use crate::standalone::updates::{self, Phase};
+        let _guard = unit_guard();
+        let key = updates::release_key("1.10.0").expect("key");
+
+        let fixture = UpdateDrainFixture::new().expect("fixture");
+        let mut supervisor = fixture.start().expect("start");
+
+        supervisor.dispatch(Action::Restart).expect("plain restart");
+        assert!(supervisor.is_draining());
+        assert!(supervisor.pending_update.is_none());
+        drive_drain(&mut supervisor);
+        assert!(!supervisor.stopped, "plain restart resumes service");
+        let launches_after_plain_restart = usize::from(fixture.stage_dir.join("helper").exists());
+        assert_eq!(launches_after_plain_restart, 0);
+        assert_eq!(
+            updates::load_state(&fixture.roots.config).phase,
+            Phase::Ready(fixture.stage.clone()),
+            "ordinary restart never installs a ready update"
+        );
+
+        supervisor
+            .dispatch(Action::InstallUpdate([1, 9, 0]))
+            .expect("stale key ignored");
+        assert!(!supervisor.is_draining() && supervisor.pending_update.is_none());
+
+        supervisor.locked = true;
+        supervisor
+            .dispatch(Action::InstallUpdate(key))
+            .expect("locked install ignored");
+        assert!(!supervisor.is_draining() && supervisor.pending_update.is_none() && !supervisor.pending_restart);
+        supervisor.locked = false;
+
+        supervisor.pending_storage = Some(StorageOperation::Clear);
+        supervisor
+            .dispatch(Action::InstallUpdate(key))
+            .expect("busy install ignored");
+        assert!(!supervisor.is_draining() && supervisor.pending_update.is_none() && !supervisor.pending_restart);
+        supervisor.pending_storage = None;
+
+        crate::standalone::settings::Settings::apply_general(&fixture.roots.config, |settings| {
+            settings.update_checks_enabled = false
+        })
+        .expect("disable update checks");
+        supervisor
+            .dispatch(Action::InstallUpdate(key))
+            .expect("disabled install ignored");
+        assert!(!supervisor.is_draining() && supervisor.pending_update.is_none());
+        crate::standalone::settings::Settings::apply_general(&fixture.roots.config, |settings| {
+            settings.update_checks_enabled = true
+        })
+        .expect("enable update checks");
+
+        let asset = fixture.stage_dir.join("asset");
+        let original_asset = std::fs::read(&asset).expect("asset");
+        std::fs::write(&asset, b"tampered").expect("tamper asset");
+        supervisor
+            .dispatch(Action::InstallUpdate(key))
+            .expect("tampered staged bytes ignored");
+        assert!(!supervisor.is_draining() && supervisor.pending_update.is_none());
+        std::fs::write(&asset, original_asset).expect("restore asset");
+
+        supervisor
+            .dispatch(Action::InstallUpdate(key))
+            .expect("valid install request drains");
+        assert!(supervisor.is_draining());
+        assert_eq!(supervisor.pending_update.as_ref(), Some(&fixture.stage));
+        assert!(supervisor.pending_restart);
+        assert!(supervisor.status().busy);
+
+        for action in [
+            Action::Restart,
+            Action::DownloadUpdate(key),
+            Action::DismissUpdate(key),
+            Action::CheckUpdates,
+            Action::ExportWorkspace,
+            Action::InspectWorkspace,
+            Action::ConfirmRestore,
+            Action::Relocate(storage::StorageKind::Cache),
+            Action::ClearCache,
+        ] {
+            supervisor.dispatch(action).expect("blocked competing action");
+            assert!(supervisor.is_draining(), "{action:?} kept drain state");
+            assert_eq!(
+                supervisor.pending_update.as_ref(),
+                Some(&fixture.stage),
+                "{action:?} did not alter pending update"
+            );
+            assert!(supervisor.pending_restart);
+        }
+
+        supervisor.dispatch(Action::Quit).expect("quit cancels update");
+        assert!(supervisor.pending_update.is_none() && !supervisor.pending_restart);
+        drive_drain(&mut supervisor);
+        assert!(supervisor.stopped);
+        assert_eq!(
+            updates::load_state(&fixture.roots.config).phase,
+            Phase::Ready(fixture.stage.clone()),
+            "Quit during update drain never installs"
+        );
+        let launches_after_quit = usize::from(fixture.stage_dir.join("helper").exists());
+        assert_eq!(launches_after_quit, 0);
+        drop(supervisor);
+
+        let force_fixture = UpdateDrainFixture::new().expect("force fixture");
+        let mut forced = force_fixture.start().expect("start force");
+        forced.dispatch(Action::InstallUpdate(key)).expect("install request");
+        assert!(forced.is_draining() && forced.pending_update.is_some());
+        forced.dispatch(Action::ForceQuit).expect("force quit");
+        assert!(forced.stopped && !forced.is_draining());
+        assert!(forced.pending_update.is_none() && !forced.pending_restart);
+        assert_eq!(
+            updates::load_state(&force_fixture.roots.config).phase,
+            Phase::Ready(force_fixture.stage.clone()),
+            "ForceQuit clears pending update without installing"
+        );
+        let launches_after_force = usize::from(force_fixture.stage_dir.join("helper").exists());
+        assert_eq!(launches_after_force, 0);
+    }
+
+    #[test]
+    fn old_child_blocks_update_handoff() {
+        use crate::standalone::updates::{self, Failure, Phase};
+        let _guard = unit_guard();
+        let fixture = UpdateDrainFixture::new().expect("fixture");
+        let mut supervisor = fixture.start().expect("start");
+        supervisor.shutdown().expect("shutdown");
+        let sleeper = ProcCommand::new(std::env::current_exe().expect("test exe"))
+            .args([
+                "standalone::supervisor::tests::descendant_sleeper_helper",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("CV_TEST_DESCENDANT_SLEEPER", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn same-exe descendant");
+        let pid = sleeper.id();
+        let started = process_started(pid);
+        assert!(started != 0, "sleeper start time");
+        let result = supervisor.finish_update(fixture.stage.clone());
+        sigterm(pid);
+        let mut sleeper = sleeper;
+        let _ = sleeper.wait();
+        assert!(
+            result.is_err(),
+            "unconfirmed old child blocks update handoff: {result:?}"
+        );
+        assert_eq!(
+            updates::load_state(&fixture.roots.config).phase,
+            Phase::Failed(Failure::Install),
+            "failed pre-handoff drain reports failure for fresh retry"
+        );
+        assert!(
+            !fixture
+                .roots
+                .data
+                .join("backups/update")
+                .join(&fixture.stage.id)
+                .exists(),
+            "no recovery or replacement work starts while old child remains"
+        );
+    }
+
+    #[test]
+    fn failed_backup_keeps_current_install() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::standalone::updates::{self, Failure, Phase, Target};
+
+        let _guard = unit_guard();
+        let (dir, roots) = temp_roots();
+        create_unlocked_workspace_db(&roots);
+        add_backup_profiles(&roots, true);
+        Settings::default().write(&roots.config, 0)?;
+        std::fs::create_dir_all(Paths::resolve(&roots, &Settings::default())?.backups)?;
+        let (exe, stage, stage_dir, _payload) = ready_update_fixture(dir.path()).expect("ready fixture");
+        let asset = Target::current().expect("target").asset_name();
+        updates::save_state(
+            &roots.config,
+            &updates::UpdateState {
+                version: 1,
+                notice: Some(update_notice(asset)),
+                phase: Phase::Ready(stage.clone()),
+                ..Default::default()
+            },
+        )?;
+
+        let mut opts = fast_opts();
+        opts.executable = Some(exe.clone());
+        let mut supervisor = start_fake_opts(roots.clone(), FakeLauncher::new(), opts).expect("start");
+        supervisor.shutdown().expect("stop before handoff");
+
+        let result = supervisor.finish_update(stage.clone());
+        assert!(
+            matches!(result, Ok(false)),
+            "failed backup resumes current service: {result:?}"
+        );
+        let failed = updates::load_state(&roots.config);
+        assert_eq!(failed.phase, Phase::Failed(Failure::Backup));
+        let failed_id = stage.id.clone();
+        let recovery = supervisor.paths.backups.join("update").join(&failed_id);
+        let failed_snapshot = recovery.join("database.sqlite");
+        let failed_profile = recovery.join("profiles/profile-1.json");
+        assert!(failed_snapshot.is_file() && failed_profile.is_file());
+        assert!(!recovery.join("profiles/profile-2.json").exists());
+        let launches_after_failed_backup = usize::from(stage_dir.join("helper").exists());
+        assert_eq!(launches_after_failed_backup, 0);
+        assert!(
+            !supervisor.stopped && supervisor.services.len() == 4,
+            "current install resumed"
+        );
+
+        // A retry is a fresh prepared attempt with a new ID and new snapshot;
+        // the failed attempt's recovery files stay untouched.
+        supervisor.shutdown().expect("stop resumed generation");
+        let retry_id = "f".repeat(32);
+        let retry_stage_dir =
+            crate::standalone::update_download::stage_dir(&exe, Target::current().expect("target"), &retry_id)
+                .expect("retry stage dir");
+        std::fs::rename(&stage_dir, &retry_stage_dir)?;
+        let mut retry_stage = stage.clone();
+        retry_stage.id = retry_id.clone();
+        updates::save_state(
+            &roots.config,
+            &updates::UpdateState {
+                version: 1,
+                notice: Some(update_notice(asset)),
+                phase: Phase::Ready(retry_stage.clone()),
+                ..Default::default()
+            },
+        )?;
+        let retry = supervisor.finish_update(retry_stage);
+        assert!(matches!(retry, Ok(false)), "failed retry backup resumes: {retry:?}");
+        let retry_recovery = supervisor.paths.backups.join("update").join(&retry_id);
+        assert_ne!(failed_id, retry_id);
+        assert!(retry_recovery.join("database.sqlite").is_file());
+        assert!(retry_recovery.join("profiles/profile-1.json").is_file());
+        assert!(failed_snapshot.is_file() && failed_profile.is_file());
+        supervisor.shutdown().expect("shutdown");
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_retry_on_next_boot_allows_next_check() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::standalone::settings;
+        use crate::standalone::update_download;
+        use crate::standalone::update_install;
+        use crate::standalone::updates::{self, Phase, Stage, Target};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        create_unlocked_workspace_db(&roots);
+        Settings::default().write(&roots.config, 0)?;
+        settings::ensure_installation(&roots.config).expect("installation marker");
+        let paths = Paths::resolve(&roots, &Settings::default()).expect("paths");
+        let target = Target::current().expect("target");
+        let id = "c".repeat(32);
+        let installed = if matches!(target, Target::MacArm64 | Target::MacX64) {
+            paths.data.join("Applications/CV.app/Contents/MacOS/cv-rust")
+        } else {
+            paths.data.join("Applications/CV")
+        };
+        std::fs::create_dir_all(installed.parent().expect("parent")).expect("install parent");
+        std::fs::write(&installed, b"installed fixture").expect("installed fixture");
+        let stage_dir = update_download::stage_dir(&installed, target, &id).expect("stage dir");
+        std::fs::create_dir_all(&stage_dir).expect("stage dir create");
+        std::fs::write(stage_dir.join("asset"), b"asset").expect("asset");
+        std::fs::write(stage_dir.join("helper"), b"helper").expect("helper");
+        let recovery = paths.backups.join("update").join(&id);
+        let profiles = recovery.join("profiles");
+        std::fs::create_dir_all(&profiles).expect("profiles");
+        let snapshot = recovery.join("database.sqlite");
+        std::fs::write(&snapshot, b"snapshot").expect("snapshot");
+        std::fs::write(profiles.join("profile-1.json"), b"{}").expect("profile");
+        std::fs::write(
+            paths.backups.join(crate::standalone::database::RECOVERY_FILE),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "version": 1,
+                "state": "complete",
+                "old_version": "0.1.2",
+                "database": paths.database.to_string_lossy(),
+                "snapshot": snapshot.to_string_lossy(),
+            }))
+            .expect("recovery json"),
+        )
+        .expect("recovery file");
+        let install = update_install::Install {
+            stage: Stage {
+                id: id.clone(),
+                version: "1.10.0".into(),
+                asset: target.asset_name().into(),
+                sha256: [0; 32],
+            },
+            executable: installed,
+            installation_id: settings::installation_id(&paths.config).expect("installation id"),
+            database: paths.database.clone(),
+            backups: paths.backups.clone(),
+            owner_pid: 1,
+            owner_started: 1,
+        };
+        updates::save_state(
+            &paths.config,
+            &updates::UpdateState {
+                version: 1,
+                last_attempt: Some(updates::now_secs() - 200_000),
+                notice: Some(update_notice(target.asset_name())),
+                phase: Phase::Installing {
+                    install: install.clone(),
+                    helper_pid: 1,
+                    helper_started: 1,
+                },
+                ..Default::default()
+            },
+        )
+        .expect("state");
+        let update_root = paths.backups.join("update");
+        let original_mode = std::fs::metadata(&update_root).expect("mode").permissions().mode() & 0o777;
+        std::fs::set_permissions(&update_root, std::fs::Permissions::from_mode(0o555)).expect("lock cleanup root");
+        let blocked = update_install::complete(&paths, &install);
+        assert!(blocked.is_err(), "locked cleanup leaves record for retry: {blocked:?}");
+        let pending = updates::load_state(&paths.config);
+        assert!(matches!(pending.phase, Phase::Installed { .. }));
+        assert_eq!(pending.cleanup.as_ref(), Some(&install));
+        assert!(
+            !updates::background_due(&paths.config, updates::now_secs()),
+            "pending cleanup blocks another transfer"
+        );
+        std::fs::set_permissions(&update_root, std::fs::Permissions::from_mode(original_mode))
+            .expect("unlock cleanup root");
+
+        let mut supervisor = start_fake_opts(roots.clone(), FakeLauncher::new(), fast_opts()).expect("next launch");
+        let after = updates::load_state(&paths.config);
+        match &after.phase {
+            Phase::Installed { id: current, .. } => assert_eq!(current, &id),
+            other => panic!("expected confirmed Installed version after cleanup retry: {other:?}"),
+        }
+        assert_eq!(after.cleanup, None);
+        assert!(!stage_dir.exists() && !recovery.exists());
+        assert_eq!(
+            crate::standalone::database::recorded_snapshot(&paths).expect("recorded snapshot"),
+            None
+        );
+        assert!(
+            updates::background_due(&paths.config, updates::now_secs()),
+            "subsequent update check becomes due again after cleanup is confirmed"
+        );
         supervisor.shutdown().expect("shutdown");
         Ok(())
     }

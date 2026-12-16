@@ -49,6 +49,7 @@ fn locked_menu_blocks_sensitive_actions() {
         Action::ShowUpdate,
         Action::DownloadUpdate([1, 10, 0]),
         Action::DismissUpdate([1, 10, 0]),
+        Action::InstallUpdate([1, 10, 0]),
     ] {
         assert!(!locked.allowed(action), "{action:?} must be blocked while locked");
     }
@@ -85,12 +86,20 @@ fn update_commands_are_version_bound_and_settings_only() -> Result<(), Box<dyn s
         serde_json::from_value::<Action>(serde_json::json!({"dismiss_update": [1, 10, 0]}))?,
         Action::DismissUpdate(key)
     );
+    assert_eq!(
+        serde_json::to_value(Action::InstallUpdate(key))?,
+        serde_json::json!({"install_update": [1, 10, 0]})
+    );
+    assert_eq!(
+        serde_json::from_value::<Action>(serde_json::json!({"install_update": [1, 10, 0]}))?,
+        Action::InstallUpdate(key)
+    );
     let model = tray::MenuModel::new(status(false));
     assert!(
-        model
-            .items()
-            .iter()
-            .all(|item| !matches!(item.action, Some(Action::DownloadUpdate(_) | Action::DismissUpdate(_)))),
+        model.items().iter().all(|item| !matches!(
+            item.action,
+            Some(Action::DownloadUpdate(_) | Action::DismissUpdate(_) | Action::InstallUpdate(_))
+        )),
         "versioned update commands are settings-only, never tray menu items"
     );
     Ok(())

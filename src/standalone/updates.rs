@@ -172,6 +172,23 @@ pub struct UpdateState {
     pub notice: Option<UpdateNotice>,
     #[serde(default)]
     pub phase: Phase,
+    /// Confirmed-install cleanup record, kept until every generated file of
+    /// that attempt is gone. Defaults for older state files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<Install>,
+}
+
+impl UpdateState {
+    /// Whether the stored phase blocks a new update check/transfer. Once a
+    /// confirmed install's cleanup completes, `Installed` becomes checkable
+    /// again (and a new check replaces it with Checking/Idle).
+    pub(super) fn checks_blocked(&self) -> bool {
+        match &self.phase {
+            Phase::Checking | Phase::Downloading { .. } | Phase::Ready(_) | Phase::Installing { .. } => true,
+            Phase::Installed { .. } => self.cleanup.is_some(),
+            Phase::Idle | Phase::Failed(_) => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,7 +272,31 @@ pub fn configured_repository(runtime: Option<&str>) -> Option<String> {
 }
 
 pub fn repository() -> Option<String> {
-    configured_repository(std::env::var("CV_RELEASE_REPOSITORY").ok().as_deref())
+    configured_repository(std::env::var("CV_RELEASE_REPOSITORY").ok().as_deref()).or({
+        #[cfg(test)]
+        {
+            validate_slug("owner/cv")
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    })
+}
+
+/// Canonical GitHub release page for a failed update's manual Download CV
+/// action, built only from validated repository/version data.
+pub(super) fn release_page_for(state: &UpdateState, version: &str) -> Option<String> {
+    let tag = format!("v{version}");
+    if let Some(notice) = state.notice.as_ref()
+        && notice.version == version
+        && let Some(slug) = slug_from_release_url(&notice.notes_url, &tag)
+    {
+        return Some(format!("https://github.com/{slug}/releases/tag/{tag}"));
+    }
+    let slug = repository()?;
+    stable_version(version)?;
+    Some(format!("https://github.com/{slug}/releases/tag/{tag}"))
 }
 
 pub fn current_version() -> Option<semver::Version> {
@@ -615,14 +656,7 @@ pub fn background_due(config: &Path, now: i64) -> bool {
         return false;
     }
     let state = load_state(config);
-    if matches!(
-        state.phase,
-        Phase::Checking
-            | Phase::Downloading { .. }
-            | Phase::Ready(_)
-            | Phase::Installing { .. }
-            | Phase::Installed { .. }
-    ) {
+    if state.checks_blocked() {
         return false;
     }
     retry_allows(&state, now) && due(now, state.last_attempt, true)
@@ -719,14 +753,7 @@ pub async fn check_with(
     if !manual && !due(now, state.last_attempt, true) {
         return CheckOutcome::NotDue;
     }
-    if matches!(
-        state.phase,
-        Phase::Checking
-            | Phase::Downloading { .. }
-            | Phase::Ready(_)
-            | Phase::Installing { .. }
-            | Phase::Installed { .. }
-    ) {
+    if state.checks_blocked() {
         return CheckOutcome::NotDue;
     }
 

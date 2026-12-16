@@ -1070,11 +1070,30 @@ mod handoff {
             }
         };
         assert!(
-            retry_status.success(),
-            "helper replaces the stopped installation and relaunches; log:\n{}",
+            !retry_status.success(),
+            "helper reports boot failure when the replacement exits before Installed; log:\n{}",
             supervisor_log(&fixture)
         );
         assert_eq!(std::fs::read(&layout.installed)?, layout.new_bytes);
+        assert!(
+            fixture
+                .paths
+                .backups
+                .join("update")
+                .join(ID)
+                .join("database.sqlite")
+                .is_file(),
+            "failed boot keeps the recovery snapshot"
+        );
+        let failed_log = supervisor_log(&fixture);
+        assert!(
+            failed_log.contains("Update could not be completed."),
+            "failed helper reports native failure copy: {failed_log}"
+        );
+        assert!(
+            failed_log.contains(&fixture.paths.backups.join("update").join(ID).display().to_string()),
+            "failed helper reports recovery folder path: {failed_log}"
+        );
         #[cfg(target_os = "macos")]
         assert_eq!(
             std::fs::read(layout.installed.parent().unwrap().parent().unwrap().join("Info.plist"))?,
@@ -1113,6 +1132,406 @@ mod handoff {
             "orphan guard reports recovery location in log: {log}"
         );
         assert_eq!(std::fs::read(&layout.installed)?, layout.new_bytes);
+        Ok(())
+    }
+
+    fn current_version() -> String {
+        env!("CARGO_PKG_VERSION").to_owned()
+    }
+
+    fn spawn_update_attempt(
+        fixture: &Fixture,
+        executable: &Path,
+        id: &str,
+    ) -> Result<KillOnDrop, Box<dyn std::error::Error>> {
+        let mut command = Command::new(executable);
+        configure_env(fixture, &mut command);
+        command
+            .arg("--login-startup")
+            .env("CV_UPDATE_ATTEMPT", id)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Ok(KillOnDrop(command.spawn()?))
+    }
+
+    fn wait_update_attempt_failure(
+        fixture: &Fixture,
+        mut child: KillOnDrop,
+        label: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        match wait_for_exit(&mut child.0, Duration::from_secs(15))? {
+            Some(status) => assert!(
+                !status.success(),
+                "{label} must fail closed; log:\n{}",
+                supervisor_log(fixture)
+            ),
+            None => {
+                let _ = child.0.kill();
+                let _ = child.0.wait();
+                panic!("{label} did not exit; log:\n{}", supervisor_log(fixture));
+            }
+        }
+        Ok(())
+    }
+
+    fn mutate_install_field(
+        fixture: &Fixture,
+        field: &str,
+        value: serde_json::Value,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let path = fixture.roots.config.join(UPDATES_FILE);
+        let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        state["phase"]["installing"]["install"][field] = value;
+        fs::write(path, serde_json::to_vec_pretty(&state)?)?;
+        Ok(())
+    }
+
+    fn write_update_boot_state(
+        fixture: &Fixture,
+        installed: &Path,
+        stage_id: &str,
+        version: &str,
+    ) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+        let target = Target::current().ok_or("unsupported target")?;
+        let stage = Stage {
+            id: stage_id.to_owned(),
+            version: version.to_owned(),
+            asset: target.asset_name().to_owned(),
+            sha256: [0; 32],
+        };
+        let stage_dir = stage_dir(installed, target, stage_id)?;
+        fs::create_dir_all(&stage_dir)?;
+        fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700))?;
+        if matches!(target, Target::MacArm64 | Target::MacX64) {
+            let bundle = stage_dir.join("CV.app");
+            fs::create_dir_all(bundle.join("Contents/MacOS"))?;
+            fs::create_dir_all(bundle.join("Contents/Resources"))?;
+            fs::write(bundle.join("Contents/MacOS/cv-rust"), b"old executable")?;
+            fs::write(bundle.join("Contents/Info.plist"), b"<plist>old</plist>")?;
+            fs::write(bundle.join("Contents/Resources/LICENSE.md"), b"old license")?;
+        }
+        fs::write(stage_dir.join("asset"), b"staged asset")?;
+        fs::write(stage_dir.join("helper"), b"staged helper")?;
+
+        let recovery_dir = fixture.paths.backups.join("update").join(stage_id);
+        let profiles = recovery_dir.join("profiles");
+        fs::create_dir_all(&profiles)?;
+        let snapshot = recovery_dir.join("database.sqlite");
+        database::snapshot(&fixture.paths.database, &snapshot)?;
+        fs::write(
+            profiles.join("profile-1.json"),
+            br#"{"format":"cv.profile","version":1,"profile":{"profile_name":"Recovered"}}"#,
+        )?;
+        fs::write(
+            fixture.paths.backups.join(database::RECOVERY_FILE),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "version": 1,
+                "state": "complete",
+                "old_version": "0.1.2",
+                "database": fixture.paths.database.to_string_lossy(),
+                "snapshot": snapshot.to_string_lossy(),
+            }))?,
+        )?;
+
+        let installation_id = settings::installation_id(&fixture.roots.config)?;
+        let state = serde_json::json!({
+            "version": 1,
+            "notice": {
+                "version": version,
+                "notes_url": format!("https://github.com/owner/cv/releases/tag/v{version}"),
+                "download_url": format!(
+                    "https://github.com/owner/cv/releases/download/v{version}/{}",
+                    target.asset_name()
+                ),
+            },
+            "last_attempt": 1,
+            "phase": {
+                "installing": {
+                    "install": {
+                        "stage": serde_json::to_value(&stage)?,
+                        "executable": installed,
+                        "installation_id": installation_id,
+                        "database": &fixture.paths.database,
+                        "backups": &fixture.paths.backups,
+                        "owner_pid": 1,
+                        "owner_started": 1,
+                    },
+                    "helper_pid": 4_000_000_000u64,
+                    "helper_started": 1u64,
+                }
+            }
+        });
+        fs::write(
+            fixture.roots.config.join(UPDATES_FILE),
+            serde_json::to_vec_pretty(&state)?,
+        )?;
+        Ok((stage_dir, recovery_dir))
+    }
+
+    #[test]
+    fn wrong_boot_keeps_recovery() -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = serial_guard();
+        let wrong_fixture = fixture();
+        let mut layout = prepare(&wrong_fixture)?;
+        create_legacy_database(&wrong_fixture)?;
+        let target = Target::current().ok_or("unsupported target")?;
+        let wrong_stage_dir = stage_dir(&layout.installed, target, &layout.stage.id)?;
+        let recovery_dir = wrong_fixture.paths.backups.join("update").join(&layout.stage.id);
+        let expected_version = current_version();
+
+        let mismatch_cases = [
+            ("version", "9.9.9".to_owned()),
+            (
+                "database",
+                wrong_fixture.paths.data.join("different.sqlite").display().to_string(),
+            ),
+            (
+                "backups",
+                wrong_fixture.paths.data.join("different-backups").display().to_string(),
+            ),
+            ("installation_id", "unbound-installation".to_owned()),
+            ("executable", wrong_fixture.home.join("Other CV").display().to_string()),
+        ];
+        for (field, value) in mismatch_cases {
+            layout.stage.version = if field == "version" {
+                value.clone()
+            } else {
+                expected_version.clone()
+            };
+            write_installing(&wrong_fixture, &layout, 1, 1, 4_000_000_000, 1)?;
+            if field != "version" {
+                mutate_install_field(&wrong_fixture, field, serde_json::Value::String(value))?;
+            }
+            let child = spawn_update_attempt(&wrong_fixture, &layout.installed, &layout.stage.id)?;
+            wait_update_attempt_failure(&wrong_fixture, child, &format!("wrong {field} boot"))?;
+            assert_eq!(
+                applied_migrations(&wrong_fixture.paths.database),
+                20,
+                "wrong {field} boot is rejected before workspace initialization"
+            );
+            let state = updates::load_state(&wrong_fixture.roots.config);
+            assert!(
+                matches!(state.phase, updates::Phase::Installing { .. }),
+                "wrong {field} boot leaves Installing and recovery untouched: {state:?}"
+            );
+            assert!(
+                wrong_stage_dir.join("asset").is_file() && recovery_dir.join("database.sqlite").is_file(),
+                "wrong {field} boot keeps recovery files and staged replacement for manual recovery"
+            );
+            assert!(
+                !matches!(
+                    updates::load_state(&wrong_fixture.roots.config).phase,
+                    updates::Phase::Installed { .. }
+                ),
+                "wrong {field} boot never confirms installation"
+            );
+            assert!(
+                generation_names(&wrong_fixture.roots.config).is_empty(),
+                "wrong {field} boot rejects before generation publication"
+            );
+        }
+
+        // A failed migration after handoff initialization keeps recovery too.
+        let migration_fixture = fixture();
+        let mut migration_layout = prepare(&migration_fixture)?;
+        create_legacy_database(&migration_fixture)?;
+        let conflict = rusqlite::Connection::open(&migration_fixture.paths.database)?;
+        conflict.execute_batch("CREATE TABLE local_workspaces (conflict TEXT);")?;
+        drop(conflict);
+        migration_layout.stage.version = expected_version.clone();
+        write_installing(&migration_fixture, &migration_layout, 1, 1, 134, 1)?;
+        let migration_stage_dir = stage_dir(&migration_layout.installed, target, &migration_layout.stage.id)?;
+        let migration_recovery_dir = migration_fixture
+            .paths
+            .backups
+            .join("update")
+            .join(&migration_layout.stage.id);
+        let child = spawn_update_attempt(
+            &migration_fixture,
+            &migration_layout.installed,
+            &migration_layout.stage.id,
+        )?;
+        wait_update_attempt_failure(&migration_fixture, child, "failed migration boot")?;
+        let migration_state = updates::load_state(&migration_fixture.roots.config);
+        assert!(
+            matches!(migration_state.phase, updates::Phase::Installing { .. }),
+            "failed migration keeps Installing instead of confirming success: {migration_state:?}"
+        );
+        assert!(
+            applied_migrations(&migration_fixture.paths.database) < database::embedded_migrations().len(),
+            "conflicting migration stopped before the workspace upgrade completed"
+        );
+        assert!(migration_stage_dir.join("asset").is_file());
+        assert!(migration_recovery_dir.join("database.sqlite").is_file());
+        assert!(
+            !matches!(migration_state.phase, updates::Phase::Installed { .. }),
+            "failed migration never confirms installation"
+        );
+
+        // Readiness/start failure after valid initialization keeps recovery too.
+        let ready_fixture = fixture();
+        let mut ready_layout = prepare(&ready_fixture)?;
+        create_legacy_database(&ready_fixture)?;
+        ready_layout.stage.version = expected_version;
+        write_installing(&ready_fixture, &ready_layout, 1, 1, 133, 1)?;
+        let settings_path = ready_fixture.roots.config.join("settings.json");
+        let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(&settings_path)?)?;
+        settings["ports"] = serde_json::to_value(&ready_fixture.ports)?;
+        settings["port_fallback"] = serde_json::Value::Bool(false);
+        fs::write(&settings_path, serde_json::to_vec_pretty(&settings)?)?;
+        let _http = TcpListener::bind(("127.0.0.1", ready_fixture.ports.http))?;
+        let _reverb = TcpListener::bind(("127.0.0.1", ready_fixture.ports.reverb))?;
+        let ready_stage_dir = stage_dir(&ready_layout.installed, target, &ready_layout.stage.id)?;
+        let ready_recovery_dir = ready_fixture.paths.backups.join("update").join(&ready_layout.stage.id);
+        let child = spawn_update_attempt(&ready_fixture, &ready_layout.installed, &ready_layout.stage.id)?;
+        wait_update_attempt_failure(&ready_fixture, child, "failed readiness boot")?;
+        let state = updates::load_state(&ready_fixture.roots.config);
+        assert!(
+            matches!(state.phase, updates::Phase::Installing { .. }),
+            "failed readiness boot keeps Installing instead of confirming success: {state:?}"
+        );
+        assert!(ready_stage_dir.join("asset").is_file());
+        assert!(ready_recovery_dir.join("database.sqlite").is_file());
+        assert!(
+            !matches!(state.phase, updates::Phase::Installed { .. }),
+            "failed startup never confirms installation"
+        );
+        Ok(())
+    }
+
+    fn spawn_update_boot(
+        fixture: &Fixture,
+        installed: &Path,
+        id: &str,
+        expected_version: &str,
+        stage_dir: &Path,
+        recovery_dir: &Path,
+    ) -> Result<KillOnDrop, Box<dyn std::error::Error>> {
+        let mut child = spawn_update_attempt(fixture, installed, id)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let phase = updates::load_state(&fixture.roots.config).phase;
+            let installed_matches = matches!(
+                &phase,
+                updates::Phase::Installed { id: current, version } if current == id && version == expected_version
+            );
+            if installed_matches && connects(fixture.ports.http) {
+                return Ok(child);
+            }
+            if let Some(status) = child.0.try_wait()? {
+                panic!(
+                    "update boot exited before confirmation ({status}); log:\n{}",
+                    supervisor_log(fixture)
+                );
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "update boot did not confirm {stage_dir:?} {recovery_dir:?}; log:\n{}",
+                    supervisor_log(fixture)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn quit_update_boot(fixture: &Fixture, mut child: KillOnDrop) -> Result<(), Box<dyn std::error::Error>> {
+        Control::new(fixture.roots.config.clone()).send(Action::Quit)?;
+        match wait_for_exit(&mut child.0, Duration::from_secs(20))? {
+            Some(status) => assert!(
+                status.success(),
+                "updated supervisor exits cleanly; log:\n{}",
+                supervisor_log(fixture)
+            ),
+            None => {
+                let _ = child.0.kill();
+                let _ = child.0.wait();
+                panic!("updated supervisor did not exit after Quit");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn two_updates_clean_only_their_files() -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = serial_guard();
+        let fixture = fixture();
+        let mut baseline = spawn_supervisor(&fixture);
+        wait_serving(&fixture);
+        baseline.quit_via_control(&fixture);
+
+        let target = Target::current().ok_or("unsupported target")?;
+        let installed = if matches!(target, Target::MacArm64 | Target::MacX64) {
+            let bundle = fixture.home.join("Applications/CV.app");
+            fs::create_dir_all(bundle.join("Contents/MacOS"))?;
+            fs::create_dir_all(bundle.join("Contents/Resources"))?;
+            for relative in MAC_FILES {
+                let path = fixture.home.join("Applications").join(relative);
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mode = if relative == MAC_EXE { 0o755 } else { 0o644 };
+                if relative == MAC_EXE {
+                    fs::copy(env!("CARGO_BIN_EXE_cv-rust"), &path)?;
+                } else {
+                    fs::write(&path, format!("old {relative}"))?;
+                }
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            }
+            bundle.join("Contents/MacOS/cv-rust")
+        } else {
+            let parent = fixture.home.join("Applications");
+            fs::create_dir_all(&parent)?;
+            let installed = parent.join("CV");
+            fs::copy(env!("CARGO_BIN_EXE_cv-rust"), &installed)?;
+            fs::set_permissions(&installed, fs::Permissions::from_mode(0o755))?;
+            installed
+        };
+
+        let manual_backup = fixture.paths.backups.join("manual-backup.sqlite");
+        let manual_json = fixture.paths.backups.join("manual-export.json");
+        let sentinel = fixture.home.join("sentinel.txt");
+        let linked = fixture.paths.backups.join("linked-manual");
+        fs::write(&manual_backup, b"manual backup")?;
+        fs::write(&manual_json, b"manual json")?;
+        fs::write(&sentinel, b"precious sentinel")?;
+        std::os::unix::fs::symlink(&sentinel, &linked)?;
+
+        let expected_version = current_version();
+        let mut completed_paths = Vec::new();
+        for stage_id in ["a".repeat(32), "b".repeat(32)] {
+            let (stage_dir, recovery_dir) =
+                write_update_boot_state(&fixture, &installed, &stage_id, &expected_version)?;
+            let child = spawn_update_boot(
+                &fixture,
+                &installed,
+                &stage_id,
+                &expected_version,
+                &stage_dir,
+                &recovery_dir,
+            )?;
+            quit_update_boot(&fixture, child)?;
+            let state = updates::load_state(&fixture.roots.config);
+            let running_version = match &state.phase {
+                updates::Phase::Installed { id, version } if id == &stage_id => version.clone(),
+                other => panic!("expected confirmed Installed phase, got {other:?}"),
+            };
+            assert_eq!(running_version, expected_version);
+            assert_eq!(state.cleanup, None);
+            assert_eq!(database::recorded_snapshot(&fixture.paths)?, None);
+            assert!(!stage_dir.exists() && !recovery_dir.exists());
+            completed_paths.push((stage_dir, recovery_dir));
+        }
+        assert!(
+            completed_paths
+                .iter()
+                .all(|(stage, recovery)| !stage.exists() && !recovery.exists()),
+            "both completed attempts are cleaned"
+        );
+        assert!(!fixture.paths.backups.join("update").exists());
+        assert!(manual_backup.is_file() && manual_json.is_file() && sentinel.is_file());
+        assert_eq!(fs::read(&sentinel)?, b"precious sentinel");
+        assert!(fs::symlink_metadata(&linked)?.file_type().is_symlink());
         Ok(())
     }
 }

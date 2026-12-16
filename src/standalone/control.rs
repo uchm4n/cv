@@ -54,6 +54,12 @@ pub enum Action {
     /// supervisor binds the version to its own fresh notice and owns
     /// the only transfer.
     DownloadUpdate(super::updates::ReleaseKey),
+    /// Explicit owner authorization to install the prepared release of
+    /// this version. The supervisor rechecks Ready, key, repository,
+    /// settings, staged bytes, write access and the unlocked owner before
+    /// draining and handing off to the temporary helper. Ordinary
+    /// restarts and quits never install.
+    InstallUpdate(super::updates::ReleaseKey),
     /// Dismiss the currently selected update version until a newer
     /// stable release appears.
     DismissUpdate(super::updates::ReleaseKey),
