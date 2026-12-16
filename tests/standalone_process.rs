@@ -629,6 +629,30 @@ mod handoff {
         Ok(())
     }
 
+    fn create_legacy_database(fixture: &Fixture) -> Result<(), Box<dyn std::error::Error>> {
+        let database = &fixture.paths.database;
+        fs::create_dir_all(database.parent().expect("database parent"))?;
+        let conn = rusqlite::Connection::open(database)?;
+        conn.execute_batch(include_str!("fixtures/legacy/sqlite.sql"))?;
+        drop(conn);
+        assert_eq!(applied_migrations(database), 20, "legacy workspace database fixture");
+        Ok(())
+    }
+
+    fn remove_database(fixture: &Fixture) -> Result<(), Box<dyn std::error::Error>> {
+        let database = &fixture.paths.database;
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = database.as_os_str().to_os_string();
+            name.push(suffix);
+            let path = PathBuf::from(name);
+            if fs::symlink_metadata(&path).is_ok() {
+                fs::remove_file(path)?;
+            }
+        }
+        assert!(fs::symlink_metadata(database).is_err(), "fixture database removed");
+        Ok(())
+    }
+
     fn mac_member(name: &str, new_executable: &[u8], new_plist: &[u8]) -> Vec<u8> {
         if name == MAC_EXE {
             new_executable.to_vec()
@@ -952,6 +976,9 @@ mod handoff {
         let competing_boot_migrations = applied_migrations(&fixture.paths.database);
         assert_eq!(competing_boot_migrations, 0);
 
+        create_legacy_database(&fixture)?;
+        let state_before = updates::load_state(&fixture.roots.config);
+        assert!(generation_names(&fixture.roots.config).is_empty());
         let mut unmatched_command = Command::new(env!("CARGO_BIN_EXE_cv-rust"));
         configure_env(&fixture, &mut unmatched_command);
         unmatched_command
@@ -971,8 +998,40 @@ mod handoff {
             }
         };
         assert!(!unmatched_status.success(), "unmatched update attempt rejected");
-        assert_eq!(applied_migrations(&fixture.paths.database), 0);
+        assert_eq!(
+            applied_migrations(&fixture.paths.database),
+            20,
+            "guard rejects before workspace migrations would advance the legacy database"
+        );
+        assert!(
+            generation_names(&fixture.roots.config).is_empty(),
+            "guard rejects before generation publication"
+        );
+        assert!(
+            !fixture.roots.config.join("active-generation").exists(),
+            "guard rejects before active generation publication"
+        );
+        assert!(
+            !fixture
+                .roots
+                .config
+                .join(app::standalone::database::RECOVERY_FILE)
+                .exists(),
+            "guard rejects before migration recovery state"
+        );
+        assert!(
+            fs::read_dir(&fixture.paths.backups)?
+                .filter_map(Result::ok)
+                .all(|entry| entry.file_name() == "update"),
+            "guard rejects before creating a migration snapshot"
+        );
+        assert_eq!(
+            updates::load_state(&fixture.roots.config),
+            state_before,
+            "guard rejection leaves Installing state unchanged"
+        );
         assert!(helper.0.try_wait()?.is_none(), "helper is still waiting for the owner");
+        remove_database(&fixture)?;
 
         let helper_status = {
             let lock_file = OpenOptions::new()
