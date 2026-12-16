@@ -14,6 +14,7 @@ pub mod storage;
 pub mod supervisor;
 pub mod tray;
 pub mod update_download;
+pub mod update_install;
 pub mod updates;
 
 pub use crate::services::browser::{BrowserIdentity, owned_browser};

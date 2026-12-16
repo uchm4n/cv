@@ -586,35 +586,7 @@ fn read_records(conn: &Connection, paths: &Paths) -> Result<Records, StandaloneE
         }
     });
 
-    let profiles = collect(
-        conn,
-        "SELECT id, cv_type, profile_name, base_cv_id, full_name, role, location, linkedin_url, github_url, summary, work_history, skills, projects, education, certificates, status, pipeline_id, created_at, updated_at FROM cvs ORDER BY id",
-        |row| {
-            Ok(ProfileRecord {
-                id: row.get::<_, i64>(0)? as u64,
-                profile: ProfileDraft {
-                    profile_name: text(&row.get(2)?),
-                    full_name: text(&row.get(4)?),
-                    role: text(&row.get(5)?),
-                    location: text(&row.get(6)?),
-                    linkedin_url: text(&row.get(7)?),
-                    github_url: text(&row.get(8)?),
-                    summary: text(&row.get(9)?),
-                    work_history: json(&row.get(10)?)?,
-                    skills: json(&row.get(11)?)?,
-                    projects: json(&row.get(12)?)?,
-                    education: json(&row.get(13)?)?,
-                    certificates: json(&row.get(14)?)?,
-                },
-                cv_type: text(&row.get(1)?),
-                active: int(&row.get::<_, rusqlite::types::Value>(15)?) == 1,
-                base_cv_id: opt_int(&row.get(3)?).map(|value| value as u64),
-                pipeline_id: opt_int(&row.get(16)?),
-                created_at: text(&row.get(17)?),
-                updated_at: text(&row.get(18)?),
-            })
-        },
-    )?;
+    let profiles = read_profiles(conn)?;
 
     let cover_letters = collect(
         conn,
@@ -801,6 +773,38 @@ fn read_records(conn: &Connection, paths: &Paths) -> Result<Records, StandaloneE
         assistant_messages,
         apply_runs,
     })
+}
+
+pub fn read_profiles(conn: &Connection) -> Result<Vec<ProfileRecord>, StandaloneError> {
+    collect(
+        conn,
+        "SELECT id, cv_type, profile_name, base_cv_id, full_name, role, location, linkedin_url, github_url, summary, work_history, skills, projects, education, certificates, status, pipeline_id, created_at, updated_at FROM cvs ORDER BY id",
+        |row| {
+            Ok(ProfileRecord {
+                id: row.get::<_, i64>(0)? as u64,
+                profile: ProfileDraft {
+                    profile_name: text(&row.get(2)?),
+                    full_name: text(&row.get(4)?),
+                    role: text(&row.get(5)?),
+                    location: text(&row.get(6)?),
+                    linkedin_url: text(&row.get(7)?),
+                    github_url: text(&row.get(8)?),
+                    summary: text(&row.get(9)?),
+                    work_history: json(&row.get(10)?)?,
+                    skills: json(&row.get(11)?)?,
+                    projects: json(&row.get(12)?)?,
+                    education: json(&row.get(13)?)?,
+                    certificates: json(&row.get(14)?)?,
+                },
+                cv_type: text(&row.get(1)?),
+                active: int(&row.get::<_, rusqlite::types::Value>(15)?) == 1,
+                base_cv_id: opt_int(&row.get(3)?).map(|value| value as u64),
+                pipeline_id: opt_int(&row.get(16)?),
+                created_at: text(&row.get(17)?),
+                updated_at: text(&row.get(18)?),
+            })
+        },
+    )
 }
 
 /// Results are user-visible cards, except error text (which can carry raw
