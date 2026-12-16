@@ -14,6 +14,14 @@ const MAX_RETRY_SECONDS: i64 = 7 * DAY_SECONDS;
 
 pub type ReleaseKey = [u64; 3];
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stage {
+    pub id: String,
+    pub version: String,
+    pub asset: String,
+    pub sha256: [u8; 32],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
 #[error("update failed: {self:?}")]
@@ -55,6 +63,10 @@ impl Target {
             Self::LinuxX64 => "cv-linux-x64",
             Self::LinuxArm64 => "cv-linux-arm64",
         }
+    }
+
+    pub(super) fn is_mac(self) -> bool {
+        matches!(self, Self::MacArm64 | Self::MacX64)
     }
 
     pub fn current() -> Option<Self> {
@@ -253,11 +265,21 @@ pub fn available_notice(
     target: Target,
 ) -> Option<UpdateNotice> {
     let version = &state.notice.as_ref()?.version;
-    canonical_notice(version, &validate_slug(slug)?, current, target)
+    canonical_notice(version, slug, current, target)
 }
 
-fn canonical_notice(version: &str, slug: &str, current: &semver::Version, target: Target) -> Option<UpdateNotice> {
-    if stable_version(version)? <= *current {
+pub(super) fn newer_stable(version: &str, current: &semver::Version) -> bool {
+    stable_version(version).is_some_and(|version| version > *current)
+}
+
+pub(super) fn canonical_notice(
+    version: &str,
+    slug: &str,
+    current: &semver::Version,
+    target: Target,
+) -> Option<UpdateNotice> {
+    let slug = validate_slug(slug)?;
+    if !newer_stable(version, current) {
         return None;
     }
     Some(UpdateNotice {

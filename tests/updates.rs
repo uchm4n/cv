@@ -1,6 +1,9 @@
 #![cfg(feature = "standalone")]
 
-use app::standalone::update_download::{allowed_cdn, expected_digest};
+use std::fs;
+use std::io::{Cursor, Write};
+
+use app::standalone::update_download::{allowed_cdn, expected_digest, install_unit, prepare, stage_dir, verify_staged};
 use app::standalone::updates::{
     Failure, Release, Target, UpdateState, available_notice, check_with, dismiss, due, load_state, read_bounded,
     release_key, save_state, select, settings_enabled, visible_notice,
@@ -8,6 +11,7 @@ use app::standalone::updates::{
 use laravel::http::client;
 use laravel::testing::prelude::*;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 fn release(tag: &str, asset: &str) -> Release {
     serde_json::from_value(json!({
@@ -204,6 +208,320 @@ fn checksum_and_cdn_are_exact() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         assert!(!allowed_cdn(&url.parse()?), "{url}");
     }
+    Ok(())
+}
+
+const ID: &str = "0123456789abcdef0123456789abcdef";
+const DOWNLOAD: &str = "https://github.com/owner/cv/releases/download/v1.10.0";
+const CDN: &str = "https://release-assets.githubusercontent.com/a?sig=abc";
+const MAC_EXE: &str = "CV.app/Contents/MacOS/cv-rust";
+const MAC_FILES: [&str; 5] = [
+    MAC_EXE,
+    "CV.app/Contents/Info.plist",
+    "CV.app/Contents/Resources/CV.icns",
+    "CV.app/Contents/Resources/LICENSE.md",
+    "CV.app/Contents/Resources/THIRD_PARTY_NOTICES.md",
+];
+const SIGNATURE: &str = "CV.app/Contents/_CodeSignature/CodeResources";
+
+fn mac_zip(names: &[&str]) -> laravel::Result<Vec<u8>> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for &name in names {
+        let mode = if name == MAC_EXE { 0o755 } else { 0o644 };
+        zip.start_file(name, zip::write::SimpleFileOptions::default().unix_permissions(mode))?;
+        zip.write_all(name.as_bytes())?;
+    }
+    let mut bytes = zip.finish()?.into_inner();
+    // package.py writes permissions without Unix file type bits.
+    for i in 0..bytes.len() - 4 {
+        if &bytes[i..i + 4] == b"PK\x01\x02" {
+            bytes[i + 41] &= 0x0f;
+        }
+    }
+    Ok(bytes)
+}
+
+fn fake_download(name: &str, expected: &[u8], response: impl Into<client::FakeHandler>) -> client::HttpFake {
+    client::fake()
+        .with(
+            &format!("{DOWNLOAD}/SHA256SUMS"),
+            format!("{:x}  {name}\n", Sha256::digest(expected)),
+        )
+        .with(&format!("{DOWNLOAD}/{name}"), response)
+        .prevent_stray_requests()
+}
+
+#[cfg(unix)]
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata().unwrap().permissions().mode() & 0o7777
+}
+
+#[laravel::test]
+async fn stages_only_matching_asset(_app: Application) -> laravel::Result<()> {
+    let original = b"installed";
+    for (target, name, executable) in [
+        (Target::WindowsX64, "cv-windows-x64.exe", "renamed CV.exe"),
+        (Target::LinuxX64, "cv-linux-x64", "my-cv"),
+        (Target::LinuxArm64, "cv-linux-arm64", "my cv"),
+        (Target::MacArm64, "cv-macos-arm64.zip", MAC_EXE),
+        (Target::MacX64, "cv-macos-x64.zip", MAC_EXE),
+    ] {
+        let root = tempfile::tempdir()?;
+        let parent = root.path().canonicalize()?.join("CV test #1");
+        let exe = parent.join(executable);
+        fs::create_dir_all(exe.parent().unwrap())?;
+        fs::write(&exe, original)?;
+        #[cfg(unix)]
+        let parent_mode = mode(&parent);
+        let mac = executable == MAC_EXE;
+        let payload = if mac {
+            let mut names = MAC_FILES.to_vec();
+            if target == Target::MacArm64 {
+                names.push(SIGNATURE);
+            }
+            mac_zip(&names)?
+        } else {
+            b"new\nprogram\nbytes".to_vec()
+        };
+        let http = fake_download(name, &payload, client::response().body(payload.clone()));
+        let dir = stage_dir(&exe, target, ID)?;
+        assert_eq!(dir, parent.join(format!(".cv-update-{ID}")));
+        assert!(!dir.exists());
+        assert_eq!(
+            install_unit(&exe, target)?,
+            if mac { parent.join("CV.app") } else { exe.clone() }
+        );
+
+        let mut last_progress = (0, None);
+        let stage = prepare(&exe, "owner/cv", target, "1.10.0", ID, |received, total| {
+            last_progress = (received, total);
+            Ok(())
+        })
+        .await?;
+        http.assert_sent_count(2);
+        assert_eq!(http.sent()[0].url(), format!("{DOWNLOAD}/SHA256SUMS"));
+        assert_eq!(http.sent()[1].url(), format!("{DOWNLOAD}/{name}"));
+        assert_eq!(stage.id, ID);
+        assert_eq!(stage.version, "1.10.0");
+        assert_eq!(stage.asset, name);
+        assert_eq!(stage.sha256, <[u8; 32]>::from(Sha256::digest(&payload)));
+        assert_eq!(last_progress, (payload.len() as u64, None));
+        assert_eq!(fs::read(&exe)?, original);
+        assert!(!dir.join("asset.part").exists());
+        assert_eq!(fs::read(dir.join("asset"))?, payload);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&parent), parent_mode);
+            assert_eq!(mode(&dir), 0o700);
+        }
+        if mac {
+            assert_eq!(verify_staged(&exe, target, &stage)?, dir.join("CV.app"));
+            for file in MAC_FILES {
+                assert_eq!(fs::read(dir.join(file))?, file.as_bytes());
+                #[cfg(unix)]
+                assert_eq!(mode(&dir.join(file)), if file == MAC_EXE { 0o755 } else { 0o644 });
+            }
+            assert_eq!(dir.join(SIGNATURE).exists(), target == Target::MacArm64);
+        } else {
+            assert_eq!(fs::read(verify_staged(&exe, target, &stage)?)?, payload);
+            #[cfg(unix)]
+            if target != Target::WindowsX64 {
+                assert_eq!(mode(&dir.join("asset")), 0o755);
+            }
+        }
+        if target == Target::LinuxArm64 {
+            assert!(verify_staged(&exe, Target::LinuxX64, &stage).is_err());
+        }
+        fs::write(dir.join("asset"), b"changed")?;
+        assert!(verify_staged(&exe, target, &stage).is_err());
+    }
+    Ok(())
+}
+
+#[laravel::test]
+async fn broken_stream_never_ready(_app: Application) -> laravel::Result<()> {
+    let root = tempfile::tempdir()?;
+    let exe = root.path().join("CV test #1");
+    fs::write(&exe, b"original")?;
+    let target = Target::LinuxX64;
+    let partial = stage_dir(&exe, target, ID)?;
+    let download = || prepare(&exe, "owner/cv", target, "1.10.0", ID, |_, _| Ok(()));
+    let redirect = |url: &str| client::response().status(302).header("Location", url);
+    for response in [
+        client::response().header("Content-Length", "7").body("target"),
+        client::response().header("Content-Length", "5").body("target"),
+        client::response().header("Content-Length", "invalid").body("target"),
+        client::response().header("Content-Length", "+6").body("target"),
+        client::response().header("Content-Length", "536870913").body("target"),
+        client::response().status(206).body("target"),
+        redirect("http://release-assets.githubusercontent.com/a"),
+    ] {
+        let http = fake_download("cv-linux-x64", b"target", response);
+        let failed = download().await;
+        assert!(failed.is_err() && !partial.exists());
+        http.assert_sent_count(2);
+    }
+    {
+        let _http = fake_download("cv-linux-x64", b"target", "tar");
+        let wrong_hash = download().await;
+        assert!(matches!(wrong_hash, Err(Failure::Integrity)));
+        assert!(!partial.exists());
+    }
+    {
+        let http = client::fake().with("SHA256SUMS", "a".repeat(65537));
+        assert!(download().await.is_err() && !partial.exists());
+        http.assert_sent_count(1);
+    }
+    {
+        let http = fake_download("cv-linux-x64", b"target", redirect(CDN)).with(CDN, redirect(CDN));
+        assert!(download().await.is_err() && !partial.exists());
+        http.assert_sent_count(3);
+    }
+    {
+        let _http = fake_download("cv-linux-x64", b"target", "target");
+        let failed = prepare(&exe, "owner/cv", target, "1.10.0", ID, |_, _| Err(Failure::Location)).await;
+        assert!(matches!(failed, Err(Failure::Location)) && !partial.exists());
+    }
+    let http = fake_download("cv-linux-x64", b"target", redirect(CDN))
+        .with(CDN, client::response().header("Content-Length", "6").body("target"));
+    let mut progress = Vec::new();
+    let stage = prepare(&exe, "owner/cv", target, "1.10.0", ID, |bytes, total| {
+        progress.push((bytes, total));
+        Ok(())
+    })
+    .await?;
+    http.assert_sent_count(3);
+    assert_eq!(http.sent()[2].url(), CDN);
+    assert_eq!(progress, [(6, Some(6))]);
+    assert_eq!(download().await, Err(Failure::Location));
+    assert_eq!(fs::read(verify_staged(&exe, target, &stage)?)?, b"target");
+    assert_eq!(fs::read(&exe)?, b"original");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[laravel::test]
+async fn download_never_writes_through_a_replaced_stage(_app: Application) -> laravel::Result<()> {
+    let root = tempfile::tempdir()?;
+    let exe = root.path().join("cv");
+    fs::write(&exe, b"original")?;
+    let stage = stage_dir(&exe, Target::LinuxX64, ID)?;
+    let other = root.path().join("other");
+    fs::create_dir(&other)?;
+    let sentinel = other.join("asset");
+    fs::write(&sentinel, b"unrelated")?;
+    let _http = fake_download("cv-linux-x64", b"target", move |_: &client::Request| {
+        fs::remove_dir(&stage).unwrap();
+        std::os::unix::fs::symlink(&other, &stage).unwrap();
+        "target"
+    });
+    let result = prepare(&exe, "owner/cv", Target::LinuxX64, "1.10.0", ID, |_, _| Ok(())).await;
+    assert_eq!(fs::read(&sentinel)?, b"unrelated");
+    assert_eq!(result, Err(Failure::Location));
+    Ok(())
+}
+
+#[laravel::test]
+async fn staging_rejects_untrusted_paths_and_releases(_app: Application) -> laravel::Result<()> {
+    let root = tempfile::tempdir()?;
+    let exe = root.path().join("renamed");
+    let target = Target::LinuxX64;
+    let http = client::fake();
+    assert!(install_unit(&exe, target).is_err());
+    assert!(install_unit(root.path(), target).is_err());
+    fs::write(&exe, b"original")?;
+    assert!(install_unit(&exe, Target::MacX64).is_err());
+    for id in ["../other", &ID[..31], &ID.to_uppercase(), &format!("{ID}0")] {
+        assert_eq!(stage_dir(&exe, target, id), Err(Failure::Location));
+    }
+    for (slug, version) in [("../cv", "1.10.0"), ("owner/cv", "0.0.1"), ("owner/cv", "1.10.0-rc.1")] {
+        assert!(prepare(&exe, slug, target, version, ID, |_, _| Ok(())).await.is_err());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link = root.path().join("link");
+        symlink(&exe, &link)?;
+        assert!(install_unit(&link, target).is_err());
+        symlink(root.path(), stage_dir(&exe, target, ID)?)?;
+        assert!(stage_dir(&exe, target, ID).is_err());
+    }
+    http.assert_nothing_sent();
+    Ok(())
+}
+
+#[laravel::test]
+async fn mac_bundle_is_closed_and_rechecked(_app: Application) -> laravel::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mac_exe = root.path().join("CV test #1").join(MAC_EXE);
+    fs::create_dir_all(mac_exe.parent().unwrap())?;
+    fs::write(&mac_exe, b"original")?;
+    let dir = stage_dir(&mac_exe, Target::MacArm64, ID)?;
+    let download = || prepare(&mac_exe, "owner/cv", Target::MacArm64, "1.10.0", ID, |_, _| Ok(()));
+    let valid = mac_zip(&MAC_FILES)?;
+    let mut invalid = vec![mac_zip(&MAC_FILES[..4])?];
+    for extra in [
+        "../escape",
+        "CV.app/Contents/Resources/other",
+        "CV.app/Contents/./Info.plist",
+    ] {
+        let mut names = MAC_FILES.to_vec();
+        names.push(extra);
+        invalid.push(mac_zip(&names)?);
+    }
+    // ZipWriter refuses duplicate names; turn a sixth entry into another Info.plist.
+    let mut names = MAC_FILES.to_vec();
+    names.push("CV.app/Contents/Xnfo.plist");
+    let mut duplicate = mac_zip(&names)?;
+    for i in 0..duplicate.len() - 10 {
+        if &duplicate[i..i + 10] == b"Xnfo.plist" {
+            duplicate[i] = b'I';
+        }
+    }
+    invalid.push(duplicate);
+    let central = valid.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    for kind in [0xa0, 0x10] {
+        // symlink, FIFO
+        let mut special = valid.clone();
+        special[central + 41] |= kind;
+        invalid.push(special);
+    }
+    let mut oversized = valid.clone();
+    oversized[central + 24..central + 28].copy_from_slice(&1_073_741_825u32.to_le_bytes());
+    invalid.push(oversized);
+    let mut alias = valid.clone();
+    let local_name = alias.windows(5).position(|w| w == b"MacOS").unwrap();
+    alias[local_name..local_name + 5].copy_from_slice(b"../..");
+    invalid.push(alias);
+    let mut rejected_bundles = Vec::new();
+    for bytes in invalid {
+        let _http = fake_download("cv-macos-arm64.zip", &bytes, client::response().body(bytes.clone()));
+        rejected_bundles.push(download().await);
+        assert!(!dir.exists());
+    }
+    assert!(rejected_bundles.iter().all(Result::is_err));
+    assert!(!dir.parent().unwrap().join("escape").exists());
+
+    let _http = fake_download("cv-macos-arm64.zip", &valid, client::response().body(valid.clone()));
+    let tampered = download().await?;
+    let extra = dir.join("CV.app/Contents/Resources/extra");
+    fs::write(&extra, b"extra")?;
+    assert!(verify_staged(&mac_exe, Target::MacArm64, &tampered).is_err());
+    fs::remove_file(extra)?;
+    #[cfg(unix)]
+    {
+        let icon = dir.join("CV.app/Contents/Resources/CV.icns");
+        let outside = root.path().join("icon");
+        fs::rename(&icon, &outside)?;
+        std::os::unix::fs::symlink(&outside, &icon)?;
+        assert!(verify_staged(&mac_exe, Target::MacArm64, &tampered).is_err());
+        fs::remove_file(&icon)?;
+        fs::rename(outside, icon)?;
+    }
+    fs::write(dir.join(MAC_EXE), vec![0; MAC_EXE.len()])?;
+    assert!(verify_staged(&mac_exe, Target::MacArm64, &tampered).is_err());
+    assert_eq!(fs::read(&mac_exe)?, b"original");
     Ok(())
 }
 
