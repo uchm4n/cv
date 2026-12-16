@@ -102,13 +102,17 @@ export interface RuntimeStatusView {
     update_version?: string | null;
 }
 
-/** Sanitized About/update surface: status plus at most one visible
- * notice with its locally built links. Replacement is always manual. */
+/** Sanitized About/update surface: status plus at most one notice with
+ * its locally built links. The supervisor owns every phase transition. */
 export interface UpdateNoticeView {
     version: string;
     notes_url: string;
     download_url: string;
 }
+
+export type UpdatePhase = 'idle' | 'checking' | 'downloading' | 'ready' | 'installing' | 'installed' | 'failed';
+
+export type UpdateFailure = 'check' | 'network' | 'integrity' | 'package' | 'location' | 'backup' | 'install';
 
 export interface UpdateView {
     installed_version: string;
@@ -117,6 +121,113 @@ export interface UpdateView {
     status: 'disabled' | 'unavailable' | 'update_available' | 'up_to_date' | 'not_checked';
     last_checked_at: number | null;
     update: UpdateNoticeView | null;
+    phase: UpdatePhase;
+    received_bytes: number;
+    total_bytes: number | null;
+    failure: UpdateFailure | null;
+    can_update: boolean;
+    show_toast: boolean;
+}
+
+class HttpError extends Error {
+    readonly status: number;
+
+    constructor(status: number, message: string) {
+        super(message);
+        this.status = status;
+    }
+}
+
+export async function fetchUpdate(signal: AbortSignal): Promise<UpdateView> {
+    const response = await fetch('/admin/update', {
+        headers: { Accept: 'application/json' },
+        signal,
+    });
+    if (!response.ok) {
+        throw new HttpError(response.status, `Update status failed (${response.status}).`);
+    }
+
+    return (await response.json()) as UpdateView;
+}
+
+const failureLabels: Record<UpdateFailure, string> = {
+    check: 'Could not check for updates.',
+    network: 'Could not download the update. Check your connection and try again.',
+    integrity: 'The downloaded update failed verification. Try again.',
+    package: 'The update could not be prepared. Try again.',
+    location: 'CV cannot update this installation in place. Download the update manually.',
+    backup: 'CV could not save a recovery backup. Try again.',
+    install: 'The update could not be installed. Download the update manually if needed.',
+};
+
+export function updateLabel(view: UpdateView): string {
+    switch (view.phase) {
+        case 'checking':
+            return 'Checking for updates…';
+        case 'downloading': {
+            const total = view.total_bytes;
+            if (total === null || total <= 0) {
+                return 'Downloading update…';
+            }
+            const percent = Math.min(100, Math.max(0, Math.round((view.received_bytes / total) * 100)));
+            return `Downloading update… ${percent}%`;
+        }
+        case 'ready':
+            return 'Update ready!';
+        case 'installing':
+            return 'Restarting CV to finish the update…';
+        case 'installed':
+            return `CV has been updated to ${view.installed_version}.`;
+        case 'failed':
+            return view.failure ? failureLabels[view.failure] : 'The update failed.';
+        case 'idle':
+            break;
+    }
+
+    if (view.status === 'disabled') {
+        return 'Update checks are off.';
+    }
+    if (view.status === 'unavailable') {
+        return 'Update checks are unavailable in this build.';
+    }
+    if (view.status === 'update_available' && view.update) {
+        return `CV ${view.update.version} is available.`;
+    }
+    if (view.status === 'up_to_date') {
+        return "You're up to date.";
+    }
+    return 'Updates have not been checked yet.';
+}
+
+export function updateAction(view: UpdateView): 'download-update' | 'install-update' | null {
+    if (!view.enabled || !view.can_update || !view.update) {
+        return null;
+    }
+    if (view.phase === 'ready') {
+        return 'install-update';
+    }
+    if (view.phase === 'idle' && view.status === 'update_available') {
+        return 'download-update';
+    }
+    return null;
+}
+
+export function updateRetryAction(view: UpdateView): 'check-updates' | 'download-update' | null {
+    if (view.phase !== 'failed') {
+        return null;
+    }
+    if (view.failure === 'check') {
+        return view.enabled && view.configured ? 'check-updates' : null;
+    }
+    if (
+        view.failure === 'network' ||
+        view.failure === 'integrity' ||
+        view.failure === 'package' ||
+        view.failure === 'backup'
+    ) {
+        return view.enabled && view.can_update && view.update ? 'download-update' : null;
+    }
+    return null;
 }
 
 export interface PathView {
@@ -159,7 +270,7 @@ export async function serviceAction(
     });
     const payload = (await response.json().catch(() => null)) as (ServiceActionResult & { message?: string }) | null;
     if (!response.ok || !payload) {
-        throw new Error(payload?.message ?? `Service action failed (${response.status}).`);
+        throw new HttpError(response.status, payload?.message ?? `Service action failed (${response.status}).`);
     }
 
     return payload;

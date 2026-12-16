@@ -4,8 +4,14 @@ import {
     clearDraftForProvider,
     confirmRestorePayload,
     credentialStatusLabel,
+    fetchUpdate,
+    updateAction,
+    updateLabel,
+    updateRetryAction,
     type AiDraft,
     type RestorePreviewView,
+    type UpdateFailure,
+    type UpdateView,
 } from './preferences';
 
 const preview: RestorePreviewView = {
@@ -72,5 +78,149 @@ describe('credentialStatusLabel', () => {
         expect(credentialStatusLabel({ has_key: false, storage: 'none', unavailable: true })).toContain('unavailable');
         expect(credentialStatusLabel({ has_key: true, storage: 'os', unavailable: false })).toContain('saved');
         expect(credentialStatusLabel({ has_key: false, storage: 'none', unavailable: false })).toContain('No key');
+    });
+});
+
+const notice = {
+    version: '0.1.4',
+    notes_url: 'https://github.com/owner/cv/releases/tag/v0.1.4',
+    download_url: 'https://github.com/owner/cv/releases/download/v0.1.4/cv-macos-arm64.zip',
+};
+
+const available: UpdateView = {
+    installed_version: '0.1.3',
+    enabled: true,
+    configured: true,
+    status: 'update_available',
+    last_checked_at: 1_700_000_000,
+    update: notice,
+    phase: 'idle',
+    received_bytes: 0,
+    total_bytes: null,
+    failure: null,
+    can_update: true,
+    show_toast: true,
+};
+
+const downloading: UpdateView = {
+    ...available,
+    phase: 'downloading',
+    received_bytes: 68,
+    total_bytes: 100,
+};
+
+const ready: UpdateView = { ...available, phase: 'ready' };
+const installing: UpdateView = { ...available, phase: 'installing' };
+const installed: UpdateView = {
+    ...available,
+    installed_version: '0.1.4',
+    status: 'up_to_date',
+    update: null,
+    phase: 'installed',
+};
+const disabled: UpdateView = {
+    ...available,
+    enabled: false,
+    status: 'disabled',
+    update: null,
+    can_update: false,
+    show_toast: false,
+};
+
+describe('download, later and restart use the verified phase', () => {
+    it('offers download only for an available release on a self-updating build', () => {
+        expect(updateAction(available)).toBe('download-update');
+        expect(updateAction({ ...available, can_update: false })).toBeNull();
+        expect(updateAction({ ...available, enabled: false })).toBeNull();
+        expect(updateAction({ ...available, status: 'up_to_date', update: null })).toBeNull();
+        expect(updateLabel(available)).toBe('CV 0.1.4 is available.');
+    });
+
+    it('keeps Ready plus Later actionable in Settings and labels each verified phase', () => {
+        expect(updateLabel(ready)).toBe('Update ready!');
+        expect(updateAction(ready)).toBe('install-update');
+        expect(updateAction({ ...ready, show_toast: false })).toBe('install-update');
+        expect(updateLabel({ ...ready, show_toast: false })).toBe('Update ready!');
+        expect(updateLabel(downloading)).toBe('Downloading update… 68%');
+        expect(updateAction(downloading)).toBeNull();
+        expect(updateLabel(disabled)).toBe('Update checks are off.');
+        expect(updateAction(disabled)).toBeNull();
+    });
+});
+
+describe('unknown length and accepted actions never imply completion', () => {
+    it('never invents a percentage or completion from bytes alone', () => {
+        expect(updateLabel(downloading)).toBe('Downloading update… 68%');
+        expect(updateLabel({ ...downloading, total_bytes: null })).toBe('Downloading update…');
+        expect(updateLabel({ ...downloading, total_bytes: 0 })).toBe('Downloading update…');
+        expect(updateAction(downloading)).toBeNull();
+        expect(updateAction({ ...downloading, received_bytes: downloading.total_bytes! })).toBeNull();
+        expect(updateLabel({ ...downloading, received_bytes: downloading.total_bytes! })).toBe(
+            'Downloading update… 100%',
+        );
+    });
+
+    it('waits for the installed phase before showing success or accepting actions', () => {
+        expect(updateAction(installing)).toBeNull();
+        expect(updateLabel(installing)).not.toContain('updated');
+        expect(updateAction({ ...available, phase: 'checking' })).toBeNull();
+        expect(updateLabel({ ...available, phase: 'checking' })).toBe('Checking for updates…');
+        expect(updateAction(installed)).toBeNull();
+        expect(updateLabel(installed)).toBe('CV has been updated to 0.1.4.');
+    });
+
+    it('shows each failure reason and retries only recoverable failures', () => {
+        const cases: Array<[UpdateFailure, string, 'check-updates' | 'download-update' | null]> = [
+            ['check', 'Could not check for updates.', 'check-updates'],
+            ['network', 'Could not download the update. Check your connection and try again.', 'download-update'],
+            ['integrity', 'The downloaded update failed verification. Try again.', 'download-update'],
+            ['package', 'The update could not be prepared. Try again.', 'download-update'],
+            ['location', 'CV cannot update this installation in place. Download the update manually.', null],
+            ['backup', 'CV could not save a recovery backup. Try again.', 'download-update'],
+            ['install', 'The update could not be installed. Download the update manually if needed.', null],
+        ];
+
+        for (const [failure, label, retry] of cases) {
+            const view: UpdateView = { ...available, phase: 'failed', failure };
+            expect(updateLabel(view)).toBe(label);
+            expect(updateAction(view)).toBeNull();
+            expect(updateRetryAction(view)).toBe(retry);
+        }
+        expect(updateRetryAction({ ...available, phase: 'failed', failure: 'network', can_update: false })).toBeNull();
+        expect(updateRetryAction({ ...available, phase: 'failed', failure: 'backup', update: null })).toBeNull();
+        expect(updateRetryAction({ ...available, phase: 'failed', failure: 'check', configured: false })).toBeNull();
+        expect(updateRetryAction(available)).toBeNull();
+    });
+});
+
+describe('fetchUpdate', () => {
+    it('reads the owner update view with the abort signal', async () => {
+        const original = globalThis.fetch;
+        const calls: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            calls.push({ input, init });
+            return { ok: true, status: 200, json: async () => available } as Response;
+        }) as unknown as typeof fetch;
+        try {
+            const controller = new AbortController();
+            await expect(fetchUpdate(controller.signal)).resolves.toEqual(available);
+            expect(calls).toHaveLength(1);
+            expect(calls[0].input).toBe('/admin/update');
+            expect(calls[0].init?.headers).toEqual({ Accept: 'application/json' });
+            expect(calls[0].init?.signal).toBe(controller.signal);
+        } finally {
+            globalThis.fetch = original;
+        }
+    });
+
+    it('rejects non-ok responses instead of treating them as a view', async () => {
+        const original = globalThis.fetch;
+        globalThis.fetch = (async () =>
+            ({ ok: false, status: 503, json: async () => ({}) }) as Response) as unknown as typeof fetch;
+        try {
+            await expect(fetchUpdate(new AbortController().signal)).rejects.toThrow('(503)');
+        } finally {
+            globalThis.fetch = original;
+        }
     });
 });
