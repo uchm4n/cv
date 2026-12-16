@@ -6,7 +6,7 @@ use std::io::{Cursor, Write};
 use app::standalone::update_download::{allowed_cdn, expected_digest, install_unit, prepare, stage_dir, verify_staged};
 use app::standalone::updates::{
     CheckOutcome, Failure, Phase, Release, Stage, Target, UPDATES_FILE, UpdateState, available_notice, check_with,
-    dismiss, due, load_state, read_bounded, release_key, save_state, select, settings_enabled, visible_notice,
+    dismiss_key, due, load_state, read_bounded, release_key, save_state, select, settings_enabled, visible_notice,
 };
 use laravel::http::client;
 use laravel::testing::prelude::*;
@@ -145,7 +145,7 @@ fn pinned_release_ignores_cached_urls_and_dismissal() -> Result<(), Box<dyn std:
         ..Default::default()
     };
     save_state(config.path(), &state)?;
-    dismiss(config.path())?;
+    dismiss_key(config.path(), release_key("1.10.0").expect("release key"))?;
 
     let mut state = load_state(config.path());
     let pinned = available_notice(&state, "owner/cv", &current, Target::LinuxX64).unwrap();
@@ -609,7 +609,16 @@ fn dismiss_persists_per_version() {
     save_state(&config, &state).expect("save state");
     assert!(visible_notice(&load_state(&config)).is_some());
 
-    dismiss(&config).expect("dismiss");
+    assert_eq!(
+        dismiss_key(&config, release_key("1.9.0").expect("stale key")).expect("stale dismiss"),
+        None,
+        "stale version cannot dismiss the shown notice"
+    );
+    assert_eq!(load_state(&config).dismissed_version, None);
+    assert_eq!(
+        dismiss_key(&config, release_key("1.10.0").expect("release key")).expect("dismiss"),
+        Some("1.10.0".into())
+    );
     let state = load_state(&config);
     assert_eq!(state.dismissed_version.as_deref(), Some("1.10.0"));
     assert!(visible_notice(&state).is_none(), "dismissed version stays hidden");

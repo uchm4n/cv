@@ -565,20 +565,9 @@ pub fn visible_notice(state: &UpdateState) -> Option<UpdateNotice> {
     Some(notice.clone())
 }
 
-/// Dismiss the currently selected notice until a newer version appears.
-pub fn dismiss(config: &Path) -> io::Result<Option<String>> {
-    let _guard = state_guard();
-    let mut state = load_state_unlocked(config);
-    let version = state.notice.as_ref().map(|notice| notice.version.clone());
-    if let Some(version) = &version {
-        state.dismissed_version = Some(version.clone());
-        save_state_unlocked(config, &state)?;
-    }
-    Ok(version)
-}
-
-/// Dismiss only when the caller named the currently cached release version.
-pub(super) fn dismiss_key(config: &Path, key: ReleaseKey) -> io::Result<Option<String>> {
+/// Dismiss the currently selected notice only when the caller named its
+/// version.
+pub fn dismiss_key(config: &Path, key: ReleaseKey) -> io::Result<Option<String>> {
     let _guard = state_guard();
     let mut state = load_state_unlocked(config);
     let Some(version) = state.notice.as_ref().map(|notice| notice.version.clone()) else {

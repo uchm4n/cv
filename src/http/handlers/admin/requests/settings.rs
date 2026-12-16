@@ -71,4 +71,8 @@ pub struct ServiceAction {
     /// required while password protection is on (handler-checked).
     #[validate(max_length(256))]
     pub current_password: Option<String>,
+    /// Displayed update version for version-bound update commands;
+    /// required for `dismiss-update` and parsed as a release key.
+    #[validate(max_length(64))]
+    pub update_version: Option<String>,
 }

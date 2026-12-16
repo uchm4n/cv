@@ -616,6 +616,90 @@ async fn service_actions_are_allowlisted(app: Application) -> laravel::Result<()
 }
 
 #[laravel::test(app = local_app)]
+async fn dismiss_update_is_version_bound_and_delegated_to_supervisor(app: Application) -> laravel::Result<()> {
+    use app::standalone::updates::{self, UpdateNotice, UpdateState};
+
+    let owner = owner().await?;
+    let dir = dir_of();
+    let notice = UpdateNotice {
+        version: "1.10.0".into(),
+        notes_url: "https://github.com/owner/cv/releases/tag/v1.10.0".into(),
+        download_url: "https://github.com/owner/cv/releases/download/v1.10.0/cv-linux-x64".into(),
+    };
+    updates::save_state(
+        &dir,
+        &UpdateState {
+            notice: Some(notice),
+            ..Default::default()
+        },
+    )?;
+
+    app.post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .json(json!({ "action": "dismiss-update" }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["update_version"]);
+    app.post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .json(json!({ "action": "dismiss-update", "update_version": "v1.10" }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["update_version"]);
+
+    app.post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .json(json!({ "action": "dismiss-update", "update_version": "1.10.0" }))
+        .await
+        .assert_status(503);
+    assert_eq!(updates::load_state(&dir).dismissed_version, None);
+
+    plant_generation(&dir);
+
+    app.post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .json(json!({ "action": "dismiss-update", "update_version": "1.9.0" }))
+        .await
+        .assert_ok()
+        .assert_json_path("status", "accepted");
+    assert_eq!(
+        updates::load_state(&dir).dismissed_version,
+        None,
+        "a stale version must not dismiss the current notice from the HTTP child"
+    );
+    assert!(
+        inbox_actions(&dir)
+            .iter()
+            .any(|message| message.contains("\"dismiss_update\":[1,9,0]")),
+        "stale dismissal is left for the supervisor to ignore"
+    );
+
+    app.post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .json(json!({ "action": "dismiss-update", "update_version": "1.10.0" }))
+        .await
+        .assert_ok()
+        .assert_json_path("status", "accepted");
+    assert_eq!(
+        updates::load_state(&dir).dismissed_version,
+        None,
+        "the HTTP child never writes dismissed_version itself"
+    );
+    assert!(
+        inbox_actions(&dir)
+            .iter()
+            .any(|message| message.contains("\"dismiss_update\":[1,10,0]")),
+        "current dismissal reaches the supervisor through the inbox"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
 async fn reset_preserves_security_data_and_credentials(app: Application) -> laravel::Result<()> {
     let owner = owner().await?;
     let backend = Arc::new(FakeBackend::new());

@@ -265,29 +265,21 @@ pub async fn store(
     }
     let config = crate::config::services::local_config_dir();
 
-    // Dismissing is a pure persisted-state write in the supervisor's
-    // config root; the supervisor reads the same file for tray/status.
-    if action == "dismiss-update" {
-        let Some(config) = config else {
-            laravel::abort!(404);
-        };
-        if crate::standalone::updates::dismiss(&config).is_err() {
-            laravel::abort!(500);
-        }
-        return Ok(Json(ServiceActionAccepted {
-            id: operation_id()?,
-            action: action.to_string(),
-            status: "accepted".to_string(),
-            message: None,
-            executable: None,
-            detected_executable: None,
-            browser_running: None,
-        }));
-    }
-
     let control_action = match action {
         "restart" => Some(Action::Restart),
         "check-updates" => Some(Action::CheckUpdates),
+        "dismiss-update" => match input
+            .update_version
+            .as_deref()
+            .and_then(crate::standalone::updates::release_key)
+        {
+            Some(key) => Some(Action::DismissUpdate(key)),
+            None => {
+                let mut errors = InvalidInput::new();
+                errors.add("update_version", "A valid update version is required.");
+                return Err(errors.into());
+            }
+        },
         "quit" => Some(Action::Quit),
         "open-dashboard" => Some(Action::OpenDashboard),
         "open-logs" => Some(Action::OpenLogs),

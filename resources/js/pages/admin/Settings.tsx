@@ -441,7 +441,10 @@ function AboutPanel({ update }: { update: UpdateView }) {
             .finally(() => setChecking(false));
     };
     const dismiss = () => {
-        serviceAction('dismiss-update')
+        if (!notice) {
+            return;
+        }
+        serviceAction('dismiss-update', { update_version: notice.version })
             .then(() => router.reload())
             .catch(() => undefined);
     };
