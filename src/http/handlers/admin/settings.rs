@@ -14,6 +14,7 @@ use crate::standalone::paths::{Paths, Roots};
 use crate::standalone::settings::{
     BrowserMode, BrowserWindowPref, Settings, SettingsApplyError, SettingsChange, port_field_error,
 };
+use crate::standalone::updates::Failure;
 
 /// Explicit allowlist view of standalone settings for the browser.
 /// Actual configuration and installation secrets are never serialized:
@@ -42,30 +43,77 @@ pub struct UpdateView {
     pub status: String,
     pub last_checked_at: Option<i64>,
     pub update: Option<crate::standalone::updates::UpdateNotice>,
+    pub phase: String,
+    pub received_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub failure: Option<Failure>,
+    pub can_update: bool,
+    pub show_toast: bool,
 }
 
-fn update_view(settings: &Settings, config: &Path, runtime: &RuntimePaths) -> UpdateView {
-    let state = crate::standalone::updates::load_state(config);
-    let visible = crate::standalone::updates::visible_notice(&state);
-    let configured = crate::standalone::updates::configured_repository(runtime.release_repository.as_deref()).is_some();
+pub(super) fn update_view(settings: &Settings, config: &Path, runtime: &RuntimePaths) -> UpdateView {
+    use crate::standalone::updates::{self, Phase, Target};
+
+    let state = updates::load_state(config);
+    let slug = updates::configured_repository(runtime.release_repository.as_deref());
+    let configured = slug.is_some();
+    let target = Target::current();
+    let available = if settings.update_checks_enabled && !matches!(state.phase, Phase::Installed { .. }) {
+        match (slug.as_deref(), updates::current_version(), target) {
+            (Some(slug), Some(current), Some(target)) => updates::available_notice(&state, slug, &current, target),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let visible_toast = updates::visible_notice(&state)
+        .zip(available.as_ref())
+        .is_some_and(|(visible, notice)| visible.version == notice.version);
+    let installed_phase = matches!(state.phase, Phase::Installed { .. });
+    let (phase, received_bytes, total_bytes, failure) = match &state.phase {
+        Phase::Idle => ("idle", 0, None, None),
+        Phase::Checking => ("checking", 0, None, None),
+        Phase::Downloading { received, total, .. } => ("downloading", *received, *total, None),
+        Phase::Ready(stage) => {
+            let matches_notice = available.as_ref().is_some_and(|notice| {
+                stage.version == notice.version && target.is_some_and(|target| stage.asset == target.asset_name())
+            });
+            if matches_notice {
+                ("ready", 0, None, None)
+            } else {
+                ("idle", 0, None, None)
+            }
+        }
+        Phase::Installing { .. } => ("installing", 0, None, None),
+        Phase::Installed { .. } => ("installed", 0, None, None),
+        Phase::Failed(failure) => ("failed", 0, None, Some(*failure)),
+    };
     let status = if !settings.update_checks_enabled {
         "disabled"
     } else if !configured {
         "unavailable"
-    } else if visible.is_some() {
+    } else if available.is_some() {
         "update_available"
-    } else if state.last_success.is_some() {
+    } else if state.last_success.is_some() || installed_phase {
         "up_to_date"
     } else {
         "not_checked"
     };
+    let can_update = settings.update_checks_enabled && updates::compiled_repository().is_some() && target.is_some();
+    let show_toast = settings.update_checks_enabled && (installed_phase || (available.is_some() && visible_toast));
     UpdateView {
         installed_version: env!("CARGO_PKG_VERSION").to_string(),
         enabled: settings.update_checks_enabled,
         configured,
         status: status.to_string(),
         last_checked_at: state.last_success,
-        update: visible,
+        update: available,
+        phase: phase.to_string(),
+        received_bytes,
+        total_bytes,
+        failure,
+        can_update,
+        show_toast,
     }
 }
 
@@ -255,7 +303,7 @@ pub(crate) async fn panels_for(user: &User) -> laravel::Result<PanelsView> {
     })
 }
 
-async fn owner_workspace(user: &User) -> laravel::Result<LocalWorkspace> {
+pub(super) async fn owner_workspace(user: &User) -> laravel::Result<LocalWorkspace> {
     let workspace = LocalWorkspace::owner().await?;
     if workspace.user_id != user.id {
         laravel::abort!(403);
@@ -263,11 +311,11 @@ async fn owner_workspace(user: &User) -> laravel::Result<LocalWorkspace> {
     Ok(workspace)
 }
 
-fn config_dir() -> laravel::Result<PathBuf> {
+pub(super) fn config_dir() -> laravel::Result<PathBuf> {
     crate::config::services::local_config_dir().ok_or_else(|| laravel::abort(404))
 }
 
-fn load_settings(config: &Path) -> laravel::Result<Settings> {
+pub(super) fn load_settings(config: &Path) -> laravel::Result<Settings> {
     match Settings::load(config) {
         Ok(settings) => Ok(settings),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),

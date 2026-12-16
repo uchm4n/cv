@@ -64,6 +64,7 @@ fn local_app_at(dir: PathBuf) -> Application {
         .with_env("APP_URL", ORIGIN)
         .with_env("STANDALONE_CONFIG_DIR", dir.to_string_lossy().into_owned())
         .with_env("STANDALONE_GENERATION", GENERATION)
+        .with_env("CV_RELEASE_REPOSITORY", "owner/cv")
         .with_env("CV_DISABLE_STARTUP_REGISTRATION", "1")
         .with_env("STANDALONE_CREDENTIAL_LOCATOR", locator)
         .with_env("STANDALONE_CREDENTIAL_TOKEN", "http-token")
@@ -696,6 +697,459 @@ async fn dismiss_update_is_version_bound_and_delegated_to_supervisor(app: Applic
             .any(|message| message.contains("\"dismiss_update\":[1,10,0]")),
         "current dismissal reaches the supervisor through the inbox"
     );
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
+async fn owner_can_stage_and_finish_only_the_shown_release(app: Application) -> laravel::Result<()> {
+    use app::standalone::updates::{self, Failure, Phase, Stage, Target, UpdateNotice, UpdateState};
+
+    let owner = owner().await?;
+    let other_user = User::factory().create().await?;
+    let dir = dir_of();
+    let target = Target::current().expect("supported test target");
+    let packaged = updates::compiled_repository().is_some();
+    let stage = Stage {
+        id: "stage-id-canary-0123456789abcdef".into(),
+        version: "1.10.0".into(),
+        asset: target.asset_name().into(),
+        sha256: [0xab; 32],
+    };
+    let notice = UpdateNotice {
+        version: "1.10.0".into(),
+        notes_url: "https://attacker.example/notes".into(),
+        download_url: "https://attacker.example/download".into(),
+    };
+    updates::save_state(
+        &dir,
+        &UpdateState {
+            notice: Some(notice.clone()),
+            last_success: Some(1_700_000_000),
+            ..Default::default()
+        },
+    )?;
+
+    app.get("/admin/update")
+        .header("accept", "application/json")
+        .await
+        .assert_status(401);
+    app.get("/admin/update")
+        .header("accept", "application/json")
+        .acting_as(&other_user)
+        .await
+        .assert_forbidden();
+
+    let view = app
+        .get("/admin/update")
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .await;
+    view.assert_ok()
+        .assert_json_path("installed_version", env!("CARGO_PKG_VERSION"))
+        .assert_json_path("configured", true)
+        .assert_json_path("enabled", true)
+        .assert_json_path("status", "update_available")
+        .assert_json_path("phase", "idle")
+        .assert_json_path("received_bytes", 0)
+        .assert_json_path("total_bytes", serde_json::Value::Null)
+        .assert_json_path("failure", serde_json::Value::Null)
+        .assert_json_path("can_update", packaged)
+        .assert_json_path("show_toast", true)
+        .assert_json_path("update.version", "1.10.0")
+        .assert_json_path("update.notes_url", "https://github.com/owner/cv/releases/tag/v1.10.0")
+        .assert_json_path(
+            "update.download_url",
+            format!(
+                "https://github.com/owner/cv/releases/download/v1.10.0/{}",
+                target.asset_name()
+            ),
+        )
+        .assert_json_missing_path("stage")
+        .assert_json_missing_path("id");
+    assert!(!view.text().contains("attacker"));
+    assert!(!view.text().contains("stage-id-canary"));
+    assert!(!view.text().contains(&"ab".repeat(32)));
+    if !packaged {
+        assert_eq!(view.json()["can_update"], false, "no-slug builds stay manual-only");
+    }
+
+    let guest = app
+        .post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .header("accept", "application/json")
+        .json(json!({ "action": "download-update", "update_version": "1.10.0" }))
+        .await;
+    guest.assert_status(401);
+
+    let other = app
+        .post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&other_user)
+        .json(json!({ "action": "download-update", "update_version": "1.10.0" }))
+        .await;
+    other.assert_forbidden();
+
+    let malformed = app
+        .post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({ "action": "download-update" }))
+        .await;
+    malformed.assert_status(422).assert_invalid(&["update_version"]);
+    app.post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({ "action": "install-update", "update_version": "v1.10.0" }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["update_version"]);
+
+    let stale = app
+        .post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({ "action": "download-update", "update_version": "1.9.0" }))
+        .await;
+    stale.assert_status(409);
+    app.post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({ "action": "install-update", "update_version": "1.9.0" }))
+        .await
+        .assert_status(409);
+
+    let not_ready = app
+        .post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({ "action": "install-update", "update_version": "1.10.0" }))
+        .await;
+    not_ready.assert_status(409);
+    assert!(
+        !dir.join("generations").join(GENERATION).join("inbox").exists(),
+        "rejected actions never reach the inbox"
+    );
+
+    let mut mismatched = stage.clone();
+    mismatched.version = "1.9.0".into();
+    updates::save_state(
+        &dir,
+        &UpdateState {
+            notice: Some(notice.clone()),
+            phase: Phase::Ready(mismatched),
+            last_success: Some(1_700_000_000),
+            ..Default::default()
+        },
+    )?;
+    app.get("/admin/update")
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .await
+        .assert_ok()
+        .assert_json_path("phase", "idle");
+    app.post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({ "action": "install-update", "update_version": "1.10.0" }))
+        .await
+        .assert_status(409);
+
+    updates::save_state(
+        &dir,
+        &UpdateState {
+            notice: Some(notice.clone()),
+            phase: Phase::Ready(stage.clone()),
+            last_success: Some(1_700_000_000),
+            ..Default::default()
+        },
+    )?;
+    let unavailable_supervisor = app
+        .post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({ "action": "install-update", "update_version": "1.10.0" }))
+        .await;
+    unavailable_supervisor.assert_status(503);
+
+    plant_generation(&dir);
+
+    let staged = app
+        .post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({
+            "action": "download-update",
+            "update_version": "1.10.0",
+            "url": "https://attacker.example/payload",
+            "path": "/attacker/path",
+            "command": "attacker"
+        }))
+        .await;
+    staged.assert_ok().assert_json_path("status", "accepted");
+    assert!(
+        inbox_actions(&dir)
+            .iter()
+            .any(|message| message.contains("\"download_update\":[1,10,0]")),
+        "download command names the shown release"
+    );
+    assert!(inbox_actions(&dir).iter().all(|message| !message.contains("attacker")));
+
+    let accepted = app
+        .post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({
+            "action": "install-update",
+            "update_version": "1.10.0",
+            "url": "https://attacker.example/payload",
+            "path": "/attacker/path",
+            "command": "attacker"
+        }))
+        .await;
+    accepted.assert_ok().assert_json_path("status", "accepted");
+    assert!(
+        inbox_actions(&dir)
+            .iter()
+            .any(|m| m.contains("\"install_update\":[1,10,0]"))
+    );
+    assert!(inbox_actions(&dir).iter().all(|m| !m.contains("attacker")));
+    assert_eq!(
+        updates::load_state(&dir).phase,
+        Phase::Ready(stage),
+        "the HTTP child never performs the transition itself"
+    );
+
+    let ready_view = app
+        .get("/admin/update")
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .await;
+    ready_view
+        .assert_ok()
+        .assert_json_path("phase", "ready")
+        .assert_json_path("show_toast", true)
+        .assert_json_missing_path("stage");
+    assert!(!ready_view.text().contains("stage-id-canary"));
+    assert!(!ready_view.text().contains(&"ab".repeat(32)));
+
+    updates::save_state(
+        &dir,
+        &UpdateState {
+            notice: Some(notice.clone()),
+            phase: Phase::Downloading {
+                id: "download-id-canary".into(),
+                received: 68,
+                total: Some(100),
+            },
+            last_success: Some(1_700_000_000),
+            ..Default::default()
+        },
+    )?;
+    let downloading = app
+        .get("/admin/update")
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .await;
+    downloading
+        .assert_ok()
+        .assert_json_path("phase", "downloading")
+        .assert_json_path("received_bytes", 68)
+        .assert_json_path("total_bytes", 100)
+        .assert_json_path("failure", serde_json::Value::Null)
+        .assert_json_missing_path("id");
+    assert!(!downloading.text().contains("download-id-canary"));
+
+    updates::save_state(
+        &dir,
+        &UpdateState {
+            notice: Some(notice),
+            phase: Phase::Failed(Failure::Package),
+            last_success: Some(1_700_000_000),
+            ..Default::default()
+        },
+    )?;
+    app.get("/admin/update")
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .await
+        .assert_ok()
+        .assert_json_path("phase", "failed")
+        .assert_json_path("failure", "package")
+        .assert_json_path("received_bytes", 0)
+        .assert_json_path("total_bytes", serde_json::Value::Null);
+
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
+async fn later_leaves_settings_action_available(app: Application) -> laravel::Result<()> {
+    use app::standalone::updates::{self, Phase, Stage, Target, UpdateNotice, UpdateState};
+
+    let owner = owner().await?;
+    let dir = dir_of();
+    let target = Target::current().expect("supported test target");
+    let stage = Stage {
+        id: "stage-id-canary-0123456789abcdef".into(),
+        version: "1.10.0".into(),
+        asset: target.asset_name().into(),
+        sha256: [0xcd; 32],
+    };
+    let notice = UpdateNotice {
+        version: "1.10.0".into(),
+        notes_url: "https://attacker.example/notes".into(),
+        download_url: "https://attacker.example/download".into(),
+    };
+    updates::save_state(
+        &dir,
+        &UpdateState {
+            notice: Some(notice),
+            phase: Phase::Ready(stage),
+            last_success: Some(1_700_000_000),
+            ..Default::default()
+        },
+    )?;
+    plant_generation(&dir);
+
+    let dismissed = app
+        .post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({
+            "action": "dismiss-update",
+            "update_version": "1.10.0",
+            "url": "https://attacker.example",
+            "path": "/attacker/path"
+        }))
+        .await;
+    dismissed.assert_ok().assert_json_path("status", "accepted");
+    assert!(
+        inbox_actions(&dir)
+            .iter()
+            .any(|message| message.contains("\"dismiss_update\":[1,10,0]")),
+        "Later is delegated to the supervisor with the version"
+    );
+    assert!(inbox_actions(&dir).iter().all(|message| !message.contains("attacker")));
+    assert_eq!(
+        updates::load_state(&dir).dismissed_version,
+        None,
+        "the web child never writes dismissal itself"
+    );
+
+    let mut state = updates::load_state(&dir);
+    state.dismissed_version = Some("1.10.0".into());
+    updates::save_state(&dir, &state)?;
+
+    let later = app
+        .get("/admin/update")
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .await;
+    later.assert_ok();
+    later
+        .assert_json_path("show_toast", false)
+        .assert_json_path("status", "update_available")
+        .assert_json_path("update.version", "1.10.0")
+        .assert_json_missing_path("stage");
+    later
+        .assert_json_path("phase", "ready")
+        .assert_json_path("update.notes_url", "https://github.com/owner/cv/releases/tag/v1.10.0")
+        .assert_json_path(
+            "update.download_url",
+            format!(
+                "https://github.com/owner/cv/releases/download/v1.10.0/{}",
+                target.asset_name()
+            ),
+        )
+        .assert_json_path("can_update", updates::compiled_repository().is_some());
+    assert!(!later.text().contains("stage-id-canary"));
+    assert!(!later.text().contains(&"cd".repeat(32)));
+    assert!(!later.text().contains("attacker"));
+
+    app.get("/admin/settings")
+        .acting_as(&owner)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("settings.update.status", "update_available")
+        .equals("settings.update.show_toast", false)
+        .equals("settings.update.update.version", "1.10.0");
+
+    Settings::apply_general(&dir, |settings| settings.update_checks_enabled = false).expect("opt out");
+    let opted_out = app
+        .get("/admin/update")
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .await;
+    opted_out
+        .assert_ok()
+        .assert_json_path("enabled", false)
+        .assert_json_path("status", "disabled")
+        .assert_json_path("phase", "idle")
+        .assert_json_path("update", serde_json::Value::Null)
+        .assert_json_path("show_toast", false)
+        .assert_json_path("can_update", false);
+    Settings::apply_general(&dir, |settings| settings.update_checks_enabled = true).expect("opt in");
+
+    updates::save_state(
+        &dir,
+        &UpdateState {
+            notice: Some(UpdateNotice {
+                version: env!("CARGO_PKG_VERSION").into(),
+                notes_url: "https://github.com/owner/cv/releases/tag/v0.1.3".into(),
+                download_url: "https://github.com/owner/cv/releases/download/v0.1.3/cv".into(),
+            }),
+            last_success: Some(1_700_000_000),
+            ..Default::default()
+        },
+    )?;
+    app.get("/admin/update")
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .await
+        .assert_ok()
+        .assert_json_path("status", "up_to_date")
+        .assert_json_path("phase", "idle")
+        .assert_json_path("update", serde_json::Value::Null)
+        .assert_json_path("show_toast", false);
+
+    updates::save_state(
+        &dir,
+        &UpdateState {
+            phase: Phase::Installed {
+                id: "installed-id-canary".into(),
+                version: "9.9.9".into(),
+            },
+            last_success: Some(1_700_000_000),
+            ..Default::default()
+        },
+    )?;
+    let installed = app
+        .get("/admin/update")
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .await;
+    installed
+        .assert_ok()
+        .assert_json_path("phase", "installed")
+        .assert_json_path("installed_version", env!("CARGO_PKG_VERSION"))
+        .assert_json_path("status", "up_to_date")
+        .assert_json_path("update", serde_json::Value::Null)
+        .assert_json_path("show_toast", true)
+        .assert_json_missing_path("stage");
+    assert!(!installed.text().contains("installed-id-canary"));
+    assert!(!installed.text().contains("9.9.9"));
+
     Ok(())
 }
 

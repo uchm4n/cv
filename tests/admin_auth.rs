@@ -22,6 +22,17 @@ async fn guests_are_redirected_to_admin_login(app: Application) {
 }
 
 #[laravel::test]
+async fn hosted_build_has_no_update_route(app: Application) -> laravel::Result<()> {
+    let admin = User::factory().admin().create().await?;
+
+    let hosted = app.get("/admin/update").acting_as(&admin).await;
+    hosted.assert_not_found();
+    app.get("/admin/update").await.assert_not_found();
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn the_admin_login_page_renders(app: Application) {
     let page = app.get("/admin/login").await.assert_ok().assert_inertia();
 

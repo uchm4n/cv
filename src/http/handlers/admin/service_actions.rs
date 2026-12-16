@@ -12,6 +12,7 @@ use crate::standalone::control::{Action, Control};
 use crate::standalone::restore;
 use crate::standalone::settings::Settings;
 use crate::standalone::storage::StorageKind;
+use crate::standalone::updates::{self, Phase, ReleaseKey, Target};
 
 /// Accepted service/browser operation. `id` is an opaque accepted
 /// operation identifier; control actions are fire-and-forget through
@@ -250,6 +251,27 @@ async fn confirm_restore(user: &User, input: &ServiceAction) -> laravel::Result<
     }))
 }
 
+fn update_version_key(input: &ServiceAction) -> laravel::Result<ReleaseKey> {
+    match input.update_version.as_deref().and_then(updates::release_key) {
+        Some(key) => Ok(key),
+        None => {
+            let mut errors = InvalidInput::new();
+            errors.add("update_version", "A valid update version is required.");
+            Err(errors.into())
+        }
+    }
+}
+
+fn shown_release(config: &std::path::Path, key: ReleaseKey) -> Option<(String, Target)> {
+    let runtime = laravel::config().section::<RuntimePaths>().clone();
+    let slug = updates::configured_repository(runtime.release_repository.as_deref())?;
+    let current = updates::current_version()?;
+    let target = Target::current()?;
+    let state = updates::load_state(config);
+    let notice = updates::available_notice(&state, &slug, &current, target)?;
+    (updates::release_key(&notice.version) == Some(key)).then_some((notice.version, target))
+}
+
 pub async fn store(
     Authenticated(user): Authenticated<User>,
     Valid(input): Valid<ServiceAction>,
@@ -268,18 +290,34 @@ pub async fn store(
     let control_action = match action {
         "restart" => Some(Action::Restart),
         "check-updates" => Some(Action::CheckUpdates),
-        "dismiss-update" => match input
-            .update_version
-            .as_deref()
-            .and_then(crate::standalone::updates::release_key)
-        {
-            Some(key) => Some(Action::DismissUpdate(key)),
-            None => {
-                let mut errors = InvalidInput::new();
-                errors.add("update_version", "A valid update version is required.");
-                return Err(errors.into());
+        "dismiss-update" => Some(Action::DismissUpdate(update_version_key(&input)?)),
+        "download-update" => {
+            let key = update_version_key(&input)?;
+            let Some(config) = config.as_deref() else {
+                laravel::abort!(404);
+            };
+            if shown_release(config, key).is_none() {
+                laravel::abort!(409);
             }
-        },
+            Some(Action::DownloadUpdate(key))
+        }
+        "install-update" => {
+            let key = update_version_key(&input)?;
+            let Some(config) = config.as_deref() else {
+                laravel::abort!(404);
+            };
+            let Some((version, target)) = shown_release(config, key) else {
+                laravel::abort!(409);
+            };
+            let ready = matches!(
+                updates::load_state(config).phase,
+                Phase::Ready(stage) if stage.version == version && stage.asset == target.asset_name()
+            );
+            if !ready {
+                laravel::abort!(409);
+            }
+            Some(Action::InstallUpdate(key))
+        }
         "quit" => Some(Action::Quit),
         "open-dashboard" => Some(Action::OpenDashboard),
         "open-logs" => Some(Action::OpenLogs),
