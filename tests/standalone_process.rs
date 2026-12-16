@@ -485,9 +485,11 @@ fn readonly_cwd_with_hostile_env_and_bare_path_still_serves() {
 #[cfg(unix)]
 mod handoff {
     use super::*;
+    use app::services::cv_import;
     use app::standalone::settings;
     use app::standalone::update_download::{stage_dir, verify_staged};
     use app::standalone::updates::{self, Stage, Target, UPDATES_FILE};
+    use laravel::http::client;
     use sha2::{Digest as _, Sha256};
     use std::fs::{self, OpenOptions};
     use std::io::Cursor;
@@ -1532,6 +1534,291 @@ mod handoff {
         assert!(manual_backup.is_file() && manual_json.is_file() && sentinel.is_file());
         assert_eq!(fs::read(&sentinel)?, b"precious sentinel");
         assert!(fs::symlink_metadata(&linked)?.file_type().is_symlink());
+        Ok(())
+    }
+
+    fn copy_install_tree(source: &Path, destination: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        let metadata = fs::symlink_metadata(source)?;
+        if metadata.is_dir() {
+            fs::create_dir_all(destination)?;
+            fs::set_permissions(destination, fs::Permissions::from_mode(metadata.permissions().mode()))?;
+            for entry in fs::read_dir(source)? {
+                let entry = entry?;
+                copy_install_tree(&entry.path(), &destination.join(entry.file_name()))?;
+            }
+        } else if metadata.is_file() {
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(source, destination)?;
+            fs::set_permissions(destination, fs::Permissions::from_mode(metadata.permissions().mode()))?;
+        } else {
+            return Err(format!("install unit contains unsupported entry {}", source.display()).into());
+        }
+        Ok(())
+    }
+
+    fn copy_install_unit(
+        source_exe: &Path,
+        target: Target,
+        applications: &Path,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let source_unit = app::standalone::update_download::install_unit(source_exe, target)
+            .map_err(|_| "CV_TEST_OLD_EXE is not an installation for this target")?;
+        if matches!(target, Target::MacArm64 | Target::MacX64) {
+            let bundle = applications.join("CV.app");
+            copy_install_tree(&source_unit, &bundle)?;
+            Ok(bundle.join("Contents/MacOS/cv-rust"))
+        } else {
+            let installed = applications.join("CV");
+            fs::copy(&source_unit, &installed)?;
+            fs::set_permissions(&installed, fs::Permissions::from_mode(0o755))?;
+            Ok(installed)
+        }
+    }
+
+    fn rehearsal_db(fixture: &Fixture) -> Result<rusqlite::Connection, Box<dyn std::error::Error>> {
+        let conn = rusqlite::Connection::open(&fixture.paths.database)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(conn)
+    }
+
+    fn stage_packaged_release(
+        installed: &Path,
+        slug: &str,
+        target: Target,
+        version: &str,
+        id: &str,
+        asset: &[u8],
+    ) -> Result<Stage, Box<dyn std::error::Error>> {
+        let asset_name = target.asset_name().to_owned();
+        let base = format!("https://github.com/{slug}/releases/download/v{version}");
+        let sums = format!("{:x}  {asset_name}\n", Sha256::digest(asset));
+        let body = asset.to_vec();
+        let installed = installed.to_path_buf();
+        let slug = slug.to_owned();
+        let version = version.to_owned();
+        let id = id.to_owned();
+        let app = app::testing::unseeded().create();
+        let prepared = laravel::testing::__run(app.scope(async move || {
+            let http = client::fake()
+                .with(&format!("{base}/SHA256SUMS"), sums)
+                .with(&format!("{base}/{asset_name}"), client::response().body(body))
+                .prevent_stray_requests();
+            let result =
+                app::standalone::update_download::prepare(&installed, &slug, target, &version, &id, |_, _| Ok(()))
+                    .await;
+            if result.is_ok() {
+                http.assert_sent_count(2);
+            }
+            result
+        }));
+        Ok(prepared?)
+    }
+
+    fn seed_ready_update(
+        fixture: &Fixture,
+        slug: &str,
+        version: &str,
+        stage: &Stage,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let target = Target::current().ok_or("unsupported update target")?;
+        let state = updates::UpdateState {
+            version: 1,
+            last_attempt: Some(updates::now_secs()),
+            notice: Some(updates::UpdateNotice {
+                version: version.to_owned(),
+                notes_url: format!("https://github.com/{slug}/releases/tag/v{version}"),
+                download_url: format!(
+                    "https://github.com/{slug}/releases/download/v{version}/{}",
+                    target.asset_name()
+                ),
+            }),
+            phase: updates::Phase::Ready(stage.clone()),
+            ..Default::default()
+        };
+        updates::save_state(&fixture.roots.config, &state)?;
+        Ok(())
+    }
+
+    fn parse_imported_profile(bytes: Vec<u8>) -> Result<cv_import::ProfileDraft, cv_import::ImportError> {
+        let app = app::testing::unseeded().create();
+        laravel::testing::__run(app.scope(async move || cv_import::parse_profile(&bytes).await))
+    }
+
+    fn generation_owner(config: &Path, generation: &str) -> Result<u32, Box<dyn std::error::Error>> {
+        let marker: serde_json::Value = serde_json::from_slice(&fs::read(
+            generations_dir(config).join(generation).join("generation.json"),
+        )?)?;
+        marker["owner_pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .ok_or_else(|| "generation owner pid is missing".into())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires two locally packaged CV builds"]
+    fn update_release_rehearsal_preserves_saved_profiles() -> Result<(), Box<dyn std::error::Error>> {
+        let old_exe = PathBuf::from(std::env::var_os("CV_TEST_OLD_EXE").ok_or("CV_TEST_OLD_EXE is required")?);
+        let next_asset = PathBuf::from(std::env::var_os("CV_TEST_NEXT_ASSET").ok_or("CV_TEST_NEXT_ASSET is required")?);
+        let next_version = std::env::var("CV_TEST_NEXT_VERSION").map_err(|_| "CV_TEST_NEXT_VERSION is required")?;
+        let target = Target::current().ok_or("unsupported update target")?;
+        let next_key = updates::release_key(&next_version).ok_or("CV_TEST_NEXT_VERSION must be stable semver")?;
+        let parsed_next = semver::Version::parse(&next_version)?;
+        let wrong_version = format!("{}.0.0", parsed_next.major + 1);
+        let next_bytes = fs::read(&next_asset)?;
+        assert!(!next_bytes.is_empty(), "next packaged asset is empty");
+        let slug = updates::compiled_repository().unwrap_or_else(|| "owner/cv".to_owned());
+
+        let _guard = serial_guard();
+        let fixture = fixture();
+        let applications = fixture.home.join("Applications");
+        fs::create_dir_all(&applications)?;
+        let installed = copy_install_unit(&old_exe, target, &applications)?;
+        let mut old = launch(&fixture, &installed);
+        wait_serving(&fixture);
+        let old_generation = active_generation(&fixture.roots.config);
+
+        let profile_id = {
+            let conn = rehearsal_db(&fixture)?;
+            conn.execute(
+                "INSERT INTO cvs (cv_type, profile_name, full_name, role, location, linkedin_url, github_url, summary, work_history, skills, projects, education, certificates, status, created_at, updated_at) VALUES ('full_stack_developer', 'Rehearsal profile', 'Rehearsal User', 'Developer', 'Remote', '', '', 'Before update', '[]', '[]', '[]', '[]', '[]', 1, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+                [],
+            )?;
+            conn.last_insert_rowid() as u64
+        };
+        let manual_backup = fixture.paths.backups.join("manual-backup.sqlite");
+        database::snapshot(&fixture.paths.database, &manual_backup)?;
+        let manual_backup_bytes = fs::read(&manual_backup)?;
+
+        let success_id = "1".repeat(32);
+        let stage = stage_packaged_release(&installed, &slug, target, &next_version, &success_id, &next_bytes)?;
+        assert_eq!(stage.version, next_version);
+        assert_eq!(stage.asset, target.asset_name());
+        assert_eq!(stage.sha256, <[u8; 32]>::from(Sha256::digest(&next_bytes)));
+        seed_ready_update(&fixture, &slug, &next_version, &stage)?;
+
+        let edit = rehearsal_db(&fixture)?;
+        edit.execute(
+            "UPDATE cvs SET summary = ?1, updated_at = ?2 WHERE id = ?3",
+            rusqlite::params!["Saved while waiting", "2026-01-02 00:00:00", profile_id as i64],
+        )?;
+        drop(edit);
+
+        Control::new(fixture.roots.config.clone()).send(Action::InstallUpdate(next_key))?;
+        assert!(
+            poll_until(|| old.exited()),
+            "old supervisor exits for update helper; log:\n{}",
+            supervisor_log(&fixture)
+        );
+        assert!(
+            old.exit_success(),
+            "old supervisor exits cleanly after handoff; log:\n{}",
+            supervisor_log(&fixture)
+        );
+        let successful_recovery = fixture.paths.backups.join("update").join(&success_id);
+        assert!(
+            poll_until(|| {
+                let active = fs::read_to_string(fixture.roots.config.join("active-generation"))
+                    .ok()
+                    .map(|text| text.trim().to_owned());
+                active.is_some_and(|generation| generation != old_generation) && status_text(&fixture).is_some() && {
+                    let state = updates::load_state(&fixture.roots.config);
+                    matches!(
+                        &state.phase,
+                        updates::Phase::Installed { id, version }
+                            if id == &success_id && version == &next_version
+                    ) && state.cleanup.is_none()
+                }
+            }),
+            "updated generation reaches readiness and confirms cleanup; state: {:?}; log:\n{}",
+            updates::load_state(&fixture.roots.config),
+            supervisor_log(&fixture)
+        );
+        let (http, reverb) = wait_serving(&fixture);
+        let new_generation = active_generation(&fixture.roots.config);
+        assert_ne!(new_generation, old_generation);
+        assert!(manual_backup.is_file());
+        assert_eq!(fs::read(&manual_backup)?, manual_backup_bytes);
+        assert!(
+            !successful_recovery.exists(),
+            "successful update removes its recovery files"
+        );
+
+        let new_owner = generation_owner(&fixture.roots.config, &new_generation)?;
+        Control::new(fixture.roots.config.clone()).send(Action::Quit)?;
+        assert!(
+            poll_until(|| {
+                !super::pid_alive(new_owner)
+                    && !connects(http)
+                    && !connects(reverb)
+                    && !fixture.roots.config.join("active-generation").exists()
+            }),
+            "updated supervisor exits cleanly after Quit; log:\n{}",
+            supervisor_log(&fixture)
+        );
+
+        let mut reopened = launch(&fixture, &installed);
+        wait_serving(&fixture);
+        let reopened_profiles = {
+            let conn = rehearsal_db(&fixture)?;
+            app::standalone::backup::read_profiles(&conn)?
+        };
+        let reopened_profile = reopened_profiles
+            .into_iter()
+            .find(|record| record.id == profile_id)
+            .map(|record| record.profile)
+            .ok_or("saved profile survives the update")?;
+        assert_eq!(reopened_profile.summary, "Saved while waiting");
+        assert!(manual_backup.is_file());
+
+        let wrong_id = "2".repeat(32);
+        let wrong_key = updates::release_key(&wrong_version).ok_or("wrong version must be stable semver")?;
+        let wrong_stage = stage_packaged_release(&installed, &slug, target, &wrong_version, &wrong_id, &next_bytes)?;
+        assert_eq!(wrong_stage.version, wrong_version);
+        seed_ready_update(&fixture, &slug, &wrong_version, &wrong_stage)?;
+        let edit = rehearsal_db(&fixture)?;
+        edit.execute(
+            "UPDATE cvs SET summary = ?1, updated_at = ?2 WHERE id = ?3",
+            rusqlite::params!["Saved before failed update", "2026-01-03 00:00:00", profile_id as i64],
+        )?;
+        drop(edit);
+
+        Control::new(fixture.roots.config.clone()).send(Action::InstallUpdate(wrong_key))?;
+        assert!(
+            poll_until(|| reopened.exited()),
+            "reopened supervisor exits for wrong-version update helper; log:\n{}",
+            supervisor_log(&fixture)
+        );
+        assert!(
+            reopened.exit_success(),
+            "reopened supervisor hands off cleanly; log:\n{}",
+            supervisor_log(&fixture)
+        );
+        let helper_pid = match updates::load_state(&fixture.roots.config).phase {
+            updates::Phase::Installing { helper_pid, .. } => helper_pid,
+            other => panic!("wrong-version handoff stays Installing, got {other:?}"),
+        };
+        let failed_recovery = fixture.paths.backups.join("update").join(&wrong_id);
+        let failure_log = format!("Recovery folder: {}", failed_recovery.display());
+        assert!(
+            poll_until(|| { supervisor_log(&fixture).contains(&failure_log) && !super::pid_alive(helper_pid) }),
+            "wrong expected version reports failed startup and keeps recovery; log:\n{}",
+            supervisor_log(&fixture)
+        );
+        assert!(manual_backup.is_file());
+        assert!(
+            !successful_recovery.exists(),
+            "earlier successful attempt stays cleaned"
+        );
+        assert!(failed_recovery.join("database.sqlite").is_file());
+        let recovery_json_path = failed_recovery
+            .join("profiles")
+            .join(format!("profile-{profile_id}.json"));
+        let recovery_json = fs::read(&recovery_json_path)?;
+        let recovered_profile = parse_imported_profile(recovery_json)?;
+        assert_eq!(recovered_profile.summary, "Saved before failed update");
         Ok(())
     }
 }
