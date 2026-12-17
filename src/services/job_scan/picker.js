@@ -201,7 +201,8 @@
             function matchIndexWithin(item, element, selector) {
                 if (!element) return 0;
                 try {
-                    return [...item.querySelectorAll(selector)].indexOf(element);
+                    // The item itself is not in querySelectorAll; the server ignores the index when the item matches.
+                    return Math.max(0, [...item.querySelectorAll(selector)].indexOf(element));
                 } catch {
                     return 0;
                 }
