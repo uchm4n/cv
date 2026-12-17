@@ -63,6 +63,7 @@ export interface ScanSourceCard {
     kind: SourceKind | null;
     needs_browser: boolean;
     has_mapping: boolean;
+    mapping: SourceMapping | null;
     last_fetched_at: string | null;
     last_error: string | null;
     fetched_count: number;
@@ -102,6 +103,8 @@ export interface FieldMapping {
     attr: string | null;
     many: boolean;
     index?: number;
+    children?: boolean;
+    display?: 'comma' | 'space' | 'pipe' | 'badges';
 }
 
 export type MappingFieldName =
@@ -140,7 +143,7 @@ export interface PickerPreviewItem {
     posted_at: string | null;
     employment_type: string | null;
     apply_url: string | null;
-    metadata: Record<string, string>;
+    metadata: Record<string, string[]>;
 }
 
 export interface PickerPreview {
