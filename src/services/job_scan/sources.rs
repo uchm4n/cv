@@ -2,10 +2,11 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
-use laravel::db::Json;
+use laravel::db::{self, Json, values};
 use laravel::http::client;
-use laravel::model::update;
+use laravel::model::{create, update};
 use laravel::time::{Dates, Timestamp, ToSpan};
+use serde::Deserialize;
 use url::Url;
 
 use crate::config::services::Scan as ScanConfig;
@@ -226,7 +227,7 @@ pub async fn execute_fetch_source<S: SourceFetcher>(
         }
     }
 
-    let (inserted, remaining) = insert_candidates(&candidates, &source, &fetched.final_url).await?;
+    let (inserted, remaining) = insert_candidates(&candidates, &source, &mapping, &fetched.final_url).await?;
     state.last_fetched_at = Some(now());
     state.last_error = None;
     if remaining == 0 {
@@ -298,29 +299,26 @@ fn to_candidates(jobs: Vec<MappedJob>, final_url: &Url) -> Vec<Candidate> {
 async fn insert_candidates(
     candidates: &[Candidate],
     source: &ScanSource,
+    mapping: &SourceMapping,
     final_url: &Url,
 ) -> laravel::Result<(usize, usize)> {
     let mut inserted = 0;
     let mut remaining_new = 0;
-    let mut budget = MAX_NEW_PER_FETCH;
 
     for candidate in candidates {
-        let (description, description_html) = crate::services::job_scan::mapping::split_description_html(
+        let captured = crate::services::job_scan::mapping::split_description_html(
             candidate.job.description.clone(),
             candidate.job.description_html.clone(),
         );
 
         if let Some(existing) = Pipeline::first_where(Pipeline::url.eq(candidate.url.as_str())).await? {
-            if let Some(html) = &description_html {
-                backfill_description_html(&existing, description.clone(), html).await?;
-            }
+            refresh_duplicate(&existing, source.id, mapping, &candidate.job, &captured).await?;
             continue;
         }
-        if budget == 0 {
+        if inserted == MAX_NEW_PER_FETCH {
             remaining_new += 1;
             continue;
         }
-        budget -= 1;
 
         let apply_url = candidate
             .job
@@ -331,7 +329,8 @@ async fn insert_candidates(
         for (key, value) in &candidate.job.metadata {
             extra.insert(key.clone(), serde_json::json!(value));
         }
-        if let Some(html) = &description_html {
+        let (description, description_html) = &captured;
+        if let Some(html) = description_html {
             extra.insert("description_html".into(), serde_json::Value::String(html.clone()));
         }
         let payload = JobPayload {
@@ -348,24 +347,23 @@ async fn insert_candidates(
             extra,
         };
 
-        match super::save_pipeline(
-            &candidate.url,
-            &candidate.resolved_url,
-            Some(source.url.as_str()),
-            PipelineStatus::Fetched,
-            Some(&payload),
-            None,
-            Some(source.id),
-        )
+        // An upsert here could overwrite a row inserted and claimed since the lookup.
+        match create!(Pipeline {
+            url: candidate.url.as_str(),
+            original_url: candidate.resolved_url.as_str(),
+            source_url: Some(source.url.clone()),
+            status: PipelineStatus::Fetched,
+            payload: Some(serde_json::to_value(&payload)?),
+            fetched_at: Some(now()),
+            source_id: Some(source.id),
+        })
         .await
         {
             Ok(_) => inserted += 1,
             Err(error) => {
                 // A concurrent tick may have inserted the same URL first.
-                if Pipeline::first_where(Pipeline::url.eq(candidate.url.as_str()))
-                    .await?
-                    .is_some()
-                {
+                if let Some(existing) = Pipeline::first_where(Pipeline::url.eq(candidate.url.as_str())).await? {
+                    refresh_duplicate(&existing, source.id, mapping, &candidate.job, &captured).await?;
                     continue;
                 }
                 return Err(error);
@@ -376,43 +374,64 @@ async fn insert_candidates(
     Ok((inserted, remaining_new))
 }
 
-/// Upgrade an already-staged row with freshly captured description HTML
-/// (and a description text when the row has none). Status and error are
-/// preserved via the shared pipeline writer.
-async fn backfill_description_html(
+async fn refresh_duplicate(
     existing: &Pipeline,
-    description: Option<String>,
-    html: &str,
+    source_id: i64,
+    mapping: &SourceMapping,
+    job: &MappedJob,
+    (description, html): &(Option<String>, Option<String>),
 ) -> laravel::Result<()> {
-    let Some(payload_value) = &existing.payload else {
-        return Ok(());
-    };
-    let Ok(mut payload) = serde_json::from_value::<JobPayload>(payload_value.clone()) else {
-        return Ok(());
-    };
-    if payload.extra.contains_key("description_html") {
+    if html.is_none() && mapping.metadata.is_empty() {
         return Ok(());
     }
-
-    if payload.description.is_none() {
-        payload.description = description;
-    }
-    payload
-        .extra
-        .insert("description_html".into(), serde_json::Value::String(html.to_string()));
-
-    super::save_pipeline(
-        &existing.url,
-        &existing.original_url,
-        existing.source_url.as_deref(),
-        existing.status,
-        Some(&payload),
-        existing.error.as_deref(),
-        existing.source_id,
-    )
-    .await?;
-
-    Ok(())
+    db::transaction_with_attempts(3, async |_| {
+        let Some(row) = db::table("pipelines")
+            .filter(db::col("id").eq(existing.id))
+            .lock_for_update()
+            .first::<Pipeline>()
+            .await?
+        else {
+            return Ok(());
+        };
+        let Some(value) = row.payload else {
+            return Ok(());
+        };
+        if JobPayload::deserialize(&value).is_err() {
+            return Ok(());
+        }
+        let serde_json::Value::Object(mut payload) = value.clone() else {
+            return Ok(());
+        };
+        if let Some(html) = html
+            && !payload.contains_key("description_html")
+        {
+            if payload.get("description").is_none_or(serde_json::Value::is_null) {
+                payload.insert("description".into(), serde_json::json!(description));
+            }
+            payload.insert("description_html".into(), html.clone().into());
+        }
+        if row.source_id == Some(source_id)
+            && row.status == PipelineStatus::Fetched
+            && row.evaluation_started_at.is_none()
+        {
+            for key in mapping.metadata.keys() {
+                if let Some(values) = job.metadata.get(key) {
+                    payload.insert(key.clone(), serde_json::json!(values));
+                } else {
+                    payload.remove(key);
+                }
+            }
+        }
+        let patched = serde_json::Value::Object(payload);
+        if patched != value {
+            db::table("pipelines")
+                .filter(db::col("id").eq(row.id))
+                .update(values! { payload: patched })
+                .await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 fn fetch_error_message(error: &FetchError) -> String {
@@ -563,4 +582,41 @@ fn no_op() -> FetchOutcome {
 
 fn now() -> Timestamp {
     laravel::now().timestamp()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laravel::testing::prelude::*;
+    use serde_json::json;
+
+    #[laravel::test(app = crate::testing::create)]
+    async fn picker_refresh_rechecks_stale_row(_app: Application) -> laravel::Result<()> {
+        let source = ScanSource::factory().create().await?;
+        let before = json!({"page_type":"job","raw_text":"","cities":["Paris"]});
+        let stale = create!(Pipeline {
+            url: "https://example.com/1",
+            original_url: "https://example.com/1",
+            source_id: Some(source.id),
+            status: PipelineStatus::Fetched,
+            payload: Some(before.clone()),
+        })
+        .await?;
+        let mut claimed = Pipeline::find_or_fail(stale.id).await?;
+        update!(claimed {
+            evaluation_started_at: Some(now())
+        })
+        .await?;
+        let mapping = serde_json::from_value(json!({
+            "kind":"html","version":3,"list":"article","fields":{"url":{"select":"a","attr":"href"}},
+            "metadata":{"cities":{"select":"i"}}
+        }))?;
+        let body = "<article><a href='/1'>Dev</a><i>Boston</i></article>";
+        let job = replay(&mapping, body, &Url::parse(&stale.url).unwrap()).pop().unwrap();
+        assert_eq!(job.metadata["cities"], ["Boston"]);
+        refresh_duplicate(&stale, source.id, &mapping, &job, &(None, None)).await?;
+        let after = Pipeline::find_or_fail(stale.id).await?.payload.unwrap();
+        assert_eq!(after["cities"], before["cities"]);
+        Ok(())
+    }
 }

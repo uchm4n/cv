@@ -3339,6 +3339,98 @@ async fn json_embedded_html_description_is_split_into_text_and_sanitized_html(
     Ok(())
 }
 
+async fn refresh_source() -> laravel::Result<ScanSource> {
+    let mapping = serde_json::from_value(serde_json::json!({
+        "kind": "html", "list": "article", "version": 3,
+        "fields": {"url":{"select":"a","attr":"href"}, "description":{"select":"p"}},
+        "metadata": {"cities":{"select":"i","many":true}, "expired":{"select":"b"}}
+    }))?;
+    insert_source(base_url().as_str(), Some(SourceKind::Html), Some(mapping), None).await
+}
+
+#[laravel::test]
+async fn picker_refresh_replaces_only_current_keys(_app: Application) -> laravel::Result<()> {
+    let source = refresh_source().await?;
+    let first = "<article><a href='/1'>Dev</a><i>Paris</i><b>old</b></article>";
+    let second = "<article><a href='/1'>Dev</a><i>Boston</i><p>New description</p></article>";
+    let fetcher = FakeSourceFetcher::new(vec![
+        Ok(source_fetch(first, "text/html")),
+        Err(FetchError::Status(503)),
+        Ok(source_fetch("<html></html>", "text/html")),
+        Ok(source_fetch("<article><a href='/2'>Other</a></article>", "text/html")),
+        Ok(source_fetch(second, "text/html")),
+    ]);
+    assert_eq!(execute_fetch_source(&source, &fetcher, false).await?.inserted, 1);
+    let mut row = source_pipelines(source.id).await?.pop().unwrap();
+    let mut before = row.payload.clone().unwrap();
+    assert_eq!(before["cities"], serde_json::json!(["Paris"]));
+    assert_eq!(before["expired"], serde_json::json!(["old"]));
+    before["unrelated"] = serde_json::json!({"keep": true});
+    update!(row {
+        payload: Some(before.clone())
+    })
+    .await?;
+    for expected in [0, 0, 1] {
+        let source = ScanSource::find_or_fail(source.id).await?;
+        assert_eq!(execute_fetch_source(&source, &fetcher, false).await?.inserted, expected);
+        assert_eq!(Pipeline::find_or_fail(row.id).await?.payload.as_ref(), Some(&before));
+    }
+    let source = ScanSource::find_or_fail(source.id).await?;
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+    assert_eq!(outcome.inserted, 0);
+    let refreshed = Pipeline::find_or_fail(row.id).await?;
+    let after = refreshed.payload.unwrap();
+    assert_eq!(after["cities"], serde_json::json!(["Boston"]));
+    assert!(after.get("expired").is_none());
+    assert_eq!(after["unrelated"], before["unrelated"]);
+    assert_eq!(after["description"], "New description");
+    assert!(after["description_html"].as_str().unwrap().contains("New description"));
+    assert_eq!(refreshed.fetched_at, row.fetched_at);
+    assert_eq!(refreshed.updated_at, row.updated_at);
+    Ok(())
+}
+
+#[laravel::test]
+async fn picker_refresh_preserves_history(_app: Application) -> laravel::Result<()> {
+    let source = refresh_source().await?;
+    let foreign = ScanSource::factory().create().await?;
+    let mut before = serde_json::to_value(staged_payload(None))?;
+    before["cities"] = serde_json::json!(["Paris"]);
+    let mut body = String::new();
+    let mut rows = Vec::new();
+    for (id, owner, status, started) in [
+        (1, &foreign, PipelineStatus::Fetched, None),
+        (2, &source, PipelineStatus::Evaluated, None),
+        (3, &source, PipelineStatus::Fetched, Some(laravel::now().timestamp())),
+    ] {
+        let url = format!("https://example.com/{id}");
+        let mut row = insert_pipeline_for(owner, &url, status, None, started).await?;
+        update!(row {
+            payload: Some(before.clone()),
+            error: Some("keep".to_string())
+        })
+        .await?;
+        rows.push(row);
+        body.push_str(&format!(
+            "<article><a href='{url}'>Dev</a><i>Boston</i><p>New description</p></article>"
+        ));
+    }
+    let fetcher = FakeSourceFetcher::new(vec![Ok(source_fetch(&body, "text/html"))]);
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+    assert_eq!(outcome.inserted, 0);
+    for row in rows {
+        let refreshed = Pipeline::find_or_fail(row.id).await?;
+        let after = refreshed.payload.unwrap();
+        assert_eq!(after["cities"], before["cities"]);
+        assert!(after["description_html"].as_str().unwrap().contains("New description"));
+        assert_eq!(refreshed.status, row.status);
+        assert_eq!(refreshed.error, row.error);
+        assert_eq!(refreshed.evaluation_started_at, row.evaluation_started_at);
+        assert_eq!(refreshed.fetched_at, row.fetched_at);
+    }
+    Ok(())
+}
+
 #[laravel::test]
 async fn replay_backfills_description_html_on_existing_rows(_app: Application) -> laravel::Result<()> {
     let mut stored = mapping(
