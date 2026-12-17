@@ -411,6 +411,21 @@ fn replay_xml_preserves_repeated_metadata_elements_and_attributes() {
 }
 
 #[test]
+fn replay_xml_single_metadata_respects_empty_first_match() {
+    let mapping: SourceMapping = serde_json::from_value(serde_json::json!({
+        "kind": "xml", "list": "jobs/job", "fields": {},
+        "metadata": {"first": {"select": "location"}, "all": {"select": "location", "many": true}}
+    }))
+    .unwrap();
+    for empty in ["<location></location>", "<location/>"] {
+        let raw = format!("<jobs><job>{empty}<location>Paris</location></job></jobs>");
+        let jobs = replay(&mapping, &raw, &base_url());
+        assert!(!jobs[0].metadata.contains_key("first"), "{empty}");
+        assert_eq!(jobs[0].metadata["all"], ["Paris"]);
+    }
+}
+
+#[test]
 fn mapping_without_new_fields_deserializes_with_defaults() {
     let mapping: SourceMapping =
         serde_json::from_str(r#"{"kind":"json","list":"/jobs","fields":{"title":{"select":"/title"}}}"#).unwrap();

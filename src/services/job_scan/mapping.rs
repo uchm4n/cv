@@ -682,11 +682,15 @@ fn replay_xml(mapping: &SourceMapping, raw: &str) -> Vec<MappedJob> {
                     jobs.push(empty_job());
                 } else if let Some(item) = &mut current {
                     for (key, segments, attr) in &specs {
-                        if let Some(attr) = attr
-                            && path.len() >= list_path.len()
-                            && path[list_path.len()..] == segments[..]
-                            && let Some(value) = attr_value(&e, attr)
-                        {
+                        if path.get(list_path.len()..) != Some(segments.as_slice()) {
+                            continue;
+                        }
+                        let value = match attr {
+                            Some(attr) => attr_value(&e, attr),
+                            None if matches!(key, XmlKey::Meta(_)) => Some(String::new()),
+                            None => None,
+                        };
+                        if let Some(value) = value {
                             xml_commit(item, key.clone(), value);
                         }
                     }
