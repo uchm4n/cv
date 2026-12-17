@@ -3,6 +3,7 @@ import { Link, usePage } from '@inertiajs/react';
 import { CalendarClock, FilePenLine, FileText, LayoutDashboard, LogOut, Settings } from 'lucide-react';
 import type { ReactNode } from 'react';
 
+import UpdateControls from '@/components/admin/settings/UpdateControls';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 import type { SharedData } from '@/types';
@@ -57,7 +58,7 @@ function initials(name: string) {
 }
 
 export default function AdminLayout({ active, children }: AdminLayoutProps) {
-    const { auth, status, local_standalone, update_version } = usePage<SharedData>().props;
+    const { auth, status, local_standalone } = usePage<SharedData>().props;
     const user = auth.user;
     const navItems = local_standalone ? [...baseNavItems, settingsNavItem] : baseNavItems;
 
@@ -149,17 +150,9 @@ export default function AdminLayout({ active, children }: AdminLayoutProps) {
                         {status}
                     </div>
                 )}
-                {update_version && (
-                    <div className="border-b border-accent-foreground/15 bg-accent px-4 py-2 text-sm text-accent-foreground">
-                        Update {update_version} is available.{' '}
-                        <Link href="/admin/settings" className="font-medium underline underline-offset-2">
-                            Review it in Settings
-                        </Link>{' '}
-                        — updates are never installed automatically.
-                    </div>
-                )}
                 <main className="p-4 sm:p-6 lg:p-8">{children}</main>
             </div>
+            {local_standalone && user && active !== 'settings' && <UpdateControls />}
         </div>
     );
 }

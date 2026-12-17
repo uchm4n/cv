@@ -13,7 +13,6 @@ export type SharedData = {
     auth: { user: User | null };
     local_password: boolean;
     local_standalone: boolean;
-    update_version: string | null;
 };
 
 export type CvType = 'full_stack_developer' | 'ai_developer' | 'custom';

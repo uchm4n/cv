@@ -118,6 +118,8 @@ pub fn routes(route: &mut Router) {
             #[cfg(feature = "standalone")]
             route.patch("/settings/{section}", admin::settings::update);
             #[cfg(feature = "standalone")]
+            route.get("/update", admin::updates::show);
+            #[cfg(feature = "standalone")]
             route.post("/service-actions", admin::service_actions::store);
             #[cfg(feature = "standalone")]
             route.get(

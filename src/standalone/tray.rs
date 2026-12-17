@@ -544,7 +544,9 @@ fn action_id(action: Action) -> &'static str {
         | Action::InspectWorkspace
         | Action::ConfirmRestore
         | Action::CheckUpdates
-        | Action::DismissUpdate => {
+        | Action::DownloadUpdate(_)
+        | Action::InstallUpdate(_)
+        | Action::DismissUpdate(_) => {
             unreachable!("settings-only actions")
         }
         Action::ToggleStartup => "toggle_startup",

@@ -1,19 +1,18 @@
-## CV __VERSION__
+## __VERSION__
 
 <!-- Maintainer: replace the placeholder highlights below with the reviewed
      changes for this version before publishing this draft. Do not add
      links to private repositories or commits. -->
-
-### Highlights
-
-- _Add the reviewed highlights for this release here._
 
 ### Download and verify
 
 Download the binary for your platform from this release, then verify it
 against `SHA256SUMS` before installing — see
 https://github.com/__REPOSITORY__/blob/__TAG__/INSTALL.md for the exact
-commands. `THIRD_PARTY_NOTICES.md` contains the full license texts.
+commands. `SHA256SUMS` is published in the same release and confirms the
+download matches the published asset (detecting corruption or a modified
+download); it does not independently prove publisher identity.
+`THIRD_PARTY_NOTICES.md` contains the full license texts.
 
 | File | Platform |
 | --- | --- |
@@ -31,8 +30,10 @@ commands. `THIRD_PARTY_NOTICES.md` contains the full license texts.
   need GTK 3 / libappindicator for full tray support and degrade
   gracefully without them.
 
-### Upgrading and rollback
+### Upgrading and recovery
 
-Back up your workspace from within the app before upgrading. To roll
-back, reinstall the previous version's binary from its release page;
-your backup can be restored from the app.
+People on older builds must install this updater-enabled release
+manually: download the asset for your platform, verify it against
+`SHA256SUMS`, quit CV completely, and replace the old app or binary. Your
+data stays in place. Create a workspace backup from within the app before
+upgrading.

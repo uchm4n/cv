@@ -30,23 +30,12 @@ impl inertia::Middleware for HandleInertiaRequests {
         #[cfg(not(feature = "standalone"))]
         let local_standalone = false;
 
-        // A visible update notice version for the admin chrome banner.
-        // Version string only; links live on the Settings About surface.
-        #[cfg(feature = "standalone")]
-        let update_version = crate::config::services::local_config_dir().and_then(|config| {
-            crate::standalone::updates::visible_notice(&crate::standalone::updates::load_state(&config))
-                .map(|notice| notice.version)
-        });
-        #[cfg(not(feature = "standalone"))]
-        let update_version: Option<String> = None;
-
         Ok(props! {
             name => laravel::config().app.name.clone(),
             status => request.session().ok().and_then(|session| session.get::<String>("status")),
             auth => json!({ "user": user }),
             local_password => local_password,
             local_standalone => local_standalone,
-            update_version => update_version,
         })
     }
 

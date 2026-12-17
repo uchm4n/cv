@@ -168,9 +168,34 @@ fn snapshot_inner(source: &Path, destination: &Path) -> Result<(), StandaloneErr
 /// and equally fatal); pending migrations run only behind a verified
 /// snapshot; an interrupted migration refuses to open again automatically.
 pub fn initialize(paths: &Paths, child: &ChildConfig) -> Result<(), StandaloneError> {
+    initialize_inner(paths, child, None)
+}
+
+/// Initialize the live database for a self-update handoff, reusing the
+/// attempt's already-verified snapshot instead of taking a second copy.
+/// Missing data, a non-ready installation, an unfinished recovery or an
+/// invalid snapshot are refused before any bootstrap or migration.
+pub fn initialize_for_update(paths: &Paths, child: &ChildConfig, snapshot: &Path) -> Result<(), StandaloneError> {
+    initialize_inner(paths, child, Some(snapshot))
+}
+
+fn initialize_inner(paths: &Paths, child: &ChildConfig, update_snapshot: Option<&Path>) -> Result<(), StandaloneError> {
     let state = settings::installation_state(&paths.config)?;
     let database_exists = fs::symlink_metadata(&paths.database).is_ok();
     let recovery = read_recovery(paths)?;
+
+    if let Some(snapshot) = update_snapshot {
+        if !database_exists {
+            return Err(StandaloneError::DatabaseMissing);
+        }
+        if state != InstallationState::Ready {
+            return Err(StandaloneError::InvalidDatabase);
+        }
+        if recovery.as_ref().is_some_and(|recovery| recovery.state != "complete") {
+            return Err(StandaloneError::UpgradeInterrupted);
+        }
+        verify_snapshot(snapshot)?;
+    }
 
     if !database_exists {
         if state == InstallationState::Ready || recovery.is_some() {
@@ -216,21 +241,25 @@ pub fn initialize(paths: &Paths, child: &ChildConfig) -> Result<(), StandaloneEr
 
     settings::ensure_installation(&paths.config)?;
     let old_version = ran.last().cloned();
-    let snapshot_path = match &recovery {
-        Some(recovery) if recovery.state == "snapshotted" => {
-            let snapshot_path = recovery
-                .snapshot
-                .as_ref()
-                .map(PathBuf::from)
-                .ok_or(StandaloneError::SnapshotFailed)?;
-            // Resume only behind the already-verified snapshot.
-            verify_database(&open_read_write(&snapshot_path)?)?;
-            snapshot_path
-        }
-        _ => {
-            let destination = unique_snapshot_path(paths);
-            snapshot(&paths.database, &destination)?;
-            destination
+    let snapshot_path = if let Some(snapshot) = update_snapshot {
+        snapshot.to_path_buf()
+    } else {
+        match &recovery {
+            Some(recovery) if recovery.state == "snapshotted" => {
+                let snapshot_path = recovery
+                    .snapshot
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .ok_or(StandaloneError::SnapshotFailed)?;
+                // Resume only behind the already-verified snapshot.
+                verify_database(&open_read_write(&snapshot_path)?)?;
+                snapshot_path
+            }
+            _ => {
+                let destination = unique_snapshot_path(paths);
+                snapshot(&paths.database, &destination)?;
+                destination
+            }
         }
     };
 
@@ -481,6 +510,26 @@ pub fn recorded_snapshot(paths: &Paths) -> Result<Option<PathBuf>, StandaloneErr
     Ok(read_recovery(paths)?.and_then(|recovery| recovery.snapshot.map(PathBuf::from)))
 }
 
+/// Clear the update attempt's completed snapshot reference after success.
+/// Only a completed record for this database pointing at exactly `snapshot`
+/// is touched; any other reference and the snapshot file itself stay intact.
+pub fn forget_update_snapshot(paths: &Paths, snapshot: &Path) -> Result<(), StandaloneError> {
+    let Some(mut recovery) = read_recovery(paths)? else {
+        return Ok(());
+    };
+    let matches = recovery.state == "complete"
+        && Path::new(&recovery.database) == paths.database.as_path()
+        && recovery
+            .snapshot
+            .as_deref()
+            .is_some_and(|recorded| Path::new(recorded) == snapshot);
+    if !matches {
+        return Ok(());
+    }
+    recovery.snapshot = None;
+    write_recovery_file(paths, &recovery)
+}
+
 /// Verify a recorded snapshot file (integrity + foreign keys) before it
 /// is ever offered as a restore point.
 pub fn verify_snapshot(path: &Path) -> Result<(), StandaloneError> {
@@ -517,7 +566,11 @@ fn write_recovery(
         database: paths.database.to_string_lossy().into_owned(),
         snapshot: snapshot.map(|path| path.to_string_lossy().into_owned()),
     };
-    let mut bytes = serde_json::to_vec_pretty(&recovery).map_err(|_| StandaloneError::InvalidDatabase)?;
+    write_recovery_file(paths, &recovery)
+}
+
+fn write_recovery_file(paths: &Paths, recovery: &RecoveryFile) -> Result<(), StandaloneError> {
+    let mut bytes = serde_json::to_vec_pretty(recovery).map_err(|_| StandaloneError::InvalidDatabase)?;
     bytes.push(b'\n');
     Ok(settings::write_private_atomic(&recovery_path(paths), &bytes)?)
 }

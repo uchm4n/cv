@@ -100,23 +100,27 @@ pub struct ProfileFile {
 
 impl ProfileFile {
     pub fn from_cv(cv: &Cv) -> Self {
+        Self::from_draft(ProfileDraft {
+            profile_name: cv.profile_name.clone(),
+            full_name: cv.full_name.clone(),
+            role: cv.role.clone(),
+            location: cv.location.clone(),
+            linkedin_url: cv.linkedin_url.clone(),
+            github_url: cv.github_url.clone(),
+            summary: cv.summary.clone(),
+            work_history: cv.work_history.0.clone(),
+            skills: cv.skills.0.clone(),
+            projects: cv.projects.0.clone(),
+            education: cv.education.0.clone(),
+            certificates: cv.certificates.0.clone(),
+        })
+    }
+
+    pub fn from_draft(profile: ProfileDraft) -> Self {
         Self {
             format: FORMAT.to_owned(),
             version: VERSION,
-            profile: ProfileDraft {
-                profile_name: cv.profile_name.clone(),
-                full_name: cv.full_name.clone(),
-                role: cv.role.clone(),
-                location: cv.location.clone(),
-                linkedin_url: cv.linkedin_url.clone(),
-                github_url: cv.github_url.clone(),
-                summary: cv.summary.clone(),
-                work_history: cv.work_history.0.clone(),
-                skills: cv.skills.0.clone(),
-                projects: cv.projects.0.clone(),
-                education: cv.education.0.clone(),
-                certificates: cv.certificates.0.clone(),
-            },
+            profile,
         }
     }
 }

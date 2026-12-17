@@ -27,6 +27,8 @@ pub mod scans;
 pub mod service_actions;
 #[cfg(feature = "standalone")]
 pub mod settings;
+#[cfg(feature = "standalone")]
+pub mod updates;
 
 /// Whether an AI destination is usable right now, shared by the
 /// hosted and standalone handlers that gate entry points on it.

@@ -79,7 +79,7 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
 }
 
 // Resolve even missing leaves against their nearest real ancestor.
-fn checked(path: &Path) -> Result<PathBuf> {
+pub(super) fn checked(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return Err(unsafe_path());
     }
@@ -366,7 +366,7 @@ pub(super) fn relocate_at(
     result
 }
 
-fn private_dir(path: &Path) -> io::Result<()> {
+pub(super) fn private_dir(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -517,7 +517,7 @@ fn tree(source: &Path, dest: &Path, pinned: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-fn digest(path: &Path) -> io::Result<[u8; 32]> {
+pub(super) fn digest(path: &Path) -> io::Result<[u8; 32]> {
     let mut hash = Sha256::new();
     io::copy(&mut File::open(path)?, &mut hash)?;
     Ok(hash.finalize().into())

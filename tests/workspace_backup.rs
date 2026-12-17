@@ -3,9 +3,11 @@
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use app::services::cv_import;
 use app::standalone::backup::{self, Manifest, Records};
 use app::standalone::settings::{AiPreferences, InstallationSecrets, Settings};
-use app::standalone::{Paths, Roots};
+use app::standalone::{Paths, Roots, update_install};
+use laravel::testing::prelude::*;
 use sha2::{Digest as _, Sha256};
 
 struct Fixture {
@@ -127,12 +129,12 @@ fn fixture() -> Fixture {
     )
     .expect("workspace");
     conn.execute(
-        "INSERT INTO cvs VALUES (1, 'full_stack_developer', 'Main profile', NULL, 'Real Applicant', 'Developer', 'Tbilisi', '', '', 'Summary text', ?1, '[]', '[]', '[]', '[]', 1, NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        "INSERT INTO cvs VALUES (1, 'full_stack_developer', 'Same profile', NULL, 'Real Applicant', 'Developer', 'Tbilisi', '', '', 'Summary text', ?1, '[]', '[]', '[]', '[]', 1, NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
         rusqlite::params![work],
     )
     .expect("base cv");
     conn.execute(
-        "INSERT INTO cvs VALUES (2, 'full_stack_developer', 'Tailored for Acme', 1, 'Real Applicant', 'Developer', 'Tbilisi', '', '', 'Tailored summary', ?1, '[]', '[]', '[]', '[]', 0, 10, '2026-01-02 00:00:00', '2026-01-02 00:00:00')",
+        "INSERT INTO cvs VALUES (2, 'full_stack_developer', 'Same profile', 1, 'Real Applicant', 'Developer', 'Tbilisi', '', '', 'Tailored summary', ?1, '[]', '[]', '[]', '[]', 0, 10, '2026-01-02 00:00:00', '2026-01-02 00:00:00')",
         rusqlite::params![empty_list],
     )
     .expect("tailored cv");
@@ -436,4 +438,212 @@ fn archive_includes_reviewable_history() {
     assert!(entries.contains(&"files/intro_media/intro.mp4".to_string()));
     assert!(!entries.iter().any(|name| name.contains("evil-link")));
     assert!(!entries.iter().any(|name| name.contains("other.txt")));
+}
+
+#[laravel::test]
+async fn update_profiles_import_from_last_saved_snapshot(_app: Application) -> laravel::Result<()> {
+    let fixture = fixture();
+    let paths = &fixture.paths;
+    let canaries = &fixture.canaries;
+    let id = "11111111111111111111111111111111";
+
+    let wal = rusqlite::Connection::open(&paths.database).expect("wal connection");
+    wal.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+        .expect("enable wal");
+    wal.execute(
+        "UPDATE cvs SET summary = ?1 WHERE id = 1",
+        rusqlite::params!["Saved after download"],
+    )
+    .expect("late edit in WAL");
+
+    let snapshot = update_install::save_recovery(paths, id).await?;
+    drop(wal);
+    assert_eq!(snapshot, paths.backups.join("update").join(id).join("database.sqlite"));
+
+    let snapshot_conn = rusqlite::Connection::open_with_flags(&snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("snapshot opens read-only");
+    let saved_summary: String = snapshot_conn
+        .query_row("SELECT summary FROM cvs WHERE id = 1", [], |row| row.get(0))
+        .expect("snapshot captured late WAL edit");
+    assert_eq!(saved_summary, "Saved after download");
+    drop(snapshot_conn);
+
+    let profiles_dir = paths.backups.join("update").join(id).join("profiles");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&profiles_dir)
+        .expect("profiles dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 2);
+    assert_eq!(
+        files[0].file_name().and_then(|name| name.to_str()),
+        Some("profile-1.json")
+    );
+    assert_eq!(
+        files[1].file_name().and_then(|name| name.to_str()),
+        Some("profile-2.json")
+    );
+    let first = std::fs::read(&files[0]).expect("first profile");
+    let second = std::fs::read(&files[1]).expect("second profile");
+
+    assert_eq!(cv_import::parse_profile(&first).await?.summary, "Saved after download");
+    assert!(cv_import::parse_profile(&second).await.is_ok());
+    let first_draft = cv_import::parse_profile(&first).await?;
+    let second_draft = cv_import::parse_profile(&second).await?;
+    assert_eq!(first_draft.profile_name, "Same profile");
+    assert_eq!(second_draft.profile_name, "Same profile");
+    assert_eq!(second_draft.summary, "Tailored summary");
+    let json: serde_json::Value = serde_json::from_slice(&first).expect("profile json");
+    assert_eq!(json["format"], "cv.profile");
+    assert_eq!(json["version"], 1);
+    assert!(json["profile"].get("pipeline_id").is_none());
+    assert!(
+        canaries
+            .iter()
+            .all(|secret| !json.to_string().contains(secret.as_str()))
+    );
+    let second_json: serde_json::Value = serde_json::from_slice(&second).expect("second profile json");
+    assert!(
+        fixture
+            .canaries
+            .iter()
+            .all(|secret| !second_json.to_string().contains(secret.as_str()))
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn update_recovery_is_all_or_stop(_app: Application) -> laravel::Result<()> {
+    let empty = fixture();
+    let empty_conn = rusqlite::Connection::open(&empty.paths.database).expect("empty db");
+    empty_conn.execute("DELETE FROM cvs", []).expect("clear cvs");
+    drop(empty_conn);
+    let empty_id = "22222222222222222222222222222222";
+    let empty_snapshot = update_install::save_recovery(&empty.paths, empty_id).await?;
+    assert_eq!(
+        empty_snapshot,
+        empty
+            .paths
+            .backups
+            .join("update")
+            .join(empty_id)
+            .join("database.sqlite")
+    );
+    let empty_profile_count = std::fs::read_dir(empty.paths.backups.join("update").join(empty_id).join("profiles"))
+        .expect("empty profiles dir")
+        .count();
+    assert_eq!(empty_profile_count, 0);
+
+    let oversized_fixture = fixture();
+    let older_id = "33333333333333333333333333333333";
+    let older_snapshot = update_install::save_recovery(&oversized_fixture.paths, older_id).await?;
+    let older_profile = oversized_fixture
+        .paths
+        .backups
+        .join("update")
+        .join(older_id)
+        .join("profiles/profile-1.json");
+    let oversized_conn = rusqlite::Connection::open(&oversized_fixture.paths.database).expect("oversized db");
+    oversized_conn
+        .execute(
+            "INSERT INTO cvs VALUES (3, 'full_stack_developer', 'Same profile', NULL, 'Real Applicant', 'Developer', 'Tbilisi', '', '', ?1, '[]', '[]', '[]', '[]', '[]', 0, NULL, '2026-01-03 00:00:00', '2026-01-03 00:00:00')",
+            rusqlite::params!["x".repeat(cv_import::MAX_BYTES)],
+        )
+        .expect("oversized cv");
+    drop(oversized_conn);
+    let oversized_id = "44444444444444444444444444444444";
+    let oversized_export = update_install::save_recovery(&oversized_fixture.paths, oversized_id).await;
+    assert!(
+        !oversized_fixture
+            .paths
+            .backups
+            .join("update")
+            .join(oversized_id)
+            .join("profiles/profile-3.json")
+            .exists()
+    );
+    assert!(older_snapshot.is_file() && older_profile.is_file());
+
+    let blocked_fixture = fixture();
+    let blocked_id = "55555555555555555555555555555555";
+    let blocked_dir = blocked_fixture.paths.backups.join("update").join(blocked_id);
+    std::fs::create_dir_all(&blocked_dir).expect("existing attempt dir");
+    let sentinel = blocked_dir.join("sentinel.txt");
+    std::fs::write(&sentinel, b"untouched").expect("sentinel");
+    let blocked_export = update_install::save_recovery(&blocked_fixture.paths, blocked_id).await;
+    assert!(oversized_export.is_err() && blocked_export.is_err());
+    assert_eq!(std::fs::read(&sentinel).expect("sentinel read"), b"untouched");
+    assert!(!blocked_dir.join("database.sqlite").exists());
+
+    let existing = fixture();
+    let existing_id = "66666666666666666666666666666666";
+    let existing_snapshot = update_install::save_recovery(&existing.paths, existing_id).await?;
+    let snapshot_before = std::fs::read(&existing_snapshot).expect("snapshot bytes");
+    let existing_profile = existing
+        .paths
+        .backups
+        .join("update")
+        .join(existing_id)
+        .join("profiles/profile-1.json");
+    let profile_before = std::fs::read(&existing_profile).expect("profile bytes");
+    assert!(
+        update_install::save_recovery(&existing.paths, existing_id)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(&existing_snapshot).expect("snapshot after collision"),
+        snapshot_before
+    );
+    assert_eq!(
+        std::fs::read(&existing_profile).expect("profile after collision"),
+        profile_before
+    );
+
+    let uppercase = existing_id.to_uppercase();
+    let too_long = format!("{existing_id}0");
+    for bad_id in ["", "abc", "../escape", uppercase.as_str(), too_long.as_str()] {
+        assert!(update_install::save_recovery(&existing.paths, bad_id).await.is_err());
+    }
+    assert!(!existing.paths.backups.join("escape").exists());
+
+    let root_blocked = fixture();
+    std::fs::write(root_blocked.paths.backups.join("update"), b"blocked").expect("blocked root");
+    assert!(
+        update_install::save_recovery(&root_blocked.paths, "77777777777777777777777777777777")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(root_blocked.paths.backups.join("update")).expect("blocked root read"),
+        b"blocked"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let linked = fixture();
+        let elsewhere = linked._dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        std::fs::write(elsewhere.join("keep.txt"), b"keep").expect("keep");
+        let link_id = "88888888888888888888888888888888";
+        std::fs::create_dir_all(linked.paths.backups.join("update")).expect("update root");
+        symlink(&elsewhere, linked.paths.backups.join("update").join(link_id)).expect("attempt link");
+        assert!(update_install::save_recovery(&linked.paths, link_id).await.is_err());
+        assert!(!elsewhere.join("database.sqlite").exists());
+
+        let root_linked = fixture();
+        let elsewhere_root = root_linked._dir.path().join("elsewhere-root");
+        std::fs::create_dir_all(&elsewhere_root).expect("elsewhere root");
+        symlink(&elsewhere_root, root_linked.paths.backups.join("update")).expect("root link");
+        assert!(
+            update_install::save_recovery(&root_linked.paths, link_id)
+                .await
+                .is_err()
+        );
+        assert!(!elsewhere_root.join(link_id).exists());
+    }
+    Ok(())
 }

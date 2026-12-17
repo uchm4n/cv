@@ -59,7 +59,69 @@ Do not install a binary whose digest does not match.
 
 CV runs locally and talks to the network only for features you configure
 (for example AI providers you add yourself) plus an optional daily check
-for new releases from this repository (disable it in Settings). Create a workspace backup
-from the app before replacing an existing installation with a newer
-download; upgrades are manual — download a new binary, verify it, and
-replace the old one.
+for new releases from this repository (disable it in Settings). Create a
+workspace backup from the app before upgrading.
+
+## 4. Updating
+
+People on older builds without the updater must perform the first
+updater-enabled upgrade manually: download the asset for your platform,
+verify it against `SHA256SUMS`, quit CV completely, and replace the old
+app or binary. Your data stays in its storage roots.
+
+Once a packaged build contains the updater and its configured release
+repository, CV checks at most once a day and Settings → About & updates
+can check now. When a newer stable version is shown, choose **Update** to
+download and verify it in the background, then **Restart to finish** to
+drain running work, install the expected version, and reopen the same
+workspace. **Later** hides the toast for that version without hiding the
+action in Settings. Ordinary quitting, restarting, or relaunching never
+installs an update; only **Restart to finish** does.
+
+If update checks are disabled, the build has no configured release
+repository, or the installation location is not writable, use the manual
+download link in Settings or on the release page, verify `SHA256SUMS`,
+quit CV completely, and replace the old app or binary by hand.
+
+## 5. Recovery and storage roots
+
+Before replacing the installation, an update attempt keeps a recovery
+folder under the backups root (by default
+`<data root>/backups/update/<attempt-id>/`) with a local SQLite
+copy `database.sqlite` and one importable `profiles/profile-<id>.json` per
+saved CV. CV never rolls back automatically; successful updates clean up
+only their generated files and keep your own backups and exports.
+
+If an update or startup fails:
+
+1. Quit CV if it is still running, and copy the recovery folder to a safe
+   place. The native failure message also shows the recovery folder path
+   and a **Download CV** link.
+2. Quit CV if it is still running, then reinstall CV from the release
+   page, verifying `SHA256SUMS`.
+3. If an interrupted database migration still blocks startup after
+   reinstalling, quit CV and move the old configuration root and data root
+   intact to a safe location, along with any custom storage folders listed
+   below. Do not delete them. Launch CV to start with a fresh workspace.
+4. Restore individual profiles with **Import JSON** in setup or the CV
+   Editor, choosing files from `profiles/` inside the copied recovery
+   folder. Import JSON restores editable profile content as new profiles;
+   it does not restore pipelines, scans, active state, settings, or
+   credentials. The `database.sqlite` recovery copy is a local copy, not a
+   workspace ZIP; do not upload recovery files.
+
+Default per-OS roots:
+
+| OS | Configuration root | Data root | Cache root | Logs root |
+| --- | --- | --- | --- | --- |
+| macOS | `~/Library/Application Support/CV/config` | `~/Library/Application Support/CV/data` | `~/Library/Caches/CV` | `~/Library/Logs/CV` |
+| Linux | `${XDG_CONFIG_HOME:-~/.config}/cv` | `${XDG_DATA_HOME:-~/.local/share}/cv` | `${XDG_CACHE_HOME:-~/.cache}/cv` | `${XDG_STATE_HOME:-~/.local/state}/cv/logs` |
+| Windows | `%LOCALAPPDATA%\CV\config` | `%LOCALAPPDATA%\CV\data` | `%LOCALAPPDATA%\CV\cache` | `%LOCALAPPDATA%\CV\logs` |
+
+The default data root contains `database.sqlite`, `backups/`, `documents/`,
+`intro_media/`, and `browser-profile/`. Custom storage overrides live in
+the configuration root's `settings.json` under `paths` (`data`, `cache`,
+`logs`, `database`, `browser_profile`, `documents`, `media`, `backups`);
+Settings → Storage can move data, database, cache, browser profile, and
+documents while pinning the new locations. If you used any custom
+override, preserve and move that folder with the old roots during step 3.

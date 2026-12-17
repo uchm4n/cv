@@ -6,15 +6,14 @@ import BackupPanel from '@/components/admin/settings/BackupPanel';
 import BrowserPanel from '@/components/admin/settings/BrowserPanel';
 import SecurityPanel from '@/components/admin/settings/SecurityPanel';
 import StoragePanel from '@/components/admin/settings/StoragePanel';
+import UpdateControls from '@/components/admin/settings/UpdateControls';
 import type {
     CredentialView,
     PathView,
     ProviderView,
     RuntimeStatusView,
     SettingsView,
-    UpdateView,
 } from '@/components/admin/settings/preferences';
-import { serviceAction } from '@/components/admin/settings/preferences';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -418,80 +417,6 @@ function NetworkPanel({ settings, runtimeStatus }: { settings: SettingsView; run
     );
 }
 
-function AboutPanel({ update }: { update: UpdateView }) {
-    const [checking, setChecking] = useState(false);
-    const notice = update.update;
-    const statusText =
-        update.status === 'disabled'
-            ? 'Update checks are off.'
-            : update.status === 'unavailable'
-              ? 'Update checks are unavailable in this build.'
-              : update.status === 'update_available' && notice
-                ? `Version ${notice.version} is available.`
-                : update.status === 'up_to_date'
-                  ? "You're up to date."
-                  : 'Updates have not been checked yet.';
-    const lastChecked = update.last_checked_at ? new Date(update.last_checked_at * 1000).toLocaleDateString() : null;
-
-    const checkNow = () => {
-        setChecking(true);
-        serviceAction('check-updates')
-            .then(() => router.reload())
-            .catch(() => undefined)
-            .finally(() => setChecking(false));
-    };
-    const dismiss = () => {
-        serviceAction('dismiss-update')
-            .then(() => router.reload())
-            .catch(() => undefined);
-    };
-
-    return (
-        <Card className="mb-6">
-            <CardHeader>
-                <CardTitle>About &amp; updates</CardTitle>
-                <CardDescription>
-                    Installed version {update.installed_version}. {statusText}
-                    {lastChecked && update.status !== 'update_available' ? ` Last checked ${lastChecked}.` : ''}
-                </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
-                <div className="flex flex-wrap gap-2">
-                    <Button
-                        type="button"
-                        variant="outline"
-                        onClick={checkNow}
-                        disabled={checking || !update.enabled || !update.configured}
-                    >
-                        {checking ? 'Checking…' : 'Check now'}
-                    </Button>
-                    {notice && (
-                        <>
-                            <Button asChild variant="outline">
-                                <a href={notice.notes_url} target="_blank" rel="noreferrer">
-                                    Release notes for {notice.version}
-                                </a>
-                            </Button>
-                            <Button asChild>
-                                <a href={notice.download_url} target="_blank" rel="noreferrer">
-                                    Download for this device
-                                </a>
-                            </Button>
-                            <Button type="button" variant="ghost" onClick={dismiss}>
-                                Dismiss
-                            </Button>
-                        </>
-                    )}
-                </div>
-                <p className="text-xs text-muted-foreground">
-                    CV never downloads or installs updates itself. Downloading and replacing the app is manual; the next
-                    launch takes the usual pre-upgrade backup before applying any database migration.
-                </p>
-            </CardContent>
-        </Card>
-    );
-}
-
 export default function SettingsPage({
     settings,
     runtimeStatus,
@@ -529,7 +454,7 @@ export default function SettingsPage({
                 )}
             </header>
 
-            <AboutPanel update={settings.update} />
+            <UpdateControls initial={settings.update} />
 
             <Tabs defaultValue="general">
                 <TabsList aria-label="Settings sections" className="flex h-auto w-full flex-wrap justify-start">

@@ -50,9 +50,19 @@ pub enum Action {
     /// manual check bypasses the 24 h interval but never the opt-out
     /// or a server retry deadline, and never downloads anything.
     CheckUpdates,
+    /// Download the displayed stable release in the background. The
+    /// supervisor binds the version to its own fresh notice and owns
+    /// the only transfer.
+    DownloadUpdate(super::updates::ReleaseKey),
+    /// Explicit owner authorization to install the prepared release of
+    /// this version. The supervisor rechecks Ready, key, repository,
+    /// settings, staged bytes, write access and the unlocked owner before
+    /// draining and handing off to the temporary helper. Ordinary
+    /// restarts and quits never install.
+    InstallUpdate(super::updates::ReleaseKey),
     /// Dismiss the currently selected update version until a newer
     /// stable release appears.
-    DismissUpdate,
+    DismissUpdate(super::updates::ReleaseKey),
     /// Export a portable workspace archive. The supervisor owns the
     /// native Save dialog; the message itself carries no path.
     ExportWorkspace,
