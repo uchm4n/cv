@@ -276,7 +276,7 @@ fn replay_json_resolves_relative_apply_url_against_base() {
 }
 
 #[test]
-fn replay_json_captures_metadata_and_joins_many_values() {
+fn replay_json_preserves_metadata_values() {
     let mut mapping = mapping(
         SourceKind::Json,
         "/jobs",
@@ -309,22 +309,19 @@ fn replay_json_captures_metadata_and_joins_many_values() {
             display: MetadataDisplay::Comma,
         },
     );
-    let raw = r#"{"jobs":[{"title":"Rust Dev","url":"https://x.test/1","body":"Build APIs.","price":"$90k","skills":["Rust","Tokio"],"client":{"location":"Berlin"}}]}"#;
+    let raw = r#"{"jobs":[{"title":"Rust Dev","url":"https://x.test/1","body":"Build APIs.","price":"$90k","skills":["Rust","Tokio"," ",null,{},42,true],"client":{"location":"Berlin"}}]}"#;
 
     let jobs = replay(&mapping, raw, &base_url());
 
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].description.as_deref(), Some("Build APIs."));
     assert_eq!(jobs[0].salary.as_deref(), Some("$90k"));
-    assert_eq!(jobs[0].metadata.get("skills").map(String::as_str), Some("Rust, Tokio"));
-    assert_eq!(
-        jobs[0].metadata.get("client_location").map(String::as_str),
-        Some("Berlin")
-    );
+    assert_eq!(jobs[0].metadata["skills"], ["Rust", "Tokio", "42", "true"]);
+    assert_eq!(jobs[0].metadata["client_location"], ["Berlin"]);
 }
 
 #[test]
-fn replay_html_captures_metadata_and_joins_tag_matches() {
+fn replay_html_preserves_metadata_tag_matches() {
     let mut mapping = mapping(
         SourceKind::Html,
         ".job-card",
@@ -360,18 +357,12 @@ fn replay_html_captures_metadata_and_joins_tag_matches() {
     let jobs = replay(&mapping, raw, &base_url());
 
     assert_eq!(jobs.len(), 1);
-    assert_eq!(
-        jobs[0].metadata.get("skills").map(String::as_str),
-        Some("Rust, Postgres")
-    );
-    assert_eq!(
-        jobs[0].metadata.get("proposals").map(String::as_str),
-        Some("12 proposals")
-    );
+    assert_eq!(jobs[0].metadata["skills"], ["Rust", "Postgres"]);
+    assert_eq!(jobs[0].metadata["proposals"], ["12 proposals"]);
 }
 
 #[test]
-fn replay_xml_captures_metadata_and_joins_repeated_elements() {
+fn replay_xml_preserves_repeated_metadata_elements_and_attributes() {
     let mut mapping = mapping(
         SourceKind::Xml,
         "rss/channel/item",
@@ -402,17 +393,21 @@ fn replay_xml_captures_metadata_and_joins_repeated_elements() {
             display: MetadataDisplay::Comma,
         },
     );
-    let raw = r#"<?xml version="1.0"?><rss version="2.0"><channel><item><title>Rust Dev</title><description>Build APIs.</description><skill>Rust</skill><skill>Tokio</skill><client><location>Berlin</location></client></item></channel></rss>"#;
+    let mut codes = mapping.metadata["skills"].clone();
+    codes.attr = Some("code".into());
+    mapping.metadata.insert("codes".into(), codes.clone());
+    codes.many = false;
+    mapping.metadata.insert("first_code".into(), codes);
+    let raw = r#"<?xml version="1.0"?><rss version="2.0"><channel><item><title>Rust Dev</title><description>Build APIs.</description><skill code="a">Rust</skill><skill code="b">Tokio</skill><skill code="b"/><client><location>Berlin</location><location>Paris</location></client></item></channel></rss>"#;
 
     let jobs = replay(&mapping, raw, &base_url());
 
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].description.as_deref(), Some("Build APIs."));
-    assert_eq!(jobs[0].metadata.get("skills").map(String::as_str), Some("Rust, Tokio"));
-    assert_eq!(
-        jobs[0].metadata.get("client_location").map(String::as_str),
-        Some("Berlin")
-    );
+    assert_eq!(jobs[0].metadata["skills"], ["Rust", "Tokio"]);
+    assert_eq!(jobs[0].metadata["codes"], ["a", "b", "b"]);
+    assert_eq!(jobs[0].metadata["first_code"], ["a"]);
+    assert_eq!(jobs[0].metadata["client_location"], ["Berlin"]);
 }
 
 #[test]
@@ -1035,7 +1030,7 @@ async fn fetch_saves_apply_url_href_and_metadata_into_payload(_app: Application)
         .expect("inserted pipeline");
     let payload = pipeline.payload.expect("payload");
     assert_eq!(payload["apply_url"], "https://example.com/apply/1");
-    assert_eq!(payload["skills"], "Rust, SQL");
+    assert_eq!(payload["skills"], serde_json::json!(["Rust, SQL"]));
 
     Ok(())
 }
@@ -1393,6 +1388,35 @@ async fn evaluation_scores_from_payload_description_without_fetching(_app: Appli
     assert!(reloaded.error.is_none());
     assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_some());
 
+    Ok(())
+}
+
+#[laravel::test]
+async fn picker_values_survive_evaluation(_app: Application) -> laravel::Result<()> {
+    let mut staged = staged_payload(None);
+    staged.extra.insert(
+        "destinations".into(),
+        serde_json::json!(["Washington, DC", "Boston", "Boston"]),
+    );
+    staged.extra.insert("team".into(), serde_json::json!("old"));
+    let pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/picked",
+        PipelineStatus::Fetched,
+        Some(staged),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let before = pipeline.payload.as_ref().unwrap();
+    let mut extraction = eval_job_extraction();
+    extraction.jobs[0].metadata = [("destinations".into(), "Chicago".into()), ("team".into(), "new".into())].into();
+    let source = FakeEvalSource::new(extraction);
+
+    execute_evaluate_pipeline(&pipeline, &source).await?;
+
+    let after = Pipeline::find_or_fail(pipeline.id).await?.payload.unwrap();
+    assert_eq!(after["destinations"], before["destinations"]);
+    assert_eq!(after["team"], "new");
     Ok(())
 }
 
@@ -2761,14 +2785,8 @@ async fn gather_stores_metadata_and_description_in_payload(_app: Application) ->
     let payload: JobPayload = serde_json::from_value(pipelines[0].payload.clone().unwrap())?;
     assert_eq!(payload.description.as_deref(), Some("Build APIs."));
     assert_eq!(payload.salary.as_deref(), Some("$90k"));
-    assert_eq!(
-        payload.extra.get("skills").and_then(|v| v.as_str()),
-        Some("Rust, Tokio")
-    );
-    assert_eq!(
-        payload.extra.get("client_location").and_then(|v| v.as_str()),
-        Some("Berlin")
-    );
+    assert_eq!(payload.extra["skills"], serde_json::json!(["Rust", "Tokio"]));
+    assert_eq!(payload.extra["client_location"], serde_json::json!(["Berlin"]));
 
     Ok(())
 }
@@ -3433,6 +3451,47 @@ fn cleanup_picker_session(id: &str) {
     let dir = app::config::services::picker_dir();
     let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
     let _ = std::fs::remove_file(dir.join(format!("{id}.body")));
+}
+
+#[laravel::test]
+async fn picker_values_preserve_boundaries(_app: Application) -> laravel::Result<()> {
+    let body = r#"<article><a href="/jobs/1" data-team="  Core   API ">Rust Dev</a>
+        <div><i>Wrong</i></div><div>loose text
+        <span>Washington, <b>DC</b></span><script>bad()</script><i> </i><i>Boston</i><i>Boston</i>
+        <i><style>bad</style><template>bad</template><noscript>bad</noscript></i></div>
+        <p>loose text only</p></article>"#;
+    let mapping: SourceMapping = serde_json::from_value(serde_json::json!({
+        "kind": "html", "list": "article", "version": 3,
+        "fields": {"title":{"select":"a"}, "url":{"select":"a","attr":"href"}},
+        "metadata": {
+            "destinations":{"select":"div","index":1,"children":true},
+            "empty":{"select":"p","children":true},
+            "team":{"select":"a","attr":"data-team"}
+        }
+    }))?;
+    let jobs = replay(&mapping, body, &base_url());
+    assert_eq!(jobs[0].title.as_deref(), Some("Rust Dev"));
+    assert_eq!(jobs[0].metadata["destinations"], ["Washington, DC", "Boston", "Boston"]);
+    assert_eq!(jobs[0].metadata["team"], ["Core API"]);
+    assert!(!jobs[0].metadata.contains_key("empty"));
+
+    let id = format!("test{}", laravel::str::random(20));
+    write_picker_session(&id, "html", base_url().as_str(), body, false);
+    let preview = app::support::picker::preview_mapping(&id, &mapping).unwrap();
+    cleanup_picker_session(&id);
+    assert_eq!(preview.items[0].metadata, jobs[0].metadata);
+
+    let source = insert_source(base_url().as_str(), Some(SourceKind::Html), Some(mapping), None).await?;
+    let fetcher = FakeSourceFetcher::new(vec![Ok(source_fetch(body, "text/html"))]);
+    assert_eq!(execute_fetch_source(&source, &fetcher, false).await?.inserted, 1);
+    let payload = source_pipelines(source.id).await?.pop().unwrap().payload.unwrap();
+    assert_eq!(
+        payload["destinations"],
+        serde_json::json!(["Washington, DC", "Boston", "Boston"])
+    );
+    assert_eq!(payload["team"], serde_json::json!(["Core API"]));
+    assert!(payload.get("empty").is_none());
+    Ok(())
 }
 
 #[laravel::test]

@@ -8,8 +8,7 @@ use url::Url;
 
 use crate::config::services::Scan as ScanConfig;
 use crate::models::{SourceKind, SourceMapping};
-use crate::services::job_scan::ai::ExtractedJob;
-use crate::services::job_scan::mapping::{detect_kind, picker_html_snapshot, replay};
+use crate::services::job_scan::mapping::{MappedJob, detect_kind, picker_html_snapshot, replay};
 use crate::services::job_scan::sources::{LiveSourceFetcher, SourceFetcher};
 use crate::services::job_scan::url::{is_public_host, normalize_url};
 
@@ -54,7 +53,7 @@ pub struct PickerPreviewItem {
     pub posted_at: Option<String>,
     pub employment_type: Option<String>,
     pub apply_url: Option<String>,
-    pub metadata: BTreeMap<String, String>,
+    pub metadata: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -201,7 +200,7 @@ fn preview_snapshot(mapping: &SourceMapping, body: &str, final_url: &str) -> Opt
     })
 }
 
-fn preview_item(job: &ExtractedJob) -> PickerPreviewItem {
+fn preview_item(job: &MappedJob) -> PickerPreviewItem {
     PickerPreviewItem {
         title: job.title.clone(),
         url: job.url.clone(),

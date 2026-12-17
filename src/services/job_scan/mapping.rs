@@ -44,7 +44,9 @@ fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
-pub fn replay(mapping: &SourceMapping, raw: &str, base_url: &Url) -> Vec<ExtractedJob> {
+pub type MappedJob = ExtractedJob<Vec<String>>;
+
+pub fn replay(mapping: &SourceMapping, raw: &str, base_url: &Url) -> Vec<MappedJob> {
     let mut jobs = match mapping.kind {
         SourceKind::Json => replay_json(mapping, raw),
         SourceKind::Html => replay_html(mapping, raw),
@@ -281,8 +283,8 @@ fn clean(value: Option<String>) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
-fn empty_job() -> ExtractedJob {
-    ExtractedJob {
+fn empty_job() -> MappedJob {
+    MappedJob {
         url: None,
         title: None,
         company: None,
@@ -297,13 +299,18 @@ fn empty_job() -> ExtractedJob {
     }
 }
 
-fn assign_metadata(job: &mut ExtractedJob, key: &str, value: Option<String>) {
-    if let Some(value) = clean(value) {
-        job.metadata.insert(key.to_string(), value);
+fn assign_metadata(job: &mut MappedJob, key: &str, values: Vec<String>) {
+    let values: Vec<_> = values
+        .into_iter()
+        .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|value| !value.is_empty())
+        .collect();
+    if !values.is_empty() {
+        job.metadata.insert(key.to_string(), values);
     }
 }
 
-fn assign(job: &mut ExtractedJob, field: MappingField, value: Option<String>) {
+fn assign(job: &mut MappedJob, field: MappingField, value: Option<String>) {
     let value = clean(value);
     match field {
         MappingField::Title => job.title = value,
@@ -318,7 +325,7 @@ fn assign(job: &mut ExtractedJob, field: MappingField, value: Option<String>) {
     }
 }
 
-fn resolve_url(job: &mut ExtractedJob, base_url: &Url) {
+fn resolve_url(job: &mut MappedJob, base_url: &Url) {
     resolve_against(&mut job.url, base_url);
     resolve_against(&mut job.apply_url, base_url);
 }
@@ -354,26 +361,23 @@ fn pointer_get<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> {
     Some(current)
 }
 
-fn json_string(value: Option<&Value>) -> Option<String> {
+fn json_string(value: &Value) -> Option<String> {
     match value {
-        Some(Value::String(text)) => Some(text.clone()),
-        Some(Value::Number(number)) => Some(number.to_string()),
-        Some(Value::Bool(flag)) => Some(flag.to_string()),
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
         _ => None,
     }
 }
 
-fn json_many(value: Option<&Value>) -> Option<String> {
-    match value {
-        Some(Value::Array(items)) => {
-            let parts: Vec<String> = items.iter().filter_map(|item| json_string(Some(item))).collect();
-            (!parts.is_empty()).then(|| parts.join(", "))
-        }
-        other => json_string(other),
+fn json_values(item: &Value, field: &FieldMapping) -> Vec<String> {
+    match pointer_get(item, &field.select) {
+        Some(Value::Array(items)) if field.many => items.iter().filter_map(json_string).collect(),
+        other => other.and_then(json_string).into_iter().collect(),
     }
 }
 
-fn replay_json(mapping: &SourceMapping, raw: &str) -> Vec<ExtractedJob> {
+fn replay_json(mapping: &SourceMapping, raw: &str) -> Vec<MappedJob> {
     let Ok(root) = serde_json::from_str::<Value>(raw) else {
         return vec![];
     };
@@ -386,20 +390,10 @@ fn replay_json(mapping: &SourceMapping, raw: &str) -> Vec<ExtractedJob> {
         .map(|item| {
             let mut job = empty_job();
             for (field, field_mapping) in &mapping.fields {
-                let value = if field_mapping.many {
-                    json_many(pointer_get(item, &field_mapping.select))
-                } else {
-                    json_string(pointer_get(item, &field_mapping.select))
-                };
-                assign(&mut job, *field, value);
+                assign(&mut job, *field, Some(json_values(item, field_mapping).join(", ")));
             }
             for (key, field_mapping) in &mapping.metadata {
-                let value = if field_mapping.many {
-                    json_many(pointer_get(item, &field_mapping.select))
-                } else {
-                    json_string(pointer_get(item, &field_mapping.select))
-                };
-                assign_metadata(&mut job, key, value);
+                assign_metadata(&mut job, key, json_values(item, field_mapping));
             }
 
             job
@@ -409,7 +403,7 @@ fn replay_json(mapping: &SourceMapping, raw: &str) -> Vec<ExtractedJob> {
 
 // --- HTML ---
 
-fn replay_html(mapping: &SourceMapping, raw: &str) -> Vec<ExtractedJob> {
+fn replay_html(mapping: &SourceMapping, raw: &str) -> Vec<MappedJob> {
     let Ok(list_selector) = Selector::parse(&mapping.list) else {
         return vec![];
     };
@@ -420,13 +414,14 @@ fn replay_html(mapping: &SourceMapping, raw: &str) -> Vec<ExtractedJob> {
         .map(|item| {
             let mut job = empty_job();
             for (field, field_mapping) in &mapping.fields {
-                assign(&mut job, *field, html_field(item, *field, field_mapping));
+                let values = html_values(item, *field, field_mapping);
+                assign(&mut job, *field, Some(values.join(", ")));
                 if *field == MappingField::Description && field_mapping.attr.is_none() {
                     job.description_html = html_field_markup(item, field_mapping);
                 }
             }
             for (key, field_mapping) in &mapping.metadata {
-                assign_metadata(&mut job, key, html_field(item, MappingField::Title, field_mapping));
+                assign_metadata(&mut job, key, html_values(item, MappingField::Title, field_mapping));
             }
 
             job
@@ -531,27 +526,41 @@ fn html_field_markup<'a>(item: scraper::ElementRef<'a>, field_mapping: &FieldMap
     (!html.trim().is_empty()).then_some(html)
 }
 
-fn html_field<'a>(item: scraper::ElementRef<'a>, field: MappingField, field_mapping: &FieldMapping) -> Option<String> {
-    let selector = Selector::parse(&field_mapping.select).ok()?;
-
-    let elements: Vec<scraper::ElementRef<'a>> = if selector.matches(&item) {
+fn html_values(item: scraper::ElementRef<'_>, field: MappingField, field_mapping: &FieldMapping) -> Vec<String> {
+    let Ok(selector) = Selector::parse(&field_mapping.select) else {
+        return vec![];
+    };
+    let elements = if selector.matches(&item) {
         vec![item]
     } else {
         item.select(&selector).collect()
     };
-
     if field_mapping.many {
-        let parts: Vec<String> = elements
-            .iter()
-            .filter_map(|element| clean(html_element_value(*element, field, field_mapping)))
+        return elements
+            .into_iter()
+            .filter_map(|element| clean(html_element_value(element, field, field_mapping)))
             .collect();
-
-        return (!parts.is_empty()).then(|| parts.join(", "));
     }
+    let Some(&element) = elements.get(field_mapping.index) else {
+        return vec![];
+    };
+    if field_mapping.children {
+        return element.child_elements().map(child_text).collect();
+    }
+    html_element_value(element, field, field_mapping).into_iter().collect()
+}
 
-    let element = elements.get(field_mapping.index).copied()?;
-
-    html_element_value(element, field, field_mapping)
+fn child_text(element: scraper::ElementRef<'_>) -> String {
+    let mut text = String::new();
+    let mut stack = vec![*element];
+    while let Some(node) = stack.pop() {
+        match node.value() {
+            Node::Text(value) => text.push_str(value),
+            Node::Element(el) if matches!(el.name(), "script" | "style" | "template" | "noscript") => continue,
+            _ => stack.extend(node.children().rev()),
+        }
+    }
+    text
 }
 
 // --- XML ---
@@ -600,26 +609,16 @@ enum XmlKey {
     Meta(String),
 }
 
-fn xml_commit(item: &mut BTreeMap<XmlKey, String>, key: XmlKey, many: bool, value: String) {
-    match item.entry(key) {
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(value);
-        }
-        std::collections::btree_map::Entry::Occupied(mut entry) => {
-            if many {
-                entry.get_mut().push_str(", ");
-            }
-            entry.get_mut().push_str(&value);
-        }
-    }
+fn xml_commit(item: &mut BTreeMap<XmlKey, Vec<String>>, key: XmlKey, value: String) {
+    item.entry(key).or_default().push(value);
 }
 
-fn replay_xml(mapping: &SourceMapping, raw: &str) -> Vec<ExtractedJob> {
+fn replay_xml(mapping: &SourceMapping, raw: &str) -> Vec<MappedJob> {
     let list_path = path_segments(&mapping.list);
     if list_path.is_empty() {
         return vec![];
     }
-    let mut specs: Vec<(XmlKey, Vec<String>, Option<String>, bool)> = mapping
+    let mut specs: Vec<(XmlKey, Vec<String>, Option<String>)> = mapping
         .fields
         .iter()
         .map(|(field, fm)| {
@@ -627,7 +626,6 @@ fn replay_xml(mapping: &SourceMapping, raw: &str) -> Vec<ExtractedJob> {
                 XmlKey::Field(*field),
                 path_segments(&fm.select),
                 fm.attr.as_deref().map(|attr| attr_name(attr).to_string()),
-                fm.many,
             )
         })
         .collect();
@@ -636,16 +634,15 @@ fn replay_xml(mapping: &SourceMapping, raw: &str) -> Vec<ExtractedJob> {
             XmlKey::Meta(key.clone()),
             path_segments(&fm.select),
             fm.attr.as_deref().map(|attr| attr_name(attr).to_string()),
-            fm.many,
         )
     }));
 
     let mut reader = Reader::from_str(raw);
     let mut stack: Vec<String> = Vec::new();
-    let mut current: Option<BTreeMap<XmlKey, String>> = None;
+    let mut current: Option<BTreeMap<XmlKey, Vec<String>>> = None;
     // Text buffers for open field elements: (key, element path, text so far).
     let mut buffers: Vec<(XmlKey, Vec<String>, String)> = Vec::new();
-    let mut jobs: Vec<ExtractedJob> = Vec::new();
+    let mut jobs: Vec<MappedJob> = Vec::new();
 
     loop {
         let event = match reader.read_event() {
@@ -661,7 +658,7 @@ fn replay_xml(mapping: &SourceMapping, raw: &str) -> Vec<ExtractedJob> {
                 } else if current.is_some() {
                     // Buffer text of matching field elements; flush on their End.
                     let mut new_buffers = Vec::new();
-                    for (key, segments, attr, many) in &specs {
+                    for (key, segments, attr) in &specs {
                         if stack.len() < list_path.len() || stack[list_path.len()..] != segments[..] {
                             continue;
                         }
@@ -669,11 +666,7 @@ fn replay_xml(mapping: &SourceMapping, raw: &str) -> Vec<ExtractedJob> {
                             Some(attr) => {
                                 if let Some(value) = attr_value(&e, attr) {
                                     let item = current.as_mut().expect("checked above");
-                                    if *many {
-                                        xml_commit(item, key.clone(), true, value);
-                                    } else {
-                                        item.insert(key.clone(), value);
-                                    }
+                                    xml_commit(item, key.clone(), value);
                                 }
                             }
                             None => new_buffers.push((key.clone(), stack.clone(), String::new())),
@@ -688,17 +681,13 @@ fn replay_xml(mapping: &SourceMapping, raw: &str) -> Vec<ExtractedJob> {
                 if current.is_none() && path == list_path {
                     jobs.push(empty_job());
                 } else if let Some(item) = &mut current {
-                    for (key, segments, attr, many) in &specs {
+                    for (key, segments, attr) in &specs {
                         if let Some(attr) = attr
                             && path.len() >= list_path.len()
                             && path[list_path.len()..] == segments[..]
                             && let Some(value) = attr_value(&e, attr)
                         {
-                            if *many {
-                                xml_commit(item, key.clone(), true, value);
-                            } else {
-                                item.insert(key.clone(), value);
-                            }
+                            xml_commit(item, key.clone(), value);
                         }
                     }
                 }
@@ -741,12 +730,8 @@ fn replay_xml(mapping: &SourceMapping, raw: &str) -> Vec<ExtractedJob> {
                         break;
                     }
                     let (key, _, text) = buffers.pop().expect("last checked");
-                    let many = specs
-                        .iter()
-                        .find(|(spec_key, _, _, _)| spec_key == &key)
-                        .is_some_and(|(_, _, _, many)| *many);
                     if let Some(item) = &mut current {
-                        xml_commit(item, key, many, text);
+                        xml_commit(item, key, text);
                     }
                 }
 
@@ -754,10 +739,25 @@ fn replay_xml(mapping: &SourceMapping, raw: &str) -> Vec<ExtractedJob> {
                     && let Some(item) = current.take()
                 {
                     let mut job = empty_job();
-                    for (key, value) in &item {
+                    for (key, mut values) in item {
                         match key {
-                            XmlKey::Field(field) => assign(&mut job, *field, Some(value.clone())),
-                            XmlKey::Meta(name) => assign_metadata(&mut job, name, Some(value.clone())),
+                            XmlKey::Field(field) => {
+                                let spec = &mapping.fields[&field];
+                                let value = if spec.many {
+                                    Some(values.join(", "))
+                                } else if spec.attr.is_some() {
+                                    values.pop()
+                                } else {
+                                    Some(values.concat())
+                                };
+                                assign(&mut job, field, value);
+                            }
+                            XmlKey::Meta(name) => {
+                                if !mapping.metadata[&name].many {
+                                    values.truncate(1);
+                                }
+                                assign_metadata(&mut job, &name, values);
+                            }
                         }
                     }
                     jobs.push(job);

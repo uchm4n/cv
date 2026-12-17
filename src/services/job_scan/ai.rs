@@ -17,7 +17,8 @@ pub struct PageExtraction {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ExtractedJob {
+#[schemars(rename = "ExtractedJob")]
+pub struct ExtractedJob<M = String> {
     pub url: Option<String>,
     pub title: Option<String>,
     pub company: Option<String>,
@@ -28,7 +29,7 @@ pub struct ExtractedJob {
     pub posted_at: Option<String>,
     pub apply_url: Option<String>,
     #[serde(default)]
-    pub metadata: std::collections::BTreeMap<String, String>,
+    pub metadata: std::collections::BTreeMap<String, M>,
     #[serde(default)]
     pub description_html: Option<String>,
 }

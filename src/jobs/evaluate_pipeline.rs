@@ -129,8 +129,10 @@ pub async fn execute_evaluate_pipeline<S: JobSource>(pipeline: &Pipeline, source
         };
 
         let mut extra = staged.extra.clone();
-        for (key, value) in &job.metadata {
-            extra.insert(key.clone(), serde_json::Value::String(value.clone()));
+        for (key, value) in job.metadata {
+            if !extra.get(&key).is_some_and(serde_json::Value::is_array) {
+                extra.insert(key, serde_json::Value::String(value));
+            }
         }
         let (extracted_description, extracted_html) = crate::services::job_scan::mapping::split_description_html(
             job.description.clone(),

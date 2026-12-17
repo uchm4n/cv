@@ -12,11 +12,11 @@ use crate::config::services::Scan as ScanConfig;
 use crate::models::{
     JobPayload, PICKED_MAPPING_VERSION, PageType, Pipeline, PipelineStatus, ScanSource, SourceKind, SourceMapping,
 };
-use crate::services::job_scan::ai::{ExtractedJob, truncate_chars};
+use crate::services::job_scan::ai::truncate_chars;
 use crate::services::job_scan::browser::{BrowserFetcher, BrowserSettings, auth_wall_reason};
 use crate::services::job_scan::fetch::{FetchError, fetch_raw_page, html_to_text};
 use crate::services::job_scan::fetcher::{FetchMode, PageFetcher};
-use crate::services::job_scan::mapping::{body_hash, detect_kind, ground_description, replay};
+use crate::services::job_scan::mapping::{MappedJob, body_hash, detect_kind, ground_description, replay};
 use crate::services::job_scan::url::{is_public_host, normalize_url};
 
 pub const MAX_NEW_PER_FETCH: usize = 15;
@@ -256,12 +256,12 @@ fn has_description(candidates: &[Candidate]) -> bool {
 }
 
 struct Candidate {
-    job: ExtractedJob,
+    job: MappedJob,
     url: String,
     resolved_url: String,
 }
 
-fn to_candidates(jobs: Vec<ExtractedJob>, final_url: &Url) -> Vec<Candidate> {
+fn to_candidates(jobs: Vec<MappedJob>, final_url: &Url) -> Vec<Candidate> {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
 
@@ -329,7 +329,7 @@ async fn insert_candidates(
             .map(|value| final_url.join(&value).map(|url| url.to_string()).unwrap_or(value));
         let mut extra = serde_json::Map::new();
         for (key, value) in &candidate.job.metadata {
-            extra.insert(key.clone(), serde_json::Value::String(value.clone()));
+            extra.insert(key.clone(), serde_json::json!(value));
         }
         if let Some(html) = &description_html {
             extra.insert("description_html".into(), serde_json::Value::String(html.clone()));
