@@ -15,6 +15,7 @@ impl From<LanguageModelOptions> for client::ChatCompletionsOptions {
     fn from(options: LanguageModelOptions) -> Self {
         let extra_body = options.body.clone();
         let extra_headers = options.headers.clone();
+        let max_retries = options.max_retries;
         let mut messages: Vec<types::ChatMessage> = Vec::new();
 
         if let Some(system_prompt) = options.system {
@@ -121,6 +122,7 @@ impl From<LanguageModelOptions> for client::ChatCompletionsOptions {
             verbosity: None,
             extra_body,
             extra_headers,
+            max_retries,
         }
     }
 }

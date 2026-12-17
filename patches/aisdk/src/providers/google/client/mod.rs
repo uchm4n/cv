@@ -25,6 +25,9 @@ pub(crate) struct GoogleOptions {
     #[serde(skip)]
     #[builder(default)]
     pub(crate) extra_headers: Option<std::collections::HashMap<String, String>>,
+    #[serde(skip)]
+    #[builder(default)]
+    pub(crate) max_retries: Option<u32>,
 }
 
 impl GoogleOptions {
@@ -101,6 +104,10 @@ impl<M: ModelName> LanguageModelClient for Google<M> {
         )
     }
 
+    fn max_retries(&self) -> Option<u32> {
+        self.lm_options.max_retries
+    }
+
     fn parse_stream_sse(
         event: std::result::Result<Event, reqwest_eventsource::Error>,
     ) -> Result<Self::StreamEvent> {
@@ -112,6 +119,7 @@ impl<M: ModelName> LanguageModelClient for Google<M> {
                         serde_json::from_str(&msg.data).map_err(|e| Error::ApiError {
                             status_code: None,
                             details: format!("Invalid JSON in SSE data: {e}"),
+                            retry_after_seconds: None,
                         })?;
 
                     Ok(
@@ -130,6 +138,7 @@ impl<M: ModelName> LanguageModelClient for Google<M> {
                 Err(Error::ApiError {
                     status_code,
                     details: e.to_string(),
+                    retry_after_seconds: None,
                 })
             }
         }

@@ -128,6 +128,38 @@ pub fn serve_responses(responses: Vec<(u16, &'static str, String)>) -> (String, 
     (format!("http://{address}"), receiver)
 }
 
+/// Serves each `(status, content-type, body, retry_after_seconds)` in order,
+/// one per connection. Requests beyond the script are captured and answered
+/// with an empty 500.
+pub fn serve_responses_with_retry_after(
+    responses: Vec<(u16, &'static str, String, Option<u64>)>,
+) -> (String, Receiver<CapturedRequest>) {
+    let listener = test_listener();
+    let address = listener.local_addr().unwrap();
+    let (sender, receiver) = channel();
+
+    std::thread::spawn(move || {
+        let mut responses = responses.into_iter();
+        loop {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let captured = read_captured_request(&mut stream);
+            if sender.send(captured).is_err() {
+                break;
+            }
+            match responses.next() {
+                Some((status, content_type, body, retry_after_seconds)) => {
+                    write_response_with_retry_after(&mut stream, status, content_type, &body, retry_after_seconds)
+                }
+                None => write_response(&mut stream, 500, "text/plain", ""),
+            }
+        }
+    });
+
+    (format!("http://{address}"), receiver)
+}
+
 /// Answers every request with a 307 redirect to `target`, capturing requests.
 pub fn serve_redirect(target: String) -> (String, Receiver<CapturedRequest>) {
     let listener = test_listener();
@@ -200,15 +232,32 @@ fn read_captured_request(stream: &mut std::net::TcpStream) -> CapturedRequest {
 }
 
 fn write_response(stream: &mut std::net::TcpStream, status: u16, content_type: &str, body: &str) {
+    write_response_with_retry_after(stream, status, content_type, body, None);
+}
+
+fn write_response_with_retry_after(
+    stream: &mut std::net::TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &str,
+    retry_after_seconds: Option<u64>,
+) {
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
         401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         _ => "Response",
     };
+    let retry_after = retry_after_seconds
+        .map(|seconds| format!("Retry-After: {seconds}\r\n"))
+        .unwrap_or_default();
     let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n{retry_after}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );

@@ -53,6 +53,10 @@ impl<M: ModelName> LanguageModelClient for OpenAIChatCompletions<M> {
         )
     }
 
+    fn max_retries(&self) -> Option<u32> {
+        self.options.max_retries
+    }
+
     fn parse_stream_sse(
         event: std::result::Result<Event, reqwest_eventsource::Error>,
     ) -> crate::error::Result<Self::StreamEvent> {
@@ -68,6 +72,7 @@ impl<M: ModelName> LanguageModelClient for OpenAIChatCompletions<M> {
                         .map_err(|e| Error::ApiError {
                             status_code: None,
                             details: format!("Invalid JSON in SSE: {e}"),
+                            retry_after_seconds: None,
                         })?;
 
                     Ok(ChatCompletionsStreamEvent::Chunk(chunk))
@@ -81,6 +86,7 @@ impl<M: ModelName> LanguageModelClient for OpenAIChatCompletions<M> {
                 Err(Error::ApiError {
                     status_code,
                     details: e.to_string(),
+                    retry_after_seconds: None,
                 })
             }
         }

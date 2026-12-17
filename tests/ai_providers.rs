@@ -16,7 +16,8 @@ use url::Url;
 mod support;
 
 use support::ai_http::{
-    CapturedRequest, serve_hang, serve_json, serve_ok, serve_redirect, serve_responses, serve_sse_sequence,
+    CapturedRequest, serve_hang, serve_json, serve_ok, serve_redirect, serve_responses,
+    serve_responses_with_retry_after, serve_sse_sequence,
 };
 
 fn config(provider: AiProvider, base_url: Option<&str>) -> Ai {
@@ -634,8 +635,9 @@ async fn claude_http_error_redacts_upstream_body(_app: Application) {
         .await
         .unwrap_err();
 
-    assert!(matches!(error, AiError::Request(_)));
+    assert!(matches!(error, AiError::ProviderHttp { status: 401, .. }));
     assert!(!error.to_string().contains("upstream-canary-secret"), "{error}");
+    assert!(!format!("{error:?}").contains("upstream-canary-secret"), "{error:?}");
     assert!(!error.to_string().contains("synthetic-key"), "{error}");
 }
 
@@ -868,6 +870,35 @@ fn compatible_final() -> String {
 
 fn compatible_truncated() -> String {
     openai_chunk(json!({ "content": "partial" }), None)
+}
+
+fn openai_probe_step1(replayed_finish: bool) -> String {
+    let mut chunks = vec![
+        openai_chunk(json!({ "role": "assistant", "content": "working" }), None),
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 0, "id": "call_probe", "type": "function", "function": { "name": "echo_probe", "arguments": "{\"value\":" } }] }),
+            None,
+        ),
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 0, "function": { "arguments": "\"probe\"}" } }] }),
+            None,
+        ),
+        openai_chunk(json!({}), Some("tool_calls")),
+    ];
+    if replayed_finish {
+        chunks.push(openai_chunk(json!({}), Some("tool_calls")));
+    }
+    chunks.push("data: [DONE]\n\n".to_string());
+    chunks.concat()
+}
+
+fn openai_probe_final() -> String {
+    [
+        openai_chunk(json!({ "content": "probe complete" }), None),
+        openai_chunk(json!({}), Some("stop")),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat()
 }
 
 fn anthropic_event(value: serde_json::Value) -> String {
@@ -1175,6 +1206,13 @@ async fn probe_reports_partial_support(_app: Application) {
     assert_eq!(report.tools, ProbeStatus::Failed);
     assert_eq!(report.structured_reason, None);
     assert_eq!(report.tools_reason, Some(ProbeReason::Unsupported));
+    assert_eq!(
+        report
+            .tools_detail
+            .as_ref()
+            .and_then(|detail| detail.message.as_deref()),
+        Some("The model responded, but did not call the test tool.")
+    );
     let serialized = serde_json::to_string(&report).unwrap();
     assert!(!serialized.contains("secret-canary"), "{serialized}");
     assert!(!serialized.contains("upstream-canary"), "{serialized}");
@@ -1229,7 +1267,13 @@ async fn probe_redacts_upstream_error(_app: Application) {
     let (base_url, requests) = serve_responses(vec![(
         401,
         "application/json",
-        json!({ "error": { "message": "upstream-canary secret-canary rejected" } }).to_string(),
+        json!({
+            "error": {
+                "message": "Invalid key secret-canary bearer tok-secret-123",
+                "type": "authentication_error"
+            }
+        })
+        .to_string(),
     )]);
 
     let report = AiClient::new(&probe_config(format!("{base_url}/v1")))
@@ -1240,10 +1284,18 @@ async fn probe_redacts_upstream_error(_app: Application) {
     assert_eq!(report.structured, ProbeStatus::Failed);
     assert_eq!(report.structured_reason, Some(ProbeReason::Unauthorized));
     assert_eq!(report.tools, ProbeStatus::Skipped);
-    assert_eq!(report.tools_reason, None);
+    assert_eq!(report.tools_reason, Some(ProbeReason::Unauthorized));
+    let detail = report.structured_detail.clone().expect("provider detail");
+    assert_eq!(detail.http_status, Some(401));
+    assert_eq!(detail.provider_code.as_deref(), Some("authentication_error"));
+    assert_eq!(
+        detail.message.as_deref(),
+        Some("Invalid key [redacted] bearer [redacted]")
+    );
     let serialized = serde_json::to_string(&report).unwrap();
     assert!(!serialized.contains("secret-canary"), "{serialized}");
-    assert!(!serialized.contains("upstream-canary"), "{serialized}");
+    assert!(!serialized.contains("tok-secret-123"), "{serialized}");
+    assert!(!serialized.contains("upstream"), "{serialized}");
     assert_eq!(drain_requests(&requests).len(), 1, "second probe must be skipped");
 }
 
@@ -1264,6 +1316,208 @@ async fn probe_timeout_is_bounded(_app: Application) {
     assert_eq!(report.tools, ProbeStatus::Skipped);
     assert!(!serde_json::to_string(&report).unwrap().contains("secret-canary"));
     assert_eq!(drain_requests(&requests).len(), 1, "second probe must be skipped");
+}
+
+#[laravel::test]
+async fn probe_openrouter_replayed_tool_finish_is_ok(_app: Application) {
+    // OpenRouter can repeat the finish_reason tool_calls event. The SDK must
+    // not emit/execute accumulated tool calls twice; the probe should pass
+    // with exactly three requests (structured, tool, continuation).
+    let (base_url, requests) = serve_responses(vec![
+        (200, "application/json", chat_completion_body("{\"ok\":true}")),
+        (200, "text/event-stream", openai_probe_step1(true)),
+        (200, "text/event-stream", openai_probe_final()),
+    ]);
+    let config = wire_config(AiProvider::OpenRouter, format!("{base_url}/v1"), "openai/gpt-4o-mini");
+
+    let report = AiClient::new(&config).unwrap().probe().await;
+
+    assert_eq!(report.structured, ProbeStatus::Ok);
+    assert_eq!(report.tools, ProbeStatus::Ok, "{report:?}");
+    assert_eq!(report.structured_reason, None);
+    assert_eq!(report.tools_reason, None);
+    assert_eq!(report.structured_detail, None);
+    assert_eq!(report.tools_detail, None);
+
+    let captured = drain_requests(&requests);
+    assert_eq!(captured.len(), 3, "{captured:?}");
+    let tool_messages = captured[2].body["messages"]
+        .as_array()
+        .expect("follow-up messages")
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .count();
+    assert_eq!(tool_messages, 1, "{}", captured[2].body);
+}
+
+#[laravel::test]
+async fn probe_rate_limit_is_not_retried_and_keeps_retry_after(_app: Application) {
+    let (base_url, requests) = serve_responses_with_retry_after(vec![(
+        429,
+        "application/json",
+        json!({
+            "error": {
+                "message": "Rate limit exceeded",
+                "metadata": { "error_type": "rate_limit_exceeded" }
+            }
+        })
+        .to_string(),
+        Some(20),
+    )]);
+    let config = wire_config(AiProvider::OpenRouter, format!("{base_url}/v1"), "openai/gpt-4o-mini");
+
+    let report = AiClient::new(&config).unwrap().probe().await;
+
+    assert_eq!(report.structured, ProbeStatus::Unavailable);
+    assert_eq!(report.structured_reason, Some(ProbeReason::RateLimited));
+    assert_eq!(report.tools, ProbeStatus::Skipped);
+    assert_eq!(report.tools_reason, Some(ProbeReason::RateLimited));
+    let detail = report.structured_detail.expect("rate-limit detail");
+    assert_eq!(detail.http_status, Some(429));
+    assert_eq!(detail.message.as_deref(), Some("Rate limit exceeded"));
+    assert_eq!(detail.provider_code.as_deref(), Some("rate_limit_exceeded"));
+    assert_eq!(detail.retry_after_seconds, Some(20));
+    assert_eq!(drain_requests(&requests).len(), 1, "probe must not retry a 429");
+}
+
+#[laravel::test]
+async fn probe_classifies_provider_limits_and_errors(_app: Application) {
+    let cases = [
+        (
+            402,
+            json!({
+                "error": {
+                    "code": 402,
+                    "message": "Key limit exceeded",
+                    "metadata": { "limit_source": "openrouter_key_limit" }
+                }
+            }),
+            ProbeStatus::Failed,
+            ProbeReason::QuotaExceeded,
+            Some("openrouter_key_limit"),
+        ),
+        (
+            403,
+            json!({
+                "error": {
+                    "message": "Org member budget limit exceeded (weekly limit).",
+                    "metadata": { "limit_source": "openrouter_guardrail_budget" }
+                }
+            }),
+            ProbeStatus::Failed,
+            ProbeReason::QuotaExceeded,
+            Some("openrouter_guardrail_budget"),
+        ),
+        (
+            403,
+            json!({ "error": { "message": "Forbidden", "type": "permission_error" } }),
+            ProbeStatus::Failed,
+            ProbeReason::Forbidden,
+            Some("permission_error"),
+        ),
+        (
+            404,
+            json!({ "error": { "message": "No endpoints found for test/model." } }),
+            ProbeStatus::Failed,
+            ProbeReason::InvalidModel,
+            None,
+        ),
+        (
+            400,
+            json!({ "error": { "message": "The model `test/model` does not exist", "code": "model_not_found" } }),
+            ProbeStatus::Failed,
+            ProbeReason::InvalidModel,
+            Some("model_not_found"),
+        ),
+        (
+            429,
+            json!({ "error": { "message": "You exceeded your current quota", "code": "insufficient_quota" } }),
+            ProbeStatus::Failed,
+            ProbeReason::QuotaExceeded,
+            Some("insufficient_quota"),
+        ),
+        (
+            500,
+            json!({ "error": { "message": "upstream unavailable", "type": "server_error" } }),
+            ProbeStatus::Unavailable,
+            ProbeReason::ServiceUnavailable,
+            Some("server_error"),
+        ),
+    ];
+
+    for (status, body, expected_status, expected_reason, expected_code) in cases {
+        let (base_url, requests) = serve_responses(vec![(status, "application/json", body.to_string())]);
+        let config = wire_config(AiProvider::OpenRouter, format!("{base_url}/v1"), "openai/gpt-4o-mini");
+
+        let report = AiClient::new(&config).unwrap().probe().await;
+
+        assert_eq!(report.structured, expected_status, "status {status}");
+        assert_eq!(report.structured_reason, Some(expected_reason), "status {status}");
+        assert_eq!(report.tools, ProbeStatus::Skipped, "status {status}");
+        assert_eq!(report.tools_reason, Some(expected_reason), "status {status}");
+        let detail = report.structured_detail.expect("provider detail");
+        assert_eq!(detail.http_status, Some(status));
+        assert_eq!(detail.provider_code.as_deref(), expected_code, "status {status}");
+        assert!(detail.message.is_some(), "status {status}: missing provider message");
+        assert_eq!(drain_requests(&requests).len(), 1, "status {status} must skip tools");
+    }
+}
+
+#[laravel::test]
+async fn probe_invalid_request_still_tests_tools(_app: Application) {
+    let (base_url, requests) = serve_responses(vec![
+        (
+            400,
+            "application/json",
+            json!({ "error": { "message": "Unsupported parameter: reasoning", "type": "invalid_request_error" } })
+                .to_string(),
+        ),
+        (200, "text/event-stream", openai_probe_step1(false)),
+        (200, "text/event-stream", openai_probe_final()),
+    ]);
+    let config = wire_config(AiProvider::OpenRouter, format!("{base_url}/v1"), "openai/gpt-4o-mini");
+
+    let report = AiClient::new(&config).unwrap().probe().await;
+
+    assert_eq!(report.structured, ProbeStatus::Failed);
+    assert_eq!(report.structured_reason, Some(ProbeReason::InvalidRequest));
+    assert_eq!(report.structured_detail.as_ref().unwrap().http_status, Some(400));
+    assert_eq!(report.tools, ProbeStatus::Ok, "{report:?}");
+    assert_eq!(report.tools_reason, None);
+    assert_eq!(drain_requests(&requests).len(), 3);
+}
+
+#[laravel::test]
+async fn probe_stream_error_keeps_provider_status_and_retry_after(_app: Application) {
+    let (base_url, requests) = serve_responses_with_retry_after(vec![
+        (200, "application/json", chat_completion_body("{\"ok\":true}"), None),
+        (
+            402,
+            "application/json",
+            json!({
+                "error": {
+                    "code": 402,
+                    "message": "Key limit exceeded",
+                    "metadata": { "limit_source": "openrouter_key_limit" }
+                }
+            })
+            .to_string(),
+            Some(30),
+        ),
+    ]);
+    let config = wire_config(AiProvider::OpenRouter, format!("{base_url}/v1"), "openai/gpt-4o-mini");
+
+    let report = AiClient::new(&config).unwrap().probe().await;
+
+    assert_eq!(report.structured, ProbeStatus::Ok);
+    assert_eq!(report.tools, ProbeStatus::Failed, "{report:?}");
+    assert_eq!(report.tools_reason, Some(ProbeReason::QuotaExceeded));
+    let detail = report.tools_detail.expect("stream provider detail");
+    assert_eq!(detail.http_status, Some(402));
+    assert_eq!(detail.message.as_deref(), Some("Key limit exceeded"));
+    assert_eq!(detail.provider_code.as_deref(), Some("openrouter_key_limit"));
+    assert_eq!(detail.retry_after_seconds, Some(30));
+    assert_eq!(drain_requests(&requests).len(), 2);
 }
 
 #[laravel::test]

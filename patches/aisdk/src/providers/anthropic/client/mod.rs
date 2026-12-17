@@ -52,6 +52,9 @@ pub(crate) struct AnthropicOptions {
     #[builder(default)]
     #[serde(skip)]
     pub(crate) extra_headers: Option<std::collections::HashMap<String, String>>,
+    #[builder(default)]
+    #[serde(skip)]
+    pub(crate) max_retries: Option<u32>,
 }
 
 impl AnthropicOptions {
@@ -101,6 +104,10 @@ impl<M: ModelName> LanguageModelClient for Anthropic<M> {
         )
     }
 
+    fn max_retries(&self) -> Option<u32> {
+        self.options.max_retries
+    }
+
     fn parse_stream_sse(
         event: std::result::Result<Event, reqwest_eventsource::Error>,
     ) -> crate::error::Result<Self::StreamEvent> {
@@ -116,6 +123,7 @@ impl<M: ModelName> LanguageModelClient for Anthropic<M> {
                         serde_json::from_str(&msg.data).map_err(|e| Error::ApiError {
                             status_code: None,
                             details: format!("Invalid JSON in SSE data: {e}"),
+                            retry_after_seconds: None,
                         })?;
 
                     Ok(serde_json::from_value::<AnthropicStreamEvent>(value)
@@ -131,6 +139,7 @@ impl<M: ModelName> LanguageModelClient for Anthropic<M> {
                 Err(Error::ApiError {
                     status_code,
                     details: format!("SSE error: {e}"),
+                    retry_after_seconds: None,
                 })
             }
         }

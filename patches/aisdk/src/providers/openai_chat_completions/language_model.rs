@@ -258,6 +258,10 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
                                         },
                                     ));
                                 }
+                                // Some OpenAI-compatible providers (OpenRouter) repeat
+                                // finish_reason tool_calls. Drain once emitted so a repeated
+                                // finish event cannot replay already-executed tool calls.
+                                accumulated_tool_calls.clear();
                             }
                             "content_filter" => {
                                 results.push(LanguageModelStreamChunk::Done(AssistantMessage {

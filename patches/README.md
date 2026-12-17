@@ -1,28 +1,41 @@
 # Pinned dependency patches
 
-## aisdk 0.6.20 — refuse redirects (`patches/aisdk/`)
+## aisdk 0.6.20 — local deviations (`patches/aisdk/`)
 
 Vendored copy of the crates.io `aisdk` 0.6.20 package (MIT License, © lazy-hq;
 see `patches/aisdk/LICENSE` and <https://github.com/lazy-hq/aisdk>), wired in
 via `[patch.crates-io]` in the root `Cargo.toml`.
 
-The only deviation from the published 0.6.20 sources is in
-`src/core/client.rs`: both shared reqwest clients (`get_client` for ordinary
-requests and `get_streaming_client` for SSE streaming, plus their
-`test-access` variants) now set
-`.redirect(reqwest::redirect::Policy::none())`.
+Local deviations from the published 0.6.20 sources:
 
-Why: upstream 0.6.20 creates both clients with reqwest's default redirect
-policy (follow up to 10 redirects). reqwest strips `Authorization`/`Cookie`
-on cross-origin redirects but **not** the custom native credential headers
-`x-api-key` (Anthropic) and `x-goog-api-key` (Google), so a 307/308 from a
-configured endpoint would forward the API key — and the request body — to
-another origin. Verified absent upstream as of 2026-12-13: crates.io latest
-aisdk 0.6.23 and `main` still build both clients without a redirect policy
-(<https://github.com/lazy-hq/aisdk/blob/main/src/core/client.rs>).
+1. **Refuse HTTP redirects** — `src/core/client.rs`: both shared reqwest
+   clients (`get_client`, `get_streaming_client`, plus their `test-access`
+   variants) set `.redirect(reqwest::redirect::Policy::none())`.
+   Upstream 0.6.20 follows up to 10 redirects; reqwest strips
+   `Authorization`/`Cookie` on cross-origin redirects but not the native
+   `x-api-key` (Anthropic) or `x-goog-api-key` (Google) headers, so a
+   307/308 would forward the API key and request body to another origin.
+
+2. **Don't replay streamed tool calls** — `src/providers/openai_chat_completions/language_model.rs`:
+   `accumulated_tool_calls` is cleared after emitting `Done(ToolCall)` on
+   `finish_reason: "tool_calls" | "function_call"`. OpenRouter repeats the
+   finish event; without clearing, every accumulated call is emitted again
+   and its tool closure executes twice. Upstream tracking:
+   <https://github.com/lazy-hq/aisdk/issues/114>.
+
+3. **Honor `LanguageModelOptions::max_retries`** — the unary client retry
+   config, the SSE `EventSource` retry policy, and the Anthropic/Google/OpenAI
+   streaming 429 loops now apply the request's `max_retries` instead of
+   always using the defaults. The probe sets 0 so a limit error is reported
+   immediately rather than retried until the timeout.
+
+4. **Structured HTTP errors** — `Error::ApiError` carries optional
+   `retry_after_seconds`, and `send_and_stream` reads non-200 SSE response
+   bodies (preserving status, provider body, and `Retry-After`) instead of
+   reducing them to an error string.
 
 Upstream tracking: on every aisdk upgrade, re-diff `patches/aisdk/src`
-against the new published sources, re-apply only the redirect policy, and
-delete this patch (and the `[patch.crates-io]` entry) as soon as upstream
-sets `Policy::none()` on both clients. Until then the adapter must not be
-released against the unpatched crate.
+against the new published sources and re-apply only deviations still
+missing upstream. Delete each deviation (or the whole patch and the
+`[patch.crates-io]` entry) once upstream covers it. Until then the adapter
+must not be released against the unpatched crate.

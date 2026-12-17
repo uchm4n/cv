@@ -11,18 +11,18 @@ import { xsrfToken } from '@/lib/utils';
 import {
     clearDraftForProvider,
     credentialStatusLabel,
+    probeDetailLine,
+    probeReasonHint,
+    probeReasonLabel,
+    probeStatusLabel,
     type AiDraft,
     type CredentialView,
+    type ProbeDetailView,
+    type ProbeReportView,
+    type ProbeStatusValue,
     type ProviderView,
     type SettingsView,
 } from './preferences';
-
-interface ProbeReportView {
-    structured: string;
-    tools: string;
-    structured_reason?: string;
-    tools_reason?: string;
-}
 
 interface AiPanelProps {
     settings: SettingsView;
@@ -363,18 +363,22 @@ export default function AiPanel({ settings, providers, credential }: AiPanelProp
                 )}
 
                 {probe && (
-                    <div className="rounded-md border p-3 text-sm" role="status">
-                        <p>
-                            Structured generation: <strong>{probe.structured}</strong>
-                            {probe.structured_reason ? ` (${probe.structured_reason})` : ''}
+                    <div className="space-y-3 rounded-md border p-3 text-sm" role="status">
+                        <ProbeCapability
+                            name="Structured generation"
+                            status={probe.structured}
+                            reason={probe.structured_reason}
+                            detail={probe.structured_detail}
+                        />
+                        <ProbeCapability
+                            name="Tool calling"
+                            status={probe.tools}
+                            reason={probe.tools_reason}
+                            detail={probe.tools_detail}
+                        />
+                        <p className="text-xs text-muted-foreground">
+                            Testing sends a few small real requests and may count toward provider usage.
                         </p>
-                        <p>
-                            Tool calling: <strong>{probe.tools}</strong>
-                            {probe.tools_reason ? ` (${probe.tools_reason})` : ''}
-                        </p>
-                        {probe.structured === 'ok' && (
-                            <p className="mt-1 text-muted-foreground">Last successful probe completed just now.</p>
-                        )}
                     </div>
                 )}
 
@@ -388,5 +392,33 @@ export default function AiPanel({ settings, providers, credential }: AiPanelProp
                 </div>
             </CardContent>
         </Card>
+    );
+}
+
+function ProbeCapability({
+    name,
+    status,
+    reason,
+    detail,
+}: {
+    name: string;
+    status: ProbeStatusValue;
+    reason?: string;
+    detail?: ProbeDetailView;
+}) {
+    const title = reason ? probeReasonLabel(reason) : null;
+    const hint = reason ? probeReasonHint(reason) : null;
+    const technical = probeDetailLine(detail);
+
+    return (
+        <div>
+            <p>
+                {name}: <strong>{probeStatusLabel(status)}</strong>
+                {title ? ` — ${title}` : ''}
+            </p>
+            {detail?.message && <p className="mt-0.5 text-muted-foreground">{detail.message}</p>}
+            {technical && <p className="mt-0.5 text-xs text-muted-foreground">{technical}</p>}
+            {hint && status !== 'skipped' && <p className="mt-0.5 text-xs text-muted-foreground">{hint}</p>}
+        </div>
     );
 }

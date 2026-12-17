@@ -92,7 +92,7 @@ impl<M: ModelName> LanguageModel for Anthropic<M> {
         self.options = options;
 
         // Retry logic for rate limiting
-        let max_retries = 5;
+        let max_retries = self.options.max_retries.unwrap_or(5);
         let mut retry_count = 0;
         let mut wait_time = std::time::Duration::from_secs(1);
 

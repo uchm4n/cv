@@ -5,7 +5,7 @@ use laravel::validation::{InvalidInput, ValidRequest};
 use crate::config::services::{Ai, AiProvider, RuntimePaths, validate_standalone_endpoint};
 use crate::http::handlers::admin::requests::ai_tests::AiTestDraft;
 use crate::models::{LocalWorkspace, User};
-use crate::services::job_scan::ai::{AiClient, AiError, ProbeReason, ProbeReport, ProbeStatus};
+use crate::services::job_scan::ai::{AiClient, AiError, ProbeDetail, ProbeReason, ProbeReport, ProbeStatus};
 use crate::standalone::credentials::{self, CredentialOps};
 use crate::standalone::settings::Settings;
 
@@ -76,12 +76,10 @@ pub async fn store(auth: Auth<User>, input: ValidRequest<AiTestDraft>) -> larave
 
     match AiClient::new(&config) {
         Ok(client) => Ok(Json(client.probe().await)),
-        Err(AiError::MissingKey) => Ok(Json(ProbeReport {
-            structured: ProbeStatus::Failed,
-            tools: ProbeStatus::Skipped,
-            structured_reason: Some(ProbeReason::Unauthorized),
-            tools_reason: None,
-        })),
+        Err(AiError::MissingKey) => Ok(Json(failed_before_probe(
+            ProbeReason::Unauthorized,
+            Some("No API key is available for this provider and endpoint."),
+        ))),
         Err(AiError::InvalidReasoningEffort(_)) => {
             let mut errors = InvalidInput::new();
             errors.add(
@@ -90,18 +88,22 @@ pub async fn store(auth: Auth<User>, input: ValidRequest<AiTestDraft>) -> larave
             );
             Err(errors.into())
         }
-        Err(AiError::Request(_)) => Ok(Json(ProbeReport {
-            structured: ProbeStatus::Failed,
-            tools: ProbeStatus::Skipped,
-            structured_reason: Some(ProbeReason::Unsupported),
-            tools_reason: None,
-        })),
-        Err(_) => Ok(Json(ProbeReport {
-            structured: ProbeStatus::Failed,
-            tools: ProbeStatus::Skipped,
-            structured_reason: Some(ProbeReason::Unsupported),
-            tools_reason: None,
-        })),
+        Err(AiError::Request(message)) => Ok(Json(failed_before_probe(ProbeReason::InvalidRequest, Some(&message)))),
+        Err(_) => Ok(Json(failed_before_probe(ProbeReason::Unsupported, None))),
+    }
+}
+
+fn failed_before_probe(reason: ProbeReason, message: Option<&str>) -> ProbeReport {
+    ProbeReport {
+        structured: ProbeStatus::Failed,
+        tools: ProbeStatus::Skipped,
+        structured_reason: Some(reason),
+        tools_reason: Some(reason),
+        structured_detail: message.map(|message| ProbeDetail {
+            message: Some(message.to_string()),
+            ..Default::default()
+        }),
+        tools_detail: None,
     }
 }
 

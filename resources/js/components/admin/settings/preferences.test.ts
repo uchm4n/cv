@@ -8,6 +8,10 @@ import {
     updateAction,
     updateLabel,
     updateRetryAction,
+    probeDetailLine,
+    probeReasonHint,
+    probeReasonLabel,
+    probeStatusLabel,
     type AiDraft,
     type RestorePreviewView,
     type UpdateFailure,
@@ -222,5 +226,38 @@ describe('fetchUpdate', () => {
         } finally {
             globalThis.fetch = original;
         }
+    });
+});
+
+describe('probe diagnostics', () => {
+    it('labels every capability status', () => {
+        expect(probeStatusLabel('ok')).toBe('Passed');
+        expect(probeStatusLabel('failed')).toBe('Failed');
+        expect(probeStatusLabel('unavailable')).toBe('Temporarily unavailable');
+        expect(probeStatusLabel('skipped')).toBe('Not tested');
+    });
+
+    it('explains provider limit and request failures with actionable hints', () => {
+        expect(probeReasonLabel('quota_exceeded')).toBe('Quota or spending limit reached');
+        expect(probeReasonHint('quota_exceeded')).toBe('Check provider credits, billing, or spending limits.');
+        expect(probeReasonLabel('rate_limited')).toBe('Rate limited');
+        expect(probeReasonHint('rate_limited')).toContain('try again');
+        expect(probeReasonLabel('invalid_request')).toBe('Request rejected');
+        expect(probeReasonHint('invalid_request')).toContain('reasoning effort');
+        expect(probeReasonHint('redirect')).toContain('protect the key');
+    });
+
+    it('falls back cleanly for unknown reasons', () => {
+        expect(probeReasonLabel('future_reason')).toBe('Provider error');
+        expect(probeReasonHint('future_reason')).toBe('Check the provider error details.');
+    });
+
+    it('formats status, provider code, and retry delay into one line', () => {
+        expect(probeDetailLine(undefined)).toBeNull();
+        expect(probeDetailLine({ message: 'x' })).toBeNull();
+        expect(
+            probeDetailLine({ http_status: 429, provider_code: 'insufficient_quota', retry_after_seconds: 20 }),
+        ).toBe('HTTP 429 · insufficient_quota · retry after 20s');
+        expect(probeDetailLine({ http_status: 402 })).toBe('HTTP 402');
     });
 });

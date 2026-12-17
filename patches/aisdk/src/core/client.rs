@@ -220,6 +220,7 @@ where
                 return Err(Error::ApiError {
                     status_code: e.status(),
                     details: e.to_string(),
+                    retry_after_seconds: None,
                 });
             }
         };
@@ -229,6 +230,7 @@ where
         let resp_text = resp.text().await.map_err(|e| Error::ApiError {
             status_code: e.status(),
             details: format!("Failed to read response: {e}"),
+            retry_after_seconds: None,
         })?;
 
         if status.is_success() {
@@ -236,13 +238,13 @@ where
             return serde_json::from_str(&resp_text).map_err(|e| Error::ApiError {
                 status_code: Some(status),
                 details: format!("Failed to parse response: {e}"),
+                retry_after_seconds: None,
             });
         }
 
         // Check if error is retryable and we have retries left
+        let retry_after = parse_retry_after(&response_headers);
         if is_retryable_status(status) && retry_count < config.max_retries {
-            // Parse Retry-After header if present
-            let retry_after = parse_retry_after(&response_headers);
             let wait_time = calculate_backoff(retry_count, &config, retry_after);
             retry_count += 1;
 
@@ -273,6 +275,7 @@ where
         return Err(Error::ApiError {
             status_code: Some(status),
             details: resp_text,
+            retry_after_seconds: retry_after.map(|duration| duration.as_secs()),
         });
     }
 }
@@ -346,6 +349,12 @@ pub(crate) trait LanguageModelClient {
     fn body(&self) -> Result<reqwest::Body>;
     fn headers(&self) -> Result<reqwest::header::HeaderMap>;
 
+    /// Provider-level retry limit (`LanguageModelOptions::max_retries`).
+    /// `None` keeps the default policy.
+    fn max_retries(&self) -> Option<u32> {
+        None
+    }
+
     async fn send(&self, base_url: impl IntoUrl) -> Result<Self::Response> {
         let url = join_url(base_url, &self.path())?;
 
@@ -362,7 +371,10 @@ pub(crate) trait LanguageModelClient {
 
         let method = self.method();
         let query_params = self.query_params();
-        let config = RetryConfig::default();
+        let mut config = RetryConfig::default();
+        if let Some(max_retries) = self.max_retries() {
+            config.max_retries = max_retries;
+        }
 
         retry_request(
             url,
@@ -398,7 +410,7 @@ pub(crate) trait LanguageModelClient {
         // Establish the event source stream directly
         // Note: Status code errors (including 429) will be surfaced as stream events
         // and should be handled by retry logic in the provider's stream_text() method
-        let events_stream = client
+        let mut events_stream = client
             .request(self.method(), url.clone())
             .headers(self.headers()?)
             .query(&self.query_params())
@@ -407,14 +419,47 @@ pub(crate) trait LanguageModelClient {
             .map_err(|e| Error::ApiError {
                 status_code: None,
                 details: format!("SSE stream error: {e}"),
+                retry_after_seconds: None,
             })?;
+
+        if let Some(max_retries) = self.max_retries() {
+            if max_retries == 0 {
+                events_stream.set_retry_policy(Box::new(reqwest_eventsource::retry::Never));
+            } else {
+                events_stream.set_retry_policy(Box::new(
+                    reqwest_eventsource::retry::ExponentialBackoff::new(
+                        Duration::from_millis(300),
+                        2.,
+                        Some(Duration::from_secs(5)),
+                        Some(max_retries as usize),
+                    ),
+                ));
+            }
+        }
 
         // Map events to deserialized StreamEvent ( ProviderStreamEvent )
         // Filter out Event::Open (connection acknowledgement with no data) before parsing,
         // so providers never receive a spurious NotSupported chunk as the first stream item.
+        // HTTP error responses are read here so the provider error body and Retry-After
+        // survive as structured details instead of being lost in the SSE error string.
         let mapped_stream = events_stream
             .filter(|e| futures::future::ready(!matches!(e, Ok(Event::Open))))
-            .map(|event_result| Self::parse_stream_sse(event_result));
+            .then(|event_result| async move {
+                match event_result {
+                    Ok(event) => Self::parse_stream_sse(Ok(event)),
+                    Err(reqwest_eventsource::Error::InvalidStatusCode(status, response)) => {
+                        let retry_after_seconds = parse_retry_after(response.headers())
+                            .map(|duration| duration.as_secs());
+                        let details = response.text().await.unwrap_or_default();
+                        Err(Error::ApiError {
+                            status_code: Some(status),
+                            details,
+                            retry_after_seconds,
+                        })
+                    }
+                    Err(error) => Self::parse_stream_sse(Err(error)),
+                }
+            });
 
         // State that indicates if the stream has ended
         let ended = std::sync::Arc::new(std::sync::Mutex::new(false));

@@ -37,6 +37,7 @@ impl From<LanguageModelOptions> for client::OpenAILanguageModelOptions {
     fn from(options: LanguageModelOptions) -> Self {
         let extra_body = options.body.clone();
         let extra_headers = options.headers.clone();
+        let max_retries = options.max_retries;
         let items: Vec<types::InputItem> = options
             .messages
             .into_iter()
@@ -79,6 +80,7 @@ impl From<LanguageModelOptions> for client::OpenAILanguageModelOptions {
             tools,
             extra_body,
             extra_headers,
+            max_retries,
         }
     }
 }

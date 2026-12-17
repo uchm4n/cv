@@ -44,6 +44,8 @@ pub enum Error {
         details: String,
         /// The HTTP status code, if available.
         status_code: Option<reqwest::StatusCode>,
+        /// Parsed `Retry-After` header, in seconds, when the provider sent one.
+        retry_after_seconds: Option<u64>,
     },
 
     /// An error for invalid input.
@@ -83,6 +85,7 @@ impl From<Error> for String {
             Error::ApiError {
                 details,
                 status_code,
+                ..
             } => {
                 format!("API error: {status_code:?} - {details}")
             }

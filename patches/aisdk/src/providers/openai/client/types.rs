@@ -36,6 +36,9 @@ pub(crate) struct OpenAILanguageModelOptions {
     #[serde(skip)]
     #[builder(default)]
     pub(crate) extra_headers: Option<std::collections::HashMap<String, String>>,
+    #[serde(skip)]
+    #[builder(default)]
+    pub(crate) max_retries: Option<u32>,
 }
 
 /// Response structure from the OpenAI API.

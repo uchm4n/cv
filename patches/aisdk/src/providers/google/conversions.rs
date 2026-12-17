@@ -88,6 +88,7 @@ impl From<LanguageModelOptions> for GoogleOptions {
     fn from(options: LanguageModelOptions) -> Self {
         let extra_body = options.body.clone();
         let extra_headers = options.headers.clone();
+        let max_retries = options.max_retries;
         let request: GenerateContentRequest = options.into();
 
         GoogleOptions {
@@ -96,6 +97,7 @@ impl From<LanguageModelOptions> for GoogleOptions {
             streaming: false,
             extra_body,
             extra_headers,
+            max_retries,
         }
     }
 }

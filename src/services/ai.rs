@@ -15,8 +15,8 @@ use futures::StreamExt;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::config::services::{Ai, AiProtocol, AiProvider, redacted_url};
 
@@ -108,7 +108,7 @@ impl StreamWatch {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum AiError {
     #[error("AI_API_KEY is not set; add it to .env before scanning.")]
     MissingKey,
@@ -116,8 +116,39 @@ pub enum AiError {
     InvalidReasoningEffort(String),
     #[error("AI request failed: {0}")]
     Request(String),
+    #[error("AI provider returned HTTP {status}")]
+    ProviderHttp {
+        status: u16,
+        body: String,
+        retry_after_seconds: Option<u64>,
+    },
     #[error("AI returned an invalid response: {0}")]
     InvalidResponse(String),
+}
+
+// The provider body is kept for probe classification only; Debug must not
+// leak upstream text into logs or panic output.
+impl std::fmt::Debug for AiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingKey => formatter.write_str("MissingKey"),
+            Self::InvalidReasoningEffort(value) => {
+                formatter.debug_tuple("InvalidReasoningEffort").field(value).finish()
+            }
+            Self::Request(message) => formatter.debug_tuple("Request").field(message).finish(),
+            Self::ProviderHttp {
+                status,
+                retry_after_seconds,
+                ..
+            } => formatter
+                .debug_struct("ProviderHttp")
+                .field("status", status)
+                .field("body", &"[redacted]")
+                .field("retry_after_seconds", retry_after_seconds)
+                .finish(),
+            Self::InvalidResponse(message) => formatter.debug_tuple("InvalidResponse").field(message).finish(),
+        }
+    }
 }
 
 /// Capability outcome of a connection probe, safe to persist and display.
@@ -136,8 +167,11 @@ pub enum ProbeStatus {
 #[serde(rename_all = "snake_case")]
 pub enum ProbeReason {
     Unauthorized,
+    Forbidden,
+    QuotaExceeded,
     RateLimited,
     InvalidModel,
+    InvalidRequest,
     Unsupported,
     Timeout,
     Transport,
@@ -146,9 +180,25 @@ pub enum ProbeReason {
     Redirect,
 }
 
+/// Sanitized detail paired with a probe outcome. `message` is provider text
+/// with control characters, secrets, and excess length removed; it never
+/// contains raw response bodies, keys, or prompts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ProbeDetail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
+}
+
 /// Result of [`AiClient::probe`]: structured generation and streamed tools
-/// are reported separately, with an optional safe reason per capability.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+/// are reported separately, with an optional safe reason and detail per
+/// capability.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ProbeReport {
     pub structured: ProbeStatus,
     pub tools: ProbeStatus,
@@ -156,6 +206,10 @@ pub struct ProbeReport {
     pub structured_reason: Option<ProbeReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools_reason: Option<ProbeReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured_detail: Option<ProbeDetail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools_detail: Option<ProbeDetail>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -169,35 +223,302 @@ struct EchoProbeInput {
     value: String,
 }
 
-/// Maps a sanitized [`AiError`] to a probe outcome. The boolean marks
-/// credential/transport failures after which the second probe is skipped.
-pub(crate) fn probe_failure(error: &AiError) -> (ProbeStatus, ProbeReason, bool) {
+#[derive(Clone, Debug)]
+struct ProbeFailure {
+    status: ProbeStatus,
+    reason: ProbeReason,
+    detail: Option<ProbeDetail>,
+    skip_tools: bool,
+}
+
+impl ProbeFailure {
+    fn invalid_response(message: &str) -> Self {
+        Self {
+            status: ProbeStatus::Failed,
+            reason: ProbeReason::InvalidResponse,
+            detail: Some(ProbeDetail {
+                message: Some(message.to_string()),
+                ..Default::default()
+            }),
+            skip_tools: false,
+        }
+    }
+
+    fn message(message: impl Into<String>) -> Option<ProbeDetail> {
+        Some(ProbeDetail {
+            message: Some(message.into()),
+            ..Default::default()
+        })
+    }
+}
+
+#[derive(Default)]
+struct ProviderFields {
+    message: Option<String>,
+    code: Option<String>,
+}
+
+fn provider_error_fields(body: &str) -> ProviderFields {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return ProviderFields::default();
+    };
+    let error = value.get("error").unwrap_or(&value);
+    let message = error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| value.get("message").and_then(serde_json::Value::as_str))
+        .or_else(|| error.get("detail").and_then(serde_json::Value::as_str))
+        .or_else(|| {
+            error
+                .pointer("/metadata/remedy_hint")
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(str::to_string);
+    let code = error
+        .pointer("/metadata/limit_source")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            error
+                .pointer("/metadata/error_type")
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| error.get("code").and_then(serde_json::Value::as_str))
+        .or_else(|| error.get("type").and_then(serde_json::Value::as_str))
+        .or_else(|| error.get("status").and_then(serde_json::Value::as_str))
+        .map(str::to_string);
+
+    ProviderFields { message, code }
+}
+
+fn redact_token(word: &str) -> String {
+    let token = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+    const PREFIXES: &[&str] = &["sk-", "sk_", "AIza", "gsk_", "xai-", "oc_"];
+    if token.len() > 12 && PREFIXES.iter().any(|prefix| token.starts_with(prefix)) {
+        return word.replace(token, "[redacted]");
+    }
+    word.to_string()
+}
+
+fn sanitize_probe_message(raw: &str, api_key: &str) -> Option<String> {
+    let cleaned: String = raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let mut redact_next = false;
+    let mut words = Vec::new();
+    for word in cleaned.split_whitespace() {
+        if redact_next {
+            redact_next = false;
+            words.push("[redacted]".to_string());
+        } else if word.eq_ignore_ascii_case("bearer") {
+            redact_next = true;
+            words.push(word.to_string());
+        } else {
+            words.push(redact_token(word));
+        }
+    }
+    let mut text = words.join(" ");
+    if api_key.len() >= 4 {
+        text = text.replace(api_key, "[redacted]");
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut chars = text.chars();
+    let truncated: String = chars.by_ref().take(300).collect();
+    Some(if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    })
+}
+
+fn sanitize_provider_code(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .take(64)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn error_markers(fields: &ProviderFields) -> String {
+    format!(
+        "{} {}",
+        fields.message.as_deref().unwrap_or_default(),
+        fields.code.as_deref().unwrap_or_default()
+    )
+    .to_ascii_lowercase()
+}
+
+fn looks_like_quota(fields: &ProviderFields) -> bool {
+    let text = error_markers(fields);
+    const MARKERS: &[&str] = &[
+        "insufficient_quota",
+        "quota",
+        "credit",
+        "billing",
+        "spending",
+        "spend",
+        "budget",
+        "payment",
+        "monthly limit",
+        "daily limit",
+        "usage limit",
+        "plan limit",
+        "key_limit",
+        "balance",
+    ];
+    MARKERS.iter().any(|marker| text.contains(marker))
+}
+
+fn looks_like_missing_model(fields: &ProviderFields) -> bool {
+    let text = error_markers(fields);
+    const MARKERS: &[&str] = &[
+        "model_not_found",
+        "model not found",
+        "unknown model",
+        "no such model",
+        "does not exist",
+        "no endpoints found",
+        "not a valid model",
+        "unsupported model",
+        "invalid model",
+    ];
+    MARKERS.iter().any(|marker| text.contains(marker))
+}
+
+fn probe_failure_for_http(status: u16, body: &str, retry_after_seconds: Option<u64>, api_key: &str) -> ProbeFailure {
+    let fields = provider_error_fields(body);
+    let quota = looks_like_quota(&fields);
+    let missing_model = looks_like_missing_model(&fields);
+    let message = fields
+        .message
+        .as_deref()
+        .and_then(|message| sanitize_probe_message(message, api_key))
+        .or_else(|| {
+            (200..=299)
+                .contains(&status)
+                .then(|| "The provider response could not be parsed.".to_string())
+        });
+    let detail = ProbeDetail {
+        message,
+        http_status: Some(status),
+        provider_code: fields.code.as_deref().and_then(sanitize_provider_code),
+        retry_after_seconds,
+    };
+
+    let (status, reason, skip_tools) = match status {
+        200..=299 => (ProbeStatus::Failed, ProbeReason::InvalidResponse, false),
+        401 => (ProbeStatus::Failed, ProbeReason::Unauthorized, true),
+        403 if quota => (ProbeStatus::Failed, ProbeReason::QuotaExceeded, true),
+        403 => (ProbeStatus::Failed, ProbeReason::Forbidden, true),
+        402 => (ProbeStatus::Failed, ProbeReason::QuotaExceeded, true),
+        404 => (ProbeStatus::Failed, ProbeReason::InvalidModel, true),
+        429 if quota => (ProbeStatus::Failed, ProbeReason::QuotaExceeded, true),
+        429 => (ProbeStatus::Unavailable, ProbeReason::RateLimited, true),
+        408 => (ProbeStatus::Unavailable, ProbeReason::Timeout, true),
+        300..=399 => (ProbeStatus::Failed, ProbeReason::Redirect, true),
+        500..=599 => (ProbeStatus::Unavailable, ProbeReason::ServiceUnavailable, true),
+        400..=499 if quota => (ProbeStatus::Failed, ProbeReason::QuotaExceeded, true),
+        400..=499 if missing_model => (ProbeStatus::Failed, ProbeReason::InvalidModel, true),
+        400..=499 => (ProbeStatus::Failed, ProbeReason::InvalidRequest, false),
+        _ if quota => (ProbeStatus::Failed, ProbeReason::QuotaExceeded, true),
+        _ if missing_model => (ProbeStatus::Failed, ProbeReason::InvalidModel, true),
+        _ => (ProbeStatus::Failed, ProbeReason::InvalidRequest, false),
+    };
+
+    ProbeFailure {
+        status,
+        reason,
+        detail: Some(detail),
+        skip_tools,
+    }
+}
+
+/// Maps a sanitized [`AiError`] to a probe outcome. `skip_tools` marks
+/// failures after which the tool probe would just repeat the same error.
+fn probe_failure(error: &AiError, api_key: &str) -> ProbeFailure {
     match error {
-        AiError::InvalidResponse(_) => (ProbeStatus::Failed, ProbeReason::InvalidResponse, false),
-        AiError::MissingKey => (ProbeStatus::Failed, ProbeReason::Unauthorized, true),
-        AiError::InvalidReasoningEffort(_) => (ProbeStatus::Failed, ProbeReason::Unsupported, true),
+        AiError::ProviderHttp {
+            status,
+            body,
+            retry_after_seconds,
+        } => probe_failure_for_http(*status, body, *retry_after_seconds, api_key),
+        AiError::InvalidResponse(message) => ProbeFailure {
+            status: ProbeStatus::Failed,
+            reason: ProbeReason::InvalidResponse,
+            detail: sanitize_probe_message(message, api_key).map(|message| ProbeDetail {
+                message: Some(message),
+                ..Default::default()
+            }),
+            skip_tools: false,
+        },
+        AiError::MissingKey => ProbeFailure {
+            status: ProbeStatus::Failed,
+            reason: ProbeReason::Unauthorized,
+            detail: ProbeFailure::message("No API key is available for this provider and endpoint."),
+            skip_tools: true,
+        },
+        AiError::InvalidReasoningEffort(_) => ProbeFailure {
+            status: ProbeStatus::Failed,
+            reason: ProbeReason::Unsupported,
+            detail: ProbeFailure::message("The reasoning effort is not supported for this provider."),
+            skip_tools: true,
+        },
         AiError::Request(message) => {
-            if let Some(code) = message
-                .strip_prefix("AI provider returned HTTP ")
-                .and_then(|status| status.trim().parse::<u16>().ok())
-            {
-                return match code {
-                    401 | 403 => (ProbeStatus::Failed, ProbeReason::Unauthorized, true),
-                    408 => (ProbeStatus::Unavailable, ProbeReason::Timeout, true),
-                    429 => (ProbeStatus::Unavailable, ProbeReason::RateLimited, false),
-                    404 => (ProbeStatus::Failed, ProbeReason::InvalidModel, false),
-                    400 => (ProbeStatus::Failed, ProbeReason::Unsupported, false),
-                    300..=399 => (ProbeStatus::Failed, ProbeReason::Redirect, true),
-                    500..=599 => (ProbeStatus::Unavailable, ProbeReason::ServiceUnavailable, false),
-                    _ => (ProbeStatus::Failed, ProbeReason::Unsupported, false),
-                };
-            }
             if message.contains("timed out") {
-                (ProbeStatus::Unavailable, ProbeReason::Timeout, true)
+                ProbeFailure {
+                    status: ProbeStatus::Unavailable,
+                    reason: ProbeReason::Timeout,
+                    detail: None,
+                    skip_tools: true,
+                }
             } else {
-                (ProbeStatus::Unavailable, ProbeReason::Transport, true)
+                ProbeFailure {
+                    status: ProbeStatus::Unavailable,
+                    reason: ProbeReason::Transport,
+                    detail: None,
+                    skip_tools: true,
+                }
             }
         }
+    }
+}
+
+fn probe_failure_from_sdk(error: &aisdk::Error, api_key: &str) -> ProbeFailure {
+    match error {
+        aisdk::Error::ApiError {
+            status_code: Some(status),
+            details,
+            retry_after_seconds,
+        } => probe_failure_for_http(status.as_u16(), details, *retry_after_seconds, api_key),
+        aisdk::Error::ApiError {
+            status_code: None,
+            details,
+            ..
+        } => {
+            let lower = details.to_ascii_lowercase();
+            if lower.contains("invalid json")
+                || lower.contains("failed to parse")
+                || lower.contains("invalid header value")
+            {
+                ProbeFailure::invalid_response("The provider sent a response that could not be parsed.")
+            } else if lower.contains("timed out") || lower.contains("timeout") {
+                ProbeFailure {
+                    status: ProbeStatus::Unavailable,
+                    reason: ProbeReason::Timeout,
+                    detail: None,
+                    skip_tools: true,
+                }
+            } else {
+                ProbeFailure {
+                    status: ProbeStatus::Unavailable,
+                    reason: ProbeReason::Transport,
+                    detail: None,
+                    skip_tools: true,
+                }
+            }
+        }
+        _ => ProbeFailure::invalid_response("The provider stream could not be processed."),
     }
 }
 
@@ -293,8 +614,20 @@ fn safe_request_error(error: &aisdk::Error) -> AiError {
     match error {
         aisdk::Error::ApiError {
             status_code: Some(status),
+            details,
+            retry_after_seconds,
+        } => AiError::ProviderHttp {
+            status: status.as_u16(),
+            body: details.clone(),
+            retry_after_seconds: *retry_after_seconds,
+        },
+        aisdk::Error::ApiError {
+            status_code: None,
+            details,
             ..
-        } => AiError::Request(format!("AI provider returned HTTP {}", status.as_u16())),
+        } if details.to_ascii_lowercase().contains("timed out") || details.to_ascii_lowercase().contains("timeout") => {
+            AiError::Request("timed out".into())
+        }
         _ => AiError::Request("AI request failed".into()),
     }
 }
@@ -442,20 +775,36 @@ impl AiClient {
         messages: Messages,
         tools: Vec<Tool>,
     ) -> Result<StreamTextResponse, AiError> {
-        match self.provider.protocol() {
-            AiProtocol::Compatible => {
-                let model = self.compatible()?;
-                stream_with(model, system, messages, tools).await
-            }
-            AiProtocol::Messages => {
-                let model = self.anthropic()?;
-                stream_with(CompleteToolCalls(model), system, messages, tools).await
-            }
-            AiProtocol::Gemini => {
-                let model = self.google()?;
-                stream_with(model, system, messages, tools).await
-            }
-        }
+        self.stream_chat_tracked(system, messages, tools).await.0
+    }
+
+    /// Same as [`Self::stream_chat`], plus the last provider-level stream
+    /// error. The core stream loop stringifies errors into `Failed` chunks;
+    /// probes use this handle to keep the HTTP status and provider body.
+    async fn stream_chat_tracked(
+        &self,
+        system: String,
+        messages: Messages,
+        tools: Vec<Tool>,
+    ) -> (Result<StreamTextResponse, AiError>, ErrorHandle) {
+        let captured = ErrorHandle::default();
+        let result = match self.provider.protocol() {
+            AiProtocol::Compatible => match self.compatible() {
+                Ok(model) => stream_with_captured(model, system, messages, tools, captured.clone()).await,
+                Err(error) => Err(error),
+            },
+            AiProtocol::Messages => match self.anthropic() {
+                Ok(model) => {
+                    stream_with_captured(CompleteToolCalls(model), system, messages, tools, captured.clone()).await
+                }
+                Err(error) => Err(error),
+            },
+            AiProtocol::Gemini => match self.google() {
+                Ok(model) => stream_with_captured(model, system, messages, tools, captured.clone()).await,
+                Err(error) => Err(error),
+            },
+        };
+        (result, captured)
     }
 
     pub(crate) async fn generate<T>(&self, system: &str, prompt: String) -> Result<T, AiError>
@@ -481,12 +830,13 @@ impl AiClient {
     /// Safe, capability-specific connection test using synthetic payloads
     /// only: a `{ "ok": true }` generation, then one isolated `echo_probe`
     /// streamed tool call. Each capability is bounded to 15 seconds with no
-    /// retries; the tools probe is skipped after a credential or transport
-    /// failure. The report never contains raw responses, keys, or prompts.
+    /// retries; the tools probe is skipped after failures that would repeat
+    /// the same error. The report carries only sanitized details, never raw
+    /// responses, keys, or prompts.
     pub async fn probe(&self) -> ProbeReport {
-        let (structured, structured_reason, skip_tools) = match self.probe_structured().await {
-            Ok(()) => (ProbeStatus::Ok, None, false),
-            Err((status, reason, skip)) => (status, Some(reason), skip),
+        let (structured, structured_reason, structured_detail, skip_tools) = match self.probe_structured().await {
+            Ok(()) => (ProbeStatus::Ok, None, None, false),
+            Err(failure) => (failure.status, Some(failure.reason), failure.detail, failure.skip_tools),
         };
 
         if skip_tools {
@@ -494,13 +844,15 @@ impl AiClient {
                 structured,
                 tools: ProbeStatus::Skipped,
                 structured_reason,
-                tools_reason: None,
+                tools_reason: structured_reason,
+                structured_detail,
+                tools_detail: None,
             };
         }
 
-        let (tools, tools_reason) = match self.probe_tools().await {
-            Ok(()) => (ProbeStatus::Ok, None),
-            Err((status, reason, _)) => (status, Some(reason)),
+        let (tools, tools_reason, tools_detail) = match self.probe_tools().await {
+            Ok(()) => (ProbeStatus::Ok, None, None),
+            Err(failure) => (failure.status, Some(failure.reason), failure.detail),
         };
 
         ProbeReport {
@@ -508,13 +860,17 @@ impl AiClient {
             tools,
             structured_reason,
             tools_reason,
+            structured_detail,
+            tools_detail,
         }
     }
 
-    async fn probe_structured(&self) -> Result<(), (ProbeStatus, ProbeReason, bool)> {
+    async fn probe_structured(&self) -> Result<(), ProbeFailure> {
         let result: Result<ProbeOk, AiError> = match self.provider.protocol() {
             AiProtocol::Compatible => {
-                let model = self.compatible().map_err(|error| probe_failure(&error))?;
+                let model = self
+                    .compatible()
+                    .map_err(|error| probe_failure(&error, &self.api_key))?;
                 generate_with(
                     model,
                     "You are a connectivity probe.",
@@ -526,7 +882,7 @@ impl AiClient {
                 .await
             }
             AiProtocol::Messages => {
-                let model = self.anthropic().map_err(|error| probe_failure(&error))?;
+                let model = self.anthropic().map_err(|error| probe_failure(&error, &self.api_key))?;
                 generate_with(
                     model,
                     "You are a connectivity probe.",
@@ -538,7 +894,7 @@ impl AiClient {
                 .await
             }
             AiProtocol::Gemini => {
-                let model = self.google().map_err(|error| probe_failure(&error))?;
+                let model = self.google().map_err(|error| probe_failure(&error, &self.api_key))?;
                 generate_with(
                     model,
                     "You are a connectivity probe.",
@@ -553,12 +909,19 @@ impl AiClient {
 
         match result {
             Ok(reply) if reply.ok => Ok(()),
-            Ok(_) => Err((ProbeStatus::Failed, ProbeReason::InvalidResponse, false)),
-            Err(error) => Err(probe_failure(&error)),
+            Ok(_) => Err(ProbeFailure {
+                status: ProbeStatus::Failed,
+                reason: ProbeReason::InvalidResponse,
+                detail: ProbeFailure::message(
+                    "The model returned an unexpected response instead of the required JSON.",
+                ),
+                skip_tools: false,
+            }),
+            Err(error) => Err(probe_failure(&error, &self.api_key)),
         }
     }
 
-    async fn probe_tools(&self) -> Result<(), (ProbeStatus, ProbeReason, bool)> {
+    async fn probe_tools(&self) -> Result<(), ProbeFailure> {
         let calls = Arc::new(AtomicUsize::new(0));
         let tool_calls = calls.clone();
         let tool = Tool {
@@ -574,40 +937,113 @@ impl AiClient {
         };
 
         let consume = async {
-            let mut response = self
-                .stream_chat(
+            let (response, captured) = self
+                .stream_chat_tracked(
                     "You are a connectivity probe. Call the echo_probe tool exactly once with value \"probe\".".into(),
                     vec![Message::User(UserMessage::new("probe"))],
                     vec![tool],
                 )
-                .await
-                .map_err(|error| probe_failure(&error))?;
+                .await;
+            let mut response = response.map_err(|error| probe_failure(&error, &self.api_key))?;
 
             let mut watch = StreamWatch::default();
             while let Some(chunk) = response.stream.next().await {
                 match chunk {
                     LanguageModelStreamChunkType::Failed(_) | LanguageModelStreamChunkType::Incomplete(_) => {
-                        return Err((ProbeStatus::Failed, ProbeReason::InvalidResponse, false));
+                        let captured_error = captured.lock().expect("probe error capture poisoned").clone();
+                        return Err(match captured_error {
+                            Some(error) => probe_failure_from_sdk(&error, &self.api_key),
+                            None => ProbeFailure::invalid_response("The provider stream failed or was incomplete."),
+                        });
                     }
                     _ => {
                         if watch.observe(&chunk).is_err() {
-                            return Err((ProbeStatus::Failed, ProbeReason::InvalidResponse, false));
+                            return Err(ProbeFailure::invalid_response(
+                                "The provider stream ended unexpectedly.",
+                            ));
                         }
                     }
                 }
             }
             watch
                 .finish()
-                .map_err(|_| (ProbeStatus::Failed, ProbeReason::InvalidResponse, false))?;
+                .map_err(|_| ProbeFailure::invalid_response("The provider stream ended before a terminal event."))?;
             Ok(())
         };
 
         match tokio::time::timeout(PROBE_TIMEOUT, consume).await {
-            Err(_) => Err((ProbeStatus::Unavailable, ProbeReason::Timeout, true)),
+            Err(_) => Err(ProbeFailure {
+                status: ProbeStatus::Unavailable,
+                reason: ProbeReason::Timeout,
+                detail: None,
+                skip_tools: true,
+            }),
             Ok(Err(failure)) => Err(failure),
-            Ok(Ok(())) if calls.load(Ordering::SeqCst) == 1 => Ok(()),
-            Ok(Ok(())) => Err((ProbeStatus::Failed, ProbeReason::Unsupported, false)),
+            Ok(Ok(())) => match calls.load(Ordering::SeqCst) {
+                1 => Ok(()),
+                0 => Err(ProbeFailure {
+                    status: ProbeStatus::Failed,
+                    reason: ProbeReason::Unsupported,
+                    detail: ProbeFailure::message("The model responded, but did not call the test tool."),
+                    skip_tools: false,
+                }),
+                _ => Err(ProbeFailure {
+                    status: ProbeStatus::Failed,
+                    reason: ProbeReason::InvalidResponse,
+                    detail: ProbeFailure::message(
+                        "The test tool ran more than once; the provider replayed the tool call.",
+                    ),
+                    skip_tools: false,
+                }),
+            },
         }
+    }
+}
+
+/// Captures the last provider-level error from a streamed call so the probe
+/// can classify it without parsing `LanguageModelStreamChunkType::Failed`.
+type ErrorHandle = Arc<Mutex<Option<aisdk::Error>>>;
+
+#[derive(Clone, Debug)]
+struct ErrorCapture<M> {
+    inner: M,
+    captured: ErrorHandle,
+}
+
+impl<M: LanguageModel + aisdk::core::capabilities::TextInputSupport> aisdk::core::capabilities::TextInputSupport
+    for ErrorCapture<M>
+{
+}
+impl<M: LanguageModel + aisdk::core::capabilities::ToolCallSupport> aisdk::core::capabilities::ToolCallSupport
+    for ErrorCapture<M>
+{
+}
+
+#[async_trait::async_trait]
+impl<M: LanguageModel> LanguageModel for ErrorCapture<M> {
+    fn name(&self) -> String {
+        self.inner.name()
+    }
+
+    async fn generate_text(&mut self, options: LanguageModelOptions) -> Result<LanguageModelResponse, aisdk::Error> {
+        self.inner.generate_text(options).await
+    }
+
+    async fn stream_text(&mut self, options: LanguageModelOptions) -> Result<ProviderStream, aisdk::Error> {
+        let stream = match self.inner.stream_text(options).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                *self.captured.lock().expect("probe error capture poisoned") = Some(error.clone());
+                return Err(error);
+            }
+        };
+        let captured = self.captured.clone();
+        Ok(Box::pin(stream.map(move |item| {
+            if let Err(error) = &item {
+                *captured.lock().expect("probe error capture poisoned") = Some(error.clone());
+            }
+            item
+        })))
     }
 }
 
@@ -785,17 +1221,18 @@ impl CompleteState {
 /// Streams with tools attached once. Retries are disabled: a dropped or
 /// truncated stream must surface as an interrupted turn, never as a replayed
 /// request that could execute a tool a second time.
-async fn stream_with<M>(
+async fn stream_with_captured<M>(
     model: M,
     system: String,
     messages: Messages,
     tools: Vec<Tool>,
+    captured: ErrorHandle,
 ) -> Result<StreamTextResponse, AiError>
 where
     M: LanguageModel + aisdk::core::capabilities::TextInputSupport + aisdk::core::capabilities::ToolCallSupport,
 {
     let mut builder = LanguageModelRequest::builder()
-        .model(model)
+        .model(ErrorCapture { inner: model, captured })
         .system(system)
         .messages(messages)
         .temperature(0u32)

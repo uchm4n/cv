@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{Cv, Evaluation, JobPayload, PageType};
 pub use crate::services::ai::{
-    AiClient, AiEffort, AiError, ProbeReason, ProbeReport, ProbeStatus, ai_pin_mismatch, current_ai_pin,
+    AiClient, AiEffort, AiError, ProbeDetail, ProbeReason, ProbeReport, ProbeStatus, ai_pin_mismatch, current_ai_pin,
 };
 
 const EXTRACT_PROMPT: &str = include_str!("prompts/extract.md");

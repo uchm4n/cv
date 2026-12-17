@@ -73,6 +73,8 @@ pub(crate) struct ChatCompletionsOptions {
     pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(skip)]
     pub extra_headers: Option<std::collections::HashMap<String, String>>,
+    #[serde(skip)]
+    pub max_retries: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -58,6 +58,10 @@ impl<M: ModelName> LanguageModelClient for OpenAI<M> {
         )
     }
 
+    fn max_retries(&self) -> Option<u32> {
+        self.lm_options.max_retries
+    }
+
     fn parse_stream_sse(
         event: std::result::Result<Event, reqwest_eventsource::Error>,
     ) -> crate::error::Result<Self::StreamEvent> {
@@ -73,6 +77,7 @@ impl<M: ModelName> LanguageModelClient for OpenAI<M> {
                         serde_json::from_str(&msg.data).map_err(|e| Error::ApiError {
                             status_code: None,
                             details: format!("Invalid JSON in SSE data: {e}"),
+                            retry_after_seconds: None,
                         })?;
 
                     Ok(serde_json::from_value::<types::OpenAiStreamEvent>(value)
@@ -88,6 +93,7 @@ impl<M: ModelName> LanguageModelClient for OpenAI<M> {
                 Err(Error::ApiError {
                     status_code,
                     details: e.to_string(),
+                    retry_after_seconds: None,
                 })
             }
         }

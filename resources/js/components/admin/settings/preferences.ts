@@ -363,3 +363,89 @@ export function formatBytes(bytes: number): string {
 
     return `${value.toFixed(value >= 100 ? 0 : 1)} ${unit}`;
 }
+
+export type ProbeStatusValue = 'ok' | 'unavailable' | 'failed' | 'skipped';
+
+export interface ProbeDetailView {
+    message?: string;
+    http_status?: number;
+    provider_code?: string;
+    retry_after_seconds?: number;
+}
+
+export interface ProbeReportView {
+    structured: ProbeStatusValue;
+    tools: ProbeStatusValue;
+    structured_reason?: string;
+    tools_reason?: string;
+    structured_detail?: ProbeDetailView;
+    tools_detail?: ProbeDetailView;
+}
+
+export function probeStatusLabel(status: ProbeStatusValue): string {
+    switch (status) {
+        case 'ok':
+            return 'Passed';
+        case 'failed':
+            return 'Failed';
+        case 'unavailable':
+            return 'Temporarily unavailable';
+        case 'skipped':
+            return 'Not tested';
+    }
+}
+
+const probeReasonTitles: Record<string, string> = {
+    unauthorized: 'Authentication failed',
+    forbidden: 'Permission denied',
+    quota_exceeded: 'Quota or spending limit reached',
+    rate_limited: 'Rate limited',
+    invalid_model: 'Model not found',
+    invalid_request: 'Request rejected',
+    unsupported: 'Not supported or not demonstrated',
+    timeout: 'Timed out',
+    transport: 'Connection failed',
+    invalid_response: 'Invalid or incomplete response',
+    service_unavailable: 'Provider unavailable',
+    redirect: 'Redirect blocked',
+};
+
+const probeReasonHints: Record<string, string> = {
+    unauthorized: 'Check the API key for this provider and endpoint.',
+    forbidden: 'Check that this key can use the endpoint and model.',
+    quota_exceeded: 'Check provider credits, billing, or spending limits.',
+    rate_limited: 'Wait for the provider limit to reset, then try again.',
+    invalid_model: 'Check the model ID and endpoint.',
+    invalid_request: 'Check the model and reasoning effort for this provider.',
+    unsupported: 'The model responded, but did not call the test tool.',
+    timeout: 'The provider did not answer within 15 seconds.',
+    transport: 'Check the endpoint URL and network connection.',
+    invalid_response: 'The provider response did not match the expected format.',
+    service_unavailable: 'The provider returned a server error; try again later.',
+    redirect: 'Redirects are blocked to protect the key; use the final endpoint URL.',
+};
+
+export function probeReasonLabel(reason: string): string {
+    return probeReasonTitles[reason] ?? 'Provider error';
+}
+
+export function probeReasonHint(reason: string): string {
+    return probeReasonHints[reason] ?? 'Check the provider error details.';
+}
+
+export function probeDetailLine(detail?: ProbeDetailView): string | null {
+    if (!detail) {
+        return null;
+    }
+    const parts: string[] = [];
+    if (detail.http_status !== undefined) {
+        parts.push(`HTTP ${detail.http_status}`);
+    }
+    if (detail.provider_code) {
+        parts.push(detail.provider_code);
+    }
+    if (detail.retry_after_seconds !== undefined) {
+        parts.push(`retry after ${detail.retry_after_seconds}s`);
+    }
+    return parts.length > 0 ? parts.join(' · ') : null;
+}
