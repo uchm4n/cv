@@ -2,6 +2,7 @@ use laravel::http::Download;
 use laravel::inertia::{self, Page};
 use laravel::model::update;
 use laravel::prelude::*;
+use laravel::time::Timestamp;
 use laravel::view::View;
 use serde::Serialize;
 
@@ -29,6 +30,11 @@ pub struct CvSummary {
     pub full_name: String,
     pub role: String,
     pub active: bool,
+    pub pipeline_id: Option<i64>,
+    pub updated_at: Timestamp,
+    pub work_entries: usize,
+    pub skills: usize,
+    pub projects: usize,
 }
 
 fn label(cv: &Cv) -> String {
@@ -70,7 +76,7 @@ async fn onboarding_step_for(user_id: u64) -> laravel::Result<Option<OnboardingS
 
 pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
     let cvs = Cv::query().with(Cv::pipeline).order_by(Cv::id.asc()).get().await?;
-    let summaries = cvs
+    let mut summaries = cvs
         .iter()
         .map(|cv| CvSummary {
             id: cv.id,
@@ -79,8 +85,14 @@ pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<
             full_name: cv.full_name.clone(),
             role: cv.role.clone(),
             active: cv.is_active(),
+            pipeline_id: cv.pipeline_id,
+            updated_at: cv.updated_at,
+            work_entries: cv.work_history.0.len(),
+            skills: cv.skills.0.iter().map(|group| group.items.len()).sum(),
+            projects: cv.projects.0.len(),
         })
         .collect::<Vec<_>>();
+    summaries.sort_by_key(|cv| !cv.active);
 
     let onboarding_step = onboarding_step_for(user.id).await?;
 

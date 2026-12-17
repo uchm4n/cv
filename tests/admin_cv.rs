@@ -145,6 +145,11 @@ async fn activating_a_cv_disables_the_previous_one(app: Application) -> laravel:
 #[laravel::test]
 async fn cv_index_lists_both_variants(app: Application) -> laravel::Result<()> {
     let admin = User::factory().admin().create().await?;
+    let base = Cv::query()
+        .filter(Cv::cv_type.eq(CvType::FullStackDeveloper))
+        .first_or_fail()
+        .await?;
+    let skill_count: usize = base.skills.0.iter().map(|group| group.items.len()).sum();
 
     let response = app.get("/admin/cv").acting_as(&admin).await;
     let page = response.assert_ok().assert_inertia();
@@ -153,13 +158,14 @@ async fn cv_index_lists_both_variants(app: Application) -> laravel::Result<()> {
     page.has_count("cvs", 2)
         .equals("cvs.0.label", "Full Stack Developer")
         .equals("cvs.0.active", true)
+        .equals("cvs.0.pipeline_id", None::<u64>)
+        .equals("cvs.0.work_entries", base.work_history.0.len())
+        .equals("cvs.0.skills", skill_count)
+        .equals("cvs.0.projects", base.projects.0.len())
+        .has("cvs.0.updated_at")
         .equals("cvs.1.label", "AI Developer")
         .equals("cvs.1.active", false);
 
-    let base = Cv::query()
-        .filter(Cv::cv_type.eq(CvType::FullStackDeveloper))
-        .first_or_fail()
-        .await?;
     let pipeline = create!(Pipeline {
         url: "https://example.com/jobs/index",
         original_url: "https://example.com/jobs/index",
@@ -187,7 +193,33 @@ async fn cv_index_lists_both_variants(app: Application) -> laravel::Result<()> {
 
     page.has_count("cvs", 3)
         .equals("cvs.2.label", "Tailored · Rust Engineer at Acme")
-        .equals("cvs.2.active", false);
+        .equals("cvs.2.active", false)
+        .equals("cvs.2.pipeline_id", pipeline.id);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn cv_index_lists_the_active_variant_first(app: Application) -> laravel::Result<()> {
+    let admin = User::factory().admin().create().await?;
+    let ai = Cv::query()
+        .filter(Cv::cv_type.eq(CvType::AiDeveloper))
+        .first_or_fail()
+        .await?;
+
+    app.post(format!("/admin/cv/{}/activate", ai.id))
+        .acting_as(&admin)
+        .await
+        .assert_redirect();
+
+    let response = app.get("/admin/cv").acting_as(&admin).await;
+    let page = response.assert_ok().assert_inertia();
+
+    page.has_count("cvs", 2)
+        .equals("cvs.0.label", "AI Developer")
+        .equals("cvs.0.active", true)
+        .equals("cvs.1.label", "Full Stack Developer")
+        .equals("cvs.1.active", false);
 
     Ok(())
 }

@@ -260,6 +260,11 @@ export interface CvSummary {
     full_name: string;
     role: string;
     active: boolean;
+    pipeline_id: number | null;
+    updated_at: string;
+    work_entries: number;
+    skills: number;
+    projects: number;
 }
 
 export interface DashboardStats {

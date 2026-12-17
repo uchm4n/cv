@@ -67,6 +67,13 @@ export default function ScanMap({
     const { runs, hasActiveRun } = useScanRuns(scanRuns, userId, onScanFinished);
 
     useEffect(() => {
+        const pipeline = new URLSearchParams(window.location.search).get('pipeline');
+        if (pipeline && /^\d+$/.test(pipeline)) {
+            setSelectedPipelineId(Number(pipeline));
+        }
+    }, []);
+
+    useEffect(() => {
         setView(scanMap.view);
 
         if (scanMap.date_provided) {
