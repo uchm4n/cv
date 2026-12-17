@@ -28,36 +28,6 @@ signed by Apple or Microsoft (macOS builds are ad-hoc signed, not notarized), so
 system will warn on first launch — [INSTALL.md](INSTALL.md) has the exact steps per
 platform, including the macOS “Open Anyway” and terminal options.
 
-## Updating
-
-Builds from this release onward can update themselves from the configured GitHub
-release. When a newer stable version is shown, choose **Update** to download and verify
-it in the background, keep working, then choose **Restart to finish** or **Later**.
-**Later** hides the toast for that version but leaves the action in **Settings → About
-& updates**. Ordinary quitting, restarting, or relaunching never installs an update;
-only **Restart to finish** authorizes installation. People on older builds without the updater must install this updater-enabled
-release manually: download the asset for your platform, verify it against
-`SHA256SUMS`, quit CV completely, and replace the old app or binary.
-
-If automatic updates are unavailable, disabled, or the installation location is not
-writable, use the manual download link in Settings or on the
-[Releases page](../../releases) and install it by hand: verify `SHA256SUMS`, quit CV
-completely, and replace the old app or binary. `SHA256SUMS` is published in the same GitHub release and
-confirms the download matches the published asset (it detects corruption or a
-modified download); it is not an independent signature of the publisher, because
-macOS builds are not notarized and Windows builds are unsigned.
-
-CV does not roll back automatically. If an update or startup fails, CV keeps a
-recovery folder containing a SQLite copy and one importable `cv.profile` JSON file per
-saved CV. Copy that folder out, quit CV completely if it is still running, reinstall
-CV from the release page, and if an interrupted database migration still blocks
-startup, move the old configuration and data roots (and any custom storage folders)
-intact to a safe place before starting fresh. Restore individual profiles with
-**Import JSON**: it restores editable profile content as new profiles, not pipelines,
-active state, settings, or credentials.
-[INSTALL.md](INSTALL.md) lists the per-OS roots, custom storage overrides, and exact
-recovery steps.
-
 **What to expect on first launch**
 
 - Everything runs locally on your computer. Your CV data and workspace stay on your
