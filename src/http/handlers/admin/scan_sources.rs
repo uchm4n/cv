@@ -12,6 +12,7 @@ use crate::http::handlers::admin::requests::scan_sources::{
 };
 use crate::jobs::FetchScanSource;
 use crate::models::{MappingField, Pipeline, PipelineStatus, ScanSource, SourceMapping, User};
+use crate::services::job_scan::mapping::validate_picked_mapping;
 
 #[derive(Deserialize, laravel::validation::Validate)]
 pub struct SavePickedMapping {
@@ -148,30 +149,22 @@ pub async fn save_mapping(
 ) -> laravel::Result<Json<serde_json::Value>> {
     owned(&scan_source, &user)?;
 
-    let mapping: SourceMapping = match serde_json::from_value(form.mapping) {
+    let mut mapping: SourceMapping = match serde_json::from_value(form.mapping) {
         Ok(mapping) => mapping,
         Err(error) => return Err(laravel::abort_with(422, format!("invalid mapping: {error}"))),
     };
+    if let Err(message) = validate_picked_mapping(&mut mapping) {
+        return Err(laravel::abort_with(422, message));
+    }
     if mapping.list.trim().is_empty() || !mapping.fields.contains_key(&MappingField::Url) {
         return Err(laravel::abort_with(422, "Pick a list item and a URL field first."));
     }
 
-    // Replay against the picker snapshot before storing: a mapping that yields
-    // no candidates would gather nothing, so reject it while the user can fix it.
-    if let Some(session_id) = &form.session_id
-        && let Some(preview) = crate::support::picker::preview_mapping(session_id, &mapping)
-        && preview.count == 0
-    {
-        return Err(laravel::abort_with(
-            422,
-            "No items match this mapping — check the list and URL picks.",
-        ));
-    }
-
-    let used_browser = form
-        .session_id
-        .as_deref()
-        .is_some_and(crate::support::picker::session_used_browser);
+    let used_browser = match form.session_id {
+        Some(id) => crate::support::picker::validate_session_for_save(&id, &mapping)
+            .map_err(|message| laravel::abort_with(422, message))?,
+        None => false,
+    };
     scan_sources::save_picked_mapping(&mut scan_source, mapping, used_browser).await?;
 
     Ok(Json(serde_json::json!({ "ok": true })))

@@ -30,6 +30,12 @@ struct PickerMeta {
     used_browser: bool,
 }
 
+impl PickerMeta {
+    fn expired(&self, now: i64) -> bool {
+        self.created_at < now - 24 * 60 * 60
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PickerData {
     pub kind: SourceKind,
@@ -155,8 +161,25 @@ pub fn load_session_page(id: &str) -> Option<String> {
 
 pub fn preview_mapping(id: &str, mapping: &SourceMapping) -> Option<PickerPreview> {
     let (meta, body) = load_session(id)?;
-    let base = Url::parse(&meta.final_url).ok()?;
-    let jobs = replay(mapping, &body, &base);
+    preview_snapshot(mapping, &body, &meta.final_url)
+}
+
+/// Return the browser requirement from the same snapshot that validated the picks.
+pub(crate) fn validate_session_for_save(id: &str, mapping: &SourceMapping) -> Result<bool, &'static str> {
+    let (meta, body) =
+        load_session(id).ok_or("This picker session has expired. Reopen the picker, then save again.")?;
+    if meta.kind != mapping.kind {
+        return Err("The source is no longer the same kind of page. Restart the picker to pick its fields again.");
+    }
+    if preview_snapshot(mapping, &body, &meta.final_url).is_none_or(|preview| preview.count == 0) {
+        return Err("No items match this mapping — check the list and URL picks.");
+    }
+    Ok(meta.used_browser)
+}
+
+fn preview_snapshot(mapping: &SourceMapping, body: &str, final_url: &str) -> Option<PickerPreview> {
+    let base = Url::parse(final_url).ok()?;
+    let jobs = replay(mapping, body, &base);
 
     // Count only real candidates: items whose URL resolves to a public posting.
     // Raw replay matches (every span, every empty row) are not previews.
@@ -199,6 +222,9 @@ fn load_session(id: &str) -> Option<(PickerMeta, String)> {
     }
     let dir = picker_dir();
     let meta: PickerMeta = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{id}.json"))).ok()?).ok()?;
+    if meta.expired(laravel::now().timestamp().as_second()) {
+        return None;
+    }
     let body = std::fs::read_to_string(dir.join(format!("{id}.body"))).ok()?;
 
     Some((meta, body))
@@ -208,7 +234,7 @@ pub(crate) fn expired(path: &std::path::Path, now: i64) -> bool {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<PickerMeta>(&text).ok())
-        .is_some_and(|meta| meta.created_at < now - 24 * 60 * 60)
+        .is_some_and(|meta| meta.expired(now))
 }
 
 fn cleanup_stale_sessions() {

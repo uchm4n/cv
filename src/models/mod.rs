@@ -21,8 +21,8 @@ pub use scan::{
 };
 pub use scan_run::{ScanRun, ScanRunStatus};
 pub use scan_source::{
-    CURRENT_MAPPING_VERSION, FieldMapping, MappingField, PICKED_MAPPING_VERSION, ScanSource, ScanSourceFactory,
-    SourceKind, SourceMapping,
+    CURRENT_MAPPING_VERSION, FieldMapping, MappingField, MetadataDisplay, PICKED_MAPPING_VERSION, ScanSource,
+    ScanSourceFactory, SourceKind, SourceMapping,
 };
 pub use scan_source_settings::{ScanSourceSettings, ScanSourceSettingsFactory};
 pub use user::{User, UserFactory, UserRole};

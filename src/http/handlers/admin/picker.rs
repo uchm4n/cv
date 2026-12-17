@@ -3,6 +3,7 @@ use serde::Deserialize;
 
 use crate::http::handlers::admin::requests::scan_sources::CreatePickerSession;
 use crate::models::{SourceMapping, User};
+use crate::services::job_scan::mapping::validate_picked_mapping;
 use crate::support::picker::{self, PickerData, PickerPreview, PickerSessionView};
 
 #[derive(Deserialize, laravel::validation::Validate)]
@@ -45,10 +46,13 @@ pub async fn preview(
     Authenticated(_user): Authenticated<User>,
     Json(form): Json<PreviewMapping>,
 ) -> laravel::Result<Json<PickerPreview>> {
-    let mapping: SourceMapping = match serde_json::from_value(form.mapping) {
+    let mut mapping: SourceMapping = match serde_json::from_value(form.mapping) {
         Ok(mapping) => mapping,
         Err(error) => return Err(laravel::abort_with(422, format!("invalid mapping: {error}"))),
     };
+    if let Err(message) = validate_picked_mapping(&mut mapping) {
+        return Err(laravel::abort_with(422, message));
+    }
 
     match picker::preview_mapping(&id, &mapping) {
         Some(preview) => Ok(Json(preview)),

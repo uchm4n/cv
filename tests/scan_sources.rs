@@ -11,8 +11,8 @@ use app::config::services::Scan as ScanConfig;
 use app::jobs::{EvaluatePipeline, FetchScanSource, execute_evaluate_pipeline};
 use app::models::{
     CURRENT_MAPPING_VERSION, Confidence, Cv, CvType, Decision, Evaluation, FieldMapping, JobPayload, MappingField,
-    PICKED_MAPPING_VERSION, PageType, Pipeline, PipelineStatus, Scan, ScanSource, ScanSourceSettings, SourceKind,
-    SourceMapping, User,
+    MetadataDisplay, PICKED_MAPPING_VERSION, PageType, Pipeline, PipelineStatus, Scan, ScanSource, ScanSourceSettings,
+    SourceKind, SourceMapping, User,
 };
 use app::services::job_scan::ai::{AiError, ExtractedJob, PageExtraction};
 use app::services::job_scan::fetch::{FetchError, FetchedPage};
@@ -20,6 +20,7 @@ use app::services::job_scan::mapping::{body_hash, detect_kind, replay};
 use app::services::job_scan::source::JobSource;
 use app::services::job_scan::sources::{LiveSourceFetcher, SourceFetch, SourceFetcher, execute_fetch_source};
 use app::services::job_scan::{ScanOptions, scan_url};
+use app::support::scan_sources::cards_for_user;
 use laravel::db::Json;
 use laravel::http::client;
 use laravel::model::{create, update};
@@ -110,6 +111,8 @@ fn mapping(kind: SourceKind, list: &str, fields: &[(MappingField, &str, Option<&
                         attr: attr.map(str::to_string),
                         many: false,
                         index: 0,
+                        children: false,
+                        display: MetadataDisplay::Comma,
                     },
                 )
             })
@@ -291,6 +294,8 @@ fn replay_json_captures_metadata_and_joins_many_values() {
             attr: None,
             many: true,
             index: 0,
+            children: false,
+            display: MetadataDisplay::Comma,
         },
     );
     mapping.metadata.insert(
@@ -300,6 +305,8 @@ fn replay_json_captures_metadata_and_joins_many_values() {
             attr: None,
             many: false,
             index: 0,
+            children: false,
+            display: MetadataDisplay::Comma,
         },
     );
     let raw = r#"{"jobs":[{"title":"Rust Dev","url":"https://x.test/1","body":"Build APIs.","price":"$90k","skills":["Rust","Tokio"],"client":{"location":"Berlin"}}]}"#;
@@ -333,6 +340,8 @@ fn replay_html_captures_metadata_and_joins_tag_matches() {
             attr: None,
             many: true,
             index: 0,
+            children: false,
+            display: MetadataDisplay::Comma,
         },
     );
     mapping.metadata.insert(
@@ -342,6 +351,8 @@ fn replay_html_captures_metadata_and_joins_tag_matches() {
             attr: None,
             many: false,
             index: 0,
+            children: false,
+            display: MetadataDisplay::Comma,
         },
     );
     let raw = r#"<html><body><div class="job-card"><h2><a href="/jobs/1">Rust Dev</a></h2><span class="tag">Rust</span><span class="tag">Postgres</span><span class="proposals">12 proposals</span></div></body></html>"#;
@@ -376,6 +387,8 @@ fn replay_xml_captures_metadata_and_joins_repeated_elements() {
             attr: None,
             many: true,
             index: 0,
+            children: false,
+            display: MetadataDisplay::Comma,
         },
     );
     mapping.metadata.insert(
@@ -385,6 +398,8 @@ fn replay_xml_captures_metadata_and_joins_repeated_elements() {
             attr: None,
             many: false,
             index: 0,
+            children: false,
+            display: MetadataDisplay::Comma,
         },
     );
     let raw = r#"<?xml version="1.0"?><rss version="2.0"><channel><item><title>Rust Dev</title><description>Build APIs.</description><skill>Rust</skill><skill>Tokio</skill><client><location>Berlin</location></client></item></channel></rss>"#;
@@ -568,6 +583,8 @@ fn normalize_promotes_metadata_description_and_salary_into_fields() {
             attr: None,
             many: false,
             index: 0,
+            children: false,
+            display: MetadataDisplay::Comma,
         },
     );
     mapping.metadata.insert(
@@ -577,6 +594,8 @@ fn normalize_promotes_metadata_description_and_salary_into_fields() {
             attr: None,
             many: false,
             index: 0,
+            children: false,
+            display: MetadataDisplay::Comma,
         },
     );
     mapping.metadata.insert(
@@ -586,6 +605,8 @@ fn normalize_promotes_metadata_description_and_salary_into_fields() {
             attr: None,
             many: true,
             index: 0,
+            children: false,
+            display: MetadataDisplay::Comma,
         },
     );
 
@@ -982,6 +1003,8 @@ async fn fetch_saves_apply_url_href_and_metadata_into_payload(_app: Application)
             attr: Some("href".into()),
             many: false,
             index: 0,
+            children: false,
+            display: MetadataDisplay::Comma,
         },
     );
     picked.metadata.insert(
@@ -991,6 +1014,8 @@ async fn fetch_saves_apply_url_href_and_metadata_into_payload(_app: Application)
             attr: None,
             many: false,
             index: 0,
+            children: false,
+            display: MetadataDisplay::Comma,
         },
     );
     let source = insert_source(
@@ -2703,6 +2728,8 @@ async fn gather_stores_metadata_and_description_in_payload(_app: Application) ->
             attr: None,
             many: true,
             index: 0,
+            children: false,
+            display: MetadataDisplay::Comma,
         },
     );
     learned.metadata.insert(
@@ -2712,6 +2739,8 @@ async fn gather_stores_metadata_and_description_in_payload(_app: Application) ->
             attr: None,
             many: false,
             index: 0,
+            children: false,
+            display: MetadataDisplay::Comma,
         },
     );
     let body = r#"{"jobs":[{"title":"Rust Dev","url":"https://example.com/jobs/1","body":"Build APIs.","price":"$90k","skills":["Rust","Tokio"],"client":{"location":"Berlin"}}]}"#;
@@ -3922,5 +3951,220 @@ async fn url_field_capturing_nothing_reports_a_url_specific_error(_app: Applicat
         reloaded.last_error
     );
 
+    Ok(())
+}
+
+// --- Picker per-key options ---
+
+const CHILD_CARDS_HTML: &str = r#"<html><body><article class="card"><h2><a href="/jobs/1">One</a></h2><span class="cities"><span>Washington, DC</span><b>Boston</b></span></article></body></html>"#;
+const CHILD_CARDS_JSON: &str =
+    r#"{"jobs":[{"title":"One","url":"https://example.com/jobs/1","cities":["Washington, DC","Boston"]}]}"#;
+
+fn picker_session(kind: &str) -> String {
+    let id = format!("test{}", laravel::str::random(20));
+    let (final_url, body) = if kind == "html" {
+        ("https://example.com/listings", CHILD_CARDS_HTML)
+    } else {
+        ("https://example.com/feed.json", CHILD_CARDS_JSON)
+    };
+    write_picker_session(&id, kind, final_url, body, false);
+    id
+}
+
+/// A complete mapping whose one custom key is picked in child mode and shown as badges.
+fn child_badge_mapping(kind: &str) -> serde_json::Value {
+    let html = kind == "html";
+    serde_json::json!({
+        "kind": kind,
+        "list": if html { ".card" } else { "/jobs" },
+        "fields": if html {
+            serde_json::json!({"title": {"select": "h2 a"}, "url": {"select": "h2 a", "attr": "href"}})
+        } else {
+            serde_json::json!({"title": {"select": "/title"}, "url": {"select": "/url"}})
+        },
+        "metadata": {
+            "cities": {"select": if html { ".cities" } else { "/cities" }, "children": true, "display": "badges"}
+        },
+        "version": 3
+    })
+}
+
+#[test]
+fn picker_options_stay_out_of_the_generated_field_schema() {
+    let schema = serde_json::to_value(schemars::schema_for!(FieldMapping)).unwrap();
+    let properties = schema["properties"].as_object().unwrap();
+    assert!(properties.contains_key("select"));
+    assert!(!properties.contains_key("children"));
+    assert!(!properties.contains_key("display"));
+}
+
+#[laravel::test]
+async fn picker_options_round_trip(app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let user = User::factory().create().await?;
+    let other = User::factory().create().await?;
+    let source = insert_http_source(&user, "https://example.com/listings").await?;
+    insert_http_source(&other, "https://example.com/other").await?;
+
+    // A mapping saved before per-key options existed keeps its picks.
+    let legacy: SourceMapping = serde_json::from_value(serde_json::json!({
+        "kind": "html",
+        "list": ".card",
+        "fields": {"title": {"select": "h2 a"}, "url": {"select": "h2 a", "attr": "href"}},
+        "metadata": {"skills": {"select": ".tag", "many": true, "index": 1}},
+        "version": 3
+    }))?;
+    let field = &legacy.metadata["skills"];
+    assert_eq!((field.many, field.index, field.children), (true, 1, false));
+    assert_eq!(field.display, MetadataDisplay::Comma);
+
+    let session_id = picker_session("html");
+    app.post(format!("/admin/scheduled-scans/{}/mapping", source.id))
+        .acting_as(&user)
+        .json(serde_json::json!({ "mapping": child_badge_mapping("html"), "session_id": session_id }))
+        .await
+        .assert_ok();
+
+    let stored = ScanSource::find_or_fail(source.id)
+        .await?
+        .mapping
+        .expect("mapping stored")
+        .0;
+    assert!(stored.metadata["cities"].children);
+    assert_eq!(stored.metadata["cities"].display, MetadataDisplay::Badges);
+    assert_eq!(stored.version, PICKED_MAPPING_VERSION);
+
+    let card = cards_for_user(user.id).await?.remove(0);
+    assert_eq!(card.mapping.as_ref(), Some(&stored));
+    assert!(card.has_mapping);
+
+    let other_cards = cards_for_user(other.id).await?;
+    assert_eq!(other_cards.len(), 1);
+    assert!(other_cards[0].mapping.is_none());
+    let mut changed = child_badge_mapping("html");
+    changed["metadata"]["cities"]["display"] = serde_json::json!("space");
+    app.post(format!("/admin/scheduled-scans/{}/mapping", source.id))
+        .acting_as(&other)
+        .json(serde_json::json!({ "mapping": changed, "session_id": session_id }))
+        .await
+        .assert_status(404);
+    assert_eq!(
+        ScanSource::find_or_fail(source.id).await?.mapping.map(|m| m.0),
+        Some(stored)
+    );
+    queue.assert_pushed_times::<FetchScanSource>(1);
+
+    cleanup_picker_session(&session_id);
+    Ok(())
+}
+
+#[laravel::test]
+async fn picker_options_reject_conflicts(app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let user = User::factory().create().await?;
+    let source = insert_http_source(&user, "https://example.com/listings").await?;
+    let html_session = picker_session("html");
+    let json_session = picker_session("json");
+
+    fn case(kind: &'static str, edit: impl FnOnce(&mut serde_json::Value)) -> (&'static str, serde_json::Value) {
+        let mut mapping = child_badge_mapping(kind);
+        edit(&mut mapping);
+        (kind, mapping)
+    }
+    fn rename_cities(mapping: &mut serde_json::Value, key: &str) {
+        let mut cities = mapping["metadata"].as_object_mut().unwrap().remove("cities").unwrap();
+        cities["children"] = serde_json::json!(false);
+        cities["display"] = serde_json::json!("comma");
+        mapping["metadata"][key] = cities;
+    }
+    let mut cases = vec![
+        case("html", |m| {
+            m["metadata"]["cities"]["display"] = serde_json::json!("sparkles")
+        }),
+        case("html", |m| m["metadata"]["cities"]["many"] = serde_json::json!(true)),
+        case("html", |m| {
+            m["metadata"]["cities"]["attr"] = serde_json::json!("data-cities")
+        }),
+        case("html", |m| m["fields"]["title"]["children"] = serde_json::json!(true)),
+        case("html", |m| m["fields"]["title"]["display"] = serde_json::json!("pipe")),
+        // Child mode is HTML only.
+        case("json", |_| {}),
+    ];
+    for key in [
+        "Bad-Key",
+        "1city",
+        "city name",
+        "title",
+        "page_type",
+        "raw_text",
+        "description_html",
+    ] {
+        cases.push(case("html", |m| rename_cities(m, key)));
+    }
+    // `description` is only promoted while the standard field itself is unpicked.
+    cases.push(case("html", |m| {
+        m["fields"]["description"] = serde_json::json!({"select": ".body"});
+        rename_cities(m, "description");
+    }));
+
+    for (kind, mapping) in &cases {
+        let session_id = if *kind == "html" { &html_session } else { &json_session };
+        let preview = app
+            .post(format!("/admin/scheduled-scans/picker-sessions/{session_id}/preview"))
+            .acting_as(&user)
+            .json(serde_json::json!({ "mapping": mapping }))
+            .await;
+        assert_eq!(preview.status(), 422, "preview accepted {mapping}");
+        let save = app
+            .post(format!("/admin/scheduled-scans/{}/mapping", source.id))
+            .acting_as(&user)
+            .json(serde_json::json!({ "mapping": mapping, "session_id": session_id }))
+            .await;
+        assert_eq!(save.status(), 422, "save accepted {mapping}");
+    }
+    assert!(ScanSource::find_or_fail(source.id).await?.mapping.is_none());
+    queue.assert_nothing_pushed();
+
+    cleanup_picker_session(&html_session);
+    cleanup_picker_session(&json_session);
+    Ok(())
+}
+
+#[laravel::test]
+async fn picker_options_reject_expired_or_mismatched_sessions_on_save(app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let user = User::factory().create().await?;
+    let source = insert_http_source(&user, "https://example.com/listings").await?;
+    let html_session = picker_session("html");
+    let json_session = picker_session("json");
+
+    // A fresh session for another kind of page cannot vouch for this mapping.
+    app.post(format!("/admin/scheduled-scans/{}/mapping", source.id))
+        .acting_as(&user)
+        .json(serde_json::json!({ "mapping": child_badge_mapping("html"), "session_id": json_session }))
+        .await
+        .assert_status(422)
+        .assert_see("Restart the picker");
+
+    app.travel(25.hours());
+
+    app.post(format!("/admin/scheduled-scans/{}/mapping", source.id))
+        .acting_as(&user)
+        .json(serde_json::json!({ "mapping": child_badge_mapping("html"), "session_id": html_session }))
+        .await
+        .assert_status(422)
+        .assert_see("expired");
+    assert!(ScanSource::find_or_fail(source.id).await?.mapping.is_none());
+
+    // Callers that never opened the picker still save without a session.
+    app.post(format!("/admin/scheduled-scans/{}/mapping", source.id))
+        .acting_as(&user)
+        .json(serde_json::json!({ "mapping": child_badge_mapping("html") }))
+        .await
+        .assert_ok();
+    queue.assert_pushed_times::<FetchScanSource>(1);
+
+    cleanup_picker_session(&html_session);
+    cleanup_picker_session(&json_session);
     Ok(())
 }

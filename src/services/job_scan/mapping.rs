@@ -7,7 +7,7 @@ use scraper::{Html, Node, Selector};
 use serde_json::Value;
 use url::Url;
 
-use crate::models::{FieldMapping, MappingField, SourceKind, SourceMapping};
+use crate::models::{FieldMapping, MappingField, MetadataDisplay, SourceKind, SourceMapping};
 use crate::services::job_scan::ai::ExtractedJob;
 use crate::support::rich_text::sanitize_description_html;
 
@@ -71,6 +71,50 @@ pub fn normalize_mapping(mapping: &mut SourceMapping) {
             mapping.fields.insert(field, field_mapping);
         }
     }
+}
+
+/// Names of internal payload fields that a custom key would collide with.
+const RESERVED_METADATA_KEYS: [&str; 3] = ["page_type", "raw_text", "description_html"];
+
+/// Check a mapping posted from the field picker before it is previewed or
+/// saved. Legacy `description`/`salary` custom keys are promoted first, so
+/// they are judged as the standard fields they become.
+pub fn validate_picked_mapping(mapping: &mut SourceMapping) -> Result<(), String> {
+    normalize_mapping(mapping);
+
+    for field in mapping.fields.values() {
+        if field.children || field.display != MetadataDisplay::Comma {
+            return Err("Child elements and display options apply to custom keys only, not to standard fields.".into());
+        }
+    }
+
+    for (key, field) in &mapping.metadata {
+        if !is_valid_metadata_key(key) {
+            return Err(format!(
+                "Invalid custom key \"{key}\": use lowercase letters, digits and underscores, starting with a letter."
+            ));
+        }
+        let is_standard_field = serde_json::from_value::<MappingField>(serde_json::json!(key)).is_ok();
+        if RESERVED_METADATA_KEYS.contains(&key.as_str()) || is_standard_field {
+            return Err(format!(
+                "\"{key}\" is already used by a standard or internal field. Choose another key."
+            ));
+        }
+        if field.children && mapping.kind != SourceKind::Html {
+            return Err("Child elements can be picked on HTML pages only.".into());
+        }
+        if field.children && (field.many || field.attr.is_some()) {
+            return Err("Child elements cannot be combined with all matches or an attribute.".into());
+        }
+    }
+
+    Ok(())
+}
+
+fn is_valid_metadata_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 const DESCRIPTION_MIN_CHARS: usize = 120;
@@ -187,6 +231,8 @@ pub fn ground_description(mapping: &mut SourceMapping, raw: &str) -> Option<Stri
             attr: None,
             many: false,
             index: 0,
+            children: false,
+            display: MetadataDisplay::Comma,
         },
     );
 

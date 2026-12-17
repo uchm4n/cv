@@ -6,7 +6,7 @@ use laravel::time::{Dates, Timestamp, ToSpan};
 use laravel::validation::Sometimes;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{JobPayload, Pipeline, PipelineStatus, ScanSource, ScanSourceSettings, SourceKind};
+use crate::models::{JobPayload, Pipeline, PipelineStatus, ScanSource, ScanSourceSettings, SourceKind, SourceMapping};
 
 pub const ITEMS_PAGE_SIZE: usize = 25;
 
@@ -57,6 +57,8 @@ pub struct ScanSourceCard {
     pub kind: Option<SourceKind>,
     pub needs_browser: bool,
     pub has_mapping: bool,
+    /// The owner's current mapping, for reopening picks and formatting stored values.
+    pub mapping: Option<SourceMapping>,
     pub last_fetched_at: Option<Timestamp>,
     pub last_error: Option<String>,
     pub fetched_count: u64,
@@ -207,6 +209,7 @@ pub async fn cards_for_user(user_id: u64) -> laravel::Result<Vec<ScanSourceCard>
             kind: source.kind,
             needs_browser: source.needs_browser,
             has_mapping: source.mapping.is_some(),
+            mapping: source.mapping.as_ref().map(|mapping| mapping.0.clone()),
             last_fetched_at: source.last_fetched_at,
             last_error: source.last_error.clone(),
             fetched_count,
