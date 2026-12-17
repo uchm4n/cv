@@ -10,12 +10,7 @@ platform and `SHA256SUMS` into the same directory, verify the digest:
 - Windows (PowerShell): `Get-FileHash .\cv-windows-x64.exe -Algorithm SHA256`
   and compare with the `cv-windows-x64.exe` line in `SHA256SUMS`.
 
-Do not install a binary whose digest does not match. `SHA256SUMS` is published
-in the same GitHub release, so a matching digest confirms the download matches
-the published release asset and detects corruption or a modified download; it
-does not independently prove who published the binary, since macOS builds are
-ad-hoc signed but not notarized and Windows builds are unsigned. Treat the
-configured GitHub release as the source.
+Do not install a binary whose digest does not match.
 
 ## 2. Install per platform
 
