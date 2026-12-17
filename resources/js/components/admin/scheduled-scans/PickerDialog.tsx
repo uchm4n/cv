@@ -23,6 +23,7 @@ import type {
     SourceMapping,
 } from '@/types';
 
+import MetadataValues from './MetadataValues';
 import { buildMapping, type Pick, restoreDraft } from './picker-draft';
 
 interface PickerDialogProps {
@@ -966,13 +967,18 @@ function PickerEditor({ open, onOpenChange, source, onSaved }: PickerDialogProps
                             </div>
 
                             {preview && preview.count > 0 && (
-                                <div className="max-h-36 shrink-0 space-y-1 overflow-y-auto rounded-md border p-2 text-xs">
+                                <div className="max-h-48 shrink-0 space-y-2 overflow-y-auto rounded-md border p-2 text-xs">
                                     <p className="font-medium">{preview.count} items match</p>
                                     {preview.items.map((item, index) => (
-                                        <p key={index} className="truncate text-muted-foreground">
-                                            <span className="font-medium text-foreground">{item.title ?? '—'}</span>
-                                            {item.description ? ` — ${item.description.slice(0, 120)}` : ''}
-                                        </p>
+                                        <div key={index} className="space-y-1">
+                                            <div className="whitespace-normal break-words text-muted-foreground">
+                                                <span className="font-medium text-foreground">{item.title ?? '—'}</span>
+                                                {item.description ? (
+                                                    <span className="whitespace-pre-wrap"> — {item.description}</span>
+                                                ) : null}
+                                            </div>
+                                            <MetadataValues values={item.metadata} fields={mapping?.metadata ?? null} />
+                                        </div>
                                     ))}
                                 </div>
                             )}

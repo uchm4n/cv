@@ -474,11 +474,14 @@ export default function SourceGroup({
     }
 
     const table = useLegacyTable({
-        columns: sourceColumns({
-            onEvaluate: (id) => void evaluateOne(id),
-            onView: (id) => setDetailId(id),
-            evaluationsBlocked,
-        }),
+        columns: sourceColumns(
+            {
+                onEvaluate: (id) => void evaluateOne(id),
+                onView: (id) => setDetailId(id),
+                evaluationsBlocked,
+            },
+            source.mapping?.metadata ?? null,
+        ),
         data: items,
         getCoreRowModel: getCoreRowModel(),
         getRowId: (row) => String(row.id),
@@ -858,7 +861,15 @@ export default function SourceGroup({
                 }}
             />
 
-            <PickerDialog open={pickerOpen} onOpenChange={setPickerOpen} source={source} onSaved={onChanged} />
+            <PickerDialog
+                open={pickerOpen}
+                onOpenChange={setPickerOpen}
+                source={source}
+                onSaved={() => {
+                    void refreshLoaded();
+                    onChanged();
+                }}
+            />
 
             <PipelineDetailSheet
                 pipelineId={detailId}

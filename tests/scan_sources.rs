@@ -2847,8 +2847,319 @@ async fn items_page_exposes_description_salary_and_capped_metadata(_app: Applica
     assert_eq!(card.description.as_ref().map(|d| d.chars().count()), Some(300));
     assert_eq!(card.salary.as_deref(), Some("$90k"));
     assert_eq!(card.metadata.len(), 12);
-    assert!(card.metadata.values().all(|v| v.chars().count() == 200));
+    assert!(
+        card.metadata
+            .values()
+            .all(|v| v.iter().map(|text| text.chars().count()).sum::<usize>() == 200)
+    );
+    assert!(card.metadata_truncated);
     assert!(!card.metadata.contains_key("count"));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn items_page_filters_metadata_by_configured_keys_before_limits(_app: Application) -> laravel::Result<()> {
+    let mut picked = mapping(
+        SourceKind::Json,
+        "/jobs",
+        &[(MappingField::Title, "/title", None), (MappingField::Url, "/url", None)],
+    );
+    picked.metadata.insert(
+        "z_city".into(),
+        FieldMapping {
+            select: "/city".into(),
+            attr: None,
+            many: false,
+            index: 0,
+            children: false,
+            display: MetadataDisplay::Comma,
+        },
+    );
+    let source = insert_source(
+        "https://example.com/configured.json",
+        Some(SourceKind::Json),
+        Some(picked),
+        None,
+    )
+    .await?;
+    let mut extra = serde_json::Map::new();
+    for i in 0..13 {
+        extra.insert(format!("a_key{i:02}"), serde_json::Value::String("unrelated".into()));
+    }
+    extra.insert("z_city".into(), serde_json::Value::String("Washington, DC".into()));
+    extra.insert(
+        "description_html".into(),
+        serde_json::Value::String("<p>internal</p>".into()),
+    );
+    let mut pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/configured",
+        PipelineStatus::Fetched,
+        Some(JobPayload {
+            title: Some("Rust Dev".into()),
+            company: None,
+            location: None,
+            description: None,
+            employment_type: None,
+            salary: None,
+            posted_at: None,
+            apply_url: None,
+            page_type: PageType::Job,
+            raw_text: String::new(),
+            extra,
+        }),
+        None,
+        None,
+    )
+    .await?;
+    update!(pipeline {
+        source_id: Some(source.id)
+    })
+    .await?;
+
+    let page = app::support::scan_sources::items_page(&source, 1, "", "new").await?;
+
+    let card = &page.data[0];
+    assert_eq!(card.metadata["z_city"], ["Washington, DC"]);
+    assert_eq!(card.metadata.len(), 1);
+    assert!(!card.metadata_truncated);
+    assert!(!card.metadata.contains_key("description_html"));
+    assert!(!card.metadata.contains_key("a_key00"));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn items_page_distinguishes_unmapped_fallback_from_empty_mapping(_app: Application) -> laravel::Result<()> {
+    let unmapped = insert_source("https://example.com/unmapped.json", Some(SourceKind::Json), None, None).await?;
+    let mut extra = serde_json::Map::new();
+    extra.insert("skills".into(), serde_json::Value::String("Rust".into()));
+    extra.insert("tags".into(), serde_json::json!(["Tokio", "Axum"]));
+    extra.insert(
+        "description_html".into(),
+        serde_json::Value::String("<p>internal</p>".into()),
+    );
+    let payload = JobPayload {
+        title: Some("Rust Dev".into()),
+        company: None,
+        location: None,
+        description: None,
+        employment_type: None,
+        salary: None,
+        posted_at: None,
+        apply_url: None,
+        page_type: PageType::Job,
+        raw_text: String::new(),
+        extra: extra.clone(),
+    };
+    let mut pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/unmapped",
+        PipelineStatus::Fetched,
+        Some(payload),
+        None,
+        None,
+    )
+    .await?;
+    update!(pipeline {
+        source_id: Some(unmapped.id)
+    })
+    .await?;
+
+    let page = app::support::scan_sources::items_page(&unmapped, 1, "", "new").await?;
+    let card = &page.data[0];
+    assert_eq!(card.metadata["skills"], ["Rust"]);
+    assert_eq!(card.metadata["tags"], ["Tokio", "Axum"]);
+    assert!(!card.metadata.contains_key("description_html"));
+    assert!(!card.metadata_truncated);
+
+    let mapped = insert_source(
+        "https://example.com/empty.json",
+        Some(SourceKind::Json),
+        Some(mapping(SourceKind::Json, "/jobs", &[])),
+        None,
+    )
+    .await?;
+    let mut pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/empty",
+        PipelineStatus::Fetched,
+        Some(JobPayload {
+            title: Some("Rust Dev".into()),
+            company: None,
+            location: None,
+            description: None,
+            employment_type: None,
+            salary: None,
+            posted_at: None,
+            apply_url: None,
+            page_type: PageType::Job,
+            raw_text: String::new(),
+            extra,
+        }),
+        None,
+        None,
+    )
+    .await?;
+    update!(pipeline {
+        source_id: Some(mapped.id)
+    })
+    .await?;
+
+    let page = app::support::scan_sources::items_page(&mapped, 1, "", "new").await?;
+    let card = &page.data[0];
+    assert!(card.metadata.is_empty());
+    assert!(!card.metadata_truncated);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn items_page_caps_configured_metadata_and_clips_unicode(_app: Application) -> laravel::Result<()> {
+    let mut picked = mapping(
+        SourceKind::Json,
+        "/jobs",
+        &[(MappingField::Title, "/title", None), (MappingField::Url, "/url", None)],
+    );
+    for i in 0..13 {
+        picked.metadata.insert(
+            format!("k{i:02}"),
+            FieldMapping {
+                select: format!("/k{i:02}"),
+                attr: None,
+                many: false,
+                index: 0,
+                children: false,
+                display: MetadataDisplay::Comma,
+            },
+        );
+    }
+    let source = insert_source(
+        "https://example.com/capped.json",
+        Some(SourceKind::Json),
+        Some(picked),
+        None,
+    )
+    .await?;
+    let mut extra = serde_json::Map::new();
+    extra.insert("k00".into(), serde_json::Value::String("東京".repeat(150)));
+    extra.insert("k01".into(), serde_json::json!(["é".repeat(150), "é".repeat(100)]));
+    for i in 2..13 {
+        extra.insert(format!("k{i:02}"), serde_json::Value::String("value".into()));
+    }
+    extra.insert(
+        "description_html".into(),
+        serde_json::Value::String("<p>internal</p>".into()),
+    );
+    extra.insert("unrelated".into(), serde_json::Value::String("ignored".into()));
+    let mut pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/capped",
+        PipelineStatus::Fetched,
+        Some(JobPayload {
+            title: Some("Rust Dev".into()),
+            company: None,
+            location: None,
+            description: None,
+            employment_type: None,
+            salary: None,
+            posted_at: None,
+            apply_url: None,
+            page_type: PageType::Job,
+            raw_text: String::new(),
+            extra,
+        }),
+        None,
+        None,
+    )
+    .await?;
+    update!(pipeline {
+        source_id: Some(source.id)
+    })
+    .await?;
+
+    let page = app::support::scan_sources::items_page(&source, 1, "", "new").await?;
+
+    let card = &page.data[0];
+    assert_eq!(card.metadata.len(), 12);
+    assert!(card.metadata_truncated);
+    assert!(!card.metadata.contains_key("description_html"));
+    assert!(!card.metadata.contains_key("unrelated"));
+    assert_eq!(card.metadata["k00"][0].chars().count(), 200);
+    assert_eq!(card.metadata["k00"][0], "東京".repeat(100));
+    assert_eq!(card.metadata["k01"], vec!["é".repeat(150), "é".repeat(50)]);
+    assert_eq!(
+        card.metadata["k01"]
+            .iter()
+            .map(|value| value.chars().count())
+            .sum::<usize>(),
+        200
+    );
+    assert!(!card.metadata.contains_key("k12"));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn items_page_marks_clipped_values_truncated_without_omitting_keys(_app: Application) -> laravel::Result<()> {
+    let mut picked = mapping(
+        SourceKind::Json,
+        "/jobs",
+        &[(MappingField::Title, "/title", None), (MappingField::Url, "/url", None)],
+    );
+    picked.metadata.insert(
+        "cities".into(),
+        FieldMapping {
+            select: "/cities".into(),
+            attr: None,
+            many: true,
+            index: 0,
+            children: false,
+            display: MetadataDisplay::Badges,
+        },
+    );
+    let source = insert_source(
+        "https://example.com/clipped.json",
+        Some(SourceKind::Json),
+        Some(picked),
+        None,
+    )
+    .await?;
+    let mut extra = serde_json::Map::new();
+    extra.insert("cities".into(), serde_json::json!(["Washington, DC", "x".repeat(300)]));
+    let mut pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/clipped",
+        PipelineStatus::Fetched,
+        Some(JobPayload {
+            title: Some("Rust Dev".into()),
+            company: None,
+            location: None,
+            description: None,
+            employment_type: None,
+            salary: None,
+            posted_at: None,
+            apply_url: None,
+            page_type: PageType::Job,
+            raw_text: String::new(),
+            extra,
+        }),
+        None,
+        None,
+    )
+    .await?;
+    update!(pipeline {
+        source_id: Some(source.id)
+    })
+    .await?;
+
+    let page = app::support::scan_sources::items_page(&source, 1, "", "new").await?;
+
+    let card = &page.data[0];
+    assert_eq!(card.metadata.len(), 1);
+    assert!(card.metadata_truncated);
+    assert_eq!(card.metadata["cities"][0], "Washington, DC");
+    assert_eq!(
+        card.metadata["cities"][1].chars().count(),
+        200 - "Washington, DC".chars().count()
+    );
+    assert_eq!(card.metadata["cities"].len(), 2);
 
     Ok(())
 }

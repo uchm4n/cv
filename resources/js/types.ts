@@ -80,7 +80,8 @@ export interface ScheduledItemCard {
     location: string | null;
     description: string | null;
     salary: string | null;
-    metadata: Record<string, string>;
+    metadata: Record<string, string[]>;
+    metadata_truncated: boolean;
     posted_at: string | null;
     status: PipelineStatus;
     error: string | null;

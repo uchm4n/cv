@@ -80,7 +80,8 @@ pub struct ScheduledItemCard {
     pub location: Option<String>,
     pub description: Option<String>,
     pub salary: Option<String>,
-    pub metadata: BTreeMap<String, String>,
+    pub metadata: BTreeMap<String, Vec<String>>,
+    pub metadata_truncated: bool,
     pub posted_at: Option<String>,
     pub status: PipelineStatus,
     pub error: Option<String>,
@@ -109,20 +110,19 @@ pub fn matched_tags(payload: Option<&serde_json::Value>, tags: &[String]) -> Vec
 }
 
 impl ScheduledItemCard {
-    pub fn from_pipeline(pipeline: &Pipeline, tags: &[String]) -> Self {
-        let mut card = Self::from(pipeline);
+    pub fn from_pipeline(pipeline: &Pipeline, tags: &[String], mapping: Option<&SourceMapping>) -> Self {
+        let mut card = Self::build(pipeline, mapping);
         card.matched_tags = matched_tags(pipeline.payload.as_ref(), tags);
 
         card
     }
-}
 
-impl From<&Pipeline> for ScheduledItemCard {
-    fn from(pipeline: &Pipeline) -> Self {
+    fn build(pipeline: &Pipeline, mapping: Option<&SourceMapping>) -> Self {
         let job = pipeline
             .payload
             .as_ref()
             .and_then(|payload| serde_json::from_value::<JobPayload>(payload.clone()).ok());
+        let (metadata, metadata_truncated) = card_metadata(job.as_ref(), mapping);
 
         Self {
             id: pipeline.id,
@@ -135,7 +135,8 @@ impl From<&Pipeline> for ScheduledItemCard {
                 .and_then(|job| job.description.clone())
                 .map(|text| text.chars().take(DESCRIPTION_EXCERPT_CHARS).collect()),
             salary: job.as_ref().and_then(|job| job.salary.clone()),
-            metadata: card_metadata(job.as_ref()),
+            metadata,
+            metadata_truncated,
             posted_at: job.as_ref().and_then(|job| job.posted_at.clone()),
             status: pipeline.status,
             error: pipeline.error.clone(),
@@ -147,17 +148,87 @@ impl From<&Pipeline> for ScheduledItemCard {
     }
 }
 
-fn card_metadata(job: Option<&JobPayload>) -> BTreeMap<String, String> {
+impl From<&Pipeline> for ScheduledItemCard {
+    fn from(pipeline: &Pipeline) -> Self {
+        Self::build(pipeline, None)
+    }
+}
+
+fn card_metadata(job: Option<&JobPayload>, mapping: Option<&SourceMapping>) -> (BTreeMap<String, Vec<String>>, bool) {
     let Some(job) = job else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), false);
     };
 
-    job.extra
-        .iter()
-        .filter_map(|(key, value)| value.as_str().map(|text| (key.clone(), text)))
-        .take(METADATA_CARD_ENTRIES)
-        .map(|(key, text)| (key, text.chars().take(METADATA_CARD_VALUE_CHARS).collect()))
-        .collect()
+    let mut entries: Vec<(String, Vec<String>)> = match mapping {
+        Some(mapping) => mapping
+            .metadata
+            .keys()
+            .filter(|key| !is_internal_metadata_key(key))
+            .filter_map(|key| normalize_metadata_value(job.extra.get(key)).map(|values| (key.clone(), values)))
+            .collect(),
+        None => job
+            .extra
+            .iter()
+            .filter(|(key, _)| !is_internal_metadata_key(key))
+            .filter_map(|(key, value)| normalize_metadata_value(Some(value)).map(|values| (key.clone(), values)))
+            .collect(),
+    };
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut truncated = entries.len() > METADATA_CARD_ENTRIES;
+    entries.truncate(METADATA_CARD_ENTRIES);
+
+    let mut metadata = BTreeMap::new();
+    for (key, values) in entries {
+        let (values, clipped) = clip_metadata_values(values);
+        truncated |= clipped;
+        metadata.insert(key, values);
+    }
+
+    (metadata, truncated)
+}
+
+fn normalize_metadata_value(value: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    match value? {
+        serde_json::Value::String(text) => Some(vec![text.clone()]),
+        serde_json::Value::Array(items) => {
+            let values: Vec<String> = items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect();
+
+            (!values.is_empty()).then_some(values)
+        }
+        _ => None,
+    }
+}
+
+fn clip_metadata_values(values: Vec<String>) -> (Vec<String>, bool) {
+    let mut remaining = METADATA_CARD_VALUE_CHARS;
+    let mut clipped = false;
+    let mut kept = Vec::new();
+
+    for value in values {
+        if remaining == 0 {
+            clipped = true;
+            break;
+        }
+        let length = value.chars().count();
+        if length <= remaining {
+            kept.push(value);
+            remaining -= length;
+        } else {
+            kept.push(value.chars().take(remaining).collect());
+            remaining = 0;
+            clipped = true;
+        }
+    }
+
+    (kept, clipped)
+}
+
+fn is_internal_metadata_key(key: &str) -> bool {
+    matches!(key, "page_type" | "raw_text" | "description_html")
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -259,11 +330,12 @@ pub async fn items_page(source: &ScanSource, page: usize, q: &str, tab: &str) ->
         .unwrap_or_default();
 
     let last_page = (total as usize).div_ceil(ITEMS_PAGE_SIZE).max(1);
+    let mapping = source.mapping.as_ref().map(|mapping| &mapping.0);
 
     Ok(ItemsPage {
         data: rows
             .iter()
-            .map(|pipeline| ScheduledItemCard::from_pipeline(pipeline, &tags))
+            .map(|pipeline| ScheduledItemCard::from_pipeline(pipeline, &tags, mapping))
             .collect(),
         total,
         page,

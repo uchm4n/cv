@@ -11,7 +11,9 @@ import {
     DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Tooltip as TooltipPrimitive } from 'radix-ui';
-import type { ScheduledItemCard } from '@/types';
+import type { ScheduledItemCard, SourceMapping } from '@/types';
+
+import MetadataValues from './MetadataValues';
 
 export interface SourceColumnHandlers {
     onEvaluate: (id: number) => void;
@@ -232,7 +234,10 @@ function StatusBadge({ item }: { item: ScheduledItemCard }) {
     return <span className="text-muted-foreground">—</span>;
 }
 
-export function sourceColumns(handlers: SourceColumnHandlers): LegacyColumnDef<ScheduledItemCard>[] {
+export function sourceColumns(
+    handlers: SourceColumnHandlers,
+    metadataFields: SourceMapping['metadata'] | null = null,
+): LegacyColumnDef<ScheduledItemCard>[] {
     return [
         {
             id: 'select',
@@ -293,9 +298,17 @@ export function sourceColumns(handlers: SourceColumnHandlers): LegacyColumnDef<S
             header: 'Description',
             cell: ({ row }) => {
                 const item = row.original;
-                const skills = item.metadata.skills ?? item.metadata.tags ?? item.metadata.tech_stack;
+                const fallback =
+                    metadataFields === null
+                        ? (item.metadata.skills ?? item.metadata.tags ?? item.metadata.tech_stack)
+                        : undefined;
+                const hasFallback = Boolean(fallback && fallback.length > 0);
+                const hasMetadata =
+                    metadataFields !== null &&
+                    (item.metadata_truncated ||
+                        Object.keys(metadataFields).some((key) => (item.metadata[key]?.length ?? 0) > 0));
 
-                if (!item.description && !skills) {
+                if (!item.description && !hasMetadata && !hasFallback) {
                     return <span className="text-muted-foreground">—</span>;
                 }
 
@@ -306,7 +319,15 @@ export function sourceColumns(handlers: SourceColumnHandlers): LegacyColumnDef<S
                                 <Highlighted text={item.description} tags={item.matched_tags} />
                             </p>
                         ) : null}
-                        {skills ? <p className="truncate text-xs text-muted-foreground">{skills}</p> : null}
+                        {metadataFields !== null ? (
+                            <MetadataValues
+                                values={item.metadata}
+                                fields={metadataFields}
+                                truncated={item.metadata_truncated}
+                            />
+                        ) : hasFallback ? (
+                            <p className="truncate text-xs text-muted-foreground">{fallback?.join(', ')}</p>
+                        ) : null}
                     </div>
                 );
             },
