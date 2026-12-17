@@ -17,7 +17,9 @@ use crate::services::job_scan::ai::truncate_chars;
 use crate::services::job_scan::browser::{BrowserFetcher, BrowserSettings, auth_wall_reason};
 use crate::services::job_scan::fetch::{FetchError, fetch_raw_page, html_to_text};
 use crate::services::job_scan::fetcher::{FetchMode, PageFetcher};
-use crate::services::job_scan::mapping::{MappedJob, body_hash, detect_kind, ground_description, replay};
+use crate::services::job_scan::mapping::{
+    MappedJob, body_hash, detect_kind, ground_description, is_reserved_metadata_key, replay,
+};
 use crate::services::job_scan::url::{is_public_host, normalize_url};
 
 pub const MAX_NEW_PER_FETCH: usize = 15;
@@ -327,6 +329,9 @@ async fn insert_candidates(
             .map(|value| final_url.join(&value).map(|url| url.to_string()).unwrap_or(value));
         let mut extra = serde_json::Map::new();
         for (key, value) in &candidate.job.metadata {
+            if is_reserved_metadata_key(key) {
+                continue;
+            }
             extra.insert(key.clone(), serde_json::json!(value));
         }
         let (description, description_html) = &captured;
@@ -415,6 +420,9 @@ async fn refresh_duplicate(
             && row.evaluation_started_at.is_none()
         {
             for key in mapping.metadata.keys() {
+                if is_reserved_metadata_key(key) {
+                    continue;
+                }
                 if let Some(values) = job.metadata.get(key) {
                     payload.insert(key.clone(), serde_json::json!(values));
                 } else {

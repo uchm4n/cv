@@ -2876,6 +2876,17 @@ async fn items_page_filters_metadata_by_configured_keys_before_limits(_app: Appl
             display: MetadataDisplay::Comma,
         },
     );
+    picked.metadata.insert(
+        "description_html".into(),
+        FieldMapping {
+            select: "/description_html".into(),
+            attr: None,
+            many: false,
+            index: 0,
+            children: false,
+            display: MetadataDisplay::Comma,
+        },
+    );
     let source = insert_source(
         "https://example.com/configured.json",
         Some(SourceKind::Json),
@@ -3657,6 +3668,168 @@ async fn refresh_source() -> laravel::Result<ScanSource> {
         "metadata": {"cities":{"select":"i","many":true}, "expired":{"select":"b"}}
     }))?;
     insert_source(base_url().as_str(), Some(SourceKind::Html), Some(mapping), None).await
+}
+
+#[laravel::test]
+async fn legacy_mapping_reserved_metadata_keys_do_not_corrupt_new_payload(_app: Application) -> laravel::Result<()> {
+    let legacy: SourceMapping = serde_json::from_value(serde_json::json!({
+        "kind": "html",
+        "list": "article",
+        "version": 2,
+        "fields": {
+            "title": {"select": "h2 a"},
+            "url": {"select": "h2 a", "attr": "href"},
+            "description": {"select": "p"}
+        },
+        "metadata": {
+            "cities": {"select": "i", "many": true},
+            "raw_text": {"select": "b"},
+            "page_type": {"select": "em"},
+            "description_html": {"select": "u"},
+            "title": {"select": "h3"}
+        }
+    }))?;
+    let body = "<article><h2><a href='/1'>Dev</a></h2><p>Real <strong>desc</strong></p>\
+        <h3>Hijack</h3><i>Paris</i><b>injected raw</b><em>not_job</em><u>injected html</u></article>";
+    let source = insert_source(
+        "https://example.com/listings",
+        Some(SourceKind::Html),
+        Some(legacy),
+        None,
+    )
+    .await?;
+    let fetcher = FakeSourceFetcher::new(vec![Ok(source_fetch(body, "text/html"))]);
+
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+
+    assert_eq!(outcome.inserted, 1);
+    let row = source_pipelines(source.id).await?.pop().unwrap();
+    let payload: JobPayload = serde_json::from_value(row.payload.clone().unwrap())?;
+    assert_eq!(payload.title.as_deref(), Some("Dev"));
+    assert_eq!(payload.description.as_deref(), Some("Real desc"));
+    assert_eq!(payload.page_type, PageType::Job);
+    assert_eq!(payload.raw_text, "Real desc");
+    assert_eq!(payload.extra["cities"], serde_json::json!(["Paris"]));
+    let html = payload.extra["description_html"].as_str().unwrap_or_default();
+    assert!(
+        html.contains("<strong>desc</strong>"),
+        "description_html was not captured: {html}"
+    );
+    assert!(
+        !html.contains("injected"),
+        "legacy mapping overwrote description_html: {html}"
+    );
+    assert!(!payload.extra.contains_key("title"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn refresh_ignores_legacy_reserved_metadata_keys(_app: Application) -> laravel::Result<()> {
+    let legacy: SourceMapping = serde_json::from_value(serde_json::json!({
+        "kind": "html",
+        "list": "article",
+        "version": 2,
+        "fields": {
+            "title": {"select": "h2 a"},
+            "url": {"select": "h2 a", "attr": "href"},
+            "description": {"select": "p"}
+        },
+        "metadata": {
+            "cities": {"select": "i", "many": true},
+            "raw_text": {"select": ".missing"},
+            "page_type": {"select": "em"},
+            "description_html": {"select": "u"},
+            "title": {"select": "h3"}
+        }
+    }))?;
+    let source = insert_source(
+        "https://example.com/listings",
+        Some(SourceKind::Html),
+        Some(legacy),
+        Some(body_hash("old body")),
+    )
+    .await?;
+    let mut existing = insert_pipeline_for(
+        &source,
+        "https://example.com/1",
+        PipelineStatus::Fetched,
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let mut extra = serde_json::Map::new();
+    extra.insert("description_html".into(), "<p>Original</p>".into());
+    extra.insert("cities".into(), serde_json::json!(["Paris"]));
+    extra.insert("unrelated".into(), serde_json::json!({"keep": true}));
+    let staged = JobPayload {
+        title: Some("Dev".into()),
+        company: None,
+        location: None,
+        description: Some("Old desc".into()),
+        employment_type: None,
+        salary: None,
+        posted_at: None,
+        apply_url: None,
+        page_type: PageType::Job,
+        raw_text: "original raw".into(),
+        extra,
+    };
+    update!(existing {
+        payload: Some(serde_json::to_value(&staged)?)
+    })
+    .await?;
+    let body = "<article><h2><a href='/1'>Dev</a></h2><i>Boston</i><p>New desc</p>\
+        <h3>Hijack</h3><b>injected raw</b><em>not_job</em><u>injected html</u></article>";
+    let fetcher = FakeSourceFetcher::new(vec![Ok(source_fetch(body, "text/html"))]);
+
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+
+    assert_eq!(outcome.inserted, 0);
+    let after = Pipeline::find_or_fail(existing.id).await?.payload.unwrap();
+    let payload: JobPayload = serde_json::from_value(after)?;
+    assert_eq!(payload.title.as_deref(), Some("Dev"));
+    assert_eq!(payload.page_type, PageType::Job);
+    assert_eq!(payload.raw_text, "original raw");
+    assert_eq!(payload.extra["description_html"], "<p>Original</p>");
+    assert_eq!(payload.extra["cities"], serde_json::json!(["Boston"]));
+    assert_eq!(payload.extra["unrelated"], serde_json::json!({"keep": true}));
+    Ok(())
+}
+
+#[laravel::test]
+async fn evaluation_ignores_reserved_metadata_from_extraction(_app: Application) -> laravel::Result<()> {
+    let mut staged = staged_payload(Some("short".into()));
+    staged.extra.insert("skills".into(), serde_json::json!(["Rust"]));
+    let pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/eval-reserved",
+        PipelineStatus::Fetched,
+        Some(staged),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let mut extraction = eval_job_extraction();
+    extraction.jobs[0].metadata = [
+        ("skills".into(), "AI".into()),
+        ("raw_text".into(), "corrupted raw".into()),
+        ("page_type".into(), "not_job".into()),
+        ("description_html".into(), "<p>injected</p>".into()),
+        ("title".into(), "Hijacked".into()),
+    ]
+    .into();
+    let source = FakeEvalSource::new(extraction);
+
+    execute_evaluate_pipeline(&pipeline, &source).await?;
+
+    let after = Pipeline::find_or_fail(pipeline.id).await?.payload.unwrap();
+    let payload: JobPayload = serde_json::from_value(after)?;
+    assert_eq!(payload.title.as_deref(), Some("Extracted Title"));
+    assert_eq!(payload.page_type, PageType::Job);
+    assert_eq!(payload.raw_text, "posting page text");
+    assert_eq!(payload.extra["skills"], serde_json::json!(["Rust"]));
+    assert!(!payload.extra.contains_key("description_html"));
+    assert!(!payload.extra.contains_key("title"));
+    Ok(())
 }
 
 #[laravel::test]

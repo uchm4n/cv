@@ -7,7 +7,7 @@ interface MetadataValuesProps {
     truncated?: boolean;
 }
 
-const INTERNAL_KEYS = new Set(['page_type', 'raw_text', 'description_html']);
+export const INTERNAL_KEYS = new Set(['page_type', 'raw_text', 'description_html']);
 
 const SEPARATORS = { comma: ', ', space: ' ', pipe: ' | ' } as const;
 

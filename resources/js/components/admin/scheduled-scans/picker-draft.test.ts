@@ -2,7 +2,7 @@ import { expect, it } from 'vite-plus/test';
 
 import type { SourceMapping } from '@/types';
 
-import { buildMapping, restoreDraft } from './picker-draft';
+import { applyPick, buildMapping, jsonPickMany, restoreDraft } from './picker-draft';
 
 const saved: SourceMapping = {
     version: 3,
@@ -31,6 +31,26 @@ it('defaults legacy picks to single value and comma', () => {
         display: 'comma',
         index: 0,
     });
+});
+
+it('defaults newly picked JSON arrays to all matches and keeps explicit re-pick choices', () => {
+    expect(jsonPickMany(['a', 'b'])).toBe(true);
+    expect(jsonPickMany('a')).toBe(false);
+
+    const first = applyPick(undefined, {
+        selector: '/tags',
+        attr: null,
+        many: jsonPickMany(['a', 'b']),
+        index: 0,
+        text: '[2 items]',
+    });
+    expect(first.many).toBe(true);
+
+    const rePicked = applyPick(
+        { ...first, many: false },
+        { selector: '/tags', attr: null, many: true, index: 0, text: 'new' },
+    );
+    expect(rePicked.many).toBe(false);
 });
 
 it('unpicked keys block save', () => {

@@ -130,6 +130,9 @@ pub async fn execute_evaluate_pipeline<S: JobSource>(pipeline: &Pipeline, source
 
         let mut extra = staged.extra.clone();
         for (key, value) in job.metadata {
+            if crate::services::job_scan::mapping::is_reserved_metadata_key(&key) {
+                continue;
+            }
             if !extra.get(&key).is_some_and(serde_json::Value::is_array) {
                 extra.insert(key, serde_json::Value::String(value));
             }

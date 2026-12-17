@@ -24,7 +24,7 @@ import type {
 } from '@/types';
 
 import MetadataValues from './MetadataValues';
-import { buildMapping, type Pick, restoreDraft } from './picker-draft';
+import { applyPick, buildMapping, jsonPickMany, type Pick, restoreDraft } from './picker-draft';
 
 interface PickerDialogProps {
     open: boolean;
@@ -457,13 +457,7 @@ function PickerEditor({ open, onOpenChange, source, onSaved }: PickerDialogProps
         setPickError('');
         setPicks((prev) => ({
             ...prev,
-            [field]: {
-                ...pick,
-                many: prev[field]?.many ?? pick.many,
-                children: prev[field]?.children,
-                display: prev[field]?.display,
-                index: Math.max(0, pick.index),
-            },
+            [field]: applyPick(prev[field], pick),
         }));
     }, []);
 
@@ -612,7 +606,7 @@ function PickerEditor({ open, onOpenChange, source, onSaved }: PickerDialogProps
         setPick(activeField, {
             selector: rel.pointer,
             attr: null,
-            many: false,
+            many: jsonPickMany(value),
             index: 0,
             text: previewText(value),
         });

@@ -13,7 +13,7 @@ import {
 import { Tooltip as TooltipPrimitive } from 'radix-ui';
 import type { ScheduledItemCard, SourceMapping } from '@/types';
 
-import MetadataValues from './MetadataValues';
+import MetadataValues, { INTERNAL_KEYS } from './MetadataValues';
 
 export interface SourceColumnHandlers {
     onEvaluate: (id: number) => void;
@@ -303,10 +303,12 @@ export function sourceColumns(
                         ? (item.metadata.skills ?? item.metadata.tags ?? item.metadata.tech_stack)
                         : undefined;
                 const hasFallback = Boolean(fallback && fallback.length > 0);
+                const visibleMetadataKeys =
+                    metadataFields === null ? [] : Object.keys(metadataFields).filter((key) => !INTERNAL_KEYS.has(key));
                 const hasMetadata =
                     metadataFields !== null &&
                     (item.metadata_truncated ||
-                        Object.keys(metadataFields).some((key) => (item.metadata[key]?.length ?? 0) > 0));
+                        visibleMetadataKeys.some((key) => (item.metadata[key]?.length ?? 0) > 0));
 
                 if (!item.description && !hasMetadata && !hasFallback) {
                     return <span className="text-muted-foreground">—</span>;

@@ -78,6 +78,13 @@ pub fn normalize_mapping(mapping: &mut SourceMapping) {
 /// Names of internal payload fields that a custom key would collide with.
 const RESERVED_METADATA_KEYS: [&str; 3] = ["page_type", "raw_text", "description_html"];
 
+/// Custom metadata keys that collide with internal payload fields or standard
+/// mapping fields. Legacy stored mappings were never validated, so replay,
+/// insert, refresh and evaluation must filter them too.
+pub fn is_reserved_metadata_key(key: &str) -> bool {
+    RESERVED_METADATA_KEYS.contains(&key) || serde_json::from_value::<MappingField>(serde_json::json!(key)).is_ok()
+}
+
 /// Check a mapping posted from the field picker before it is previewed or
 /// saved. Legacy `description`/`salary` custom keys are promoted first, so
 /// they are judged as the standard fields they become.
@@ -96,8 +103,7 @@ pub fn validate_picked_mapping(mapping: &mut SourceMapping) -> Result<(), String
                 "Invalid custom key \"{key}\": use lowercase letters, digits and underscores, starting with a letter."
             ));
         }
-        let is_standard_field = serde_json::from_value::<MappingField>(serde_json::json!(key)).is_ok();
-        if RESERVED_METADATA_KEYS.contains(&key.as_str()) || is_standard_field {
+        if is_reserved_metadata_key(key) {
             return Err(format!(
                 "\"{key}\" is already used by a standard or internal field. Choose another key."
             ));
@@ -300,6 +306,9 @@ fn empty_job() -> MappedJob {
 }
 
 fn assign_metadata(job: &mut MappedJob, key: &str, values: Vec<String>) {
+    if is_reserved_metadata_key(key) {
+        return;
+    }
     let values: Vec<_> = values
         .into_iter()
         .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))

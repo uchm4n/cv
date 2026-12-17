@@ -99,6 +99,19 @@ describe('MetadataValues', () => {
         expect(renderToStaticMarkup(<MetadataValues values={{ skills: [] }} fields={{ skills: field() }} />)).toBe('');
     });
 
+    it('omits internal payload keys', () => {
+        const html = renderToStaticMarkup(
+            <MetadataValues
+                values={{ description_html: ['<p>internal</p>'], skills: ['Rust'] }}
+                fields={{ description_html: field(), skills: field() }}
+            />,
+        );
+
+        expect(html).toContain('Rust');
+        expect(html).not.toContain('description_html');
+        expect(html).not.toContain('internal');
+    });
+
     it('shows a visible truncation indicator', () => {
         const html = renderToStaticMarkup(
             <MetadataValues values={{ skills: ['Rust'] }} fields={{ skills: field() }} truncated />,
@@ -150,6 +163,15 @@ describe('Description cell metadata', () => {
         expect(html).toContain('Rust | React');
         expect(html).toContain('Washington, DC, Boston');
         expect(html).not.toContain('—');
+    });
+
+    it('treats internal-only metadata as absent', () => {
+        const html = renderDescription(
+            { description_html: field() },
+            item({ metadata: { description_html: ['<p>internal</p>'] } }),
+        );
+
+        expect(html).toBe('<span class="text-muted-foreground">—</span>');
     });
 
     it('uses the legacy fallback only when the source has no mapping', () => {

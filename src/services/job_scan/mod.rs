@@ -462,6 +462,9 @@ async fn save_job<S: JobSource>(
 
     let mut extra = serde_json::Map::new();
     for (key, value) in &job.metadata {
+        if crate::services::job_scan::mapping::is_reserved_metadata_key(key) {
+            continue;
+        }
         extra.insert(key.clone(), serde_json::Value::String(value.clone()));
     }
     let (description, description_html) = crate::services::job_scan::mapping::split_description_html(
