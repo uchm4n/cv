@@ -1872,7 +1872,7 @@ dependencies = [
 
 [[package]]
 name = "cv-rust"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "aisdk",
  "ammonia",
