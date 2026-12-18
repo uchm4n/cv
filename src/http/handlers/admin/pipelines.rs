@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
+
 use laravel::prelude::*;
 use serde::Serialize;
 
-use crate::models::{CoverLetter, Cv, Pipeline, ScanSourceSettings};
+use crate::models::{CoverLetter, Cv, FieldMapping, Pipeline, ScanSource, ScanSourceSettings};
 use crate::support::apply_runs::{self, ApplyRunCard};
-use crate::support::scan_sources::matched_tags;
+use crate::support::scan_sources::{detail_metadata, matched_tags};
 
 #[derive(Serialize)]
 pub struct PipelineDetail {
@@ -14,6 +16,8 @@ pub struct PipelineDetail {
     document_conflict: bool,
     apply_run: Option<ApplyRunCard>,
     matched_tags: Vec<String>,
+    metadata: BTreeMap<String, Vec<String>>,
+    metadata_fields: Option<BTreeMap<String, FieldMapping>>,
 }
 
 pub async fn show(pipeline: Pipeline) -> laravel::Result<Json<PipelineDetail>> {
@@ -42,6 +46,16 @@ pub async fn show(pipeline: Pipeline) -> laravel::Result<Json<PipelineDetail>> {
     };
     let matched_tags = matched_tags(pipeline.payload.as_ref(), &tags);
 
+    let source = match pipeline.source_id {
+        Some(source_id) => ScanSource::find(source_id).await?,
+        None => None,
+    };
+    let mapping = source
+        .as_ref()
+        .and_then(|source| source.mapping.as_ref().map(|mapping| &mapping.0));
+    let metadata = detail_metadata(pipeline.payload.as_ref(), mapping);
+    let metadata_fields = mapping.map(|mapping| mapping.metadata.clone());
+
     Ok(Json(PipelineDetail {
         pipeline,
         tailored_cv_id,
@@ -49,5 +63,7 @@ pub async fn show(pipeline: Pipeline) -> laravel::Result<Json<PipelineDetail>> {
         document_conflict,
         apply_run,
         matched_tags,
+        metadata,
+        metadata_fields,
     }))
 }

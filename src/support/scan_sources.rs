@@ -154,9 +154,9 @@ impl From<&Pipeline> for ScheduledItemCard {
     }
 }
 
-fn card_metadata(job: Option<&JobPayload>, mapping: Option<&SourceMapping>) -> (BTreeMap<String, Vec<String>>, bool) {
+fn metadata_entries(job: Option<&JobPayload>, mapping: Option<&SourceMapping>) -> Vec<(String, Vec<String>)> {
     let Some(job) = job else {
-        return (BTreeMap::new(), false);
+        return Vec::new();
     };
 
     let mut entries: Vec<(String, Vec<String>)> = match mapping {
@@ -174,7 +174,11 @@ fn card_metadata(job: Option<&JobPayload>, mapping: Option<&SourceMapping>) -> (
             .collect(),
     };
     entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
 
+fn card_metadata(job: Option<&JobPayload>, mapping: Option<&SourceMapping>) -> (BTreeMap<String, Vec<String>>, bool) {
+    let mut entries = metadata_entries(job, mapping);
     let mut truncated = entries.len() > METADATA_CARD_ENTRIES;
     entries.truncate(METADATA_CARD_ENTRIES);
 
@@ -186,6 +190,17 @@ fn card_metadata(job: Option<&JobPayload>, mapping: Option<&SourceMapping>) -> (
     }
 
     (metadata, truncated)
+}
+
+/// Full metadata for the detail drawer: same mapping filtering as cards,
+/// without clipping the values to the table cell budget.
+pub(crate) fn detail_metadata(
+    payload: Option<&serde_json::Value>,
+    mapping: Option<&SourceMapping>,
+) -> BTreeMap<String, Vec<String>> {
+    let job = payload.and_then(|value| serde_json::from_value::<JobPayload>(value.clone()).ok());
+
+    metadata_entries(job.as_ref(), mapping).into_iter().collect()
 }
 
 fn normalize_metadata_value(value: Option<&serde_json::Value>) -> Option<Vec<String>> {

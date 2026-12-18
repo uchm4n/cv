@@ -2097,6 +2097,112 @@ async fn matched_tags_are_computed_server_side_beyond_the_excerpt(app: Applicati
 }
 
 #[laravel::test]
+async fn pipeline_detail_carries_metadata_and_display_fields(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let mut picked = mapping(
+        SourceKind::Json,
+        "/jobs",
+        &[(MappingField::Title, "/title", None), (MappingField::Url, "/url", None)],
+    );
+    picked.metadata.insert(
+        "cities".into(),
+        FieldMapping {
+            select: "/cities".into(),
+            attr: None,
+            many: false,
+            index: 0,
+            children: true,
+            display: MetadataDisplay::Badges,
+        },
+    );
+    let source = create!(ScanSource {
+        user_id: user.id,
+        url: "https://example.com/listings.json",
+        mapping: Some(Json(picked)),
+    })
+    .await?;
+
+    let mut extra = serde_json::Map::new();
+    extra.insert("cities".into(), serde_json::json!(["Washington, DC", "Boston"]));
+    extra.insert("description_html".into(), serde_json::json!("<p>internal</p>"));
+    let mapped = create!(Pipeline {
+        url: "https://example.com/jobs/mapped",
+        original_url: "https://example.com/jobs/mapped",
+        source_url: Some(source.url.clone()),
+        source_id: Some(source.id),
+        status: PipelineStatus::Fetched,
+        payload: Some(serde_json::to_value(JobPayload {
+            title: Some("Rust Dev".into()),
+            company: None,
+            location: None,
+            description: None,
+            employment_type: None,
+            salary: None,
+            posted_at: None,
+            apply_url: None,
+            page_type: PageType::Job,
+            raw_text: String::new(),
+            extra,
+        })?),
+        error: None::<String>,
+        fetched_at: Some(laravel::now().timestamp()),
+    })
+    .await?;
+
+    let detail = app
+        .get(format!("/admin/pipelines/{}", mapped.id))
+        .acting_as(&user)
+        .await;
+    detail.assert_ok();
+    let body = detail.json();
+    assert_eq!(
+        body["metadata"]["cities"],
+        serde_json::json!(["Washington, DC", "Boston"])
+    );
+    assert!(body["metadata"].get("description_html").is_none());
+    assert_eq!(body["metadata_fields"]["cities"]["display"], "badges");
+
+    let mut legacy_extra = serde_json::Map::new();
+    legacy_extra.insert("skills".into(), serde_json::json!(["Rust", "React"]));
+    legacy_extra.insert("description_html".into(), serde_json::json!("<p>internal</p>"));
+    let manual = create!(Pipeline {
+        url: "https://example.com/jobs/manual",
+        original_url: "https://example.com/jobs/manual",
+        source_url: None::<String>,
+        source_id: None::<i64>,
+        status: PipelineStatus::Fetched,
+        payload: Some(serde_json::to_value(JobPayload {
+            title: Some("Manual Dev".into()),
+            company: None,
+            location: None,
+            description: None,
+            employment_type: None,
+            salary: None,
+            posted_at: None,
+            apply_url: None,
+            page_type: PageType::Job,
+            raw_text: String::new(),
+            extra: legacy_extra,
+        })?),
+        error: None::<String>,
+        fetched_at: Some(laravel::now().timestamp()),
+    })
+    .await?;
+
+    let detail = app
+        .get(format!("/admin/pipelines/{}", manual.id))
+        .acting_as(&user)
+        .await;
+    detail.assert_ok();
+    let body = detail.json();
+    assert_eq!(body["metadata"]["skills"], serde_json::json!(["Rust", "React"]));
+    assert!(body["metadata"].get("description_html").is_none());
+    assert!(body["metadata_fields"].is_null());
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn items_tabs_separate_fetched_and_evaluated_desc_with_search(app: Application) -> laravel::Result<()> {
     let user = User::factory().create().await?;
     let source = insert_http_source(&user, "https://example.com/feed").await?;

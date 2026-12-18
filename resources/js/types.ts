@@ -431,6 +431,8 @@ export interface PipelineDetail {
     document_conflict: boolean;
     apply_run: ApplyRunCard | null;
     matched_tags: string[];
+    metadata: Record<string, string[]>;
+    metadata_fields: SourceMapping['metadata'] | null;
 }
 
 export type ApplyRunStatus = 'queued' | 'running' | 'needs_human' | 'ready' | 'failed' | 'cancelled';

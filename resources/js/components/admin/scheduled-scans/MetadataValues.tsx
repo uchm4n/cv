@@ -1,17 +1,19 @@
 import { Badge } from '@/components/ui/badge';
+import { cn } from '@/lib/utils';
 import type { SourceMapping } from '@/types';
 
 interface MetadataValuesProps {
     values: Record<string, string[]>;
     fields: SourceMapping['metadata'] | null;
     truncated?: boolean;
+    className?: string;
 }
 
 export const INTERNAL_KEYS = new Set(['page_type', 'raw_text', 'description_html']);
 
 const SEPARATORS = { comma: ', ', space: ' ', pipe: ' | ' } as const;
 
-export default function MetadataValues({ values, fields, truncated = false }: MetadataValuesProps) {
+export default function MetadataValues({ values, fields, truncated = false, className }: MetadataValuesProps) {
     if (!fields) return null;
 
     const entries = Object.keys(fields)
@@ -26,7 +28,7 @@ export default function MetadataValues({ values, fields, truncated = false }: Me
     if (entries.length === 0 && !truncated) return null;
 
     return (
-        <div className="space-y-1 text-xs">
+        <div className={cn('space-y-1 text-xs', className)}>
             {entries.map(([key, list]) => {
                 const display = fields[key]?.display ?? 'comma';
 

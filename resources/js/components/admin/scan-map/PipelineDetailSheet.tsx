@@ -1,8 +1,9 @@
 import { useConnectionStatus, useEcho } from '@laravel/echo-react';
 import { Link, router } from '@inertiajs/react';
 import { Check, Download, ExternalLink, FileText, Loader2, Mail, RotateCcw, Send, Sparkles } from 'lucide-react';
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
+import MetadataValues from '@/components/admin/scheduled-scans/MetadataValues';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
@@ -25,20 +26,6 @@ interface PipelineDetailSheetProps {
     evaluating?: boolean;
     onOpenChange: (open: boolean) => void;
 }
-
-const KNOWN_PAYLOAD_KEYS = new Set([
-    'title',
-    'company',
-    'location',
-    'description',
-    'description_html',
-    'employment_type',
-    'salary',
-    'posted_at',
-    'apply_url',
-    'page_type',
-    'raw_text',
-]);
 
 const decisionLabel: Record<string, string> = {
     apply: 'Apply',
@@ -75,28 +62,11 @@ function timestamp(value: string | null): string {
     return value ? new Date(value).toLocaleString() : '—';
 }
 
-function metadataValue(value: unknown): string | null {
-    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
-        return String(value);
-    }
+const sectionClass = 'border-t border-border/60 pt-5';
+const sectionTitleClass = 'mb-2 text-sm font-semibold tracking-tight text-foreground';
 
-    if (Array.isArray(value)) {
-        const joined = value
-            .map((item) =>
-                typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean'
-                    ? String(item)
-                    : JSON.stringify(item),
-            )
-            .join(', ');
-
-        return joined || null;
-    }
-
-    if (value !== null && typeof value === 'object') {
-        return JSON.stringify(value);
-    }
-
-    return null;
+function isPlainHtmlFragment(html: string): boolean {
+    return !/<(?:p|div|br|li|ul|ol|h[1-6]|blockquote|pre)\b/i.test(html);
 }
 
 function List({ title, items }: { title: string; items: string[] }) {
@@ -105,9 +75,9 @@ function List({ title, items }: { title: string; items: string[] }) {
     }
 
     return (
-        <section>
-            <h3 className="mb-1 text-sm font-semibold">{title}</h3>
-            <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
+        <section className={sectionClass}>
+            <h3 className={sectionTitleClass}>{title}</h3>
+            <ul className="list-disc space-y-1.5 pl-5 text-sm leading-relaxed text-foreground/80 marker:text-muted-foreground">
                 {items.map((item) => (
                     <li key={item}>{item}</li>
                 ))}
@@ -227,12 +197,7 @@ export default function PipelineDetailSheet({
     });
 
     const payload = detail?.payload;
-    const metadataEntries = payload
-        ? Object.entries(payload)
-              .filter(([key]) => !KNOWN_PAYLOAD_KEYS.has(key))
-              .map(([key, value]) => [key, metadataValue(value)] as const)
-              .filter(([, value]) => value !== null)
-        : [];
+    const metadataEntries = detail ? Object.entries(detail.metadata).filter(([, values]) => values.length > 0) : [];
     const scan = detail?.scan;
     const evaluateable = onEvaluate !== undefined && detail !== null && detail.status === 'fetched' && !scan;
     const evalFresh = detail?.evaluation_started_at
@@ -500,10 +465,10 @@ export default function PipelineDetailSheet({
 
     return (
         <Sheet open={open} onOpenChange={onOpenChange}>
-            <SheetContent side="right" className="w-full p-10 overflow-y-auto sm:max-w-[80vw]">
-                <SheetHeader>
+            <SheetContent side="right" className="w-full gap-0 overflow-y-auto p-0 sm:max-w-[60vw]">
+                <SheetHeader className="border-b border-border/70 px-6 py-5">
                     <div className="flex items-start justify-between gap-2 pr-8">
-                        <SheetTitle className="line-clamp-3">
+                        <SheetTitle className="line-clamp-3 text-lg">
                             {payload?.title ? <Highlighted text={title} tags={detail?.matched_tags ?? []} /> : title}
                         </SheetTitle>
                         {appliedAt && (
@@ -521,7 +486,7 @@ export default function PipelineDetailSheet({
                     </SheetDescription>
                 </SheetHeader>
 
-                <div className="space-y-5 px-4 pb-6">
+                <div className="max-w-3xl space-y-6 px-6 py-6">
                     {loading && (
                         <div className="flex items-center gap-2 text-sm text-muted-foreground">
                             <Loader2 className="size-4 animate-spin" /> Loading scan…
@@ -540,51 +505,58 @@ export default function PipelineDetailSheet({
 
                     {detail && (
                         <>
-                            <div className="flex flex-wrap gap-1.5">
-                                <Badge variant="outline">{detail.status}</Badge>
-                                {scan && (
-                                    <>
-                                        <Badge>{scan.score.toFixed(1)} / 5</Badge>
-                                        <Badge variant="secondary">
-                                            {decisionLabel[scan.decision] ?? scan.decision}
-                                        </Badge>
-                                        <Badge variant="outline">{scan.confidence} confidence</Badge>
-                                    </>
+                            <div className="space-y-3">
+                                <div className="flex flex-wrap gap-1.5">
+                                    <Badge variant="outline">{detail.status}</Badge>
+                                    {scan && (
+                                        <>
+                                            <Badge>{scan.score.toFixed(1)} / 5</Badge>
+                                            <Badge variant="secondary">
+                                                {decisionLabel[scan.decision] ?? scan.decision}
+                                            </Badge>
+                                            <Badge variant="outline">{scan.confidence} confidence</Badge>
+                                        </>
+                                    )}
+                                </div>
+
+                                {scan?.summary && (
+                                    <p className="text-sm leading-relaxed text-foreground/85">{scan.summary}</p>
+                                )}
+                                {detail.error && (
+                                    <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">
+                                        {detail.error}
+                                    </p>
+                                )}
+                                {documentConflict && (
+                                    <p
+                                        role="alert"
+                                        className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive"
+                                    >
+                                        These documents belong to a different CV profile than the current evaluation.
+                                        Regenerate them before applying.
+                                    </p>
                                 )}
                             </div>
 
-                            {scan?.summary && <p className="text-sm">{scan.summary}</p>}
-                            {detail.error && (
-                                <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">
-                                    {detail.error}
-                                </p>
-                            )}
-                            {documentConflict && (
-                                <p
-                                    role="alert"
-                                    className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive"
-                                >
-                                    These documents belong to a different CV profile than the current evaluation.
-                                    Regenerate them before applying.
-                                </p>
-                            )}
-
                             {payload && (
-                                <section className={'text-gray-900'}>
-                                    <h3 className="mb-1 font-semibold">Description</h3>
+                                <section className={sectionClass}>
+                                    <h3 className={sectionTitleClass}>Description</h3>
                                     {payload.description_html ? (
                                         <div
                                             ref={descriptionRef}
-                                            className="[&_a]:text-primary [&_a]:underline [&_h3]:mt-3 [&_h3]:mb-1 [&_h3]:font-semibold [&_h3]:text-foreground [&_h4]:mt-3 [&_h4]:mb-1 [&_h4]:font-semibold [&_h4]:text-foreground [&_li]:mb-1 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:mb-2 [&_ul]:list-disc [&_ul]:pl-5 [&_strong]:text-foreground"
+                                            className={cn(
+                                                'max-w-prose break-words text-sm leading-relaxed text-foreground/90 [&_a]:text-primary [&_a]:underline [&_blockquote]:my-3 [&_blockquote]:border-l-2 [&_blockquote]:border-border [&_blockquote]:pl-3 [&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_code]:py-0.5 [&_code]:text-xs [&_div]:mb-2 [&_h3]:mt-4 [&_h3]:mb-2 [&_h3]:font-semibold [&_h3]:text-foreground [&_h4]:mt-3 [&_h4]:mb-1 [&_h4]:font-semibold [&_h4]:text-foreground [&_li]:mb-1 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:mb-3 [&_p:last-child]:mb-0 [&_pre]:my-3 [&_pre]:overflow-x-auto [&_pre]:rounded [&_pre]:bg-muted [&_pre]:p-3 [&_pre]:text-xs [&_strong]:font-semibold [&_strong]:text-foreground [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5',
+                                                isPlainHtmlFragment(payload.description_html) && 'whitespace-pre-wrap',
+                                            )}
                                             // Sanitized server-side with ammonia at capture time.
                                             dangerouslySetInnerHTML={{ __html: payload.description_html }}
                                         />
                                     ) : payload.description ? (
-                                        <p className="whitespace-pre-wrap ">
+                                        <p className="max-w-prose whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground/90">
                                             <Highlighted text={payload.description} tags={detail.matched_tags} />
                                         </p>
                                     ) : (
-                                        <p className="text-muted-foreground italic">
+                                        <p className="text-sm text-muted-foreground italic">
                                             No description was captured for this posting.
                                         </p>
                                     )}
@@ -592,217 +564,234 @@ export default function PipelineDetailSheet({
                             )}
 
                             {metadataEntries.length > 0 && (
-                                <section>
-                                    <h3 className="mb-2 text-sm font-semibold">Metadata</h3>
-                                    <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
-                                        {metadataEntries.map(([key, value]) => (
-                                            <Fragment key={key}>
-                                                <dt className="text-muted-foreground">{key}</dt>
-                                                <dd>{value}</dd>
-                                            </Fragment>
-                                        ))}
-                                    </dl>
+                                <section className={sectionClass}>
+                                    <h3 className={sectionTitleClass}>Metadata</h3>
+                                    {detail.metadata_fields ? (
+                                        <MetadataValues
+                                            values={detail.metadata}
+                                            fields={detail.metadata_fields}
+                                            className="text-sm"
+                                        />
+                                    ) : (
+                                        <dl className="grid max-w-2xl grid-cols-[minmax(6rem,auto)_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-sm">
+                                            {metadataEntries.map(([key, values]) => (
+                                                <div key={key} className="contents">
+                                                    <dt className="text-muted-foreground">{key}</dt>
+                                                    <dd className="break-words text-foreground/90">
+                                                        {values.join(', ')}
+                                                    </dd>
+                                                </div>
+                                            ))}
+                                        </dl>
+                                    )}
                                 </section>
                             )}
 
-                            <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
-                                {payload && (
-                                    <>
-                                        <dt className="text-muted-foreground">Company</dt>
-                                        <dd>{payload.company ?? '—'}</dd>
-                                        <dt className="text-muted-foreground">Location</dt>
-                                        <dd>{payload.location ?? '—'}</dd>
-                                        <dt className="text-muted-foreground">Price</dt>
-                                        <dd>{payload.salary ?? '—'}</dd>
-                                        <dt className="text-muted-foreground">Type</dt>
-                                        <dd>{payload.employment_type ?? '—'}</dd>
-                                        <dt className="text-muted-foreground">Posted</dt>
-                                        <dd>{payload.posted_at ?? '—'}</dd>
-                                        {payload.apply_url && (
-                                            <>
-                                                <dt className="text-muted-foreground">Apply URL</dt>
-                                                <dd className="break-all">
-                                                    <a
-                                                        href={payload.apply_url}
-                                                        target="_blank"
-                                                        rel="noreferrer"
-                                                        className="underline underline-offset-2 hover:text-primary"
-                                                    >
-                                                        {payload.apply_url}
-                                                    </a>
-                                                </dd>
-                                            </>
-                                        )}
-                                    </>
-                                )}
-                                <dt className="text-muted-foreground">Posting URL</dt>
-                                <dd className="break-all">
-                                    <a
-                                        href={detail.url}
-                                        target="_blank"
-                                        rel="noreferrer"
-                                        className="underline underline-offset-2 hover:text-primary"
-                                    >
-                                        {truncateText(detail.url, 150)}
-                                    </a>
-                                </dd>
-                                <dt className="text-muted-foreground">Fetched</dt>
-                                <dd>{timestamp(detail.fetched_at)}</dd>
-                                {scan && (
-                                    <>
-                                        <dt className="text-muted-foreground">Evaluated</dt>
-                                        <dd>{timestamp(scan.evaluated_at)}</dd>
-                                        <dt className="text-muted-foreground">Model</dt>
-                                        <dd>{scan.model}</dd>
-                                    </>
-                                )}
-                            </dl>
+                            <section className={sectionClass}>
+                                <dl className="grid max-w-2xl grid-cols-[6.5rem_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm">
+                                    {payload && (
+                                        <>
+                                            <dt className="text-muted-foreground">Company</dt>
+                                            <dd className="text-foreground/90">{payload.company ?? '—'}</dd>
+                                            <dt className="text-muted-foreground">Location</dt>
+                                            <dd className="text-foreground/90">{payload.location ?? '—'}</dd>
+                                            <dt className="text-muted-foreground">Price</dt>
+                                            <dd className="text-foreground/90">{payload.salary ?? '—'}</dd>
+                                            <dt className="text-muted-foreground">Type</dt>
+                                            <dd className="text-foreground/90">{payload.employment_type ?? '—'}</dd>
+                                            <dt className="text-muted-foreground">Posted</dt>
+                                            <dd className="text-foreground/90">{payload.posted_at ?? '—'}</dd>
+                                            {payload.apply_url && (
+                                                <>
+                                                    <dt className="text-muted-foreground">Apply URL</dt>
+                                                    <dd className="break-all text-foreground/90">
+                                                        <a
+                                                            href={payload.apply_url}
+                                                            target="_blank"
+                                                            rel="noreferrer"
+                                                            className="underline underline-offset-2 hover:text-primary"
+                                                        >
+                                                            {payload.apply_url}
+                                                        </a>
+                                                    </dd>
+                                                </>
+                                            )}
+                                        </>
+                                    )}
+                                    <dt className="text-muted-foreground">Posting URL</dt>
+                                    <dd className="break-all text-foreground/90">
+                                        <a
+                                            href={detail.url}
+                                            target="_blank"
+                                            rel="noreferrer"
+                                            className="underline underline-offset-2 hover:text-primary"
+                                        >
+                                            {truncateText(detail.url, 150)}
+                                        </a>
+                                    </dd>
+                                    <dt className="text-muted-foreground">Fetched</dt>
+                                    <dd className="text-foreground/90">{timestamp(detail.fetched_at)}</dd>
+                                    {scan && (
+                                        <>
+                                            <dt className="text-muted-foreground">Evaluated</dt>
+                                            <dd className="text-foreground/90">{timestamp(scan.evaluated_at)}</dd>
+                                            <dt className="text-muted-foreground">Model</dt>
+                                            <dd className="text-foreground/90">{scan.model}</dd>
+                                        </>
+                                    )}
+                                </dl>
+                            </section>
 
-                            <div className="flex flex-wrap gap-2">
-                                <Button asChild variant="outline" size="sm">
-                                    <a href={detail.url} target="_blank" rel="noreferrer">
-                                        <ExternalLink /> Open posting
-                                    </a>
-                                </Button>
-                                {tailorable && !active && !documentConflict && (
-                                    <Button
-                                        size="sm"
-                                        disabled={applied || applying || applyBlocked}
-                                        title={
-                                            applied
-                                                ? 'Already applied'
-                                                : applyBlocked
-                                                  ? 'Finish setup or configure AI first'
-                                                  : undefined
-                                        }
-                                        onClick={() => void apply()}
-                                    >
-                                        {applying ? (
-                                            <Loader2 className="animate-spin" />
-                                        ) : applied ? (
-                                            <Check />
-                                        ) : (
-                                            <Send />
-                                        )}
-                                        {applying ? 'Applying…' : applied ? 'Applied' : 'Apply'}
-                                    </Button>
-                                )}
-                                {evaluateable ? (
-                                    <Button
-                                        size="sm"
-                                        disabled={evalBusy || applyBlocked}
-                                        title={
-                                            evalFresh
-                                                ? 'Evaluation already running'
-                                                : applyBlocked
-                                                  ? 'Finish setup or configure AI first'
-                                                  : undefined
-                                        }
-                                        onClick={() => void evaluate()}
-                                    >
-                                        {evalBusy ? <Loader2 className="animate-spin" /> : <Sparkles />}
-                                        {evalBusy ? 'Evaluating…' : 'Evaluate'}
-                                    </Button>
-                                ) : allowRescan ? (
-                                    <Button
-                                        variant="outline"
-                                        size="sm"
-                                        disabled={hasActiveRun || applyBlocked}
-                                        title={
-                                            hasActiveRun
-                                                ? 'A scan is already running'
-                                                : applyBlocked
-                                                  ? 'Finish setup or configure AI first'
-                                                  : undefined
-                                        }
-                                        onClick={() => {
-                                            if (pipelineId !== null) {
-                                                router.post(
-                                                    `/admin/pipelines/${pipelineId}/rescans`,
-                                                    {},
-                                                    {
-                                                        preserveScroll: true,
-                                                        onSuccess: () => onOpenChange(false),
-                                                    },
-                                                );
-                                            }
-                                        }}
-                                    >
-                                        <RotateCcw /> Rescan
-                                    </Button>
-                                ) : null}
-                                {tailorable && detail.tailored_cv_id !== null && !documentConflict && (
+                            <section className={sectionClass}>
+                                <div className="flex flex-wrap gap-2">
                                     <Button asChild variant="outline" size="sm">
-                                        <Link href={`/admin/cv/${detail.tailored_cv_id}`}>
-                                            <FileText /> View tailored CV
-                                        </Link>
+                                        <a href={detail.url} target="_blank" rel="noreferrer">
+                                            <ExternalLink /> Open posting
+                                        </a>
                                     </Button>
-                                )}
-                                {tailorable && (detail.tailored_cv_id === null || documentConflict) && (
-                                    <Button
-                                        size="sm"
-                                        disabled={tailoring || applyBlocked}
-                                        title={applyBlocked ? 'Finish setup or configure AI first' : undefined}
-                                        onClick={tailor}
-                                    >
-                                        {tailoring ? <Loader2 className="animate-spin" /> : <Sparkles />}
-                                        {tailoring
-                                            ? 'Tailoring…'
-                                            : detail.tailored_cv_id === null
-                                              ? 'Tailor CV'
-                                              : 'Regenerate CV'}
-                                    </Button>
-                                )}
-                                {tailorable && (detail.cover_letter_id === null || documentConflict) && (
-                                    <Button
-                                        size="sm"
-                                        disabled={writingCoverLetter || applyBlocked}
-                                        title={applyBlocked ? 'Finish setup or configure AI first' : undefined}
-                                        onClick={() => void writeCoverLetter()}
-                                    >
-                                        {writingCoverLetter ? <Loader2 className="animate-spin" /> : <Mail />}
-                                        {writingCoverLetter
-                                            ? 'Writing…'
-                                            : detail.cover_letter_id === null
-                                              ? 'Cover letter'
-                                              : 'Regenerate cover letter'}
-                                    </Button>
-                                )}
-                                {detail.cover_letter_id !== null && (
-                                    <>
-                                        <Button asChild variant="outline" size="sm">
-                                            <a
-                                                href={`/admin/cover-letters/${detail.cover_letter_id}`}
-                                                target="_blank"
-                                                rel="noreferrer"
-                                            >
-                                                <Mail /> View cover letter
-                                            </a>
+                                    {tailorable && !active && !documentConflict && (
+                                        <Button
+                                            size="sm"
+                                            disabled={applied || applying || applyBlocked}
+                                            title={
+                                                applied
+                                                    ? 'Already applied'
+                                                    : applyBlocked
+                                                      ? 'Finish setup or configure AI first'
+                                                      : undefined
+                                            }
+                                            onClick={() => void apply()}
+                                        >
+                                            {applying ? (
+                                                <Loader2 className="animate-spin" />
+                                            ) : applied ? (
+                                                <Check />
+                                            ) : (
+                                                <Send />
+                                            )}
+                                            {applying ? 'Applying…' : applied ? 'Applied' : 'Apply'}
                                         </Button>
-                                        <Button asChild variant="outline" size="sm">
-                                            <a
-                                                href={`/admin/cover-letters/${detail.cover_letter_id}/pdf`}
-                                                target="_blank"
-                                                rel="noreferrer"
-                                            >
-                                                <Download /> Download PDF
-                                            </a>
+                                    )}
+                                    {evaluateable ? (
+                                        <Button
+                                            size="sm"
+                                            disabled={evalBusy || applyBlocked}
+                                            title={
+                                                evalFresh
+                                                    ? 'Evaluation already running'
+                                                    : applyBlocked
+                                                      ? 'Finish setup or configure AI first'
+                                                      : undefined
+                                            }
+                                            onClick={() => void evaluate()}
+                                        >
+                                            {evalBusy ? <Loader2 className="animate-spin" /> : <Sparkles />}
+                                            {evalBusy ? 'Evaluating…' : 'Evaluate'}
                                         </Button>
-                                    </>
-                                )}
-                            </div>
+                                    ) : allowRescan ? (
+                                        <Button
+                                            variant="outline"
+                                            size="sm"
+                                            disabled={hasActiveRun || applyBlocked}
+                                            title={
+                                                hasActiveRun
+                                                    ? 'A scan is already running'
+                                                    : applyBlocked
+                                                      ? 'Finish setup or configure AI first'
+                                                      : undefined
+                                            }
+                                            onClick={() => {
+                                                if (pipelineId !== null) {
+                                                    router.post(
+                                                        `/admin/pipelines/${pipelineId}/rescans`,
+                                                        {},
+                                                        {
+                                                            preserveScroll: true,
+                                                            onSuccess: () => onOpenChange(false),
+                                                        },
+                                                    );
+                                                }
+                                            }}
+                                        >
+                                            <RotateCcw /> Rescan
+                                        </Button>
+                                    ) : null}
+                                    {tailorable && detail.tailored_cv_id !== null && !documentConflict && (
+                                        <Button asChild variant="outline" size="sm">
+                                            <Link href={`/admin/cv/${detail.tailored_cv_id}`}>
+                                                <FileText /> View tailored CV
+                                            </Link>
+                                        </Button>
+                                    )}
+                                    {tailorable && (detail.tailored_cv_id === null || documentConflict) && (
+                                        <Button
+                                            size="sm"
+                                            disabled={tailoring || applyBlocked}
+                                            title={applyBlocked ? 'Finish setup or configure AI first' : undefined}
+                                            onClick={tailor}
+                                        >
+                                            {tailoring ? <Loader2 className="animate-spin" /> : <Sparkles />}
+                                            {tailoring
+                                                ? 'Tailoring…'
+                                                : detail.tailored_cv_id === null
+                                                  ? 'Tailor CV'
+                                                  : 'Regenerate CV'}
+                                        </Button>
+                                    )}
+                                    {tailorable && (detail.cover_letter_id === null || documentConflict) && (
+                                        <Button
+                                            size="sm"
+                                            disabled={writingCoverLetter || applyBlocked}
+                                            title={applyBlocked ? 'Finish setup or configure AI first' : undefined}
+                                            onClick={() => void writeCoverLetter()}
+                                        >
+                                            {writingCoverLetter ? <Loader2 className="animate-spin" /> : <Mail />}
+                                            {writingCoverLetter
+                                                ? 'Writing…'
+                                                : detail.cover_letter_id === null
+                                                  ? 'Cover letter'
+                                                  : 'Regenerate cover letter'}
+                                        </Button>
+                                    )}
+                                    {detail.cover_letter_id !== null && (
+                                        <>
+                                            <Button asChild variant="outline" size="sm">
+                                                <a
+                                                    href={`/admin/cover-letters/${detail.cover_letter_id}`}
+                                                    target="_blank"
+                                                    rel="noreferrer"
+                                                >
+                                                    <Mail /> View cover letter
+                                                </a>
+                                            </Button>
+                                            <Button asChild variant="outline" size="sm">
+                                                <a
+                                                    href={`/admin/cover-letters/${detail.cover_letter_id}/pdf`}
+                                                    target="_blank"
+                                                    rel="noreferrer"
+                                                >
+                                                    <Download /> Download PDF
+                                                </a>
+                                            </Button>
+                                        </>
+                                    )}
+                                </div>
 
-                            {(tailorable || evaluateable || allowRescan) && applyBlocked && !active && (
-                                <p role="status" className="text-sm text-muted-foreground">
-                                    Generation and scan actions are unavailable until setup is finished.{' '}
-                                    <Link href="/admin/onboarding" className="font-medium text-primary hover:underline">
-                                        {applyBlockedLabel ?? 'Continue setup'}
-                                    </Link>
-                                </p>
-                            )}
+                                {(tailorable || evaluateable || allowRescan) && applyBlocked && !active && (
+                                    <p role="status" className="mt-3 text-sm text-muted-foreground">
+                                        Generation and scan actions are unavailable until setup is finished.{' '}
+                                        <Link
+                                            href="/admin/onboarding"
+                                            className="font-medium text-primary hover:underline"
+                                        >
+                                            {applyBlockedLabel ?? 'Continue setup'}
+                                        </Link>
+                                    </p>
+                                )}
+                            </section>
 
                             {run && (
-                                <div role="status" aria-live="polite" className="space-y-3">
+                                <section role="status" aria-live="polite" className={cn(sectionClass, 'space-y-3')}>
                                     <div className="flex flex-wrap items-center gap-2">
                                         <span
                                             className={cn(
@@ -891,23 +880,22 @@ export default function PipelineDetailSheet({
                                             </Button>
                                         )}
                                     </div>
-                                </div>
+                                </section>
                             )}
 
                             {scan && (
-                                <div className="space-y-5">
+                                <>
                                     {scan.evaluation.dimensions.length > 0 && (
-                                        <section>
-                                            <h3 className="mb-2 text-sm font-semibold">Dimensions</h3>
-                                            <div className="space-y-2">
+                                        <section className={sectionClass}>
+                                            <h3 className={sectionTitleClass}>Dimensions</h3>
+                                            <div className="divide-y divide-border/60 text-sm">
                                                 {scan.evaluation.dimensions.map((dimension) => (
-                                                    <div
-                                                        key={dimension.name}
-                                                        className="rounded-md border border-border px-3 py-2 text-sm"
-                                                    >
-                                                        <div className="flex items-center justify-between gap-2">
-                                                            <span className="font-medium">{dimension.name}</span>
-                                                            <span className="text-muted-foreground">
+                                                    <div key={dimension.name} className="py-3 first:pt-0 last:pb-0">
+                                                        <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                                                            <span className="font-medium text-foreground">
+                                                                {dimension.name}
+                                                            </span>
+                                                            <span className="text-xs text-muted-foreground">
                                                                 {dimension.score === null
                                                                     ? 'n/a'
                                                                     : dimension.score.toFixed(1)}
@@ -915,7 +903,9 @@ export default function PipelineDetailSheet({
                                                                 {dimension.evidence}
                                                             </span>
                                                         </div>
-                                                        <p className="mt-1 text-muted-foreground">{dimension.reason}</p>
+                                                        <p className="mt-1 leading-relaxed text-foreground/80">
+                                                            {dimension.reason}
+                                                        </p>
                                                     </div>
                                                 ))}
                                             </div>
@@ -923,23 +913,23 @@ export default function PipelineDetailSheet({
                                     )}
 
                                     {scan.evaluation.requirements.length > 0 && (
-                                        <section>
-                                            <h3 className="mb-2 text-sm font-semibold">Requirements</h3>
-                                            <div className="space-y-2">
+                                        <section className={sectionClass}>
+                                            <h3 className={sectionTitleClass}>Requirements</h3>
+                                            <div className="divide-y divide-border/60 text-sm">
                                                 {scan.evaluation.requirements.map((requirement) => (
                                                     <div
                                                         key={`${requirement.requirement}-${requirement.match}`}
-                                                        className="rounded-md border border-border px-3 py-2 text-sm"
+                                                        className="py-3 first:pt-0 last:pb-0"
                                                     >
-                                                        <div className="flex items-center justify-between gap-2">
-                                                            <span className="font-medium">
+                                                        <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                                                            <span className="font-medium text-foreground">
                                                                 {requirement.requirement}
                                                             </span>
-                                                            <span className="text-muted-foreground">
+                                                            <span className="text-xs text-muted-foreground">
                                                                 {requirement.importance} · {requirement.match}
                                                             </span>
                                                         </div>
-                                                        <p className="mt-1 text-muted-foreground">
+                                                        <p className="mt-1 leading-relaxed text-foreground/80">
                                                             {requirement.evidence}
                                                         </p>
                                                     </div>
@@ -953,14 +943,14 @@ export default function PipelineDetailSheet({
                                     <List title="Red flags" items={scan.evaluation.red_flags} />
 
                                     {scan.evaluation.next_action && (
-                                        <section className="rounded-md bg-muted px-3 py-2">
-                                            <h3 className="mb-1 text-sm font-semibold">Next action</h3>
-                                            <p className="text-sm text-muted-foreground">
+                                        <section className={sectionClass}>
+                                            <h3 className={sectionTitleClass}>Next action</h3>
+                                            <p className="max-w-prose text-sm leading-relaxed text-foreground/85">
                                                 {scan.evaluation.next_action}
                                             </p>
                                         </section>
                                     )}
-                                </div>
+                                </>
                             )}
                         </>
                     )}

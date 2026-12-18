@@ -119,6 +119,18 @@ describe('MetadataValues', () => {
 
         expect(html).toContain('truncated');
     });
+
+    it('allows callers to override the text size', () => {
+        const fields: SourceMapping['metadata'] = { skills: field({ display: 'badges' }) };
+        const values = { skills: ['Rust'] };
+
+        expect(renderToStaticMarkup(<MetadataValues values={values} fields={fields} />)).toContain(
+            'class="space-y-1 text-xs"',
+        );
+        expect(renderToStaticMarkup(<MetadataValues values={values} fields={fields} className="text-sm" />)).toContain(
+            'class="space-y-1 text-sm"',
+        );
+    });
 });
 
 describe('Description cell metadata', () => {
