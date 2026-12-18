@@ -65,7 +65,7 @@ muda = { version = "0.22", optional = true }
 tao = { version = "0.38", optional = true }
 auto-launch = { version = "0.6", optional = true }
 notify-rust = { version = "4", optional = true }
-laravel-rust = { version = "0.3", features = ["database-sqlite", "database-postgres", "redis", "sqs", "reverb"] }
+laravel-rust = { version = "0.4", features = ["database-sqlite", "database-postgres", "redis", "sqs", "reverb"] }
 lopdf = "0.47.0"
 # Same version/features laravel-rust already resolves (bundled libsqlite3-sys
 # 0.40), plus `backup` for pre-upgrade snapshots — one SQLite build total.
