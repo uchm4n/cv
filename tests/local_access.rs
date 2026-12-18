@@ -98,6 +98,7 @@ async fn revoked_attempt_releases_queued_job_without_running_it(app: Application
         force_favicon: false,
         scheduled: false,
         ai_revision: None,
+        claim_token: None,
     };
 
     // Attempt marker revoked (drain): the job is released back to the

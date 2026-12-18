@@ -722,6 +722,10 @@ fn restore_requires_complete_graph() -> Result<(), Box<dyn std::error::Error>> {
             }),
         ),
         (
+            "invalid scan interval",
+            Box::new(|records: &mut Records| records.sources[0].scan_interval_seconds = 45),
+        ),
+        (
             "unknown source mapping version",
             Box::new(|records: &mut Records| {
                 records.sources[0].mapping = Some(
@@ -1472,8 +1476,8 @@ fn source_archive(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
         [],
     )?;
     conn.execute(
-        "INSERT INTO scan_sources (user_id, url, enabled, kind, needs_browser, created_at, updated_at) \
-         VALUES (1, 'https://jobs.example/feed', 1, 'json', 0, '2026-01-03 00:00:00', '2026-01-03 00:00:00')",
+        "INSERT INTO scan_sources (user_id, url, enabled, kind, needs_browser, scan_interval_seconds, next_fetch_at, fetching_since, created_at, updated_at) \
+         VALUES (1, 'https://jobs.example/feed', 1, 'json', 0, 900, '2026-01-04 00:00:00', '2026-01-04 00:00:00', '2026-01-03 00:00:00', '2026-01-03 00:00:00')",
         [],
     )?;
     let source_id = conn.last_insert_rowid();
@@ -1634,6 +1638,17 @@ fn cross_account_restore_preserves_destination_security() -> Result<(), Box<dyn 
         fixture.owner_id as i64,
         "source ownership sits on the destination owner"
     );
+    let (interval, next_fetch_at, fetching_since): (i64, Option<String>, Option<String>) =
+        dest_open(&resolved.database)
+            .query_row(
+                "SELECT scan_interval_seconds, next_fetch_at, fetching_since FROM scan_sources",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("restored source schedule");
+    assert_eq!(interval, 900);
+    assert!(next_fetch_at.is_none());
+    assert!(fetching_since.is_none());
 
     // Contact/onboarding come from the archive; security fields do not.
     let (contact_name, contact_email, onboarding): (String, String, String) = dest_open(&resolved.database)
@@ -1857,6 +1872,11 @@ fn restore_never_replays_browser_work() -> Result<(), Box<dyn std::error::Error>
         assert_eq!(scalar_i64(db, sql), 0, "{label}");
     }
     assert!(!Settings::load(&resolved.config)?.scheduled_scans);
+    assert_eq!(
+        scalar_i64(db, "SELECT scan_interval_seconds FROM scan_sources"),
+        300,
+        "archives without an interval default to five minutes"
+    );
 
     // History is preserved inertly, with card references remapped onto
     // the restored rows.

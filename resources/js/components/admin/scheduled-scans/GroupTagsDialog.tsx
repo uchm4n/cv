@@ -68,6 +68,7 @@ export default function GroupTagsDialog({ source, open, onOpenChange, onSaved }:
                         start_folded: source.settings.start_folded,
                         tags: draft,
                         pinned_at: source.settings.pinned_at,
+                        scan_interval_seconds: source.settings.scan_interval_seconds,
                     },
                 }),
             });

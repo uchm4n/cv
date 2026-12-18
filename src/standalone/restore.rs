@@ -658,6 +658,9 @@ fn validate_records(records: &Records) -> Result<Counts, StandaloneError> {
     for source in &records.sources {
         check(source.id > 0 && source_ids.insert(source.id))?;
         check(http_url(&source.url))?;
+        check(crate::support::scan_sources::is_scan_interval_preset(
+            source.scan_interval_seconds,
+        ))?;
         if let Some(kind) = &source.kind {
             check(matches!(kind.as_str(), "json" | "xml" | "html"))?;
         }
@@ -1990,8 +1993,8 @@ pub fn import_records(
     let mut source_map: HashMap<i64, i64> = HashMap::new();
     for source_record in &records.sources {
         tx.execute(
-            "INSERT INTO scan_sources (user_id, url, enabled, kind, needs_browser, mapping, body_hash, favicon_path, favicon_type, favicon_attempted_at, last_fetched_at, last_error, created_at, updated_at) \
-             VALUES (?1, ?2, 0, ?3, ?4, ?5, NULL, NULL, NULL, NULL, ?6, ?7, ?8, ?9)",
+            "INSERT INTO scan_sources (user_id, url, enabled, kind, needs_browser, mapping, body_hash, favicon_path, favicon_type, favicon_attempted_at, last_fetched_at, last_error, scan_interval_seconds, next_fetch_at, fetching_since, created_at, updated_at) \
+             VALUES (?1, ?2, 0, ?3, ?4, ?5, NULL, NULL, NULL, NULL, ?6, ?7, ?8, NULL, NULL, ?9, ?10)",
             rusqlite::params![
                 owner.id,
                 source_record.url,
@@ -2000,6 +2003,7 @@ pub fn import_records(
                 source_record.mapping.as_ref().map(json_text).transpose()?,
                 source_record.last_fetched_at,
                 source_record.last_error,
+                source_record.scan_interval_seconds,
                 source_record.created_at,
                 source_record.updated_at
             ],

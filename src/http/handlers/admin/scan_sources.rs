@@ -10,7 +10,6 @@ use serde::Deserialize;
 use crate::http::handlers::admin::requests::scan_sources::{
     CreateScanSource, EvaluatePipelines, SourceItemsQuery, UpdateScanSource, UpdateSourceSettings,
 };
-use crate::jobs::FetchScanSource;
 use crate::models::{MappingField, Pipeline, PipelineStatus, ScanSource, SourceMapping, User};
 use crate::services::job_scan::mapping::validate_picked_mapping;
 
@@ -102,38 +101,36 @@ pub async fn toggle(
 }
 
 pub async fn update_settings(
-    scan_source: ScanSource,
+    mut scan_source: ScanSource,
     Authenticated(user): Authenticated<User>,
     Valid(form): Valid<UpdateSourceSettings>,
 ) -> laravel::Result<Json<SourceGroupSettings>> {
     owned(&scan_source, &user)?;
 
+    if let Some(seconds) = form.settings.scan_interval_seconds
+        && !crate::support::scan_sources::is_scan_interval_preset(seconds)
+    {
+        invalid!("settings.scan_interval_seconds" => "Choose a supported scan interval.");
+    }
+
     Ok(Json(
-        scan_sources::save_source_settings(&scan_source, &form.settings).await?,
+        scan_sources::save_source_settings(&mut scan_source, &form.settings).await?,
     ))
 }
 
 pub async fn reset_settings(
-    scan_source: ScanSource,
+    mut scan_source: ScanSource,
     Authenticated(user): Authenticated<User>,
 ) -> laravel::Result<Json<SourceGroupSettings>> {
     owned(&scan_source, &user)?;
 
-    Ok(Json(scan_sources::reset_source_settings(&scan_source).await?))
+    Ok(Json(scan_sources::reset_source_settings(&mut scan_source).await?))
 }
 
 pub async fn refresh(scan_source: ScanSource, Authenticated(user): Authenticated<User>) -> laravel::Result<Redirect> {
     owned(&scan_source, &user)?;
 
-    match (FetchScanSource {
-        scan_source_id: scan_source.id,
-        force_favicon: true,
-        scheduled: false,
-        ai_revision: crate::services::job_scan::ai::current_ai_pin(),
-    })
-    .dispatch()
-    .await
-    {
+    match scan_sources::dispatch_source_fetch(scan_source.id, true, false).await {
         Ok(_) => Ok(Redirect::back()),
         Err(_) => Ok(Redirect::back().with(
             "status",

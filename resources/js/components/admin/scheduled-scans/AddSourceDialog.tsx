@@ -59,7 +59,7 @@ export default function AddSourceDialog({ open, onOpenChange, source, onSaved }:
                     <DialogDescription>
                         {editing
                             ? 'Tweaking the query on the same page keeps your picked fields and staged postings. Pointing at a different page re-learns from scratch and clears staged postings; evaluated history is kept.'
-                            : 'Paste a feed, JSON endpoint, or job-listing page URL. New postings are gathered every five minutes and wait here for you to evaluate.'}
+                            : 'Paste a feed, JSON endpoint, or job-listing page URL. New postings are gathered every five minutes by default and wait here for you to evaluate.'}
                     </DialogDescription>
                 </DialogHeader>
 

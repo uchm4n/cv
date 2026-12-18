@@ -106,7 +106,7 @@ fn fixture() -> Fixture {
          CREATE TABLE pipelines (id INTEGER PRIMARY KEY, url TEXT, original_url TEXT, source_url TEXT, status TEXT, payload TEXT, error TEXT, applied_at TEXT, fetched_at TEXT, evaluated_at TEXT, evaluation_started_at TEXT, source_id INTEGER, created_at TEXT, updated_at TEXT);
          CREATE TABLE scans (id INTEGER PRIMARY KEY, pipeline_id INTEGER, cv_id INTEGER, score REAL, decision TEXT, archetype TEXT, confidence TEXT, summary TEXT, evaluation TEXT, model TEXT, evaluated_at TEXT, created_at TEXT, updated_at TEXT);
          CREATE TABLE scan_runs (id INTEGER PRIMARY KEY, user_id INTEGER, cv_id INTEGER, status TEXT, input TEXT, force INTEGER, max_jobs INTEGER, evaluated INTEGER, skipped INTEGER, failed INTEGER, duplicates INTEGER, error TEXT, started_at TEXT, finished_at TEXT, created_at TEXT, updated_at TEXT);
-         CREATE TABLE scan_sources (id INTEGER PRIMARY KEY, user_id INTEGER, url TEXT, enabled INTEGER, kind TEXT, needs_browser INTEGER, mapping TEXT, body_hash TEXT, favicon_path TEXT, favicon_type TEXT, favicon_attempted_at TEXT, last_fetched_at TEXT, last_error TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE scan_sources (id INTEGER PRIMARY KEY, user_id INTEGER, url TEXT, enabled INTEGER, kind TEXT, needs_browser INTEGER, mapping TEXT, body_hash TEXT, favicon_path TEXT, favicon_type TEXT, favicon_attempted_at TEXT, last_fetched_at TEXT, last_error TEXT, created_at TEXT, updated_at TEXT, scan_interval_seconds INTEGER, next_fetch_at TEXT, fetching_since TEXT);
          CREATE TABLE scan_source_settings (id INTEGER PRIMARY KEY, scan_source_id INTEGER, start_folded INTEGER, tags TEXT, pinned_at TEXT, created_at TEXT, updated_at TEXT);
          CREATE TABLE assistant_messages (id INTEGER PRIMARY KEY, user_id INTEGER, role TEXT, status TEXT, content TEXT, reasoning TEXT, activities TEXT, results TEXT, model TEXT, error TEXT, created_at TEXT, updated_at TEXT);
          CREATE TABLE apply_runs (id INTEGER PRIMARY KEY, user_id INTEGER, pipeline_id INTEGER, workflow_run_id TEXT, status TEXT, phase INTEGER, current_url TEXT, target_id TEXT, application_started INTEGER, message TEXT, error TEXT, steps TEXT, finished_at TEXT, created_at TEXT, updated_at TEXT);
@@ -139,7 +139,7 @@ fn fixture() -> Fixture {
     )
     .expect("tailored cv");
     conn.execute(
-        "INSERT INTO scan_sources VALUES (5, 1, 'https://jobs.example/feed', 0, 'json', 0, NULL, 'body-hash-canary', '/canary/favicon.ico', 'image/png', NULL, '2026-01-03 00:00:00', NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        "INSERT INTO scan_sources VALUES (5, 1, 'https://jobs.example/feed', 0, 'json', 0, NULL, 'body-hash-canary', '/canary/favicon.ico', 'image/png', NULL, '2026-01-03 00:00:00', NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00', 900, '2026-01-04 00:00:00', NULL)",
         [],
     )
     .expect("paused source");
@@ -420,6 +420,7 @@ fn archive_includes_reviewable_history() {
 
     // The paused source stays reviewable with its original enabled state.
     assert!(!exported.sources[0].enabled);
+    assert_eq!(exported.sources[0].scan_interval_seconds, 900);
     assert!(exported.source_settings[0].start_folded);
     assert!(exported.source_settings[0].pinned_at.is_some());
 

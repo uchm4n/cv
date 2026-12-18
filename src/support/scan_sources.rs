@@ -9,6 +9,12 @@ use serde::{Deserialize, Serialize};
 use crate::models::{JobPayload, Pipeline, PipelineStatus, ScanSource, ScanSourceSettings, SourceKind, SourceMapping};
 
 pub const ITEMS_PAGE_SIZE: usize = 25;
+pub const DEFAULT_SCAN_INTERVAL_SECONDS: i64 = 300;
+pub const SCAN_INTERVAL_PRESETS: [i64; 11] = [30, 60, 120, 300, 900, 1800, 3600, 7200, 18000, 43200, 86400];
+
+pub fn is_scan_interval_preset(seconds: i64) -> bool {
+    SCAN_INTERVAL_PRESETS.contains(&seconds)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, laravel::validation::Validate)]
 pub struct SourceGroupSettings {
@@ -18,6 +24,12 @@ pub struct SourceGroupSettings {
     pub tags: Vec<String>,
     #[serde(default)]
     pub pinned_at: Option<Timestamp>,
+    #[serde(default = "default_scan_interval_seconds")]
+    pub scan_interval_seconds: i64,
+}
+
+fn default_scan_interval_seconds() -> i64 {
+    DEFAULT_SCAN_INTERVAL_SECONDS
 }
 
 #[derive(Clone, Debug, Deserialize, laravel::validation::Validate)]
@@ -27,6 +39,8 @@ pub struct SourceGroupSettingsInput {
     #[validate(max_items(100), each(max_length(100)))]
     pub tags: Vec<String>,
     pub pinned_at: Sometimes<Option<Timestamp>>,
+    #[serde(default)]
+    pub scan_interval_seconds: Option<i64>,
 }
 
 impl Default for SourceGroupSettings {
@@ -35,6 +49,7 @@ impl Default for SourceGroupSettings {
             start_folded: true,
             tags: Vec::new(),
             pinned_at: None,
+            scan_interval_seconds: DEFAULT_SCAN_INTERVAL_SECONDS,
         }
     }
 }
@@ -45,6 +60,7 @@ impl From<&ScanSourceSettings> for SourceGroupSettings {
             start_folded: settings.start_folded,
             tags: settings.tags.0.clone(),
             pinned_at: settings.pinned_at,
+            ..Self::default()
         }
     }
 }
@@ -282,11 +298,12 @@ pub async fn cards_for_user(user_id: u64) -> laravel::Result<Vec<ScanSourceCard>
             .count()
             .await?;
 
-        let settings = source
+        let mut settings = source
             .settings
             .as_ref()
             .map(SourceGroupSettings::from)
             .unwrap_or_default();
+        settings.scan_interval_seconds = source.scan_interval_seconds;
 
         cards.push(ScanSourceCard {
             id: source.id,

@@ -39,6 +39,9 @@ async fn factory_creates_a_source_with_defaults(_app: Application) -> laravel::R
     assert!(!source.needs_browser);
     assert!(source.kind.is_none());
     assert!(source.mapping.is_none());
+    assert_eq!(source.scan_interval_seconds, 300);
+    assert!(source.next_fetch_at.is_none());
+    assert!(source.fetching_since.is_none());
 
     Ok(())
 }
@@ -1120,6 +1123,214 @@ async fn sources_fetch_dispatches_one_job_per_enabled_source(_app: Application) 
     queue.assert_not_pushed_where::<FetchScanSource>(|job| job.scan_source_id == disabled.id);
     queue.assert_pushed_times::<FetchScanSource>(1);
 
+    let claimed = ScanSource::find_or_fail(enabled.id).await?;
+    assert!(claimed.fetching_since.is_some());
+    assert!(claimed.next_fetch_at.is_some());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn scheduled_dispatch_skips_inflight_and_not_due_sources_and_recovers_stale_claims(
+    app: Application,
+) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let now = laravel::now().timestamp();
+    let inflight = insert_source("https://example.com/inflight", None, None, None).await?;
+    let not_due = insert_source("https://example.com/not-due", None, None, None).await?;
+    let stale = insert_source("https://example.com/stale", None, None, None).await?;
+
+    let mut inflight = inflight;
+    let fetching_since = Some(now);
+    let next_fetch_at = Some(now.minus(1.minutes()));
+    update!(inflight {
+        fetching_since,
+        next_fetch_at
+    })
+    .await?;
+
+    let mut not_due = not_due;
+    let fetching_since: Option<Timestamp> = None;
+    let next_fetch_at = Some(now.plus(5.minutes()));
+    update!(not_due {
+        fetching_since,
+        next_fetch_at
+    })
+    .await?;
+
+    let mut stale = stale;
+    let fetching_since = Some(now.minus(16.minutes()));
+    let next_fetch_at = Some(now.minus(1.minutes()));
+    let scan_interval_seconds = 30;
+    update!(stale {
+        fetching_since,
+        next_fetch_at,
+        scan_interval_seconds
+    })
+    .await?;
+
+    let dispatched = dispatch_enabled_sources(true).await?;
+
+    assert_eq!(dispatched, 1);
+    queue.assert_pushed_times::<FetchScanSource>(1);
+    queue.assert_pushed_where::<FetchScanSource>(|job| job.scan_source_id == stale.id);
+
+    let inflight_after = ScanSource::find_or_fail(inflight.id).await?;
+    assert_eq!(inflight_after.fetching_since, Some(now));
+    let not_due_after = ScanSource::find_or_fail(not_due.id).await?;
+    assert_eq!(not_due_after.next_fetch_at, Some(now.plus(5.minutes())));
+    let stale_after = ScanSource::find_or_fail(stale.id).await?;
+    assert!(stale_after.fetching_since.is_some_and(|since| since > now));
+    let remaining = stale_after.next_fetch_at.expect("next fetch").as_second() - laravel::now().timestamp().as_second();
+    assert!((29..=31).contains(&remaining), "remaining: {remaining}");
+
+    let _ = app;
+    Ok(())
+}
+
+#[laravel::test]
+async fn scheduled_dispatch_waits_for_each_sources_interval(app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let fast = insert_source("https://example.com/fast", None, None, None).await?;
+    let slow = insert_source("https://example.com/slow", None, None, None).await?;
+
+    let mut fast = fast;
+    let scan_interval_seconds = 30;
+    let fetching_since: Option<Timestamp> = None;
+    let next_fetch_at = Some(laravel::now().timestamp());
+    update!(fast {
+        scan_interval_seconds,
+        fetching_since,
+        next_fetch_at
+    })
+    .await?;
+
+    let mut slow = slow;
+    let scan_interval_seconds = 300;
+    let fetching_since: Option<Timestamp> = None;
+    let next_fetch_at = Some(laravel::now().timestamp());
+    update!(slow {
+        scan_interval_seconds,
+        fetching_since,
+        next_fetch_at
+    })
+    .await?;
+
+    assert_eq!(dispatch_enabled_sources(true).await?, 2);
+    queue.assert_pushed_times::<FetchScanSource>(2);
+
+    let mut fast = ScanSource::find_or_fail(fast.id).await?;
+    let mut slow = ScanSource::find_or_fail(slow.id).await?;
+    assert!(fast.fetching_since.is_some());
+    assert!(slow.fetching_since.is_some());
+
+    // Simulate the jobs finishing so only the interval gates the next dispatch.
+    let fetching_since: Option<Timestamp> = None;
+    update!(fast { fetching_since }).await?;
+    update!(slow { fetching_since }).await?;
+
+    app.travel(10.seconds());
+    assert_eq!(dispatch_enabled_sources(true).await?, 0);
+    queue.assert_pushed_times::<FetchScanSource>(2);
+
+    app.travel(21.seconds());
+    assert_eq!(dispatch_enabled_sources(true).await?, 1);
+    queue.assert_pushed_times::<FetchScanSource>(3);
+    queue.assert_pushed_where::<FetchScanSource>(|job| job.scan_source_id == fast.id);
+
+    app.travel(5.minutes());
+    assert_eq!(dispatch_enabled_sources(true).await?, 1);
+    queue.assert_pushed_where::<FetchScanSource>(|job| job.scan_source_id == slow.id);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn fetch_job_clears_the_claim_on_early_return(app: Application) -> laravel::Result<()> {
+    let mut source = insert_source("https://example.com/disabled", None, None, None).await?;
+    let enabled = false;
+    let fetching_since = Some(laravel::now().timestamp());
+    let next_fetch_at = Some(laravel::now().plus(30.seconds()).timestamp());
+    let fetch_claim_token = Some("claim-1".to_string());
+    update!(source {
+        enabled,
+        fetching_since,
+        next_fetch_at,
+        fetch_claim_token
+    })
+    .await?;
+
+    app.job(FetchScanSource {
+        scan_source_id: source.id,
+        force_favicon: false,
+        scheduled: true,
+        ai_revision: None,
+        claim_token: Some("claim-1".to_string()),
+    })
+    .await
+    .assert_succeeded();
+
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    assert!(reloaded.fetching_since.is_none());
+    assert!(reloaded.fetch_claim_token.is_none());
+    assert!(reloaded.next_fetch_at.is_some());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn superseded_fetch_job_does_not_clear_the_newer_claim(app: Application) -> laravel::Result<()> {
+    let mut source = insert_source("https://example.com/superseded", None, None, None).await?;
+    let enabled = false;
+    let fetching_since = Some(laravel::now().timestamp());
+    let next_fetch_at = Some(laravel::now().plus(30.seconds()).timestamp());
+    let fetch_claim_token = Some("newer-claim".to_string());
+    update!(source {
+        enabled,
+        fetching_since,
+        next_fetch_at,
+        fetch_claim_token
+    })
+    .await?;
+
+    app.job(FetchScanSource {
+        scan_source_id: source.id,
+        force_favicon: false,
+        scheduled: true,
+        ai_revision: None,
+        claim_token: Some("older-claim".to_string()),
+    })
+    .await
+    .assert_succeeded();
+
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    assert_eq!(reloaded.fetching_since, fetching_since);
+    assert_eq!(reloaded.fetch_claim_token.as_deref(), Some("newer-claim"));
+    assert!(reloaded.next_fetch_at.is_some());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn refresh_now_claims_the_source_and_schedules_the_next_run(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let source = insert_http_source(&user, "https://example.com/refresh").await?;
+    let queue = queue::fake();
+
+    app.post(format!("/admin/scheduled-scans/{}/refresh", source.id))
+        .acting_as(&user)
+        .await
+        .assert_status(302);
+
+    queue.assert_pushed_where::<FetchScanSource>(|job| {
+        job.scan_source_id == source.id && job.force_favicon && !job.scheduled
+    });
+
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    assert!(reloaded.fetching_since.is_some());
+    let remaining = reloaded.next_fetch_at.expect("next fetch").as_second() - laravel::now().timestamp().as_second();
+    assert!((299..=300).contains(&remaining), "remaining: {remaining}");
+
     Ok(())
 }
 
@@ -1867,6 +2078,11 @@ async fn adding_a_source_normalizes_and_dispatches_first_fetch(app: Application)
     assert_eq!(source.user_id, user.id);
     assert_eq!(source.url, "https://example.com/Feed");
     assert!(source.enabled);
+    assert_eq!(source.scan_interval_seconds, 300);
+    assert!(source.fetching_since.is_some());
+    assert!(source.fetch_claim_token.is_some());
+    let remaining = source.next_fetch_at.expect("next fetch").as_second() - laravel::now().timestamp().as_second();
+    assert!((299..=300).contains(&remaining), "remaining: {remaining}");
     queue.assert_pushed_where::<FetchScanSource>(|job| job.scan_source_id == source.id && job.force_favicon);
 
     Ok(())
@@ -2450,6 +2666,93 @@ async fn source_settings_patch_upserts_and_delete_resets(app: Application) -> la
         .from("/admin/scheduled-scans")
         .await
         .assert_status(404);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn source_settings_scan_interval_persists_validates_and_resets(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let source = insert_http_source(&user, "https://example.com/interval").await?;
+
+    let page = app.get("/admin/scheduled-scans").acting_as(&user).await;
+    page.assert_ok()
+        .assert_inertia()
+        .equals("sources.0.settings.scan_interval_seconds", 300);
+
+    let mut scheduled = ScanSource::find_or_fail(source.id).await?;
+    let fetching_since = Some(laravel::now().timestamp());
+    let next_fetch_at = Some(laravel::now().plus(5.minutes()).timestamp());
+    update!(scheduled {
+        fetching_since,
+        next_fetch_at
+    })
+    .await?;
+
+    let response = app
+        .patch(format!("/admin/scheduled-scans/{}/settings", source.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .json(serde_json::json!({
+            "settings": { "start_folded": true, "pinned_at": null, "scan_interval_seconds": 30 }
+        }))
+        .await;
+    response.assert_ok();
+    assert_eq!(response.json()["scan_interval_seconds"], 30);
+    let updated = ScanSource::find_or_fail(source.id).await?;
+    assert_eq!(updated.scan_interval_seconds, 30);
+    assert!(updated.next_fetch_at.is_none());
+    assert_eq!(updated.fetching_since, fetching_since);
+
+    let response = app
+        .patch(format!("/admin/scheduled-scans/{}/settings", source.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .json(serde_json::json!({
+            "settings": { "start_folded": true, "pinned_at": null, "scan_interval_seconds": 45 }
+        }))
+        .await;
+    response.assert_status(422);
+
+    let response = app
+        .patch(format!("/admin/scheduled-scans/{}/settings", source.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .json(serde_json::json!({
+            "settings": { "start_folded": true, "pinned_at": null }
+        }))
+        .await;
+    response.assert_ok();
+    assert_eq!(response.json()["scan_interval_seconds"], 30);
+
+    let page = app.get("/admin/scheduled-scans").acting_as(&user).await;
+    page.assert_ok()
+        .assert_inertia()
+        .equals("sources.0.settings.scan_interval_seconds", 30);
+
+    let mut scheduled = ScanSource::find_or_fail(source.id).await?;
+    let fetching_since = Some(laravel::now().timestamp());
+    let next_fetch_at = Some(laravel::now().plus(5.minutes()).timestamp());
+    let fetch_claim_token = Some("reset-claim".to_string());
+    update!(scheduled {
+        fetching_since,
+        next_fetch_at,
+        fetch_claim_token: fetch_claim_token.clone()
+    })
+    .await?;
+
+    let response = app
+        .delete(format!("/admin/scheduled-scans/{}/settings", source.id))
+        .acting_as(&user)
+        .from("/admin/scheduled-scans")
+        .await;
+    response.assert_ok();
+    assert_eq!(response.json()["scan_interval_seconds"], 300);
+    let reset = ScanSource::find_or_fail(source.id).await?;
+    assert_eq!(reset.scan_interval_seconds, 300);
+    assert!(reset.next_fetch_at.is_none());
+    assert_eq!(reset.fetching_since, fetching_since);
+    assert_eq!(reset.fetch_claim_token, fetch_claim_token);
 
     Ok(())
 }
@@ -4487,6 +4790,7 @@ async fn picker_renders_logged_in_html_and_replays_it_minimized() -> laravel::Re
                 force_favicon: false,
                 scheduled: true,
                 ai_revision: None,
+                claim_token: None,
             })
             .await
             .assert_succeeded();

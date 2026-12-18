@@ -16,6 +16,11 @@ pub struct ScanSource {
     pub url: String,
     #[default]
     pub enabled: bool,
+    #[default]
+    pub scan_interval_seconds: i64,
+    pub next_fetch_at: Option<Timestamp>,
+    pub fetching_since: Option<Timestamp>,
+    pub fetch_claim_token: Option<String>,
     pub kind: Option<SourceKind>,
     #[default]
     pub needs_browser: bool,
@@ -114,6 +119,7 @@ impl ScanSourceFactory {
         create!(ScanSource {
             user: User::factory(),
             url: fake.unique().url(),
+            scan_interval_seconds: crate::support::scan_sources::DEFAULT_SCAN_INTERVAL_SECONDS,
         })
     }
 

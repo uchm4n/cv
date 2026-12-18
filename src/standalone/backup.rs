@@ -186,8 +186,14 @@ pub struct SourceRecord {
     pub mapping: Option<SourceMapping>,
     pub last_fetched_at: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default = "default_scan_interval_seconds")]
+    pub scan_interval_seconds: i64,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn default_scan_interval_seconds() -> i64 {
+    crate::support::scan_sources::DEFAULT_SCAN_INTERVAL_SECONDS
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -679,7 +685,7 @@ fn read_records(conn: &Connection, paths: &Paths) -> Result<Records, StandaloneE
 
     let sources = collect(
         conn,
-        "SELECT id, url, enabled, kind, needs_browser, mapping, last_fetched_at, last_error, created_at, updated_at FROM scan_sources ORDER BY id",
+        "SELECT id, url, enabled, kind, needs_browser, mapping, last_fetched_at, last_error, scan_interval_seconds, created_at, updated_at FROM scan_sources ORDER BY id",
         |row| {
             Ok(SourceRecord {
                 id: int(&row.get(0)?),
@@ -690,8 +696,9 @@ fn read_records(conn: &Connection, paths: &Paths) -> Result<Records, StandaloneE
                 mapping: opt_json(&row.get(5)?)?,
                 last_fetched_at: opt_text(&row.get(6)?),
                 last_error: opt_text(&row.get(7)?),
-                created_at: text(&row.get(8)?),
-                updated_at: text(&row.get(9)?),
+                scan_interval_seconds: int(&row.get(8)?),
+                created_at: text(&row.get(9)?),
+                updated_at: text(&row.get(10)?),
             })
         },
     )?;

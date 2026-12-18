@@ -21,20 +21,146 @@ pub async fn dispatch_enabled_sources(scheduled: bool) -> laravel::Result<usize>
         .await?;
 
     let mut dispatched = 0;
+    let mut first_error = None;
 
     for source in &sources {
-        (FetchScanSource {
-            scan_source_id: source.id,
-            force_favicon: false,
-            scheduled,
-            ai_revision: crate::services::job_scan::ai::current_ai_pin(),
-        })
-        .dispatch()
-        .await?;
-        dispatched += 1;
+        match dispatch_source_fetch(source.id, false, scheduled).await {
+            Ok(true) => dispatched += 1,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(source_id = source.id, %error, "could not dispatch fetch for scan source");
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
     }
 
-    Ok(dispatched)
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(dispatched),
+    }
+}
+
+async fn claim_source_fetch(source_id: i64, scheduled: bool) -> laravel::Result<Option<String>> {
+    let claimed: Option<String> = db::transaction(async move |_| {
+        let _locked: Option<i64> = db::table("scan_sources")
+            .filter(db::col("id").eq(source_id))
+            .lock_for_update()
+            .value("id")
+            .await?;
+
+        let Some(mut source) = ScanSource::find(source_id).await? else {
+            return Ok(None);
+        };
+
+        let now = laravel::now();
+        let now_ts = now.timestamp();
+
+        if scheduled {
+            let stale_cutoff = now.minus(15.minutes()).timestamp();
+            let idle = source.fetching_since.is_none_or(|since| since <= stale_cutoff);
+            let due = source.next_fetch_at.is_none_or(|next| next <= now_ts);
+            if !source.enabled || !idle || !due {
+                return Ok(None);
+            }
+        }
+
+        let interval = source.scan_interval_seconds.max(1);
+        let token = laravel::str::random(32);
+        let fetching_since = Some(now_ts);
+        let next_fetch_at = Some(now.plus(interval.seconds()).timestamp());
+        let fetch_claim_token = Some(token.clone());
+        update!(source {
+            fetching_since,
+            next_fetch_at,
+            fetch_claim_token
+        })
+        .await?;
+
+        Ok(Some(token))
+    })
+    .await?;
+
+    Ok(claimed)
+}
+
+async fn release_owned_claim(source_id: i64, token: String, clear_next: bool) -> laravel::Result<()> {
+    db::transaction(async move |_| {
+        let _locked: Option<i64> = db::table("scan_sources")
+            .filter(db::col("id").eq(source_id))
+            .lock_for_update()
+            .value("id")
+            .await?;
+
+        let Some(mut source) = ScanSource::find(source_id).await? else {
+            return Ok(());
+        };
+        if source.fetch_claim_token.as_deref() != Some(token.as_str()) {
+            return Ok(());
+        }
+
+        let fetching_since: Option<Timestamp> = None;
+        let fetch_claim_token: Option<String> = None;
+        if clear_next {
+            let next_fetch_at: Option<Timestamp> = None;
+            update!(source {
+                fetching_since,
+                fetch_claim_token,
+                next_fetch_at
+            })
+            .await?;
+        } else {
+            update!(source {
+                fetching_since,
+                fetch_claim_token
+            })
+            .await?;
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+pub async fn clear_fetch_claim(source_id: i64, token: Option<&str>) -> laravel::Result<()> {
+    let Some(token) = token.map(str::to_owned) else {
+        return Ok(());
+    };
+
+    release_owned_claim(source_id, token, false).await
+}
+
+/// Claim a source's next slot and dispatch its fetch job. Returns whether a
+/// job was pushed; scheduled calls skip sources that are not due or already
+/// in flight, while manual calls always dispatch.
+pub async fn dispatch_source_fetch(source_id: i64, force_favicon: bool, scheduled: bool) -> laravel::Result<bool> {
+    let Some(token) = claim_source_fetch(source_id, scheduled).await? else {
+        return Ok(false);
+    };
+
+    match (FetchScanSource {
+        scan_source_id: source_id,
+        force_favicon,
+        scheduled,
+        ai_revision: crate::services::job_scan::ai::current_ai_pin(),
+        claim_token: Some(token.clone()),
+    })
+    .dispatch()
+    .await
+    {
+        Ok(_) => Ok(true),
+        Err(error) => {
+            if let Err(cleanup_error) = release_owned_claim(source_id, token, true).await {
+                tracing::warn!(
+                    source_id,
+                    %cleanup_error,
+                    "could not roll back failed scan source dispatch claim"
+                );
+            }
+            Err(error)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -159,15 +285,7 @@ pub async fn create_source(user: &User, raw_url: &str) -> Result<ScanSource, Cre
 
     let source = create!(ScanSource { user_id: user.id, url }).await?;
 
-    if let Err(error) = (FetchScanSource {
-        scan_source_id: source.id,
-        force_favicon: true,
-        scheduled: false,
-        ai_revision: crate::services::job_scan::ai::current_ai_pin(),
-    })
-    .dispatch()
-    .await
-    {
+    if let Err(error) = dispatch_source_fetch(source.id, true, false).await {
         tracing::warn!(source_id = source.id, %error, "could not dispatch first fetch for scan source");
     }
 
@@ -254,15 +372,7 @@ pub async fn update_source_url(user: &User, source: &mut ScanSource, raw_url: &s
     })
     .await?;
 
-    if let Err(error) = (FetchScanSource {
-        scan_source_id: source.id,
-        force_favicon: true,
-        scheduled: false,
-        ai_revision: crate::services::job_scan::ai::current_ai_pin(),
-    })
-    .dispatch()
-    .await
-    {
+    if let Err(error) = dispatch_source_fetch(source.id, true, false).await {
         tracing::warn!(source_id = source.id, %error, "could not dispatch re-learn fetch for scan source");
     }
 
@@ -294,15 +404,7 @@ pub async fn save_picked_mapping(
     })
     .await?;
 
-    if let Err(error) = (FetchScanSource {
-        scan_source_id: source.id,
-        force_favicon: false,
-        scheduled: false,
-        ai_revision: crate::services::job_scan::ai::current_ai_pin(),
-    })
-    .dispatch()
-    .await
-    {
+    if let Err(error) = dispatch_source_fetch(source.id, false, false).await {
         tracing::warn!(source_id = source.id, %error, "could not dispatch fetch after saving picked mapping");
     }
 
@@ -327,7 +429,7 @@ fn normalize_tags(tags: &[String]) -> Vec<String> {
 }
 
 pub async fn save_source_settings(
-    source: &ScanSource,
+    source: &mut ScanSource,
     settings: &SourceGroupSettingsInput,
 ) -> laravel::Result<SourceGroupSettings> {
     let existing = ScanSourceSettings::first_where(ScanSourceSettings::scan_source_id.eq(source.id)).await?;
@@ -335,11 +437,22 @@ pub async fn save_source_settings(
         laravel::validation::Sometimes::Present(pinned) => pinned,
         laravel::validation::Sometimes::Missing => existing.as_ref().and_then(|row| row.pinned_at),
     };
+    let scan_interval_seconds = settings.scan_interval_seconds.unwrap_or(source.scan_interval_seconds);
     let normalized = SourceGroupSettings {
         start_folded: settings.start_folded,
         tags: normalize_tags(&settings.tags),
         pinned_at,
+        scan_interval_seconds,
     };
+
+    if scan_interval_seconds != source.scan_interval_seconds {
+        let next_fetch_at: Option<Timestamp> = None;
+        update!(source {
+            scan_interval_seconds,
+            next_fetch_at
+        })
+        .await?;
+    }
 
     match existing {
         Some(mut row) => {
@@ -367,9 +480,19 @@ pub async fn save_source_settings(
     Ok(normalized)
 }
 
-pub async fn reset_source_settings(source: &ScanSource) -> laravel::Result<SourceGroupSettings> {
+pub async fn reset_source_settings(source: &mut ScanSource) -> laravel::Result<SourceGroupSettings> {
     if let Some(row) = ScanSourceSettings::first_where(ScanSourceSettings::scan_source_id.eq(source.id)).await? {
         row.delete().await?;
+    }
+
+    let scan_interval_seconds = crate::support::scan_sources::DEFAULT_SCAN_INTERVAL_SECONDS;
+    if source.scan_interval_seconds != scan_interval_seconds {
+        let next_fetch_at: Option<Timestamp> = None;
+        update!(source {
+            scan_interval_seconds,
+            next_fetch_at
+        })
+        .await?;
     }
 
     Ok(SourceGroupSettings::default())

@@ -1,12 +1,13 @@
-import { Head, Link, router, usePage, usePoll } from '@inertiajs/react';
+import { Head, Link, router, usePage } from '@inertiajs/react';
 import { Plus } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import { setupIncomplete, type OnboardingStep } from '@/components/admin/onboarding';
 import AddSourceDialog from '@/components/admin/scheduled-scans/AddSourceDialog';
 import SourceGroup from '@/components/admin/scheduled-scans/SourceGroup';
 import { Button } from '@/components/ui/button';
 import AdminLayout from '@/layouts/AdminLayout';
+import { MAX_SCAN_POLL_SECONDS, scanPollSeconds } from '@/lib/scan-intervals';
 import type { ScanSourceCard, SharedData } from '@/types';
 
 interface ScheduledScansProps {
@@ -23,7 +24,17 @@ export default function ScheduledScans({ sources, onboarding_step, ai_configured
     const evaluationsBlocked = pending || (local_standalone && !ai_configured);
     const blockedLabel = pending ? 'Continue setup' : 'Configure AI';
 
-    usePoll(5 * 60 * 1000, { only: ['sources'] });
+    const enabledIntervals = sources
+        .filter((source) => source.enabled)
+        .map((source) => source.settings.scan_interval_seconds);
+    const pollSeconds =
+        enabledIntervals.length === 0 ? MAX_SCAN_POLL_SECONDS : scanPollSeconds(Math.min(...enabledIntervals));
+
+    useEffect(() => {
+        const poll = router.poll(pollSeconds * 1000, { only: ['sources'] });
+
+        return () => poll.destroy();
+    }, [pollSeconds]);
 
     return (
         <AdminLayout active="scheduled-scans">
@@ -33,7 +44,7 @@ export default function ScheduledScans({ sources, onboarding_step, ai_configured
                 <div>
                     <h1 className="text-2xl font-semibold tracking-tight">Scheduled scans</h1>
                     <p className="mt-1 text-sm text-muted-foreground">
-                        New postings from your sources, gathered every five minutes. Evaluation is always manual.
+                        New postings from your sources, gathered on each source's schedule. Evaluation is always manual.
                     </p>
                 </div>
                 <Button

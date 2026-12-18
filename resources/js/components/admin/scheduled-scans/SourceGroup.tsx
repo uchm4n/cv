@@ -36,6 +36,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { describeScanInterval, formatScanInterval, scanPollSeconds } from '@/lib/scan-intervals';
 import { cn, xsrfToken } from '@/lib/utils';
 import type { DispatchCounts, ItemsPage, ScanSourceCard, ScheduledItemCard } from '@/types';
 
@@ -95,6 +96,7 @@ export default function SourceGroup({
 
     const domain = domainOf(source.url);
     const pinned = source.settings.pinned_at !== null;
+    const scanIntervalMs = scanPollSeconds(source.settings.scan_interval_seconds) * 1000;
     const letter = domain.match(/[a-zA-Z]/)?.[0].toUpperCase() ?? '?';
     const selectedIds = items
         .filter((item) => rowSelection[String(item.id)] && ['new', 'failed', 'stalled'].includes(evaluationState(item)))
@@ -225,15 +227,12 @@ export default function SourceGroup({
             return;
         }
 
-        const interval = setInterval(
-            () => {
-                void refreshRef.current();
-            },
-            5 * 60 * 1000,
-        );
+        const interval = setInterval(() => {
+            void refreshRef.current();
+        }, scanIntervalMs);
 
         return () => clearInterval(interval);
-    }, [open]);
+    }, [open, scanIntervalMs]);
 
     async function loadMore() {
         if (loading || page >= lastPage) {
@@ -410,6 +409,7 @@ export default function SourceGroup({
                         start_folded: source.settings.start_folded,
                         tags: source.settings.tags,
                         pinned_at: pinned ? null : new Date().toISOString(),
+                        scan_interval_seconds: source.settings.scan_interval_seconds,
                     },
                 }),
             });
@@ -449,6 +449,7 @@ export default function SourceGroup({
                         start_folded: source.settings.start_folded,
                         tags: source.settings.tags.filter((existing) => existing !== tag),
                         pinned_at: source.settings.pinned_at,
+                        scan_interval_seconds: source.settings.scan_interval_seconds,
                     },
                 }),
             });
@@ -538,6 +539,12 @@ export default function SourceGroup({
                         <span className="flex flex-wrap items-center gap-2">
                             <span className="font-semibold">{domain}</span>
                             {source.kind && <Badge variant="secondary">{kindLabel[source.kind] ?? source.kind}</Badge>}
+                            <Badge
+                                variant="outline"
+                                title={`${describeScanInterval(source.settings.scan_interval_seconds)} · manual refresh is unaffected`}
+                            >
+                                Every {formatScanInterval(source.settings.scan_interval_seconds)}
+                            </Badge>
                             {!source.has_mapping && <Badge variant="outline">Structure not learned</Badge>}
                             {!source.enabled && <Badge variant="outline">Paused</Badge>}
                             <span className="flex items-center gap-1.5 text-xs text-muted-foreground">

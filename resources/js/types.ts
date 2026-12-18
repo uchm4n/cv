@@ -54,6 +54,7 @@ export interface SourceGroupSettings {
     start_folded: boolean;
     tags: string[];
     pinned_at: string | null;
+    scan_interval_seconds: number;
 }
 
 export interface ScanSourceCard {

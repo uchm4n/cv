@@ -19,8 +19,5 @@ fn schedule(schedule: &mut Schedule) {
     schedule.command("inspire").hourly();
     schedule.command("workflow:recover").every_five_minutes();
     schedule.command("workflow:prune").daily();
-    #[cfg(feature = "standalone")]
-    schedule.command("sources:fetch --scheduled").every_five_minutes();
-    #[cfg(not(feature = "standalone"))]
-    schedule.command("sources:fetch").every_five_minutes();
+    schedule.command("sources:fetch --scheduled").every_ten_seconds();
 }

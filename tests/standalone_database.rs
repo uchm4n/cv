@@ -130,11 +130,12 @@ fn ran_migrations(path: &Path) -> Vec<String> {
 /// migrations creating `local_workspaces` and altering it are unrecorded and
 /// its table dropped, as if an older binary had created it.
 fn simulate_older_schema(path: &Path) {
-    let migrations = database::embedded_migrations();
-    let removed = &migrations[migrations.len() - 2..];
     let conn = open_db(path);
-    for name in removed {
-        conn.execute("DELETE FROM migrations WHERE migration = ?1", rusqlite::params![*name])
+    for name in [
+        "2026_12_13_000003_create_local_workspace",
+        "2026_12_13_000004_add_local_applicant_contact",
+    ] {
+        conn.execute("DELETE FROM migrations WHERE migration = ?1", rusqlite::params![name])
             .expect("unrecord workspace migrations");
     }
     conn.execute("DROP TABLE local_workspaces", [])
