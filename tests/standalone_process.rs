@@ -122,6 +122,33 @@ fn unmarked_schedule_run_does_not_launch() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_supervisor_runs_as_tray_only_uielement() {
+    let _guard = serial_guard();
+    let fixture = fixture();
+    let mut supervisor = spawn_supervisor(&fixture);
+    wait_serving(&fixture);
+    let pid = supervisor.child.id().to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let kind = loop {
+        let output = Command::new("lsappinfo")
+            .args(["info", "-only", "ApplicationType", "-pid", &pid])
+            .output()
+            .expect("query LaunchServices");
+        let kind = String::from_utf8_lossy(&output.stdout).into_owned();
+        if kind.contains("type=\"UIElement\"") || Instant::now() >= deadline {
+            break kind;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    supervisor.quit_via_control(&fixture);
+    assert!(
+        kind.contains("type=\"UIElement\""),
+        "standalone supervisor must be a UIElement (no Dock icon); got: {kind}"
+    );
+}
+
 #[cfg(not(windows))]
 #[test]
 fn two_launches_have_one_service_set() {

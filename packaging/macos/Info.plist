@@ -14,6 +14,8 @@
 	<string>com.cv-rust.CV</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
+	<key>LSUIElement</key>
+	<true/>
 	<key>CFBundleName</key>
 	<string>CV</string>
 	<key>CFBundlePackageType</key>

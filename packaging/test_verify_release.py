@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import plistlib
 import stat
 import struct
 import subprocess
@@ -425,6 +426,8 @@ class PackageTests(unittest.TestCase):
             mode = zf.getinfo("CV.app/Contents/MacOS/cv-rust").external_attr >> 16
             self.assertEqual(mode & 0o111, 0o111)
             self.assertIn(CARGO_VERSION.encode(), zf.read("CV.app/Contents/Info.plist"))
+            plist = plistlib.loads(zf.read("CV.app/Contents/Info.plist"))
+            self.assertIs(plist.get("LSUIElement"), True, "macOS bundle must stay a background UI element")
             notices = zf.read("CV.app/Contents/Resources/THIRD_PARTY_NOTICES.md")
             self.assertIn(b"MIT License", notices)
             self.assertIn(b"## Fonts", notices)

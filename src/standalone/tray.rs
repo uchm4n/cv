@@ -752,6 +752,12 @@ impl NativeTray {
             items,
         } = self;
         let mut model = MenuModel::new(initial);
+        // Tray-only app: no Dock icon or app menu; the status item still works.
+        #[cfg(target_os = "macos")]
+        {
+            use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS as _};
+            event_loop.set_activation_policy(ActivationPolicy::Accessory);
+        }
         let code = event_loop.run_return(|event, _target, control_flow| {
             // Sleep until the next status poll; menu activations wake
             // the loop immediately through the proxy. No busy poll.
