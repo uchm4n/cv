@@ -434,6 +434,23 @@ class PackageTests(unittest.TestCase):
             self.assertIn(b"Inter-LICENSE.txt", notices)
         self.assertEqual(run_verify(out, "aarch64-apple-darwin").returncode, 0)
 
+    def test_package_remaps_windows_short_and_long_home_paths(self):
+        payload = (
+            b"prefix C:\\Users\\RUNNER~1\\CARGO~1\\registry\\src\\crate\\a.c "
+            b"C:\\Users\\runneradmin\\AppData\\Local\\Temp\\b.c suffix\n"
+        )
+        binary = write_file(self.root / "bin" / "cv-rust-short.exe", pe64() + payload, 0o755)
+        out = self.dist("dist-windows-short")
+        result = self.package("x86_64-pc-windows-msvc", binary, out)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        packaged = (out / "cv-windows-x64.exe").read_bytes()
+        self.assertEqual(len(packaged), len(pe64() + payload), "remap preserves byte length")
+        self.assertNotIn(b"C:\\Users\\", packaged)
+        self.assertIn(b"CARGO~1\\registry\\src\\crate\\a.c", packaged)
+        self.assertIn(b"suffix", packaged)
+        verified = run_verify(out, "x86_64-pc-windows-msvc")
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+
     def test_package_rejects_version_mismatch_and_unknown_target(self):
         binary = write_file(self.root / "bin" / "cv-rust", elf64(62), 0o755)
 

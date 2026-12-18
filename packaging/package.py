@@ -32,11 +32,13 @@ TARGET_ASSETS = {
     "aarch64-unknown-linux-gnu": "cv-linux-arm64",
 }
 MAC_TARGETS = {"aarch64-apple-darwin", "x86_64-apple-darwin"}
-# env!/proc-macro strings bypass rustc --remap-path-prefix. Same-length
-# rewrite of toolchain home segments only; all other bytes untouched.
+# env!/proc-macro strings bypass rustc --remap-path-prefix, and MSVC C
+# builds have no file-prefix-map so __FILE__/file!() leak the build user's
+# home path (Cargo canonicalizes it to an 8.3 short path on Windows).
+# Same-length rewrite; all other bytes untouched.
 BUILD_PATH_PATTERNS = [
     re.compile(rb"/(?:Users|home|root)/[^/\x00\"']{1,64}/(?=\.cargo/|\.rustup/)"),
-    re.compile(rb"[A-Za-z]:\\Users\\[^\\\x00\"']{1,64}\\(?=\.cargo\\|\.rustup\\)", re.IGNORECASE),
+    re.compile(rb"[A-Za-z]:\\Users\\[^\\\x00\"']{1,64}\\", re.IGNORECASE),
 ]
 MACHO_MAGICS = {
     b"\xfe\xed\xfa\xce",
