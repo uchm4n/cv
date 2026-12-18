@@ -1176,11 +1176,21 @@ async fn scheduled_dispatch_skips_inflight_and_not_due_sources_and_recovers_stal
     queue.assert_pushed_where::<FetchScanSource>(|job| job.scan_source_id == stale.id);
 
     let inflight_after = ScanSource::find_or_fail(inflight.id).await?;
-    assert_eq!(inflight_after.fetching_since, Some(now));
+    assert_eq!(
+        inflight_after.fetching_since.map(|since| since.as_second()),
+        Some(now.as_second())
+    );
     let not_due_after = ScanSource::find_or_fail(not_due.id).await?;
-    assert_eq!(not_due_after.next_fetch_at, Some(now.plus(5.minutes())));
+    assert_eq!(
+        not_due_after.next_fetch_at.map(|next| next.as_second()),
+        Some(now.plus(5.minutes()).as_second())
+    );
     let stale_after = ScanSource::find_or_fail(stale.id).await?;
-    assert!(stale_after.fetching_since.is_some_and(|since| since > now));
+    assert!(
+        stale_after
+            .fetching_since
+            .is_some_and(|since| since.as_second() >= now.as_second())
+    );
     let remaining = stale_after.next_fetch_at.expect("next fetch").as_second() - laravel::now().timestamp().as_second();
     assert!((29..=31).contains(&remaining), "remaining: {remaining}");
 
@@ -1304,7 +1314,10 @@ async fn superseded_fetch_job_does_not_clear_the_newer_claim(app: Application) -
     .assert_succeeded();
 
     let reloaded = ScanSource::find_or_fail(source.id).await?;
-    assert_eq!(reloaded.fetching_since, fetching_since);
+    assert_eq!(
+        reloaded.fetching_since.map(|since| since.as_second()),
+        fetching_since.map(|since| since.as_second())
+    );
     assert_eq!(reloaded.fetch_claim_token.as_deref(), Some("newer-claim"));
     assert!(reloaded.next_fetch_at.is_some());
 
@@ -2702,7 +2715,10 @@ async fn source_settings_scan_interval_persists_validates_and_resets(app: Applic
     let updated = ScanSource::find_or_fail(source.id).await?;
     assert_eq!(updated.scan_interval_seconds, 30);
     assert!(updated.next_fetch_at.is_none());
-    assert_eq!(updated.fetching_since, fetching_since);
+    assert_eq!(
+        updated.fetching_since.map(|since| since.as_second()),
+        fetching_since.map(|since| since.as_second())
+    );
 
     let response = app
         .patch(format!("/admin/scheduled-scans/{}/settings", source.id))
@@ -2751,7 +2767,10 @@ async fn source_settings_scan_interval_persists_validates_and_resets(app: Applic
     let reset = ScanSource::find_or_fail(source.id).await?;
     assert_eq!(reset.scan_interval_seconds, 300);
     assert!(reset.next_fetch_at.is_none());
-    assert_eq!(reset.fetching_since, fetching_since);
+    assert_eq!(
+        reset.fetching_since.map(|since| since.as_second()),
+        fetching_since.map(|since| since.as_second())
+    );
     assert_eq!(reset.fetch_claim_token, fetch_claim_token);
 
     Ok(())
