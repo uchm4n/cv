@@ -434,10 +434,16 @@ class PackageTests(unittest.TestCase):
             self.assertIn(b"Inter-LICENSE.txt", notices)
         self.assertEqual(run_verify(out, "aarch64-apple-darwin").returncode, 0)
 
-    def test_package_remaps_windows_short_and_long_home_paths(self):
+    def test_package_remaps_windows_home_path_encodings_and_separators(self):
         payload = (
-            b"prefix C:\\Users\\RUNNER~1\\CARGO~1\\registry\\src\\crate\\a.c "
-            b"C:\\Users\\runneradmin\\AppData\\Local\\Temp\\b.c suffix\n"
+            b"prefix "
+            b"C:\\Users\\RUNNER~1\\CARGO~1\\registry\\src\\crate\\a.c "
+            b"C:\\Users\\runneradmin\\AppData\\Local\\Temp\\b.c "
+            b"C:/Users/runneradmin/AppData/Local/Temp/c.c "
+            b"C:/Users/runneradmin/.cargo/registry/src/d.c "
+            + "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\e.c".encode("utf-16le")
+            + "C:/Users/runneradmin/AppData/Local/Temp/f.c".encode("utf-16le")
+            + b" suffix\n"
         )
         binary = write_file(self.root / "bin" / "cv-rust-short.exe", pe64() + payload, 0o755)
         out = self.dist("dist-windows-short")
@@ -445,7 +451,8 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         packaged = (out / "cv-windows-x64.exe").read_bytes()
         self.assertEqual(len(packaged), len(pe64() + payload), "remap preserves byte length")
-        self.assertNotIn(b"C:\\Users\\", packaged)
+        self.assertNotIn(b"Users", packaged)
+        self.assertNotIn("Users".encode("utf-16le"), packaged)
         self.assertIn(b"CARGO~1\\registry\\src\\crate\\a.c", packaged)
         self.assertIn(b"suffix", packaged)
         verified = run_verify(out, "x86_64-pc-windows-msvc")

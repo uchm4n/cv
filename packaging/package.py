@@ -34,11 +34,20 @@ TARGET_ASSETS = {
 MAC_TARGETS = {"aarch64-apple-darwin", "x86_64-apple-darwin"}
 # env!/proc-macro strings bypass rustc --remap-path-prefix, and MSVC C
 # builds have no file-prefix-map so __FILE__/file!() leak the build user's
-# home path (Cargo canonicalizes it to an 8.3 short path on Windows).
-# Same-length rewrite; all other bytes untouched.
+# home path. Cover the same home-path shapes verify_release.py rejects in
+# both ASCII and UTF-16LE. Same-length rewrite; all other bytes untouched.
 BUILD_PATH_PATTERNS = [
-    re.compile(rb"/(?:Users|home|root)/[^/\x00\"']{1,64}/(?=\.cargo/|\.rustup/)"),
+    re.compile(rb"/(?:Users|home|root)/[^/\x00\"']{1,64}/"),
     re.compile(rb"[A-Za-z]:\\Users\\[^\\\x00\"']{1,64}\\", re.IGNORECASE),
+    re.compile(
+        rb"/\x00(?:U\x00s\x00e\x00r\x00s\x00/\x00|h\x00o\x00m\x00e\x00/\x00|r\x00o\x00o\x00t\x00/\x00)"
+        rb"(?:[A-Za-z0-9._-]\x00){1,64}/\x00"
+    ),
+    re.compile(
+        rb"[A-Za-z]\x00:\x00\\\x00U\x00s\x00e\x00r\x00s\x00\\\x00"
+        rb"(?:[A-Za-z0-9._-]\x00){1,64}\\\x00",
+        re.IGNORECASE,
+    ),
 ]
 MACHO_MAGICS = {
     b"\xfe\xed\xfa\xce",
@@ -60,14 +69,22 @@ def fail(cls):
 
 
 def remap_build_paths(data):
-    def slash_repl(match):
-        return b"/" + b"x" * (len(match.group()) - 2) + b"/"
+    def replace(match):
+        raw = match.group()
+        if b"\x00" in raw:
+            text = raw.decode("utf-16le")
+            if text.startswith("/"):
+                out = "/" + "x" * (len(text) - 2) + "/"
+            else:
+                out = text[:3] + "x" * (len(text) - 4) + "\\"
+            return out.encode("utf-16le")
+        if raw.startswith(b"/"):
+            return b"/" + b"x" * (len(raw) - 2) + b"/"
+        return raw[:3] + b"x" * (len(raw) - 4) + b"\\"
 
-    def windows_repl(match):
-        return match.group()[:3] + b"x" * (len(match.group()) - 4) + b"\\"
-
-    data = BUILD_PATH_PATTERNS[0].sub(slash_repl, data)
-    return BUILD_PATH_PATTERNS[1].sub(windows_repl, data)
+    for pattern in BUILD_PATH_PATTERNS:
+        data = pattern.sub(replace, data)
+    return data
 
 
 def cargo_version():
