@@ -1,18 +1,21 @@
 #![cfg(not(feature = "standalone"))]
 
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use app::actions::knowledge as knowledge_actions;
 use app::actions::scan_sources::{
     EvalDispatch, dispatch_enabled_sources, dispatch_evaluation, dispatch_evaluations, update_source_url,
 };
 use app::config::services::Scan as ScanConfig;
 use app::jobs::{EvaluatePipeline, FetchScanSource, execute_evaluate_pipeline};
 use app::models::{
-    CURRENT_MAPPING_VERSION, Confidence, Cv, CvType, Decision, Evaluation, FieldMapping, JobPayload, MappingField,
-    MetadataDisplay, PICKED_MAPPING_VERSION, PageType, Pipeline, PipelineStatus, Scan, ScanSource, ScanSourceSettings,
-    SourceKind, SourceMapping, User,
+    CURRENT_MAPPING_VERSION, Confidence, Cv, CvType, Decision, Evaluation, FieldMapping, JobPayload,
+    KnowledgeExtraction, MappingField, MetadataDisplay, Observation, PICKED_MAPPING_VERSION, PageType, Passage,
+    Pipeline, PipelineStatus, Scan, ScanSource, ScanSourceSettings, SourceKind, SourceMapping, User,
 };
 use app::services::job_scan::ai::{AiError, ExtractedJob, PageExtraction, ScoreMode, ScoredJob};
 use app::services::job_scan::fetch::{FetchError, FetchedPage};
@@ -20,7 +23,9 @@ use app::services::job_scan::mapping::{body_hash, detect_kind, replay};
 use app::services::job_scan::source::JobSource;
 use app::services::job_scan::sources::{LiveSourceFetcher, SourceFetch, SourceFetcher, execute_fetch_source};
 use app::services::job_scan::{ScanOptions, scan_url};
+use app::services::knowledge::Catalog;
 use app::support::scan_sources::cards_for_user;
+use laravel::db;
 use laravel::db::Json;
 use laravel::http::client;
 use laravel::model::{create, update};
@@ -1572,6 +1577,9 @@ struct FakeEvalSource {
     extraction: StdMutex<PageExtraction>,
     score_error: StdMutex<Option<String>>,
     scored_jobs: StdMutex<Vec<JobPayload>>,
+    modes: StdMutex<Vec<String>>,
+    scored: StdMutex<Option<ScoredJob>>,
+    on_score: StdMutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
     probe_pipeline_id: StdMutex<Option<i64>>,
     probed_started_at: StdMutex<Option<Option<Timestamp>>>,
 }
@@ -1585,6 +1593,9 @@ impl FakeEvalSource {
             extraction: StdMutex::new(extraction),
             score_error: StdMutex::new(None),
             scored_jobs: StdMutex::new(Vec::new()),
+            modes: StdMutex::new(Vec::new()),
+            scored: StdMutex::new(None),
+            on_score: StdMutex::new(None),
             probe_pipeline_id: StdMutex::new(None),
             probed_started_at: StdMutex::new(None),
         }
@@ -1592,6 +1603,20 @@ impl FakeEvalSource {
 
     fn fail_score(&self, message: &str) {
         *self.score_error.lock().unwrap() = Some(message.into());
+    }
+
+    fn modes(&self) -> Vec<String> {
+        self.modes.lock().unwrap().clone()
+    }
+
+    fn score_result(mut self, scored: ScoredJob) -> Self {
+        *self.scored.get_mut().unwrap() = Some(scored);
+        self
+    }
+
+    fn on_score(mut self, hook: Pin<Box<dyn Future<Output = ()> + Send>>) -> Self {
+        *self.on_score.get_mut().unwrap() = Some(hook);
+        self
     }
 
     fn probe_started_at(&self, pipeline_id: i64) {
@@ -1643,17 +1668,22 @@ impl JobSource for FakeEvalSource {
         Ok(self.extraction.lock().unwrap().clone())
     }
 
-    async fn score(&self, _cv: &Cv, job: &JobPayload, _mode: &ScoreMode) -> Result<ScoredJob, AiError> {
+    async fn score(&self, _cv: &Cv, job: &JobPayload, mode: &ScoreMode) -> Result<ScoredJob, AiError> {
         self.score_calls.fetch_add(1, Ordering::SeqCst);
         self.scored_jobs.lock().unwrap().push(job.clone());
+        self.modes.lock().unwrap().push(mode_name(mode));
+        let hook = self.on_score.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook.await;
+        }
 
         match self.score_error.lock().unwrap().as_deref() {
             Some(message) => Err(AiError::Request(message.into())),
-            None => Ok(ScoredJob {
+            None => Ok(self.scored.lock().unwrap().clone().unwrap_or(ScoredJob {
                 evaluation: fake_evaluation(),
                 observations: None,
                 complete: false,
-            }),
+            })),
         }
     }
 
@@ -5326,5 +5356,362 @@ async fn picker_options_reject_expired_or_mismatched_sessions_on_save(app: Appli
 
     cleanup_picker_session(&html_session);
     cleanup_picker_session(&json_session);
+    Ok(())
+}
+
+fn mode_name(mode: &ScoreMode) -> String {
+    match mode {
+        ScoreMode::Standard => "standard".into(),
+        ScoreMode::Discover(_) => "discover".into(),
+    }
+}
+
+fn sqlite() -> Application {
+    app::testing::configure()
+        .with_env("DATABASE_URL", "sqlite::memory:")
+        .create()
+}
+
+fn eval_job_extraction_with(description: &str) -> PageExtraction {
+    let mut extraction = eval_job_extraction();
+    extraction.jobs[0].description = Some(description.into());
+    extraction
+}
+
+fn staged_description(sentence: &str) -> String {
+    let mut text = format!("{sentence} ");
+    while text.chars().count() < 500 {
+        text.push('x');
+    }
+    text
+}
+
+async fn stored_excerpt(pipeline: &Pipeline, topic_name: &str) -> laravel::Result<Option<String>> {
+    let catalog = Catalog::load().await?;
+    let Some(topic) = catalog.lookup(topic_name) else {
+        return Ok(None);
+    };
+    let Some(link) = pipeline.topics().joined().find(topic.id).await? else {
+        return Ok(None);
+    };
+    let passage = link
+        .join
+        .passages
+        .first()
+        .cloned()
+        .and_then(|value| serde_json::from_value::<Passage>(value).ok());
+    Ok(passage.map(|passage| passage.excerpt))
+}
+
+async fn link_count(pipeline_id: i64) -> laravel::Result<usize> {
+    Ok(db::table("knowledge_topic_pipeline")
+        .filter(db::col("pipeline_id").eq(pipeline_id))
+        .count()
+        .await? as usize)
+}
+
+async fn knowledge_scan_staged_payloads() -> laravel::Result<()> {
+    let rich_description = staged_description("Rust required.");
+    assert_eq!(rich_description.chars().count(), 500);
+    let rich = insert_fetched_pipeline(
+        "https://example.com/jobs/staged-rich",
+        PipelineStatus::Fetched,
+        Some(staged_payload(Some(rich_description.clone()))),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let rich_source = FakeEvalSource::new(eval_job_extraction());
+    execute_evaluate_pipeline(&rich, &rich_source).await?;
+    assert_eq!(rich_source.score_calls(), 1);
+    assert_eq!(rich_source.fetch_calls(), 0);
+    assert_eq!(rich_source.modes(), ["discover"]);
+    let rich_reloaded = Pipeline::find_or_fail(rich.id).await?;
+    assert_eq!(
+        stored_excerpt(&rich_reloaded, "Rust").await?.as_deref(),
+        Some("Rust required.")
+    );
+    assert_eq!(rich_reloaded.payload.as_ref().unwrap()["description"], rich_description);
+
+    let thin = insert_fetched_pipeline(
+        "https://example.com/jobs/staged-thin",
+        PipelineStatus::Fetched,
+        Some(staged_payload(Some("short snippet".into()))),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let thin_source = FakeEvalSource::new(eval_job_extraction_with("Rust required."));
+    execute_evaluate_pipeline(&thin, &thin_source).await?;
+    assert_eq!(thin_source.fetch_calls(), 1);
+    assert_eq!(thin_source.extract_calls(), 1);
+    assert_eq!(thin_source.score_calls(), 1);
+    assert_eq!(thin_source.modes(), ["discover"]);
+    assert_eq!(
+        thin_source.scored_jobs()[0].description.as_deref(),
+        Some("Rust required.")
+    );
+    let thin_reloaded = Pipeline::find_or_fail(thin.id).await?;
+    assert_eq!(
+        stored_excerpt(&thin_reloaded, "Rust").await?.as_deref(),
+        Some("Rust required.")
+    );
+    assert_eq!(thin_reloaded.payload.as_ref().unwrap()["description"], "Rust required.");
+
+    let fetched_only = insert_fetched_pipeline(
+        "https://example.com/jobs/staged-fetched-only",
+        PipelineStatus::Fetched,
+        Some(staged_payload(Some(staged_description("Python required.")))),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    assert_eq!(link_count(fetched_only.id).await?, 0);
+    assert!(
+        KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(fetched_only.id))
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+async fn knowledge_scan_staged_failure_repair() -> laravel::Result<()> {
+    let stale = insert_fetched_pipeline(
+        "https://example.com/jobs/staged-trigger",
+        PipelineStatus::Fetched,
+        Some(staged_payload(Some(staged_description("Rust required.")))),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let initial = FakeEvalSource::new(eval_job_extraction());
+    execute_evaluate_pipeline(&stale, &initial).await?;
+    let stale_reloaded = Pipeline::find_or_fail(stale.id).await?;
+    assert_eq!(
+        stored_excerpt(&stale_reloaded, "Rust").await?.as_deref(),
+        Some("Rust required.")
+    );
+
+    let mut row = Pipeline::find_or_fail(stale.id).await?;
+    let status = PipelineStatus::Fetched;
+    let evaluated_at: Option<Timestamp> = None;
+    let evaluation_started_at: Option<Timestamp> = None;
+    let payload = Some(serde_json::to_value(staged_payload(Some(staged_description(
+        "Python required.",
+    ))))?);
+    let fetched_at = Some(laravel::now().timestamp());
+    update!(row {
+        status,
+        evaluated_at,
+        evaluation_started_at,
+        payload,
+        fetched_at
+    })
+    .await?;
+
+    db::query!(
+        "CREATE TRIGGER fail_knowledge_link BEFORE INSERT ON knowledge_topic_pipeline BEGIN SELECT RAISE(ABORT, 'link insert failed'); END"
+    )
+    .statement()
+    .await?;
+    let broken = FakeEvalSource::new(eval_job_extraction_with("ignored"));
+    execute_evaluate_pipeline(&row, &broken).await?;
+    db::query!("DROP TRIGGER fail_knowledge_link").statement().await?;
+
+    let repaired = Pipeline::find_or_fail(stale.id).await?;
+    assert_eq!(repaired.status, PipelineStatus::Evaluated);
+    assert!(repaired.evaluated_at.is_some());
+    assert!(repaired.evaluation_started_at.is_none());
+    assert_eq!(
+        repaired.payload.as_ref().unwrap()["description"],
+        staged_description("Python required.")
+    );
+    assert_eq!(
+        repaired.payload.as_ref().unwrap()["description"].as_str().map(str::len),
+        Some(500)
+    );
+    assert!(Scan::first_where(Scan::pipeline_id.eq(stale.id)).await?.is_some());
+    assert_eq!(link_count(stale.id).await?, 0);
+    assert!(
+        KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(stale.id))
+            .await?
+            .is_none()
+    );
+    assert!(stored_excerpt(&repaired, "Rust").await?.is_none());
+
+    assert_eq!(knowledge_actions::index_batch().await?, 1);
+    let indexed = Pipeline::find_or_fail(stale.id).await?;
+    assert_eq!(
+        stored_excerpt(&indexed, "Python").await?.as_deref(),
+        Some("Python required.")
+    );
+    let extraction = KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(stale.id))
+        .await?
+        .expect("locally repaired extraction");
+    assert!(!extraction.complete);
+    assert!(extraction.observations.is_none());
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_scan_staged_final_payload(_app: Application) -> laravel::Result<()> {
+    Box::pin(knowledge_scan_staged_payloads()).await?;
+    Box::pin(knowledge_scan_staged_failure_repair()).await?;
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_scan_staged_cache_hit(_app: Application) -> laravel::Result<()> {
+    let description = staged_description("Rust required. K8s is a plus.");
+    let first = insert_fetched_pipeline(
+        "https://example.com/jobs/staged-cache-1",
+        PipelineStatus::Fetched,
+        Some(staged_payload(Some(description.clone()))),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let observation = Observation {
+        term: "K8s".into(),
+        category: "Infrastructure".into(),
+        intent: app::models::Intent::Preferred,
+        evidence: "K8s is a plus.".into(),
+    };
+    let first_source = FakeEvalSource::new(eval_job_extraction()).score_result(ScoredJob {
+        evaluation: fake_evaluation(),
+        observations: Some(vec![observation.clone()]),
+        complete: true,
+    });
+    execute_evaluate_pipeline(&first, &first_source).await?;
+    assert_eq!(first_source.modes(), ["discover"]);
+    let stored = KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(first.id))
+        .await?
+        .expect("first extraction");
+    assert!(stored.complete);
+
+    let second = insert_fetched_pipeline(
+        "https://example.com/jobs/staged-cache-2",
+        PipelineStatus::Fetched,
+        Some(staged_payload(Some(description))),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let second_source = FakeEvalSource::new(eval_job_extraction());
+    execute_evaluate_pipeline(&second, &second_source).await?;
+    assert_eq!(second_source.score_calls(), 1);
+    assert_eq!(second_source.modes(), ["standard"]);
+    let extraction = KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(second.id))
+        .await?
+        .expect("second extraction");
+    assert!(extraction.complete);
+    let stored_observations: Vec<Observation> = serde_json::from_value(extraction.observations.clone().unwrap())?;
+    assert_eq!(stored_observations, vec![observation]);
+    Ok(())
+}
+
+async fn write_newer_staged_result(url: &str) {
+    let catalog = Catalog::load().await.unwrap();
+    let job = staged_payload(Some(staged_description("Python required.")));
+    let mut row = Pipeline::first_where(Pipeline::url.eq(url)).await.unwrap().unwrap();
+    let status = PipelineStatus::Evaluated;
+    let evaluated_at: Option<Timestamp> = Some(laravel::now().timestamp());
+    let evaluation_started_at: Option<Timestamp> = None;
+    let fetched_at: Option<Timestamp> = Some(laravel::now().timestamp());
+    let payload = Some(serde_json::to_value(&job).unwrap());
+    let error: Option<String> = None;
+    update!(row {
+        status,
+        evaluated_at,
+        evaluation_started_at,
+        fetched_at,
+        payload,
+        error
+    })
+    .await
+    .unwrap();
+    let pipeline = Pipeline::find_or_fail(row.id).await.unwrap();
+    let cv = Cv::query().first_or_fail().await.unwrap();
+    let scan = create!(Scan {
+        pipeline_id: pipeline.id,
+        cv_id: cv.id,
+        score: 4.2,
+        decision: Decision::Apply,
+        archetype: "full_stack",
+        confidence: Confidence::High,
+        summary: "Strong fit",
+        evaluation: Json(fake_evaluation()),
+        model: "test/model",
+        evaluated_at: laravel::now(),
+    })
+    .await
+    .unwrap();
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&[]), true)
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_scan_staged_stale_guards(_app: Application) -> laravel::Result<()> {
+    for (url, fail) in [
+        ("https://example.com/jobs/staged-race", false),
+        ("https://example.com/jobs/staged-race-fail", true),
+    ] {
+        let pipeline = insert_fetched_pipeline(
+            url,
+            PipelineStatus::Fetched,
+            Some(staged_payload(Some(staged_description("Rust required.")))),
+            Some(laravel::now().timestamp()),
+            None,
+        )
+        .await?;
+        let hook = Box::pin(async move {
+            write_newer_staged_result(url).await;
+        });
+        let source = FakeEvalSource::new(eval_job_extraction_with("ignored")).on_score(hook);
+        if fail {
+            source.fail_score("late failure");
+        }
+        execute_evaluate_pipeline(&pipeline, &source).await?;
+        let reloaded = Pipeline::find_or_fail(pipeline.id).await?;
+        assert_eq!(reloaded.status, PipelineStatus::Evaluated);
+        assert!(reloaded.evaluated_at.is_some());
+        assert!(reloaded.error.is_none());
+        assert_eq!(
+            reloaded.payload.as_ref().unwrap()["description"],
+            staged_description("Python required.")
+        );
+        assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_some());
+        assert_eq!(
+            stored_excerpt(&reloaded, "Python").await?.as_deref(),
+            Some("Python required.")
+        );
+        assert!(stored_excerpt(&reloaded, "Rust").await?.is_none());
+        assert_eq!(link_count(pipeline.id).await?, 1);
+    }
+    Ok(())
+}
+
+#[laravel::test]
+async fn knowledge_scan_postgres_staged_standard_only(_app: Application) -> laravel::Result<()> {
+    if app::testing::postgres_url().is_none() {
+        return Ok(());
+    }
+    let pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/staged-postgres",
+        PipelineStatus::Fetched,
+        Some(staged_payload(Some(staged_description("Rust required.")))),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let source = FakeEvalSource::new(eval_job_extraction());
+    execute_evaluate_pipeline(&pipeline, &source).await?;
+    assert_eq!(source.score_calls(), 1);
+    assert_eq!(source.modes(), ["standard"]);
+    let reloaded = Pipeline::find_or_fail(pipeline.id).await?;
+    assert_eq!(reloaded.status, PipelineStatus::Evaluated);
+    assert!(reloaded.evaluated_at.is_some());
+    assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_some());
     Ok(())
 }

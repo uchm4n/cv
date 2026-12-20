@@ -4,12 +4,16 @@ use ::url::Url;
 use laravel::db;
 use laravel::model::{create, update};
 
-use crate::models::{Cv, Decision, Evaluation, JobPayload, PageType, Pipeline, PipelineStatus, Scan};
-use crate::services::job_scan::ai::{ExtractedJob, ScoreMode, truncate_chars};
+use crate::actions::knowledge as knowledge_actions;
+use crate::models::{
+    Cv, Decision, Evaluation, JobPayload, KnowledgeExtraction, PageType, Pipeline, PipelineStatus, Scan,
+};
+use crate::services::job_scan::ai::{ExtractedJob, ScoredJob, truncate_chars};
 use crate::services::job_scan::browser::auth_wall_reason;
 use crate::services::job_scan::fetch::FetchError;
 use crate::services::job_scan::source::JobSource;
 use crate::services::job_scan::url::{is_public_host, normalize_url};
+use crate::services::knowledge::{self, Catalog, extraction};
 
 pub mod ai;
 pub mod browser;
@@ -489,7 +493,8 @@ async fn save_job<S: JobSource>(
         extra,
     };
 
-    let mut pipeline = save_pipeline(
+    let prepared = extraction::prepare(&payload).await?;
+    let pipeline = save_pipeline(
         url,
         original_url,
         source_url,
@@ -499,27 +504,38 @@ async fn save_job<S: JobSource>(
         None,
     )
     .await?;
+    let attempt = DirectAttempt {
+        pipeline_id: pipeline.id,
+        fetched_at: pipeline.fetched_at,
+        payload: serde_json::to_value(&payload)?,
+    };
 
-    match source.score(cv, &payload, &ScoreMode::Standard).await {
+    match extraction::evaluate(source, cv, &payload, &prepared).await {
         Ok(scored) => {
-            let evaluation = scored.evaluation;
-            let scan = save_scan(&pipeline, cv, source.model_id(), &evaluation).await?;
-            let mut evaluated = save_pipeline(
-                url,
-                original_url,
-                source_url,
-                PipelineStatus::Evaluated,
-                Some(&payload),
-                None,
-                None,
-            )
-            .await?;
-            let evaluated_at: Option<laravel::time::Timestamp> = Some(laravel::now().into());
-            update!(evaluated { evaluated_at }).await?;
+            let catalog = if knowledge::enabled()? {
+                Some(Catalog::load().await?)
+            } else {
+                None
+            };
+            let Some((scan_id, evaluation)) = Box::pin(complete_direct(
+                &attempt,
+                &payload,
+                cv,
+                source.model_id(),
+                scored,
+                catalog.as_ref(),
+            ))
+            .await?
+            else {
+                return Ok(Outcome::Skipped {
+                    url: url.into(),
+                    reason: "evaluation superseded by a newer result".into(),
+                });
+            };
 
             Ok(Outcome::Evaluated {
-                pipeline_id: pipeline.id,
-                scan_id: scan.id,
+                pipeline_id: attempt.pipeline_id,
+                scan_id,
                 company,
                 title,
                 score: evaluation.score,
@@ -528,21 +544,115 @@ async fn save_job<S: JobSource>(
         }
         Err(error) => {
             let error = error.to_string();
-            save_pipeline(
-                url,
-                original_url,
-                source_url,
-                PipelineStatus::Fetched,
-                Some(&payload),
-                Some(&error),
-                None,
-            )
-            .await?;
-            delete_scan(&mut pipeline).await?;
-
-            Ok(Outcome::Failed { url: url.into(), error })
+            if Box::pin(fail_direct(&attempt, original_url, source_url, &error)).await? {
+                Ok(Outcome::Failed { url: url.into(), error })
+            } else {
+                Ok(Outcome::Skipped {
+                    url: url.into(),
+                    reason: "evaluation superseded by a newer result".into(),
+                })
+            }
         }
     }
+}
+
+struct DirectAttempt {
+    pipeline_id: i64,
+    fetched_at: Option<laravel::time::Timestamp>,
+    payload: serde_json::Value,
+}
+
+async fn complete_direct(
+    attempt: &DirectAttempt,
+    job: &JobPayload,
+    cv: &Cv,
+    model: &str,
+    scored: ScoredJob,
+    catalog: Option<&Catalog>,
+) -> laravel::Result<Option<(i64, Evaluation)>> {
+    let pipeline_id = attempt.pipeline_id;
+    let attempt_fetched_at = attempt.fetched_at;
+    let attempt_payload = attempt.payload.clone();
+    let job = job.clone();
+    let cv = cv.clone();
+    let model = model.to_string();
+    let evaluation = scored.evaluation;
+    let evaluation_result = evaluation.clone();
+    let observations = scored.observations;
+    let complete = scored.complete;
+    let payload = Some(attempt.payload.clone());
+
+    let scan_id = db::transaction(async move |_| {
+        let Some(mut row) = Pipeline::find(pipeline_id).await? else {
+            return Ok(None);
+        };
+        if row.status != PipelineStatus::Fetched
+            || row.fetched_at != attempt_fetched_at
+            || row.payload.as_ref() != Some(&attempt_payload)
+        {
+            return Ok(None);
+        }
+        let scan = save_scan(&row, &cv, &model, &evaluation).await?;
+        let status = PipelineStatus::Evaluated;
+        let evaluated_at: Option<laravel::time::Timestamp> = Some(laravel::now().into());
+        let error: Option<String> = None;
+        let fetched_at: Option<laravel::time::Timestamp> = Some(laravel::now().into());
+        update!(row {
+            status,
+            evaluated_at,
+            error,
+            payload,
+            fetched_at
+        })
+        .await?;
+        let refreshed = Pipeline::query().with(Pipeline::scan).find_or_fail(pipeline_id).await?;
+        if let Some(catalog) = catalog {
+            knowledge_actions::index_current(catalog, &refreshed, &scan, &job, observations.as_deref(), complete)
+                .await?;
+        }
+        Ok(Some(scan.id))
+    })
+    .await?;
+
+    Ok(scan_id.map(|scan_id| (scan_id, evaluation_result)))
+}
+
+async fn fail_direct(
+    attempt: &DirectAttempt,
+    original_url: &str,
+    source_url: Option<&str>,
+    error: &str,
+) -> laravel::Result<bool> {
+    let pipeline_id = attempt.pipeline_id;
+    let attempt_fetched_at = attempt.fetched_at;
+    let attempt_payload = attempt.payload.clone();
+    let original_url = original_url.to_string();
+    let source_url = source_url.map(str::to_string);
+    let error = error.to_string();
+
+    db::transaction(async move |_| {
+        let Some(mut row) = Pipeline::find(pipeline_id).await? else {
+            return Ok(false);
+        };
+        if row.status != PipelineStatus::Fetched
+            || row.fetched_at != attempt_fetched_at
+            || row.payload.as_ref() != Some(&attempt_payload)
+        {
+            return Ok(false);
+        }
+        let error = Some(error);
+        let fetched_at: Option<laravel::time::Timestamp> = Some(laravel::now().into());
+        update!(row {
+            original_url,
+            source_url,
+            error,
+            fetched_at
+        })
+        .await?;
+        delete_scan(&mut row).await?;
+        Ok(true)
+    })
+    .await
 }
 
 fn skip_reason(error: &FetchError) -> Option<String> {
@@ -609,43 +719,68 @@ async fn save_pipeline(
     source_id: Option<i64>,
 ) -> laravel::Result<Pipeline> {
     let payload = payload.map(serde_json::to_value).transpose()?;
+    let replacement = payload
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<JobPayload>(value.clone()).ok())
+        .map(|job| (job.title, job.description))
+        .unwrap_or((None, None));
+    let url = url.to_string();
+    let original_url = original_url.to_string();
     let source_url = source_url.map(str::to_string);
     let error = error.map(str::to_string);
     let fetched_at: Option<laravel::time::Timestamp> =
         (status != PipelineStatus::Failed).then(|| laravel::now().into());
 
-    match Pipeline::first_where(Pipeline::url.eq(url)).await? {
-        Some(mut pipeline) => {
-            let id = pipeline.id;
-            let source_id = source_id.or(pipeline.source_id);
-            update!(pipeline {
-                url,
-                original_url,
-                source_url,
-                status,
-                payload,
-                error,
-                fetched_at,
-                source_id
-            })
-            .await?;
+    db::transaction(
+        async move |_| match Pipeline::first_where(Pipeline::url.eq(url.as_str())).await? {
+            Some(mut pipeline) => {
+                let changed = match pipeline.payload.as_ref() {
+                    Some(value) => match serde_json::from_value::<JobPayload>(value.clone()) {
+                        Ok(prior) => prior.title != replacement.0 || prior.description != replacement.1,
+                        Err(_) => true,
+                    },
+                    None => replacement.0.is_some() || replacement.1.is_some(),
+                };
+                if changed
+                    && knowledge::enabled()?
+                    && let Some(old) =
+                        KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(pipeline.id)).await?
+                {
+                    old.delete().await?;
+                }
+                let id = pipeline.id;
+                let source_id = source_id.or(pipeline.source_id);
+                let url = url.clone();
+                update!(pipeline {
+                    url,
+                    original_url,
+                    source_url,
+                    status,
+                    payload,
+                    error,
+                    fetched_at,
+                    source_id
+                })
+                .await?;
 
-            Ok(Pipeline::find_or_fail(id).await?)
-        }
-        None => {
-            create!(Pipeline {
-                url,
-                original_url,
-                source_url,
-                status,
-                payload,
-                error,
-                fetched_at,
-                source_id,
-            })
-            .await
-        }
-    }
+                Ok(Pipeline::find_or_fail(id).await?)
+            }
+            None => {
+                create!(Pipeline {
+                    url,
+                    original_url,
+                    source_url,
+                    status,
+                    payload,
+                    error,
+                    fetched_at,
+                    source_id,
+                })
+                .await
+            }
+        },
+    )
+    .await
 }
 
 pub(crate) async fn save_scan(

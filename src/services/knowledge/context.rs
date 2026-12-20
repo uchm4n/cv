@@ -218,6 +218,14 @@ const CATEGORIES: &[&str] = &[
 ];
 
 pub fn classify(catalog: &Catalog, job: &JobPayload, hints: &[Observation]) -> Vec<Finding> {
+    classify_with(catalog, job, hints, &[])
+}
+
+pub fn classify_anchors(catalog: &Catalog, job: &JobPayload, anchors: &[Observation]) -> Vec<Finding> {
+    classify_with(catalog, job, &[], anchors)
+}
+
+fn classify_with(catalog: &Catalog, job: &JobPayload, hints: &[Observation], anchors: &[Observation]) -> Vec<Finding> {
     let title_text = job.title.as_deref();
     let description_text = job.description.as_deref();
     let title_ctx = title_text.map(|text| FieldContext::new(text, Field::Title));
@@ -267,7 +275,11 @@ pub fn classify(catalog: &Catalog, job: &JobPayload, hints: &[Observation]) -> V
         ));
     }
 
-    for observation in hints {
+    for (observation, claimed) in hints
+        .iter()
+        .map(|observation| (observation, Some(observation.intent)))
+        .chain(anchors.iter().map(|observation| (observation, None)))
+    {
         let Some((term, category, evidence)) = valid_observation(observation) else {
             continue;
         };
@@ -316,7 +328,9 @@ pub fn classify(catalog: &Catalog, job: &JobPayload, hints: &[Observation]) -> V
                     if let Some(existing) = occurrences.iter_mut().find(|occurrence| {
                         occurrence.field == field && occurrence.key == unit_key && overlaps(&occurrence.span, &span)
                     }) {
-                        existing.hint_intents.push(observation.intent);
+                        if let Some(intent) = claimed {
+                            existing.hint_intents.push(intent);
+                        }
                         continue;
                     }
 
@@ -347,7 +361,9 @@ pub fn classify(catalog: &Catalog, job: &JobPayload, hints: &[Observation]) -> V
                         line,
                         section,
                     );
-                    occurrence.hint_intents.push(observation.intent);
+                    if let Some(intent) = claimed {
+                        occurrence.hint_intents.push(intent);
+                    }
                     occurrences.push(occurrence);
                 }
             }

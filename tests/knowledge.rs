@@ -1,8 +1,8 @@
 use app::actions::knowledge as knowledge_actions;
 use app::models::{
-    Confidence, Cv, Decision, Finding, Intent, JobPayload, KnowledgeExtraction, KnowledgeResource, KnowledgeTopic,
-    KnowledgeTopicAlias, KnowledgeTopicRelation, Observation, PageType, Passage, Pipeline, PipelineStatus, Scan,
-    TopicEvidence, TopicStatus,
+    Confidence, Cv, Decision, Evaluation, Finding, Importance, Intent, JobPayload, KnowledgeExtraction,
+    KnowledgeResource, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation, Match, Observation, PageType,
+    Passage, Pipeline, PipelineStatus, RequirementMatch, Scan, TopicEvidence, TopicStatus,
 };
 use app::services::job_scan::ai::ScoreMode;
 use app::services::knowledge::extraction::{EXTRACTION_CONTRACT, fingerprint, prepare};
@@ -10,6 +10,7 @@ use app::services::knowledge::{
     Catalog, Field, Mention, aggregate_intent, classify, enabled, key, push_passage, select_passages,
 };
 use laravel::db;
+use laravel::http::client;
 use laravel::model::{create, joined, update};
 use laravel::testing::prelude::*;
 use serde::Deserialize;
@@ -1209,6 +1210,14 @@ async fn knowledge_catalog_shares_evidence_until_the_extraction_is_deleted(_app:
 }
 
 async fn evaluated_job(job: &JobPayload, url: &str) -> laravel::Result<(Pipeline, Scan)> {
+    evaluated_job_with_requirements(job, url, vec![]).await
+}
+
+async fn evaluated_job_with_requirements(
+    job: &JobPayload,
+    url: &str,
+    requirements: Vec<RequirementMatch>,
+) -> laravel::Result<(Pipeline, Scan)> {
     let pipeline = create!(Pipeline {
         url,
         original_url: url,
@@ -1217,6 +1226,19 @@ async fn evaluated_job(job: &JobPayload, url: &str) -> laravel::Result<(Pipeline
     })
     .await?;
     let cv = Cv::query().first_or_fail().await?;
+    let evaluation = Evaluation {
+        score: 3.0,
+        decision: Decision::Consider,
+        archetype: "ai".into(),
+        confidence: Confidence::Medium,
+        summary: "Strong fit".into(),
+        dimensions: vec![],
+        strengths: vec![],
+        gaps: vec![],
+        red_flags: vec![],
+        requirements,
+        next_action: "Apply.".into(),
+    };
     let scan = create!(Scan {
         pipeline_id: pipeline.id,
         cv_id: cv.id,
@@ -1225,11 +1247,7 @@ async fn evaluated_job(job: &JobPayload, url: &str) -> laravel::Result<(Pipeline
         archetype: "ai",
         confidence: Confidence::Medium,
         summary: "Strong fit",
-        evaluation: db::Json(serde_json::from_value(json!({
-            "score": 3.0, "decision": "consider", "archetype": "ai", "confidence": "medium",
-            "summary": "Strong fit", "dimensions": [], "strengths": [], "gaps": [], "red_flags": [],
-            "requirements": [], "next_action": "Apply."
-        }))?),
+        evaluation: db::Json(evaluation),
         model: "test/model",
         evaluated_at: laravel::now(),
     })
@@ -1811,5 +1829,244 @@ async fn knowledge_postgres_disabled(_app: Application) -> laravel::Result<()> {
     .await?
     .unwrap();
     assert_eq!(vault_table_count, 0);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_scan_history_batches(_app: Application) -> laravel::Result<()> {
+    let http = client::fake();
+    let mut excluded = Vec::new();
+    for (index, status) in [PipelineStatus::Fetched, PipelineStatus::Skipped, PipelineStatus::Failed]
+        .into_iter()
+        .enumerate()
+    {
+        let url = format!("https://example.org/jobs/excluded-{index}");
+        let (pipeline, _) =
+            evaluated_job(&knowledge_job(Some("Platform Engineer"), Some("Rust required.")), &url).await?;
+        let mut row = Pipeline::find_or_fail(pipeline.id).await?;
+        update!(row { status }).await?;
+        excluded.push(pipeline.id);
+    }
+
+    let missing_scan = create!(Pipeline {
+        url: "https://example.org/jobs/missing-scan",
+        original_url: "https://example.org/jobs/missing-scan",
+        status: PipelineStatus::Evaluated,
+        payload: Some(serde_json::to_value(knowledge_job(
+            Some("Platform Engineer"),
+            Some("Rust required."),
+        ))?),
+    })
+    .await?;
+    let (existing_pipeline, existing_scan) = evaluated_job(
+        &knowledge_job(Some("Platform Engineer"), Some("Rust required.")),
+        "https://example.org/jobs/already-indexed",
+    )
+    .await?;
+    let existing = create!(KnowledgeExtraction {
+        pipeline_id: existing_pipeline.id,
+        scan_id: existing_scan.id,
+        fingerprint: "existing",
+        contract: EXTRACTION_CONTRACT,
+        observations: None::<serde_json::Value>,
+        complete: false,
+    })
+    .await?;
+
+    let mut empty_pipeline_id = None;
+    let mut eligible_ids = Vec::new();
+    for index in 0..101 {
+        let url = format!("https://example.org/jobs/history-{index}");
+        let job = if index == 50 {
+            let job = knowledge_job(None, None);
+            empty_pipeline_id = Some((url.clone(), job.clone()));
+            job
+        } else {
+            knowledge_job(Some("Platform Engineer"), Some("Rust required."))
+        };
+        let (pipeline, _) = evaluated_job(&job, &url).await?;
+        eligible_ids.push(pipeline.id);
+    }
+
+    assert_eq!(
+        [
+            knowledge_actions::index_batch().await?,
+            knowledge_actions::index_batch().await?,
+            knowledge_actions::index_batch().await?,
+        ],
+        [100, 1, 0]
+    );
+    http.assert_sent_count(0);
+
+    let mut indexed = 0;
+    for id in &eligible_ids {
+        if extraction_for(*id).await?.is_some() {
+            indexed += 1;
+        }
+    }
+    assert_eq!(indexed, 101);
+    for id in excluded {
+        assert!(extraction_for(id).await?.is_none());
+        assert_eq!(pipeline_link_count(id).await?, 0);
+    }
+    assert!(extraction_for(missing_scan.id).await?.is_none());
+    assert_eq!(pipeline_link_count(missing_scan.id).await?, 0);
+    let unchanged = extraction_for(existing_pipeline.id).await?.unwrap();
+    assert_eq!(unchanged.id, existing.id);
+    assert_eq!(unchanged.contract, EXTRACTION_CONTRACT);
+
+    let (empty_url, empty_job) = empty_pipeline_id.unwrap();
+    let empty_pipeline = Pipeline::first_where(Pipeline::url.eq(empty_url.as_str()))
+        .await?
+        .unwrap();
+    let empty_extraction = extraction_for(empty_pipeline.id).await?.unwrap();
+    assert!(!empty_extraction.complete);
+    assert!(empty_extraction.observations.is_none());
+    assert_eq!(empty_extraction.fingerprint, fingerprint(&empty_job));
+    assert_eq!(pipeline_link_count(empty_pipeline.id).await?, 0);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_scan_history_local_hints(_app: Application) -> laravel::Result<()> {
+    let http = client::fake();
+    let catalog = Catalog::load().await?;
+    let job = knowledge_job(
+        Some("Platform Engineer"),
+        Some("OpenTofu is a plus. Terraform required. Offer training budget."),
+    );
+    let requirements = vec![
+        RequirementMatch {
+            requirement: "OpenTofu".into(),
+            importance: Importance::Critical,
+            matched: Match::Strong,
+            evidence: "Rust required.".into(),
+        },
+        RequirementMatch {
+            requirement: "Docker".into(),
+            importance: Importance::Critical,
+            matched: Match::Strong,
+            evidence: "Offer training budget.".into(),
+        },
+        RequirementMatch {
+            requirement: "Terraform".into(),
+            importance: Importance::LowSignal,
+            matched: Match::Missing,
+            evidence: "OpenTofu is a plus.".into(),
+        },
+    ];
+    let (pipeline, _) =
+        evaluated_job_with_requirements(&job, "https://example.org/jobs/local-hints", requirements).await?;
+    let empty = knowledge_job(None, None);
+    let empty_requirements = vec![RequirementMatch {
+        requirement: "Rust".into(),
+        importance: Importance::Critical,
+        matched: Match::Strong,
+        evidence: "Rust required.".into(),
+    }];
+    let (empty_pipeline, _) =
+        evaluated_job_with_requirements(&empty, "https://example.org/jobs/local-hints-empty", empty_requirements)
+            .await?;
+
+    assert_eq!(knowledge_actions::index_batch().await?, 2);
+    assert_eq!(knowledge_actions::index_batch().await?, 0);
+    http.assert_sent_count(0);
+
+    let extraction = extraction_for(pipeline.id).await?.unwrap();
+    assert!(!extraction.complete);
+    assert!(extraction.observations.is_none());
+    let open_tofu = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("OpenTofu"))
+        .await?
+        .expect("OpenTofu suggestion");
+    assert_eq!(open_tofu.status, TopicStatus::Pending);
+    let open_link = pipeline.topics().joined().find(open_tofu.id).await?.unwrap();
+    assert_eq!(open_link.join.intent, "preferred");
+    let terraform = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Terraform"))
+        .await?
+        .expect("Terraform suggestion");
+    let terraform_link = pipeline.topics().joined().find(terraform.id).await?.unwrap();
+    assert_eq!(terraform_link.join.intent, "required");
+    let docker = catalog.lookup("Docker").unwrap();
+    assert!(pipeline.topics().joined().find(docker.id).await?.is_none());
+    let rust = catalog.lookup("Rust").unwrap();
+    assert!(pipeline.topics().joined().find(rust.id).await?.is_none());
+    assert_eq!(pipeline_link_count(pipeline.id).await?, 2);
+
+    let empty_extraction = extraction_for(empty_pipeline.id).await?.unwrap();
+    assert!(!empty_extraction.complete);
+    assert!(empty_extraction.observations.is_none());
+    assert_eq!(pipeline_link_count(empty_pipeline.id).await?, 0);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_scan_history_reuses_observations(_app: Application) -> laravel::Result<()> {
+    let job = knowledge_job(Some("Platform Engineer"), Some("Experience with OpenTofu is a plus."));
+    let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/history-reuse").await?;
+    let observations = vec![Observation {
+        term: "OpenTofu".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Preferred,
+        evidence: "Experience with OpenTofu is a plus.".into(),
+    }];
+    let old = create!(KnowledgeExtraction {
+        pipeline_id: pipeline.id,
+        scan_id: scan.id,
+        fingerprint: "old-contract",
+        contract: EXTRACTION_CONTRACT - 1,
+        observations: Some(serde_json::to_value(&observations)?),
+        complete: true,
+    })
+    .await?;
+
+    assert_eq!(knowledge_actions::index_batch().await?, 1);
+    assert_eq!(knowledge_actions::index_batch().await?, 0);
+    let extraction = extraction_for(pipeline.id).await?.unwrap();
+    assert_ne!(extraction.id, old.id);
+    assert_eq!(extraction.contract, EXTRACTION_CONTRACT);
+    assert_eq!(extraction.scan_id, scan.id);
+    assert!(extraction.complete);
+    let stored: Vec<Observation> = serde_json::from_value(extraction.observations.clone().unwrap())?;
+    assert_eq!(stored, observations);
+    let prepared = prepare(&job).await?;
+    assert_eq!(prepared.cached, Some(observations));
+    assert!(matches!(prepared.mode, ScoreMode::Standard));
+    let open_tofu = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("OpenTofu"))
+        .await?
+        .expect("reused OpenTofu suggestion");
+    let link = pipeline.topics().joined().find(open_tofu.id).await?.unwrap();
+    assert_eq!(link.join.intent, "preferred");
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_scan_history_unreadable_fails_safely(_app: Application) -> laravel::Result<()> {
+    let job = knowledge_job(Some("Platform Engineer"), Some("Rust required."));
+    let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/history-unreadable").await?;
+
+    let corrupt_payload = r#"{"title":"SECRET_JOB_TEXT"}"#;
+    let pipeline_id = pipeline.id;
+    db::query!("UPDATE pipelines SET payload = {corrupt_payload} WHERE id = {pipeline_id}")
+        .update()
+        .await?;
+    let error = knowledge_actions::index_batch().await.unwrap_err();
+    let message = error.to_string();
+    assert!(message.to_lowercase().contains("retry"), "message: {message}");
+    assert!(!message.contains("SECRET_JOB_TEXT"));
+    assert!(extraction_for(pipeline.id).await?.is_none());
+
+    let mut row = Pipeline::find_or_fail(pipeline.id).await?;
+    let payload = Some(serde_json::to_value(&job)?);
+    update!(row { payload }).await?;
+    let corrupt_scan = "not json SECRET_SCAN_TEXT";
+    let scan_id = scan.id;
+    db::query!("UPDATE scans SET evaluation = {corrupt_scan} WHERE id = {scan_id}")
+        .update()
+        .await?;
+    let error = knowledge_actions::index_batch().await.unwrap_err();
+    let message = error.to_string();
+    assert!(message.to_lowercase().contains("retry"), "message: {message}");
+    assert!(!message.contains("SECRET_SCAN_TEXT"));
+    assert!(extraction_for(pipeline.id).await?.is_none());
     Ok(())
 }

@@ -1,6 +1,7 @@
-use crate::models::{JobPayload, KnowledgeExtraction, Observation, Pipeline, PipelineStatus};
-use crate::services::job_scan::ai::{ScoreMode, truncate_chars};
+use crate::models::{Cv, JobPayload, KnowledgeExtraction, Observation, Pipeline, PipelineStatus};
+use crate::services::job_scan::ai::{AiError, ScoreMode, ScoredJob, truncate_chars};
 use crate::services::job_scan::mapping::body_hash;
+use crate::services::job_scan::source::JobSource;
 
 use super::{Catalog, Field, key};
 
@@ -43,6 +44,23 @@ pub async fn prepare(job: &JobPayload) -> laravel::Result<Prepared> {
             Ok(standard())
         }
     }
+}
+
+pub async fn evaluate<S: JobSource>(
+    source: &S,
+    cv: &Cv,
+    job: &JobPayload,
+    prepared: &Prepared,
+) -> Result<ScoredJob, AiError> {
+    let scored = source.score(cv, job, &prepared.mode).await?;
+    Ok(match &prepared.cached {
+        Some(cached) => ScoredJob {
+            evaluation: scored.evaluation,
+            observations: Some(cached.clone()),
+            complete: true,
+        },
+        None => scored,
+    })
 }
 
 fn standard() -> Prepared {

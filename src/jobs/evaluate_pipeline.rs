@@ -1,16 +1,19 @@
 use laravel::config;
+use laravel::db;
 use laravel::model::update;
 use laravel::queue::{IntoMiddleware, Queueable, job};
 use laravel::time::Timestamp;
 use url::Url;
 
+use crate::actions::knowledge as knowledge_actions;
 use crate::config::services::{Ai as AiConfig, Scan as ScanConfig};
 use crate::models::{JobPayload, PageType, Pipeline, PipelineStatus};
-use crate::services::job_scan::ai::{AiClient, ScoreMode, ai_pin_mismatch, truncate_chars};
+use crate::services::job_scan::ai::{AiClient, ai_pin_mismatch, truncate_chars};
 use crate::services::job_scan::browser::auth_wall_reason;
 use crate::services::job_scan::fetcher::Fetcher;
 use crate::services::job_scan::save_scan;
 use crate::services::job_scan::source::{JobSource, WebJobSource};
+use crate::services::knowledge::{self, Catalog, extraction};
 use crate::support::cvs::scan_profile;
 
 const MIN_DESCRIPTION_CHARS: usize = 500;
@@ -82,10 +85,18 @@ pub async fn execute_evaluate_pipeline<S: JobSource>(pipeline: &Pipeline, source
 
     let evaluation_started_at = Some(now_ts());
     update!(row { evaluation_started_at }).await?;
+    let Some(row) = Pipeline::find(pipeline.id).await? else {
+        return Ok(());
+    };
+    let attempt = EvaluationAttempt {
+        pipeline_id: row.id,
+        started_at: row.evaluation_started_at,
+        payload: row.payload.clone(),
+    };
 
     let Some(cv) = scan_profile().await? else {
-        return record_evaluation_failure(
-            row.id,
+        return record_attempt_failure(
+            &attempt,
             "No base CV profile configured; create or activate a base CV to evaluate.",
         )
         .await;
@@ -103,29 +114,29 @@ pub async fn execute_evaluate_pipeline<S: JobSource>(pipeline: &Pipeline, source
     } else {
         let url = match Url::parse(&row.url) {
             Ok(url) => url,
-            Err(error) => return record_evaluation_failure(row.id, &format!("invalid URL: {error}")).await,
+            Err(error) => return record_attempt_failure(&attempt, &format!("invalid URL: {error}")).await,
         };
         let page = match source.fetch(&url).await {
             Ok(page) => page,
-            Err(error) => return record_evaluation_failure(row.id, &error.to_string()).await,
+            Err(error) => return record_attempt_failure(&attempt, &error.to_string()).await,
         };
         let extraction = match source.extract(&page.text, page.final_url.as_str()).await {
             Ok(extraction) => extraction,
-            Err(error) => return record_evaluation_failure(row.id, &error.to_string()).await,
+            Err(error) => return record_attempt_failure(&attempt, &error.to_string()).await,
         };
 
         match extraction.page_type {
             PageType::NotJob => {
                 let reason = auth_wall_reason(&page.text)
                     .unwrap_or_else(|| extraction.reason.unwrap_or_else(|| "no job content".into()));
-                return mark_skipped(&row, &reason).await;
+                return mark_skipped(&attempt, &reason).await;
             }
-            PageType::Listing => return mark_skipped(&row, "nested listing not followed").await,
+            PageType::Listing => return mark_skipped(&attempt, "nested listing not followed").await,
             PageType::Job => {}
         }
 
         let Some(job) = extraction.jobs.into_iter().next() else {
-            return record_evaluation_failure(row.id, "job page returned no job data").await;
+            return record_attempt_failure(&attempt, "job page returned no job data").await;
         };
 
         let mut extra = staged.extra.clone();
@@ -162,13 +173,60 @@ pub async fn execute_evaluate_pipeline<S: JobSource>(pipeline: &Pipeline, source
         (merged, persisted)
     };
 
-    let evaluation = match source.score(&cv, &scored_payload, &ScoreMode::Standard).await {
-        Ok(scored) => scored.evaluation,
-        Err(error) => return record_evaluation_failure(row.id, &error.to_string()).await,
+    let prepared = extraction::prepare(&scored_payload).await?;
+    let scored = match extraction::evaluate(source, &cv, &scored_payload, &prepared).await {
+        Ok(scored) => scored,
+        Err(error) => return record_attempt_failure(&attempt, &error.to_string()).await,
     };
+    let catalog = if knowledge::enabled()? {
+        Some(Catalog::load().await?)
+    } else {
+        None
+    };
+    db::transaction(async move |_| {
+        let Some(current) = Pipeline::find(attempt.pipeline_id).await? else {
+            return Ok(());
+        };
+        if !attempt.matches(&current) {
+            return Ok(());
+        }
+        let scan = save_scan(&current, &cv, source.model_id(), &scored.evaluation).await?;
+        mark_evaluated(&current, persisted_payload).await?;
+        let refreshed = Pipeline::query()
+            .with(Pipeline::scan)
+            .find_or_fail(attempt.pipeline_id)
+            .await?;
+        if let Some(catalog) = catalog.as_ref() {
+            knowledge_actions::index_current(
+                catalog,
+                &refreshed,
+                &scan,
+                &scored_payload,
+                scored.observations.as_deref(),
+                scored.complete,
+            )
+            .await?;
+        }
+        Ok(())
+    })
+    .await
+}
 
-    save_scan(&row, &cv, source.model_id(), &evaluation).await?;
-    mark_evaluated(&row, persisted_payload).await
+#[derive(Clone)]
+struct EvaluationAttempt {
+    pipeline_id: i64,
+    started_at: Option<Timestamp>,
+    payload: Option<serde_json::Value>,
+}
+
+impl EvaluationAttempt {
+    fn matches(&self, row: &Pipeline) -> bool {
+        row.id == self.pipeline_id
+            && row.status == PipelineStatus::Fetched
+            && row.evaluated_at.is_none()
+            && row.evaluation_started_at == self.started_at
+            && row.payload == self.payload
+    }
 }
 
 fn staged_payload(pipeline: &Pipeline) -> JobPayload {
@@ -211,20 +269,52 @@ async fn mark_evaluated(pipeline: &Pipeline, payload: serde_json::Value) -> lara
     Ok(())
 }
 
-async fn mark_skipped(pipeline: &Pipeline, reason: &str) -> laravel::Result<()> {
-    let mut row = pipeline.clone();
-    let status = PipelineStatus::Skipped;
-    let error = Some(reason.to_string());
-    let evaluation_started_at: Option<Timestamp> = None;
+async fn mark_skipped(attempt: &EvaluationAttempt, reason: &str) -> laravel::Result<()> {
+    let attempt = attempt.clone();
+    let reason = reason.to_string();
 
-    update!(row {
-        status,
-        error,
-        evaluation_started_at
+    db::transaction(async move |_| {
+        let Some(mut row) = Pipeline::find(attempt.pipeline_id).await? else {
+            return Ok(());
+        };
+        if !attempt.matches(&row) {
+            return Ok(());
+        }
+        let status = PipelineStatus::Skipped;
+        let error = Some(reason);
+        let evaluation_started_at: Option<Timestamp> = None;
+        update!(row {
+            status,
+            error,
+            evaluation_started_at
+        })
+        .await?;
+        Ok(())
     })
-    .await?;
+    .await
+}
 
-    Ok(())
+async fn record_attempt_failure(attempt: &EvaluationAttempt, message: &str) -> laravel::Result<()> {
+    let attempt = attempt.clone();
+    let message = message.to_string();
+
+    db::transaction(async move |_| {
+        let Some(mut row) = Pipeline::find(attempt.pipeline_id).await? else {
+            return Ok(());
+        };
+        if !attempt.matches(&row) {
+            return Ok(());
+        }
+        let error = Some(message);
+        let evaluation_started_at: Option<Timestamp> = None;
+        update!(row {
+            error,
+            evaluation_started_at
+        })
+        .await?;
+        Ok(())
+    })
+    .await
 }
 
 async fn record_evaluation_failure(pipeline_id: i64, message: &str) -> laravel::Result<()> {

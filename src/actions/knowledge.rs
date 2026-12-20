@@ -1,14 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use laravel::db::{self, values};
 use laravel::model::{create, joined};
 
 use crate::models::{
-    Finding, Intent, JobPayload, KnowledgeExtraction, KnowledgeTopic, KnowledgeTopicAlias, Observation, Passage,
-    Pipeline, PipelineStatus, Scan, TopicEvidence, TopicStatus,
+    Finding, Intent, JobPayload, KnowledgeExtraction, KnowledgeTopic, KnowledgeTopicAlias, Observation, PageType,
+    Passage, Pipeline, PipelineStatus, Scan, TopicEvidence, TopicStatus,
 };
 use crate::services::knowledge::extraction::{self, EXTRACTION_CONTRACT};
-use crate::services::knowledge::{Catalog, aggregate_intent, classify, key, push_passage, select_passages};
+use crate::services::knowledge::{
+    Catalog, aggregate_intent, classify, classify_anchors, key, push_passage, select_passages,
+};
+
+const INDEX_BATCH_LIMIT: u64 = 100;
 
 struct FindingPlan {
     term: String,
@@ -34,6 +38,195 @@ pub async fn replace(
 ) -> laravel::Result<()> {
     let plans = prepare_findings(classify(catalog, job, observations.unwrap_or(&[])));
     let stored_observations = observations.map(serde_json::to_value).transpose()?;
+    write_replacement(pipeline, scan, job, plans, stored_observations, complete).await
+}
+
+async fn replace_local(
+    catalog: &Catalog,
+    pipeline: &Pipeline,
+    scan: &Scan,
+    job: &JobPayload,
+    anchors: &[Observation],
+    complete: bool,
+) -> laravel::Result<()> {
+    let plans = prepare_findings(classify_anchors(catalog, job, anchors));
+    write_replacement(pipeline, scan, job, plans, None, complete).await
+}
+
+pub(crate) async fn index_current(
+    catalog: &Catalog,
+    pipeline: &Pipeline,
+    scan: &Scan,
+    job: &JobPayload,
+    observations: Option<&[Observation]>,
+    complete: bool,
+) -> laravel::Result<()> {
+    match replace(catalog, pipeline, scan, job, observations, complete).await {
+        Ok(()) => Ok(()),
+        Err(error) if recoverable_indexing_error(&error) => {
+            if let Some(old) =
+                KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(pipeline.id)).await?
+            {
+                old.delete().await?;
+            }
+            tracing::warn!(
+                pipeline_id = pipeline.id,
+                scan_id = scan.id,
+                status = error.status().as_u16(),
+                error_type = error.type_name(),
+                "knowledge indexing failed; left job for local repair"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub async fn index_batch() -> laravel::Result<usize> {
+    if !crate::services::knowledge::enabled()? {
+        return Ok(0);
+    }
+    let catalog = Catalog::load().await?;
+    let ids = eligible_for_indexing(INDEX_BATCH_LIMIT).await?;
+    let mut indexed = 0;
+    for pipeline_id in ids {
+        if index_saved_job(&catalog, pipeline_id).await? {
+            indexed += 1;
+        }
+    }
+    Ok(indexed)
+}
+
+async fn eligible_for_indexing(limit: u64) -> laravel::Result<Vec<i64>> {
+    let scan = db::table("scans")
+        .select(["id"])
+        .filter(db::col("scans.pipeline_id").eq(db::col("pipelines.id")));
+    let extraction = db::table("knowledge_extractions")
+        .select(["id"])
+        .filter(db::col("knowledge_extractions.pipeline_id").eq(db::col("pipelines.id")))
+        .filter(db::col("knowledge_extractions.contract").eq(EXTRACTION_CONTRACT));
+    Pipeline::query()
+        .filter(Pipeline::status.eq(PipelineStatus::Evaluated))
+        .filter(db::exists(scan))
+        .filter(!db::exists(extraction))
+        .order_by(Pipeline::id.asc())
+        .limit(limit)
+        .pluck(Pipeline::id)
+        .await
+}
+
+async fn index_saved_job(catalog: &Catalog, pipeline_id: i64) -> laravel::Result<bool> {
+    let result = db::transaction(async |_| {
+        let Some(pipeline) = Pipeline::find(pipeline_id).await? else {
+            return Ok(false);
+        };
+        if pipeline.status != PipelineStatus::Evaluated {
+            return Ok(false);
+        }
+        let Some(scan) = Scan::first_where(Scan::pipeline_id.eq(pipeline_id)).await? else {
+            return Ok(false);
+        };
+        let existing = KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(pipeline_id)).await?;
+        if existing
+            .as_ref()
+            .is_some_and(|extraction| extraction.contract == EXTRACTION_CONTRACT)
+        {
+            return Ok(false);
+        }
+        let job = saved_job(&pipeline)?;
+        let observations = match &existing {
+            Some(extraction) => match &extraction.observations {
+                Some(value) => Some(serde_json::from_value::<Vec<Observation>>(value.clone())?),
+                None => None,
+            },
+            None => None,
+        };
+        if let Some(observations) = &observations {
+            let complete = existing.as_ref().is_some_and(|extraction| extraction.complete);
+            replace(catalog, &pipeline, &scan, &job, Some(observations), complete).await?;
+        } else {
+            let anchors = local_anchors(&scan, &job);
+            replace_local(catalog, &pipeline, &scan, &job, &anchors, false).await?;
+        }
+        Ok(true)
+    })
+    .await;
+
+    match result {
+        Ok(indexed) => Ok(indexed),
+        Err(error) => {
+            tracing::warn!(
+                pipeline_id,
+                status = error.status().as_u16(),
+                error_type = error.type_name(),
+                "saved job indexing failed"
+            );
+            Err(index_retry_error())
+        }
+    }
+}
+
+fn saved_job(pipeline: &Pipeline) -> laravel::Result<JobPayload> {
+    match &pipeline.payload {
+        None | Some(serde_json::Value::Null) => Ok(JobPayload {
+            title: None,
+            company: None,
+            location: None,
+            description: None,
+            employment_type: None,
+            salary: None,
+            posted_at: None,
+            apply_url: None,
+            page_type: PageType::Job,
+            raw_text: String::new(),
+            extra: Default::default(),
+        }),
+        Some(value) => serde_json::from_value(value.clone()).map_err(|_| index_retry_error()),
+    }
+}
+
+fn local_anchors(scan: &Scan, job: &JobPayload) -> Vec<Observation> {
+    let title = job.title.as_deref().unwrap_or_default();
+    let description = job.description.as_deref().unwrap_or_default();
+    let mut seen = HashSet::new();
+    let mut anchors = Vec::new();
+    for requirement in &scan.evaluation.0.requirements {
+        let phrase = requirement.requirement.trim();
+        if phrase.is_empty() || !seen.insert(phrase.to_string()) {
+            continue;
+        }
+        if !title.contains(phrase) && !description.contains(phrase) {
+            continue;
+        }
+        anchors.push(Observation {
+            term: phrase.to_string(),
+            category: "Other".into(),
+            intent: Intent::Mention,
+            evidence: phrase.to_string(),
+        });
+    }
+    anchors
+}
+
+fn recoverable_indexing_error(error: &laravel::Error) -> bool {
+    error.downcast_ref::<db::DatabaseError>().is_some() && !db::is_lost_connection(error)
+}
+
+fn index_retry_error() -> laravel::Error {
+    laravel::Error::new(
+        500,
+        std::io::Error::other("Saved job data could not be indexed; retry indexing."),
+    )
+}
+
+async fn write_replacement(
+    pipeline: &Pipeline,
+    scan: &Scan,
+    job: &JobPayload,
+    plans: Vec<FindingPlan>,
+    stored_observations: Option<serde_json::Value>,
+    complete: bool,
+) -> laravel::Result<()> {
     let fingerprint = extraction::fingerprint(job);
     let (company, company_key) = normalized_identity(job.company.as_deref());
     let (title, title_key) = normalized_identity(job.title.as_deref());

@@ -4,9 +4,17 @@ use app::services::job_scan::ai::{AiError, ExtractedJob, PageExtraction, ScoreMo
 use app::services::job_scan::fetch::{FetchError, FetchedPage};
 use app::services::job_scan::source::JobSource;
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 pub struct FakeSource {
     pages: HashMap<String, PageExtraction>,
+    modes: Mutex<Vec<String>>,
+}
+
+impl FakeSource {
+    pub fn modes(&self) -> Vec<String> {
+        self.modes.lock().unwrap().clone()
+    }
 }
 
 impl JobSource for FakeSource {
@@ -26,7 +34,8 @@ impl JobSource for FakeSource {
             .ok_or_else(|| AiError::InvalidResponse("missing".into()))
     }
 
-    async fn score(&self, _cv: &Cv, _job: &JobPayload, _mode: &ScoreMode) -> Result<ScoredJob, AiError> {
+    async fn score(&self, _cv: &Cv, _job: &JobPayload, mode: &ScoreMode) -> Result<ScoredJob, AiError> {
+        self.modes.lock().unwrap().push(mode_name(mode));
         Ok(ScoredJob {
             evaluation: Evaluation {
                 score: 4.2,
@@ -51,8 +60,16 @@ impl JobSource for FakeSource {
     }
 }
 
+fn mode_name(mode: &ScoreMode) -> String {
+    match mode {
+        ScoreMode::Standard => "standard".into(),
+        ScoreMode::Discover(_) => "discover".into(),
+    }
+}
+
 pub fn one_job() -> FakeSource {
     FakeSource {
+        modes: Mutex::new(Vec::new()),
         pages: HashMap::from([(
             "https://example.com/jobs/1".into(),
             PageExtraction {

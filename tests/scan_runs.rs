@@ -99,6 +99,11 @@ async fn executing_a_run_updates_counts_and_broadcasts(_app: Application) -> lar
     assert_eq!(run.status, ScanRunStatus::Completed);
     assert_eq!(run.evaluated, 1);
     assert!(run.finished_at.is_some());
+    if app::testing::postgres_url().is_some() {
+        assert_eq!(source.modes(), ["standard"]);
+    } else {
+        assert_eq!(source.modes(), ["discover"]);
+    }
 
     let frames = broadcasts.broadcast_named("ScanRunStream");
     let types: Vec<_> = frames

@@ -1,12 +1,15 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use app::actions::knowledge as knowledge_actions;
 use app::config::services::{Ai, AiProvider};
 use app::models::{
-    Confidence, Cv, CvType, Decision, DimensionEvaluation, Evaluation, Evidence, Importance, JobPayload, Match,
-    PageType, Pipeline, PipelineStatus, Scan,
+    Confidence, Cv, CvType, Decision, DimensionEvaluation, Evaluation, Evidence, Importance, JobPayload,
+    KnowledgeExtraction, Match, Observation, PageType, Pipeline, PipelineStatus, Scan,
 };
 use app::services::job_scan::ai::{
     AiClient, AiEffort, AiError, ExtractedJob, PageExtraction, ScoreMode, ScoredJob, score_prompt, truncate_chars,
@@ -20,9 +23,11 @@ use app::services::job_scan::prepare_inputs;
 use app::services::job_scan::source::{JobSource, WebJobSource};
 use app::services::job_scan::url::{is_public_host, normalize_url};
 use app::services::job_scan::{Outcome, ScanOptions, scan_url};
+use app::services::knowledge::{Catalog, EXTRACTION_CONTRACT};
+use laravel::db;
 use laravel::db::Json;
 use laravel::http::client;
-use laravel::model::create;
+use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use serde_json::json;
 use url::Url;
@@ -707,12 +712,16 @@ async fn score_prompt_contains_cv_and_truncated_job(_app: Application) {
 }
 
 struct FakeSource {
-    pages: HashMap<String, PageExtraction>,
+    pages: Mutex<HashMap<String, PageExtraction>>,
     fetched: Mutex<Vec<String>>,
     needs_browser: HashSet<String>,
     redirects: HashMap<String, String>,
     extract_errors: HashSet<String>,
     rendered_too_little: HashMap<String, String>,
+    modes: Mutex<Vec<String>>,
+    scored: Mutex<Option<ScoredJob>>,
+    score_error: Mutex<Option<String>>,
+    on_score: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
 }
 
 impl FakeSource {
@@ -722,17 +731,44 @@ impl FakeSource {
         S: Into<String>,
     {
         Self {
-            pages: pages.into_iter().map(|(url, page)| (url.into(), page)).collect(),
+            pages: Mutex::new(pages.into_iter().map(|(url, page)| (url.into(), page)).collect()),
             fetched: Mutex::new(Vec::new()),
             needs_browser: HashSet::new(),
             redirects: HashMap::new(),
             extract_errors: HashSet::new(),
             rendered_too_little: HashMap::new(),
+            modes: Mutex::new(Vec::new()),
+            scored: Mutex::new(None),
+            score_error: Mutex::new(None),
+            on_score: Mutex::new(None),
         }
     }
 
     fn fetched(&self) -> Vec<String> {
         self.fetched.lock().unwrap().clone()
+    }
+
+    fn modes(&self) -> Vec<String> {
+        self.modes.lock().unwrap().clone()
+    }
+
+    fn set_page(&self, url: &str, page: PageExtraction) {
+        self.pages.lock().unwrap().insert(url.into(), page);
+    }
+
+    fn score_result(mut self, scored: ScoredJob) -> Self {
+        *self.scored.get_mut().unwrap() = Some(scored);
+        self
+    }
+
+    fn fail_score(mut self, message: &str) -> Self {
+        *self.score_error.get_mut().unwrap() = Some(message.into());
+        self
+    }
+
+    fn on_score(mut self, hook: Pin<Box<dyn Future<Output = ()> + Send>>) -> Self {
+        *self.on_score.get_mut().unwrap() = Some(hook);
+        self
     }
 
     fn needs_browser(mut self, url: &str) -> Self {
@@ -788,17 +824,27 @@ impl JobSource for FakeSource {
         }
 
         self.pages
+            .lock()
+            .unwrap()
             .get(source_url)
             .cloned()
             .ok_or_else(|| AiError::InvalidResponse("missing fixture".into()))
     }
 
-    async fn score(&self, _cv: &Cv, _job: &JobPayload, _mode: &ScoreMode) -> Result<ScoredJob, AiError> {
-        Ok(ScoredJob {
+    async fn score(&self, _cv: &Cv, _job: &JobPayload, mode: &ScoreMode) -> Result<ScoredJob, AiError> {
+        self.modes.lock().unwrap().push(mode_name(mode));
+        let hook = self.on_score.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook.await;
+        }
+        if let Some(message) = self.score_error.lock().unwrap().clone() {
+            return Err(AiError::Request(message));
+        }
+        Ok(self.scored.lock().unwrap().clone().unwrap_or(ScoredJob {
             evaluation: evaluation(),
             observations: None,
             complete: false,
-        })
+        }))
     }
 
     fn model_id(&self) -> &str {
@@ -2067,4 +2113,294 @@ async fn browser_launch_args_do_not_enable_automation(_app: Application) {
     );
     assert!(args.contains(&"--disable-dev-shm-usage"));
     assert!(args.contains(&"--no-first-run"));
+}
+
+fn mode_name(mode: &ScoreMode) -> String {
+    match mode {
+        ScoreMode::Standard => "standard".into(),
+        ScoreMode::Discover(_) => "discover".into(),
+    }
+}
+
+fn sqlite() -> Application {
+    app::testing::configure()
+        .with_env("DATABASE_URL", "sqlite::memory:")
+        .create()
+}
+
+fn job_page_with(title: &str, description: &str) -> PageExtraction {
+    let mut page = job_page();
+    page.jobs[0].title = Some(title.into());
+    page.jobs[0].description = Some(description.into());
+    page
+}
+
+fn scored(decision: Decision, score: f64, observations: Option<Vec<Observation>>, complete: bool) -> ScoredJob {
+    let mut evaluation = evaluation();
+    evaluation.decision = decision;
+    evaluation.score = score;
+    ScoredJob {
+        evaluation,
+        observations,
+        complete,
+    }
+}
+
+async fn current_terms(url: &str) -> laravel::Result<Vec<String>> {
+    let pipeline = Pipeline::first_where(Pipeline::url.eq(url)).await?.expect("pipeline");
+    let mut names: Vec<String> = pipeline
+        .topics()
+        .get()
+        .await?
+        .into_iter()
+        .map(|topic| topic.name)
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+async fn knowledge_scan_direct_basic() -> laravel::Result<()> {
+    let cv = cv().await;
+    let url = "https://example.com/jobs/knowledge-direct";
+    let source = FakeSource::new(vec![(url, job_page_with("Platform Engineer", "Rust required."))])
+        .score_result(scored(Decision::Skip, 1.3, Some(vec![]), true));
+    let options = ScanOptions {
+        force: true,
+        max_jobs: 20,
+    };
+
+    let report = scan_url(
+        &source,
+        &cv,
+        url,
+        &ScanOptions {
+            force: false,
+            ..options
+        },
+    )
+    .await?;
+    assert!(matches!(
+        &report.outcomes[0],
+        Outcome::Evaluated {
+            decision: Decision::Skip,
+            ..
+        }
+    ));
+    assert_eq!(current_terms(url).await?, ["Rust"]);
+    let pipeline = Pipeline::first_where(Pipeline::url.eq(url)).await?.unwrap();
+    let first = KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(pipeline.id))
+        .await?
+        .expect("first extraction");
+    assert_eq!(first.contract, EXTRACTION_CONTRACT);
+    assert!(first.complete);
+    assert_eq!(first.observations, Some(json!([])));
+
+    let catalog = Catalog::load().await?;
+    let rust_id = catalog.lookup("Rust").unwrap().id;
+    let decision = "excluded";
+    let pipeline_id = pipeline.id;
+    db::query!(
+        "UPDATE knowledge_topic_pipeline SET decision = {decision} WHERE pipeline_id = {pipeline_id} AND topic_id = {rust_id}"
+    )
+    .update()
+    .await?;
+
+    scan_url(&source, &cv, url, &options).await?;
+    assert_eq!(current_terms(url).await?, ["Rust"]);
+
+    source.set_page(url, job_page_with("Platform Engineer", "Rust preferred."));
+    scan_url(&source, &cv, url, &options).await?;
+    assert_eq!(source.modes(), ["discover", "standard", "discover"]);
+    let reloaded = Pipeline::find_or_fail(pipeline.id).await?;
+    let linked = reloaded.topics().joined().find(rust_id).await?.expect("rust link");
+    assert_eq!(linked.join.intent, "preferred");
+    assert_eq!(linked.join.decision, None);
+    let changed = KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(pipeline.id))
+        .await?
+        .expect("changed extraction");
+    assert!(changed.complete);
+
+    let failing =
+        FakeSource::new(vec![(url, job_page_with("Platform Engineer", "Rust preferred."))]).fail_score("provider down");
+    scan_url(&failing, &cv, url, &options).await?;
+    let failed = Pipeline::find_or_fail(pipeline.id).await?;
+    assert_eq!(failed.status, PipelineStatus::Fetched);
+    assert!(failed.evaluated_at.is_none());
+    assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_none());
+    assert!(
+        KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(pipeline.id))
+            .await?
+            .is_none()
+    );
+    assert_eq!(current_terms(url).await?, Vec::<String>::new());
+
+    let restored = FakeSource::new(vec![(url, job_page_with("Platform Engineer", "Rust preferred."))])
+        .score_result(scored(Decision::Apply, 4.2, Some(vec![]), true));
+    scan_url(&restored, &cv, url, &options).await?;
+    assert_eq!(current_terms(url).await?, ["Rust"]);
+    let not_job = FakeSource::new(vec![(url, not_job_page())]);
+    scan_url(&not_job, &cv, url, &options).await?;
+    let skipped = Pipeline::find_or_fail(pipeline.id).await?;
+    assert_eq!(skipped.status, PipelineStatus::Skipped);
+    assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_none());
+    assert!(
+        KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(pipeline.id))
+            .await?
+            .is_none()
+    );
+    assert_eq!(current_terms(url).await?, Vec::<String>::new());
+    Ok(())
+}
+
+fn newer_python_job() -> JobPayload {
+    JobPayload {
+        title: Some("Platform Engineer".into()),
+        company: Some("Acme".into()),
+        location: Some("Remote".into()),
+        description: Some("Python required.".into()),
+        employment_type: None,
+        salary: None,
+        posted_at: None,
+        apply_url: None,
+        page_type: PageType::Job,
+        raw_text: String::new(),
+        extra: Default::default(),
+    }
+}
+
+async fn write_newer_python_result(url: &str) {
+    let catalog = Catalog::load().await.unwrap();
+    let job = newer_python_job();
+    let mut row = Pipeline::first_where(Pipeline::url.eq(url)).await.unwrap().unwrap();
+    let status = PipelineStatus::Evaluated;
+    let evaluated_at: Option<laravel::time::Timestamp> = Some(laravel::now().into());
+    let evaluation_started_at: Option<laravel::time::Timestamp> = None;
+    let fetched_at: Option<laravel::time::Timestamp> = Some(laravel::now().into());
+    let payload = Some(serde_json::to_value(&job).unwrap());
+    let error: Option<String> = None;
+    update!(row {
+        status,
+        evaluated_at,
+        evaluation_started_at,
+        fetched_at,
+        payload,
+        error
+    })
+    .await
+    .unwrap();
+    let pipeline = Pipeline::find_or_fail(row.id).await.unwrap();
+    let cv = Cv::query().first_or_fail().await.unwrap();
+    let scan = create!(Scan {
+        pipeline_id: pipeline.id,
+        cv_id: cv.id,
+        score: 4.2,
+        decision: Decision::Apply,
+        archetype: "full_stack",
+        confidence: Confidence::High,
+        summary: "Strong fit",
+        evaluation: Json(evaluation()),
+        model: "test/model",
+        evaluated_at: laravel::now(),
+    })
+    .await
+    .unwrap();
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&[]), true)
+        .await
+        .unwrap();
+}
+
+async fn knowledge_scan_direct_stale_completion() -> laravel::Result<()> {
+    let cv = cv().await;
+    let race_url = "https://example.com/jobs/knowledge-direct-race";
+    let hook = Box::pin(async move {
+        write_newer_python_result(race_url).await;
+    });
+    let outer = FakeSource::new(vec![(race_url, job_page_with("Platform Engineer", "Rust required."))])
+        .score_result(scored(Decision::Apply, 4.2, Some(vec![]), true))
+        .on_score(hook);
+    scan_url(
+        &outer,
+        &cv,
+        race_url,
+        &ScanOptions {
+            force: false,
+            max_jobs: 20,
+        },
+    )
+    .await?;
+    assert_eq!(current_terms(race_url).await?, ["Python"]);
+    let race_pipeline = Pipeline::first_where(Pipeline::url.eq(race_url)).await?.unwrap();
+    assert!(
+        Scan::first_where(Scan::pipeline_id.eq(race_pipeline.id))
+            .await?
+            .is_some()
+    );
+    Ok(())
+}
+
+async fn knowledge_scan_direct_stale_failure() -> laravel::Result<()> {
+    let cv = cv().await;
+    let race_fail_url = "https://example.com/jobs/knowledge-direct-race-fail";
+    let hook = Box::pin(async move {
+        write_newer_python_result(race_fail_url).await;
+    });
+    let outer = FakeSource::new(vec![(
+        race_fail_url,
+        job_page_with("Platform Engineer", "Rust required."),
+    )])
+    .fail_score("late failure")
+    .on_score(hook);
+    scan_url(
+        &outer,
+        &cv,
+        race_fail_url,
+        &ScanOptions {
+            force: false,
+            max_jobs: 20,
+        },
+    )
+    .await?;
+    assert_eq!(current_terms(race_fail_url).await?, ["Python"]);
+    let race_fail_pipeline = Pipeline::first_where(Pipeline::url.eq(race_fail_url)).await?.unwrap();
+    assert_eq!(race_fail_pipeline.status, PipelineStatus::Evaluated);
+    assert!(
+        Scan::first_where(Scan::pipeline_id.eq(race_fail_pipeline.id))
+            .await?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_scan_direct_and_rescore(_app: Application) -> laravel::Result<()> {
+    knowledge_scan_direct_basic().await?;
+    knowledge_scan_direct_stale_completion().await?;
+    knowledge_scan_direct_stale_failure().await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn knowledge_scan_postgres_standard_only(_app: Application) -> laravel::Result<()> {
+    if app::testing::postgres_url().is_none() {
+        return Ok(());
+    }
+    let cv = cv().await;
+    let url = "https://example.com/jobs/knowledge-postgres";
+    let source = FakeSource::new(vec![(url, job_page_with("Platform Engineer", "Rust required."))]);
+    let report = scan_url(
+        &source,
+        &cv,
+        url,
+        &ScanOptions {
+            force: false,
+            max_jobs: 20,
+        },
+    )
+    .await?;
+    assert_eq!(source.modes(), ["standard"]);
+    assert!(matches!(&report.outcomes[0], Outcome::Evaluated { .. }));
+    let pipeline = Pipeline::first_where(Pipeline::url.eq(url)).await?.unwrap();
+    assert_eq!(pipeline.status, PipelineStatus::Evaluated);
+    assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_some());
+    Ok(())
 }
