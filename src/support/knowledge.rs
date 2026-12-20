@@ -1,0 +1,915 @@
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use laravel::db;
+use laravel::time::Timestamp;
+use serde::Serialize;
+
+use crate::http::handlers::admin::requests::knowledge::{KnowledgeQuery, KnowledgeScope};
+use crate::models::Passage;
+use crate::services::knowledge::{EXTRACTION_CONTRACT, Field, key};
+
+pub const PAGE_SIZE: usize = 25;
+
+const DECISIONS: [&str; 3] = ["accept", "merge", "dismiss"];
+const MATCH_DECISIONS: [&str; 5] = ["required", "alternative", "preferred", "responsibility", "excluded"];
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TopicCounts {
+    pub postings: u64,
+    pub companies: u64,
+    pub required: u64,
+    pub alternative: u64,
+    pub preferred: u64,
+    pub responsibility: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TopicSummary {
+    pub id: i64,
+    pub name: String,
+    pub category: String,
+    pub counts: TopicCounts,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct KnowledgeFilters {
+    pub q: String,
+    pub category: String,
+    pub company: String,
+    pub role: String,
+    pub scope: KnowledgeScope,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Navigation {
+    pub categories: Vec<NavigationCategory>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NavigationCategory {
+    pub name: String,
+    pub topics: Vec<NavigationTopic>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NavigationTopic {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Pagination {
+    pub page: u32,
+    pub per_page: usize,
+    pub total: u64,
+    pub last_page: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct IndexPage {
+    pub filters: KnowledgeFilters,
+    pub remaining: u64,
+    pub pending_count: u64,
+    pub navigation: Navigation,
+    pub topics: Vec<TopicSummary>,
+    pub pagination: Pagination,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct EvidencePassage {
+    pub heading: Option<String>,
+    pub quote: String,
+    pub version: Option<String>,
+    pub group: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct EvidenceRow {
+    pub pipeline_id: i64,
+    pub company: Option<String>,
+    pub title: Option<String>,
+    pub evaluated_at: Timestamp,
+    pub intent: String,
+    pub passages: Vec<EvidencePassage>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TopicLink {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ResourceView {
+    pub id: i64,
+    pub kind: String,
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ShowPage {
+    pub filters: KnowledgeFilters,
+    pub remaining: u64,
+    pub pending_count: u64,
+    pub navigation: Navigation,
+    pub topic: TopicSummary,
+    pub evidence: Vec<EvidenceRow>,
+    pub paths: Vec<Vec<TopicLink>>,
+    pub resources: Vec<ResourceView>,
+    pub pagination: Pagination,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct KnowledgeExcerpt {
+    pub pipeline_id: i64,
+    pub extraction_id: i64,
+    pub company: Option<String>,
+    pub title: Option<String>,
+    pub evaluated_at: Timestamp,
+    pub intent: String,
+    pub heading: Option<String>,
+    pub quote: String,
+    pub version: Option<String>,
+    pub group: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Suggestion {
+    pub id: i64,
+    pub name: String,
+    pub category: String,
+    pub counts: TopicCounts,
+    pub excerpts: Vec<KnowledgeExcerpt>,
+    pub decisions: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Dispute {
+    pub topic_id: i64,
+    pub topic_name: String,
+    pub topic_category: String,
+    pub pipeline_id: i64,
+    pub extraction_id: i64,
+    pub company: Option<String>,
+    pub title: Option<String>,
+    pub evaluated_at: Timestamp,
+    pub intent: String,
+    pub excerpts: Vec<KnowledgeExcerpt>,
+    pub decisions: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MergeTarget {
+    pub id: i64,
+    pub name: String,
+    pub category: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SuggestionsPage {
+    pub filters: KnowledgeFilters,
+    pub remaining: u64,
+    pub pending_count: u64,
+    pub navigation: Navigation,
+    pub suggestions: Vec<Suggestion>,
+    pub disputes: Vec<Dispute>,
+    pub merge_targets: Vec<MergeTarget>,
+    pub pagination: Pagination,
+    pub dispute_pagination: Pagination,
+}
+
+struct NormalizedFilters {
+    display: KnowledgeFilters,
+    q_key: Option<String>,
+    category: Option<String>,
+    company_key: Option<String>,
+    role_key: Option<String>,
+    scope: KnowledgeScope,
+}
+
+impl NormalizedFilters {
+    fn from_query(query: &KnowledgeQuery) -> Self {
+        let q = query.q.as_deref().unwrap_or_default().trim().to_string();
+        let category = query.category.as_deref().unwrap_or_default().trim().to_string();
+        let company = query.company.as_deref().unwrap_or_default().trim().to_string();
+        let role = query.role.as_deref().unwrap_or_default().trim().to_string();
+        let q_key = non_empty(key(&q));
+        let category = non_empty(category);
+        let company_key = non_empty(key(&company));
+        let role_key = non_empty(key(&role));
+        Self {
+            display: KnowledgeFilters {
+                q,
+                category: category.clone().unwrap_or_default(),
+                company,
+                role,
+                scope: query.scope,
+            },
+            q_key,
+            category,
+            company_key,
+            role_key,
+            scope: query.scope,
+        }
+    }
+}
+
+fn non_empty(value: String) -> Option<String> {
+    (!value.is_empty()).then_some(value)
+}
+
+#[derive(db::FromRow)]
+struct TopicCountRow {
+    id: i64,
+    name: String,
+    category: String,
+    postings: i64,
+    companies: i64,
+    required: i64,
+    alternative: i64,
+    preferred: i64,
+    responsibility: i64,
+}
+
+#[derive(db::FromRow)]
+struct EvidenceLinkRow {
+    pipeline_id: i64,
+    passages: db::Json<Vec<serde_json::Value>>,
+    effective_intent: String,
+    company: Option<String>,
+    title: Option<String>,
+    company_key: Option<String>,
+    evaluated_at: Timestamp,
+    job_title: Option<String>,
+    job_description: Option<String>,
+}
+
+#[derive(db::FromRow)]
+struct SourceLinkRow {
+    topic_id: i64,
+    topic_name: String,
+    topic_category: String,
+    pipeline_id: i64,
+    extraction_id: i64,
+    passages: db::Json<Vec<serde_json::Value>>,
+    effective_intent: String,
+    company: Option<String>,
+    title: Option<String>,
+    company_key: Option<String>,
+    evaluated_at: Timestamp,
+    payload: Option<serde_json::Value>,
+}
+
+#[derive(db::FromRow)]
+struct TopicBasicRow {
+    id: i64,
+    name: String,
+    category: String,
+}
+
+#[derive(db::FromRow)]
+struct NavigationRow {
+    id: i64,
+    name: String,
+    category: String,
+}
+
+#[derive(db::FromRow)]
+struct RelationRow {
+    parent_id: i64,
+    child_id: i64,
+}
+
+#[derive(db::FromRow)]
+struct ResourceRow {
+    id: i64,
+    kind: String,
+    title: String,
+    url: String,
+}
+
+fn apply_topic_filters(mut query: db::Builder, filters: &NormalizedFilters) -> db::Builder {
+    if let Some(category) = &filters.category {
+        query = query.filter(db::col("knowledge_topics.category").eq(category));
+    }
+    if let Some(q_key) = &filters.q_key {
+        let aliases = db::table("knowledge_topic_aliases")
+            .select(["id"])
+            .filter(db::col("knowledge_topic_aliases.topic_id").eq(db::col("knowledge_topics.id")))
+            .filter(db::raw!("instr(knowledge_topic_aliases.key, {q_key}) > 0"));
+        let name_match = db::raw!("instr(lower(knowledge_topics.name), {q_key}) > 0");
+        query = query.filter(name_match | db::exists(aliases));
+    }
+    query
+}
+
+fn eligible_links(filters: &NormalizedFilters, topic_id: Option<i64>) -> db::Builder {
+    let mut query = db::table("knowledge_topic_pipeline")
+        .join(
+            "knowledge_topics",
+            db::col("knowledge_topics.id").eq(db::col("knowledge_topic_pipeline.topic_id")),
+        )
+        .join(
+            "knowledge_extractions",
+            db::col("knowledge_extractions.id").eq(db::col("knowledge_topic_pipeline.extraction_id")),
+        )
+        .join(
+            "pipelines",
+            db::col("pipelines.id").eq(db::col("knowledge_topic_pipeline.pipeline_id")),
+        )
+        .join(
+            "scans",
+            db::col("scans.id").eq(db::col("knowledge_extractions.scan_id")),
+        )
+        .select((
+            "knowledge_topic_pipeline.topic_id",
+            "knowledge_topic_pipeline.pipeline_id",
+            "knowledge_topic_pipeline.passages",
+            db::raw!("coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent)")
+                .alias("effective_intent"),
+            "knowledge_extractions.company",
+            "knowledge_extractions.title",
+            "knowledge_extractions.company_key",
+            "scans.evaluated_at",
+            db::raw!("json_extract(pipelines.payload, '$.title')").alias("job_title"),
+            db::raw!("json_extract(pipelines.payload, '$.description')").alias("job_description"),
+        ))
+        .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::raw!(
+            "coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) in ('required', 'alternative', 'preferred', 'responsibility')"
+        ))
+        .filter(db::col("pipelines.status").eq("evaluated"))
+        .filter(
+            db::col("knowledge_extractions.pipeline_id").eq(db::col("knowledge_topic_pipeline.pipeline_id")),
+        )
+        .filter(db::col("knowledge_extractions.scan_id").eq(db::col("scans.id")))
+        .filter(
+            db::col("scans.pipeline_id").eq(db::col("knowledge_topic_pipeline.pipeline_id")),
+        )
+        .filter(db::col("knowledge_extractions.contract").eq(EXTRACTION_CONTRACT));
+    query = apply_topic_filters(query, filters);
+    if let Some(topic_id) = topic_id {
+        query = query.filter(db::col("knowledge_topic_pipeline.topic_id").eq(topic_id));
+    }
+    if let Some(company_key) = &filters.company_key {
+        query = query.filter(db::col("knowledge_extractions.company_key").eq(company_key));
+    }
+    if let Some(role_key) = &filters.role_key {
+        query = query.filter(db::raw!("instr(knowledge_extractions.title_key, {role_key}) > 0"));
+    }
+    query
+}
+
+fn current_source_links() -> db::Builder {
+    db::table("knowledge_topic_pipeline")
+        .join(
+            "knowledge_topics",
+            db::col("knowledge_topics.id").eq(db::col("knowledge_topic_pipeline.topic_id")),
+        )
+        .join(
+            "knowledge_extractions",
+            db::col("knowledge_extractions.id").eq(db::col("knowledge_topic_pipeline.extraction_id")),
+        )
+        .join(
+            "pipelines",
+            db::col("pipelines.id").eq(db::col("knowledge_topic_pipeline.pipeline_id")),
+        )
+        .join(
+            "scans",
+            db::col("scans.id").eq(db::col("knowledge_extractions.scan_id")),
+        )
+        .select((
+            "knowledge_topics.id as topic_id",
+            "knowledge_topics.name as topic_name",
+            "knowledge_topics.category as topic_category",
+            "knowledge_topic_pipeline.pipeline_id",
+            "knowledge_topic_pipeline.extraction_id",
+            "knowledge_topic_pipeline.passages",
+            db::raw!("coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent)")
+                .alias("effective_intent"),
+            "knowledge_extractions.company",
+            "knowledge_extractions.title",
+            "knowledge_extractions.company_key",
+            "scans.evaluated_at",
+            "pipelines.payload",
+        ))
+        .filter(db::col("pipelines.status").eq("evaluated"))
+        .filter(
+            db::col("knowledge_extractions.pipeline_id").eq(db::col("knowledge_topic_pipeline.pipeline_id")),
+        )
+        .filter(db::col("knowledge_extractions.scan_id").eq(db::col("scans.id")))
+        .filter(
+            db::col("scans.pipeline_id").eq(db::col("knowledge_topic_pipeline.pipeline_id")),
+        )
+        .filter(db::col("knowledge_extractions.contract").eq(EXTRACTION_CONTRACT))
+        .filter(db::raw!(
+            "coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) not in ('excluded', 'mention')"
+        ))
+}
+
+fn pending_sources() -> db::Builder {
+    current_source_links()
+        .filter(db::col("knowledge_topics.status").eq("pending"))
+        .order_by(db::col("scans.evaluated_at").desc())
+        .order_by(db::col("knowledge_topic_pipeline.pipeline_id").asc())
+}
+
+fn dispute_links() -> db::Builder {
+    current_source_links()
+        .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::col("knowledge_topic_pipeline.decision").is_null())
+        .filter(db::col("knowledge_topic_pipeline.intent").eq("review"))
+        .order_by(db::col("scans.evaluated_at").desc())
+        .order_by(db::col("knowledge_topic_pipeline.pipeline_id").asc())
+        .order_by(db::col("knowledge_topic_pipeline.topic_id").asc())
+}
+
+async fn remaining() -> laravel::Result<u64> {
+    let scan = db::table("scans")
+        .select(["id"])
+        .filter(db::col("scans.pipeline_id").eq(db::col("pipelines.id")));
+    let extraction = db::table("knowledge_extractions")
+        .select(["id"])
+        .filter(db::col("knowledge_extractions.pipeline_id").eq(db::col("pipelines.id")))
+        .filter(db::col("knowledge_extractions.contract").eq(EXTRACTION_CONTRACT));
+    db::table("pipelines")
+        .filter(db::col("pipelines.status").eq("evaluated"))
+        .filter(db::exists(scan))
+        .filter(!db::exists(extraction))
+        .count()
+        .await
+}
+
+async fn pending_count() -> laravel::Result<u64> {
+    let pending = current_source_links()
+        .filter(db::col("knowledge_topics.status").eq("pending"))
+        .select(["knowledge_topics.id"])
+        .distinct()
+        .count()
+        .await?;
+    let disputes = dispute_links().count().await?;
+    Ok(pending + disputes)
+}
+
+async fn navigation() -> laravel::Result<Navigation> {
+    let rows: Vec<NavigationRow> = db::table("knowledge_topics")
+        .select(["id", "name", "category"])
+        .filter(db::col("status").eq("accepted"))
+        .order_by(db::col("id").asc())
+        .get()
+        .await?;
+    let mut categories: Vec<NavigationCategory> = Vec::new();
+    for row in rows {
+        if let Some(category) = categories.iter_mut().find(|category| category.name == row.category) {
+            category.topics.push(NavigationTopic {
+                id: row.id,
+                name: row.name,
+            });
+        } else {
+            categories.push(NavigationCategory {
+                name: row.category,
+                topics: vec![NavigationTopic {
+                    id: row.id,
+                    name: row.name,
+                }],
+            });
+        }
+    }
+    Ok(Navigation { categories })
+}
+
+fn pagination(page: u32, total: u64) -> Pagination {
+    let last_page = total.div_ceil(PAGE_SIZE as u64).max(1);
+    Pagination {
+        page,
+        per_page: PAGE_SIZE,
+        total,
+        last_page,
+    }
+}
+
+fn page_slice<T>(items: Vec<T>, page: u32) -> Vec<T> {
+    let start = (page.saturating_sub(1) as usize).saturating_mul(PAGE_SIZE);
+    items.into_iter().skip(start).take(PAGE_SIZE).collect()
+}
+
+pub async fn index(query: &KnowledgeQuery) -> laravel::Result<IndexPage> {
+    let filters = NormalizedFilters::from_query(query);
+    let page = query.page.max(1);
+    let remaining = remaining().await?;
+    let pending_count = pending_count().await?;
+    let navigation = navigation().await?;
+
+    let eligible = eligible_links(&filters, None);
+    let mut index = db::table("knowledge_topics")
+        .left_join(
+            db::sub(eligible, "e"),
+            db::col("e.topic_id").eq(db::col("knowledge_topics.id")),
+        )
+        .filter(db::col("knowledge_topics.status").eq("accepted"));
+    index = apply_topic_filters(index, &filters);
+    let include_empty =
+        filters.scope == KnowledgeScope::All && filters.company_key.is_none() && filters.role_key.is_none();
+    let mut grouped = index
+        .select((
+            "knowledge_topics.id",
+            "knowledge_topics.name",
+            "knowledge_topics.category",
+            db::raw!("count(e.pipeline_id)").alias("postings"),
+            db::raw!(
+                "count(distinct case when e.company_key is not null and e.company_key <> '' then e.company_key end)"
+            )
+            .alias("companies"),
+            db::raw!("coalesce(sum(case when e.effective_intent = 'required' then 1 else 0 end), 0)").alias("required"),
+            db::raw!("coalesce(sum(case when e.effective_intent = 'alternative' then 1 else 0 end), 0)")
+                .alias("alternative"),
+            db::raw!("coalesce(sum(case when e.effective_intent = 'preferred' then 1 else 0 end), 0)")
+                .alias("preferred"),
+            db::raw!("coalesce(sum(case when e.effective_intent = 'responsibility' then 1 else 0 end), 0)")
+                .alias("responsibility"),
+        ))
+        .group_by([
+            "knowledge_topics.id",
+            "knowledge_topics.name",
+            "knowledge_topics.category",
+        ])
+        .order_by(db::raw!("count(e.pipeline_id)").desc())
+        .order_by(db::col("knowledge_topics.name").asc())
+        .order_by(db::col("knowledge_topics.id").asc());
+    if !include_empty {
+        grouped = grouped.having(db::raw!("count(e.pipeline_id) > 0"));
+    }
+    let total = grouped.count().await?;
+    let rows: Vec<TopicCountRow> = grouped.for_page(page as u64, PAGE_SIZE as u64).get().await?;
+    let topics = rows
+        .into_iter()
+        .map(|row| TopicSummary {
+            id: row.id,
+            name: row.name,
+            category: row.category,
+            counts: TopicCounts {
+                postings: row.postings as u64,
+                companies: row.companies as u64,
+                required: row.required as u64,
+                alternative: row.alternative as u64,
+                preferred: row.preferred as u64,
+                responsibility: row.responsibility as u64,
+            },
+        })
+        .collect();
+
+    Ok(IndexPage {
+        filters: filters.display,
+        remaining,
+        pending_count,
+        navigation,
+        topics,
+        pagination: pagination(page, total),
+    })
+}
+
+fn project_passages(
+    passages: &[serde_json::Value],
+    job_title: Option<&str>,
+    job_description: Option<&str>,
+) -> Vec<EvidencePassage> {
+    passages
+        .iter()
+        .filter_map(|value| serde_json::from_value::<Passage>(value.clone()).ok())
+        .map(|passage| {
+            let text = match passage.field {
+                Field::Title => job_title,
+                Field::Description => job_description,
+            };
+            let slice = |range: Option<Range<usize>>| {
+                range.and_then(|range| text.and_then(|text| text.get(range).map(str::to_string)))
+            };
+            EvidencePassage {
+                heading: slice(passage.heading),
+                quote: passage.excerpt,
+                version: passage.version,
+                group: slice(passage.group),
+            }
+        })
+        .collect()
+}
+
+fn payload_texts(payload: Option<&serde_json::Value>) -> (Option<&str>, Option<&str>) {
+    let text = |key: &str| {
+        payload
+            .and_then(|payload| payload.get(key))
+            .and_then(serde_json::Value::as_str)
+    };
+    (text("title"), text("description"))
+}
+
+fn excerpts_for(
+    pipeline_id: i64,
+    extraction_id: i64,
+    company: Option<&str>,
+    title: Option<&str>,
+    evaluated_at: Timestamp,
+    intent: &str,
+    passages: &[EvidencePassage],
+) -> Vec<KnowledgeExcerpt> {
+    passages
+        .iter()
+        .map(|passage| KnowledgeExcerpt {
+            pipeline_id,
+            extraction_id,
+            company: company.map(str::to_string),
+            title: title.map(str::to_string),
+            evaluated_at,
+            intent: intent.to_string(),
+            heading: passage.heading.clone(),
+            quote: passage.quote.clone(),
+            version: passage.version.clone(),
+            group: passage.group.clone(),
+        })
+        .collect()
+}
+
+fn counts_from_links(rows: impl Iterator<Item = (String, Option<String>)>) -> TopicCounts {
+    let mut counts = TopicCounts::default();
+    let mut companies = HashSet::new();
+    for (intent, company_key) in rows {
+        counts.postings += 1;
+        match intent.as_str() {
+            "required" => counts.required += 1,
+            "alternative" => counts.alternative += 1,
+            "preferred" => counts.preferred += 1,
+            "responsibility" => counts.responsibility += 1,
+            _ => {}
+        }
+        if let Some(company_key) = company_key
+            && !company_key.is_empty()
+        {
+            companies.insert(company_key.clone());
+        }
+    }
+    counts.companies = companies.len() as u64;
+    counts
+}
+
+pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Option<ShowPage>> {
+    let filters = NormalizedFilters::from_query(query);
+    let page = query.page.max(1);
+    let Some(topic) = db::table("knowledge_topics")
+        .select(["id", "name", "category"])
+        .filter(db::col("id").eq(topic_id))
+        .filter(db::col("status").eq("accepted"))
+        .first::<TopicBasicRow>()
+        .await?
+    else {
+        return Ok(None);
+    };
+    let remaining = remaining().await?;
+    let pending_count = pending_count().await?;
+    let navigation = navigation().await?;
+
+    let rows: Vec<EvidenceLinkRow> = eligible_links(&filters, Some(topic_id))
+        .order_by(db::col("scans.evaluated_at").desc())
+        .order_by(db::col("knowledge_topic_pipeline.pipeline_id").asc())
+        .get()
+        .await?;
+    let counts = counts_from_links(
+        rows.iter()
+            .map(|row| (row.effective_intent.clone(), row.company_key.clone())),
+    );
+    let total = rows.len() as u64;
+    let mut evidence = Vec::new();
+    for row in page_slice(rows, page) {
+        let passages = project_passages(
+            &row.passages.0,
+            row.job_title.as_deref(),
+            row.job_description.as_deref(),
+        );
+        evidence.push(EvidenceRow {
+            pipeline_id: row.pipeline_id,
+            company: row.company,
+            title: row.title,
+            evaluated_at: row.evaluated_at,
+            intent: row.effective_intent,
+            passages,
+        });
+    }
+    let paths = paths_for(topic_id).await?;
+    let resources: Vec<ResourceView> = db::table("knowledge_resources")
+        .select(["id", "kind", "title", "url"])
+        .filter(db::col("topic_id").eq(topic_id))
+        .order_by(db::col("id").asc())
+        .get::<ResourceRow>()
+        .await?
+        .into_iter()
+        .map(|row| ResourceView {
+            id: row.id,
+            kind: row.kind,
+            title: row.title,
+            url: row.url,
+        })
+        .collect();
+
+    Ok(Some(ShowPage {
+        filters: filters.display,
+        remaining,
+        pending_count,
+        navigation,
+        topic: TopicSummary {
+            id: topic.id,
+            name: topic.name,
+            category: topic.category,
+            counts,
+        },
+        evidence,
+        paths,
+        resources,
+        pagination: pagination(page, total),
+    }))
+}
+
+async fn paths_for(topic_id: i64) -> laravel::Result<Vec<Vec<TopicLink>>> {
+    let topics: Vec<NavigationRow> = db::table("knowledge_topics")
+        .select(["id", "name", "category"])
+        .filter(db::col("status").eq("accepted"))
+        .get()
+        .await?;
+    let names: HashMap<i64, String> = topics.into_iter().map(|topic| (topic.id, topic.name)).collect();
+    let relations: Vec<RelationRow> = db::table("knowledge_topic_relations")
+        .select(["parent_id", "child_id"])
+        .order_by(db::col("parent_id").asc())
+        .get()
+        .await?;
+    let mut parents: HashMap<i64, Vec<i64>> = HashMap::new();
+    for relation in relations {
+        if names.contains_key(&relation.parent_id) && names.contains_key(&relation.child_id) {
+            parents.entry(relation.child_id).or_default().push(relation.parent_id);
+        }
+    }
+    for list in parents.values_mut() {
+        list.sort_by(|a, b| names.get(a).cmp(&names.get(b)).then_with(|| a.cmp(b)));
+    }
+    let mut paths = Vec::new();
+    let mut trail = vec![topic_id];
+    collect_paths(topic_id, &names, &parents, &mut trail, &mut paths);
+    paths.sort_by(|a, b| {
+        a.iter()
+            .map(|node| node.name.as_str())
+            .collect::<Vec<_>>()
+            .cmp(&b.iter().map(|node| node.name.as_str()).collect::<Vec<_>>())
+    });
+    Ok(paths)
+}
+
+fn collect_paths(
+    topic_id: i64,
+    names: &HashMap<i64, String>,
+    parents: &HashMap<i64, Vec<i64>>,
+    trail: &mut Vec<i64>,
+    out: &mut Vec<Vec<TopicLink>>,
+) {
+    let Some(parent_ids) = parents.get(&topic_id) else {
+        if trail.len() > 1 {
+            out.push(
+                trail
+                    .iter()
+                    .rev()
+                    .filter_map(|id| {
+                        names.get(id).map(|name| TopicLink {
+                            id: *id,
+                            name: name.clone(),
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        return;
+    };
+    for &parent_id in parent_ids {
+        if trail.contains(&parent_id) {
+            continue;
+        }
+        trail.push(parent_id);
+        collect_paths(parent_id, names, parents, trail, out);
+        trail.pop();
+    }
+}
+
+pub async fn suggestions(query: &KnowledgeQuery) -> laravel::Result<SuggestionsPage> {
+    let filters = NormalizedFilters::from_query(query);
+    let page = query.page.max(1);
+    let remaining = remaining().await?;
+    let navigation = navigation().await?;
+
+    let pending_rows: Vec<SourceLinkRow> = pending_sources().get().await?;
+    let pending_topics: HashMap<i64, (String, String)> = pending_rows
+        .iter()
+        .map(|row| (row.topic_id, (row.topic_name.clone(), row.topic_category.clone())))
+        .collect();
+    let mut by_topic: HashMap<i64, Vec<&SourceLinkRow>> = HashMap::new();
+    for row in &pending_rows {
+        by_topic.entry(row.topic_id).or_default().push(row);
+    }
+    let mut suggestions = Vec::new();
+    for (topic_id, rows) in by_topic {
+        let (name, category) = pending_topics.get(&topic_id).cloned().unwrap_or_default();
+        let counts = counts_from_links(
+            rows.iter()
+                .map(|row| (row.effective_intent.clone(), row.company_key.clone())),
+        );
+        let mut excerpts = Vec::new();
+        for row in rows {
+            let (job_title, job_description) = payload_texts(row.payload.as_ref());
+            let passages = project_passages(&row.passages.0, job_title, job_description);
+            excerpts.extend(excerpts_for(
+                row.pipeline_id,
+                row.extraction_id,
+                row.company.as_deref(),
+                row.title.as_deref(),
+                row.evaluated_at,
+                &row.effective_intent,
+                &passages,
+            ));
+        }
+        suggestions.push(Suggestion {
+            id: topic_id,
+            name,
+            category,
+            counts,
+            excerpts,
+            decisions: DECISIONS.to_vec(),
+        });
+    }
+    suggestions.sort_by(|a, b| {
+        b.counts
+            .postings
+            .cmp(&a.counts.postings)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let suggestions_total = suggestions.len() as u64;
+    let suggestions = page_slice(suggestions, page);
+
+    let dispute_rows: Vec<SourceLinkRow> = dispute_links().get().await?;
+    let mut disputes = Vec::new();
+    for row in dispute_rows {
+        let (job_title, job_description) = payload_texts(row.payload.as_ref());
+        let passages = project_passages(&row.passages.0, job_title, job_description);
+        let excerpts = excerpts_for(
+            row.pipeline_id,
+            row.extraction_id,
+            row.company.as_deref(),
+            row.title.as_deref(),
+            row.evaluated_at,
+            &row.effective_intent,
+            &passages,
+        );
+        disputes.push(Dispute {
+            topic_id: row.topic_id,
+            topic_name: row.topic_name,
+            topic_category: row.topic_category,
+            pipeline_id: row.pipeline_id,
+            extraction_id: row.extraction_id,
+            company: row.company,
+            title: row.title,
+            evaluated_at: row.evaluated_at,
+            intent: row.effective_intent,
+            excerpts,
+            decisions: MATCH_DECISIONS.to_vec(),
+        });
+    }
+    let disputes_total = disputes.len() as u64;
+    let disputes = page_slice(disputes, page);
+
+    let pending_count = suggestions_total + disputes_total;
+
+    let mut targets = db::table("knowledge_topics")
+        .select(["id", "name", "category"])
+        .filter(db::col("knowledge_topics.status").eq("accepted"));
+    targets = apply_topic_filters(targets, &filters);
+    let merge_targets: Vec<MergeTarget> = targets
+        .order_by(db::col("knowledge_topics.name").asc())
+        .order_by(db::col("knowledge_topics.id").asc())
+        .get::<TopicBasicRow>()
+        .await?
+        .into_iter()
+        .map(|row| MergeTarget {
+            id: row.id,
+            name: row.name,
+            category: row.category,
+        })
+        .collect();
+
+    Ok(SuggestionsPage {
+        filters: filters.display,
+        remaining,
+        pending_count,
+        navigation,
+        suggestions,
+        disputes,
+        merge_targets,
+        pagination: pagination(page, suggestions_total),
+        dispute_pagination: pagination(page, disputes_total),
+    })
+}

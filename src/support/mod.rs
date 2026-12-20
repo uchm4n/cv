@@ -1,6 +1,7 @@
 pub mod apply_runs;
 pub mod assistant;
 pub mod cvs;
+pub mod knowledge;
 pub mod picker;
 pub mod pipelines;
 pub mod rich_text;

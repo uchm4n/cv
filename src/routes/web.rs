@@ -72,6 +72,9 @@ pub fn routes(route: &mut Router) {
             route.get("/cover-letters/{cover_letter}", admin::cover_letters::show);
             route.get("/cover-letters/{cover_letter}/pdf", admin::cover_letters::pdf);
             route.post("/scans", admin::scans::store);
+            route.get("/knowledge-vault", admin::knowledge::index);
+            route.get("/knowledge-vault/topics/{topic}", admin::knowledge::show);
+            route.get("/knowledge-vault/suggestions", admin::knowledge_suggestions::index);
             route.patch(
                 "/knowledge-vault/suggestions/{topic}",
                 admin::knowledge_suggestions::update,

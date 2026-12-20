@@ -10,6 +10,7 @@ pub mod cv;
 pub mod cv_exports;
 pub mod cv_imports;
 pub mod dashboard;
+pub mod knowledge;
 pub mod knowledge_indexes;
 pub mod knowledge_matches;
 pub mod knowledge_suggestions;

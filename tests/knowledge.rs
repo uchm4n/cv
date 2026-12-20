@@ -2779,3 +2779,691 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
     assert_eq!(provider_calls, 0);
     Ok(())
 }
+
+async fn indexed_job(catalog: &Catalog, job: &JobPayload, url: &str) -> laravel::Result<(Pipeline, Scan)> {
+    let (pipeline, scan) = evaluated_job(job, url).await?;
+    knowledge_actions::replace(catalog, &pipeline, &scan, job, Some(&[]), true).await?;
+    Ok((pipeline, scan))
+}
+
+fn job_with_company(company: Option<&str>, title: Option<&str>, description: Option<&str>) -> JobPayload {
+    let mut job = knowledge_job(title, description);
+    job.company = company.map(str::to_string);
+    job
+}
+
+fn topics_prop(page: &laravel::inertia::AssertablePage) -> Vec<serde_json::Value> {
+    page.page()
+        .props
+        .get("topics")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_pages_counts(app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let admin = User::factory().admin().create().await?;
+    let rust_id = catalog.lookup("Rust").unwrap().id;
+
+    let platform = job_with_company(
+        Some("Acme"),
+        Some("Platform Engineer"),
+        Some("Rust or Go required. K8s is a plus."),
+    );
+    indexed_job(&catalog, &platform, "https://example.org/jobs/pages-platform").await?;
+    let backend = job_with_company(
+        Some("Acme"),
+        Some("Backend Engineer"),
+        Some("Rust required. Mentor junior engineers."),
+    );
+    indexed_job(&catalog, &backend, "https://example.org/jobs/pages-backend").await?;
+    let systems = job_with_company(
+        Some("Cedar"),
+        Some("Systems Engineer"),
+        Some("Rust required. Kubernetes (K8s) required. No prior Go experience necessary."),
+    );
+    indexed_job(&catalog, &systems, "https://example.org/jobs/pages-systems").await?;
+
+    let index_response = app.get("/admin/knowledge-vault").acting_as(&admin).await;
+    let index_page = index_response.assert_ok().assert_inertia();
+    assert_eq!(index_page.page().component.as_str(), "admin/Knowledge/Index");
+    index_page
+        .equals("topics.0.name", "Rust")
+        .equals("topics.0.counts.postings", 3)
+        .equals("topics.0.counts.companies", 2)
+        .equals("topics.0.counts.required", 2)
+        .equals("topics.0.counts.alternative", 1)
+        .equals("topics.0.counts.preferred", 0)
+        .equals("topics.0.counts.responsibility", 0)
+        .equals("filters.scope", "demand")
+        .equals("pagination.page", 1);
+
+    let show_response = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}"))
+        .acting_as(&admin)
+        .await;
+    let page = show_response.assert_ok().assert_inertia();
+    assert_eq!(page.page().component.as_str(), "admin/Knowledge/Show");
+    page.equals("topic.name", "Rust")
+        .equals("topic.counts.postings", 3)
+        .equals("topic.counts.companies", 2)
+        .equals("topic.counts.required", 2)
+        .equals("topic.counts.alternative", 1)
+        .has_count("evidence", 3)
+        .has_count("paths", 0)
+        .has_count("resources", 3);
+
+    let filtered = app
+        .get("/admin/knowledge-vault?q=rust&company=ACME&role=backend")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    filtered
+        .has_count("topics", 1)
+        .equals("topics.0.name", "Rust")
+        .equals("topics.0.counts.postings", 1)
+        .equals("topics.0.counts.companies", 1);
+    let filtered_show = app
+        .get(format!(
+            "/admin/knowledge-vault/topics/{rust_id}?company=ACME&role=backend"
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    filtered_show
+        .equals("topic.counts.postings", 1)
+        .equals("topic.counts.companies", 1)
+        .equals("topic.counts.required", 1)
+        .equals("topic.counts.alternative", 0)
+        .has_count("evidence", 1)
+        .equals("evidence.0.company", "Acme")
+        .equals("evidence.0.title", "Backend Engineer")
+        .equals("evidence.0.intent", "required");
+
+    let missing_company = job_with_company(None, Some("Backend Engineer"), Some("Rust required."));
+    indexed_job(
+        &catalog,
+        &missing_company,
+        "https://example.org/jobs/pages-missing-company",
+    )
+    .await?;
+    let page = app
+        .get("/admin/knowledge-vault")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    page.equals("topics.0.name", "Rust")
+        .equals("topics.0.counts.postings", 4)
+        .equals("topics.0.counts.companies", 2);
+
+    for index in 0..22 {
+        let job = job_with_company(Some("Acme"), Some("Backend Engineer"), Some("Rust required."));
+        indexed_job(
+            &catalog,
+            &job,
+            &format!("https://example.org/jobs/pages-paginated-{index}"),
+        )
+        .await?;
+    }
+    let first_page = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    first_page
+        .has_count("evidence", 25)
+        .equals("pagination.page", 1)
+        .equals("pagination.per_page", 25)
+        .equals("pagination.total", 26)
+        .equals("pagination.last_page", 2);
+    let second_page = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}?page=2"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    second_page
+        .has_count("evidence", 1)
+        .equals("pagination.page", 2)
+        .equals("pagination.total", 26)
+        .equals("pagination.last_page", 2);
+
+    for index in 0..26 {
+        create!(KnowledgeTopic {
+            name: format!("Paged {index:02}"),
+            category: "Other",
+            status: TopicStatus::Accepted,
+        })
+        .await?;
+    }
+    let topics_page_one = app
+        .get("/admin/knowledge-vault?scope=all&q=paged")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    topics_page_one
+        .has_count("topics", 25)
+        .equals("pagination.page", 1)
+        .equals("pagination.total", 26)
+        .equals("pagination.last_page", 2)
+        .equals("topics.0.counts.postings", 0);
+    let topics_page_two = app
+        .get("/admin/knowledge-vault?scope=all&q=paged&page=2")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    topics_page_two
+        .has_count("topics", 1)
+        .equals("pagination.page", 2)
+        .equals("pagination.total", 26);
+
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_pages_privacy_and_scope(app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let admin = User::factory().admin().create().await?;
+    let member = User::factory().create().await?;
+    let rust_id = catalog.lookup("Rust").unwrap().id;
+
+    let rust_job = job_with_company(Some("Acme"), Some("Platform Engineer"), Some("Rust required."));
+    let (rust_pipeline, rust_scan) = evaluated_job_with_requirements(
+        &rust_job,
+        "https://example.org/jobs/pages-rust",
+        vec![RequirementMatch {
+            requirement: "Rust".into(),
+            importance: Importance::Critical,
+            matched: Match::Strong,
+            evidence: "cv-evidence-canary".into(),
+        }],
+    )
+    .await?;
+    knowledge_actions::replace(&catalog, &rust_pipeline, &rust_scan, &rust_job, Some(&[]), true).await?;
+
+    let kube_job = job_with_company(
+        Some("Cedar"),
+        Some("Systems Engineer"),
+        Some("K8s and Kubernetes required."),
+    );
+    indexed_job(&catalog, &kube_job, "https://example.org/jobs/pages-kube").await?;
+
+    let mut pending_job = job_with_company(
+        Some("Acme"),
+        Some("Platform Engineer"),
+        Some("Experience with OpenTofu is a plus."),
+    );
+    pending_job.raw_text = "raw-raw-canary".into();
+    pending_job.extra.insert("secret_extra".into(), json!("extra-canary"));
+    let observation = [Observation {
+        term: "OpenTofu".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Preferred,
+        evidence: "Experience with OpenTofu is a plus.".into(),
+    }];
+    let (pending_pipeline, pending_scan) =
+        evaluated_job(&pending_job, "https://example.org/jobs/pages-pending").await?;
+    knowledge_actions::replace(
+        &catalog,
+        &pending_pipeline,
+        &pending_scan,
+        &pending_job,
+        Some(&observation),
+        true,
+    )
+    .await?;
+
+    let alias_page = app
+        .get("/admin/knowledge-vault?q=k8s")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    alias_page.equals("topics.0.name", "Kubernetes").has_count("topics", 1);
+    let kube_topics = topics_prop(&alias_page);
+    assert_eq!(
+        kube_topics.iter().filter(|topic| topic["name"] == "Kubernetes").count(),
+        1
+    );
+
+    let kube_id = catalog.lookup("Kubernetes").unwrap().id;
+    let kube_show = app
+        .get(format!("/admin/knowledge-vault/topics/{kube_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    kube_show.has_count("evidence", 1);
+
+    let all_postgres = app
+        .get("/admin/knowledge-vault?scope=all&q=postgres")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    all_postgres
+        .has_count("topics", 1)
+        .equals("topics.0.name", "PostgreSQL")
+        .equals("topics.0.counts.postings", 0)
+        .equals("topics.0.counts.companies", 0);
+    let demand_postgres = app
+        .get("/admin/knowledge-vault?q=postgres")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    demand_postgres.has_count("topics", 0);
+
+    for url in [
+        "/admin/knowledge-vault?q=opentofu",
+        "/admin/knowledge-vault?scope=all&q=opentofu",
+    ] {
+        let pending_search = app.get(url).acting_as(&admin).await.assert_ok().assert_inertia();
+        pending_search.has_count("topics", 0);
+    }
+    let suggestions = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(suggestions.page().component.as_str(), "admin/Knowledge/Suggestions");
+    suggestions
+        .equals("pending_count", 1)
+        .has_count("suggestions", 1)
+        .equals("suggestions.0.name", "OpenTofu")
+        .equals("suggestions.0.category", "Infrastructure")
+        .equals("suggestions.0.counts.postings", 1)
+        .equals("suggestions.0.decisions", json!(["accept", "merge", "dismiss"]));
+
+    let search = app
+        .get("/admin/knowledge-vault?q=zzzzznomatch")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    search.has_count("topics", 0).equals("pagination.total", 0);
+    let empty_search = app
+        .get("/admin/knowledge-vault?q=")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert!(!topics_prop(&empty_search).is_empty());
+    empty_search.equals("filters.q", "");
+
+    app.get("/admin/knowledge-vault")
+        .await
+        .assert_redirect_to("/admin/login");
+    app.get("/admin/knowledge-vault/suggestions")
+        .await
+        .assert_redirect_to("/admin/login");
+    app.get(format!("/admin/knowledge-vault/topics/{rust_id}"))
+        .await
+        .assert_redirect_to("/admin/login");
+
+    app.get("/admin/knowledge-vault")
+        .acting_as(&member)
+        .await
+        .assert_status(404);
+    app.get("/admin/knowledge-vault/suggestions")
+        .acting_as(&member)
+        .await
+        .assert_status(404);
+    app.get(format!("/admin/knowledge-vault/topics/{rust_id}"))
+        .acting_as(&member)
+        .await
+        .assert_status(404);
+    app.get("/admin/knowledge-vault/topics/999999999")
+        .acting_as(&admin)
+        .await
+        .assert_status(404);
+
+    let disabled = disabled_knowledge_app();
+    disabled
+        .get("/admin/knowledge-vault")
+        .acting_as(&admin)
+        .await
+        .assert_status(404);
+    disabled
+        .get("/admin/login")
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("knowledge_vault", false);
+
+    app.get("/admin")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("knowledge_vault", true);
+    app.get("/admin")
+        .acting_as(&member)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("knowledge_vault", false);
+    app.get("/admin/login")
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("knowledge_vault", false);
+
+    for path in [
+        "/admin/knowledge-vault".to_string(),
+        format!("/admin/knowledge-vault/topics/{rust_id}"),
+        format!("/admin/knowledge-vault/topics/{kube_id}"),
+        "/admin/knowledge-vault/suggestions".to_string(),
+    ] {
+        let response = app.get(&path).acting_as(&admin).await.assert_ok().assert_inertia();
+        let serialized_props = serde_json::to_string(&response.page().props)?;
+        assert!(!serialized_props.contains("cv-evidence-canary"), "{path}");
+        assert!(!serialized_props.contains("raw-raw-canary"), "{path}");
+        assert!(!serialized_props.contains("extra-canary"), "{path}");
+    }
+
+    Pipeline::find_or_fail(pending_pipeline.id).await?.delete().await?;
+    let page = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    page.equals("pending_count", 0).has_count("suggestions", 0);
+
+    let index_remaining = app
+        .get("/admin/knowledge-vault")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    index_remaining.equals("remaining", 0).equals("pending_count", 0);
+
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_pages_boundaries(app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let admin = User::factory().admin().create().await?;
+
+    let unicode_job = job_with_company(
+        Some("  Äcme  GmbH "),
+        Some("SENIOR   ÉCOLE ENGINEER"),
+        Some("Rust required."),
+    );
+    indexed_job(&catalog, &unicode_job, "https://example.org/jobs/pages-unicode").await?;
+    let backend_job = job_with_company(Some("Acme"), Some("Backend Engineer"), Some("Rust required."));
+    indexed_job(
+        &catalog,
+        &backend_job,
+        "https://example.org/jobs/pages-boundary-backend",
+    )
+    .await?;
+
+    let lenient = app
+        .get("/admin/knowledge-vault?scope=bogus&page=abc")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    lenient.equals("filters.scope", "demand").equals("pagination.page", 1);
+
+    let unicode_filter = app
+        .get("/admin/knowledge-vault?company=%C3%84cme%20%20GmbH&role=%C3%89COLE&page=0")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    unicode_filter
+        .has_count("topics", 1)
+        .equals("topics.0.name", "Rust")
+        .equals("topics.0.counts.postings", 1)
+        .equals("topics.0.counts.companies", 1)
+        .equals("filters.company", "Äcme  GmbH")
+        .equals("filters.role", "ÉCOLE")
+        .equals("pagination.page", 1);
+
+    let case_filter = app
+        .get("/admin/knowledge-vault?company=ACME&role=BACKEND")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    case_filter
+        .equals("topics.0.counts.postings", 1)
+        .equals("topics.0.counts.companies", 1);
+
+    for query in ["%25", "_", "rust%25"] {
+        let page = app
+            .get(format!("/admin/knowledge-vault?q={query}"))
+            .acting_as(&admin)
+            .await
+            .assert_ok()
+            .assert_inertia();
+        page.has_count("topics", 0);
+    }
+
+    let docker_job = job_with_company(Some("Acme"), Some("Platform Engineer"), Some("Docker required."));
+    let (docker_pipeline, _) = indexed_job(&catalog, &docker_job, "https://example.org/jobs/pages-docker").await?;
+    let docker_id = catalog.lookup("Docker").unwrap().id;
+    let decision = "excluded";
+    let pipeline_id = docker_pipeline.id;
+    let topic_id = docker_id;
+    db::query!(
+        "UPDATE knowledge_topic_pipeline SET decision = {decision} WHERE pipeline_id = {pipeline_id} AND topic_id = {topic_id}"
+    )
+    .update()
+    .await?;
+    let docker_show = app
+        .get(format!("/admin/knowledge-vault/topics/{docker_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    docker_show.equals("topic.counts.postings", 0).has_count("evidence", 0);
+    let docker_demand = app
+        .get("/admin/knowledge-vault?q=docker")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    docker_demand.has_count("topics", 0);
+    let docker_all = app
+        .get("/admin/knowledge-vault?scope=all&q=docker")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    docker_all.has_count("topics", 1).equals("topics.0.counts.postings", 0);
+
+    let go_job = job_with_company(Some("Acme"), Some("Backend Engineer"), Some("Go"));
+    let (go_pipeline, _) = indexed_job(&catalog, &go_job, "https://example.org/jobs/pages-go").await?;
+    let go_id = catalog.lookup("Go").unwrap().id;
+    let go_extraction = extraction_for(go_pipeline.id).await?.unwrap();
+    let go_show = app
+        .get(format!("/admin/knowledge-vault/topics/{go_id}?page=0"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    go_show
+        .equals("topic.counts.postings", 0)
+        .equals("pagination.page", 1)
+        .has_count("evidence", 0);
+    knowledge_actions::resolve(
+        go_id,
+        go_pipeline.id,
+        go_extraction.id,
+        knowledge_actions::Decision::Required,
+    )
+    .await?;
+    let go_resolved = app
+        .get(format!("/admin/knowledge-vault/topics/{go_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    go_resolved
+        .equals("topic.counts.postings", 1)
+        .equals("topic.counts.required", 1)
+        .has_count("evidence", 1)
+        .equals("evidence.0.intent", "required");
+
+    let cpp_job = job_with_company(
+        Some("Acme"),
+        Some("Systems Engineer"),
+        Some("Requirements:\n• C++17 or C# required"),
+    );
+    indexed_job(&catalog, &cpp_job, "https://example.org/jobs/pages-cpp").await?;
+    let cpp_id = catalog.lookup("C++").unwrap().id;
+    let cpp_show = app
+        .get(format!("/admin/knowledge-vault/topics/{cpp_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let props = cpp_show.page().props.clone();
+    let passage = &props["evidence"][0]["passages"][0];
+    assert_eq!(
+        passage
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<HashSet<_>>(),
+        HashSet::from(["heading", "quote", "version", "group"])
+    );
+    assert_eq!(passage["heading"], json!("Requirements:"));
+    assert_eq!(passage["quote"], json!("C++17 or C# required"));
+    assert_eq!(passage["version"], json!("17"));
+    assert_eq!(passage["group"], json!("C++17 or C#"));
+    let serialized = serde_json::to_string(&props)?;
+    for forbidden in ["excerpt", "span", "payload", "evaluation", "claims", "raw_text"] {
+        assert!(!serialized.contains(forbidden), "{forbidden}");
+    }
+
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_pages_suggestions(app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let admin = User::factory().admin().create().await?;
+    let go_id = catalog.lookup("Go").unwrap().id;
+
+    for (index, company) in ["Acme", "Globex"].into_iter().enumerate() {
+        let job = job_with_company(
+            Some(company),
+            Some("Platform Engineer"),
+            Some("Experience with OpenTofu is a plus."),
+        );
+        let observation = [Observation {
+            term: "OpenTofu".into(),
+            category: "Infrastructure".into(),
+            intent: Intent::Preferred,
+            evidence: "Experience with OpenTofu is a plus.".into(),
+        }];
+        let (pipeline, scan) = evaluated_job(&job, &format!("https://example.org/jobs/pages-suggest-{index}")).await?;
+        knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&observation), true).await?;
+    }
+    let open_tofu = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("OpenTofu"))
+        .await?
+        .expect("OpenTofu suggestion");
+
+    let page = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    page.equals("pending_count", 1)
+        .has_count("suggestions", 1)
+        .equals("suggestions.0.id", open_tofu.id)
+        .equals("suggestions.0.name", "OpenTofu")
+        .equals("suggestions.0.category", "Infrastructure")
+        .equals("suggestions.0.counts.postings", 2)
+        .equals("suggestions.0.counts.companies", 2)
+        .equals("suggestions.0.counts.preferred", 2)
+        .equals("suggestions.0.excerpts.0.quote", "Experience with OpenTofu is a plus.")
+        .equals("suggestions.0.excerpts.0.intent", "preferred");
+
+    let search = app
+        .get("/admin/knowledge-vault/suggestions?q=kubernetes")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    search
+        .has_count("merge_targets", 1)
+        .equals("merge_targets.0.name", "Kubernetes");
+    let alias_search = app
+        .get("/admin/knowledge-vault/suggestions?q=k8s")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    alias_search
+        .has_count("merge_targets", 1)
+        .equals("merge_targets.0.name", "Kubernetes");
+
+    let go_job = job_with_company(Some("Acme"), Some("Backend Engineer"), Some("Go"));
+    let (go_pipeline, _) = indexed_job(&catalog, &go_job, "https://example.org/jobs/pages-suggest-go").await?;
+    let go_extraction = extraction_for(go_pipeline.id).await?.unwrap();
+    let with_dispute = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    with_dispute
+        .equals("pending_count", 2)
+        .has_count("suggestions", 1)
+        .has_count("disputes", 1)
+        .equals("disputes.0.topic_id", go_id)
+        .equals("disputes.0.pipeline_id", go_pipeline.id)
+        .equals("disputes.0.extraction_id", go_extraction.id)
+        .equals("disputes.0.intent", "review")
+        .equals(
+            "disputes.0.decisions",
+            json!(["required", "alternative", "preferred", "responsibility", "excluded"]),
+        )
+        .equals("disputes.0.excerpts.0.quote", "Go");
+
+    knowledge_actions::resolve(
+        go_id,
+        go_pipeline.id,
+        go_extraction.id,
+        knowledge_actions::Decision::Preferred,
+    )
+    .await?;
+    let resolved = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    resolved.equals("pending_count", 1).has_count("disputes", 0);
+    let go_counts = app
+        .get("/admin/knowledge-vault?q=go")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    go_counts
+        .has_count("topics", 1)
+        .equals("topics.0.name", "Go")
+        .equals("topics.0.counts.postings", 1)
+        .equals("topics.0.counts.preferred", 1);
+
+    Ok(())
+}

@@ -1,10 +1,35 @@
+use laravel::inertia::{self, Page};
 use laravel::prelude::*;
 use laravel::validation::InvalidInput;
 
 use crate::actions::knowledge::{self, Review};
 use crate::http::handlers::admin::ensure_knowledge_access;
-use crate::http::handlers::admin::requests::knowledge::UpdateSuggestion;
+use crate::http::handlers::admin::requests::knowledge::{KnowledgeQuery, UpdateSuggestion};
 use crate::models::User;
+use crate::support::knowledge as knowledge_pages;
+
+pub async fn index(
+    Authenticated(user): Authenticated<User>,
+    Query(query): Query<KnowledgeQuery>,
+) -> laravel::Result<Page> {
+    ensure_knowledge_access(&user)?;
+    let page = knowledge_pages::suggestions(&query).await?;
+
+    Ok(inertia::render(
+        "admin/Knowledge/Suggestions",
+        inertia::props! {
+            filters => page.filters,
+            remaining => page.remaining,
+            pending_count => page.pending_count,
+            navigation => page.navigation,
+            suggestions => page.suggestions,
+            disputes => page.disputes,
+            merge_targets => page.merge_targets,
+            pagination => page.pagination,
+            dispute_pagination => page.dispute_pagination,
+        },
+    ))
+}
 
 pub async fn update(
     Params(topic_id): Params<i64>,
