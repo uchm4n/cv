@@ -1,9 +1,11 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vite-plus/test';
 
-import type { TopicCounts, TopicSummary } from '@/types';
+import type { KnowledgeFilters, Pagination, TopicCounts, TopicSummary } from '@/types';
 
+import { KnowledgePagination } from './GuideLayout';
 import TopicList from './TopicList';
+import { knowledgeHref } from './types';
 
 function topic(overrides: Partial<TopicSummary> = {}): TopicSummary {
     const counts: TopicCounts = {
@@ -144,5 +146,107 @@ describe('TopicList', () => {
         );
 
         expect(html).toContain('/admin/knowledge-vault/topics/1?company=Acme');
+    });
+});
+
+const filters: KnowledgeFilters = {
+    q: 'rust',
+    category: 'Languages',
+    company: 'Acme',
+    role: 'Backend',
+    scope: 'all',
+};
+
+const paginationPath = '/admin/knowledge-vault/suggestions';
+
+function pagination(overrides: Partial<Pagination> = {}): Pagination {
+    return {
+        page: 1,
+        per_page: 25,
+        total: 60,
+        last_page: 3,
+        ...overrides,
+    };
+}
+
+function paginationHrefs(html: string): string[] {
+    return [...html.matchAll(/<a[^>]*href="([^"]+)"[^>]*>/g)].map((match) => match[1].replaceAll('&amp;', '&'));
+}
+
+describe('Knowledge pagination', () => {
+    it('keeps page and dispute_page independent while preserving filters', () => {
+        const resetPage = new URL(
+            knowledgeHref(paginationPath, filters, { page: 1, dispute_page: 3 }),
+            'http://localhost',
+        );
+        const resetDisputePage = new URL(
+            knowledgeHref(paginationPath, filters, { page: 2, dispute_page: 1 }),
+            'http://localhost',
+        );
+
+        expect(resetPage.searchParams.has('page')).toBe(false);
+        expect(resetPage.searchParams.get('dispute_page')).toBe('3');
+        expect(resetPage.searchParams.get('q')).toBe('rust');
+        expect(resetPage.searchParams.get('category')).toBe('Languages');
+        expect(resetPage.searchParams.get('company')).toBe('Acme');
+        expect(resetPage.searchParams.get('role')).toBe('Backend');
+        expect(resetPage.searchParams.get('scope')).toBe('all');
+
+        expect(resetDisputePage.searchParams.get('page')).toBe('2');
+        expect(resetDisputePage.searchParams.has('dispute_page')).toBe(false);
+        expect(resetDisputePage.searchParams.get('company')).toBe('Acme');
+        expect(resetDisputePage.searchParams.get('role')).toBe('Backend');
+    });
+
+    it('renders suggestions Next on page without forcing dispute_page', () => {
+        const html = renderToStaticMarkup(
+            <KnowledgePagination
+                pagination={pagination()}
+                path={paginationPath}
+                filters={filters}
+                label="Pending subjects pages"
+                pageParam="page"
+            />,
+        );
+        const next = new URL(paginationHrefs(html)[0], 'http://localhost');
+
+        expect(next.searchParams.get('page')).toBe('2');
+        expect(next.searchParams.has('dispute_page')).toBe(false);
+        expect(next.searchParams.get('q')).toBe('rust');
+        expect(next.searchParams.get('scope')).toBe('all');
+    });
+
+    it('preserves the other list page independently in both directions', () => {
+        const suggestionsHtml = renderToStaticMarkup(
+            <KnowledgePagination
+                pagination={pagination()}
+                path={paginationPath}
+                filters={filters}
+                label="Pending subjects pages"
+                pageParam="page"
+                otherPages={{ dispute_page: 3 }}
+            />,
+        );
+        const nextSuggestions = new URL(paginationHrefs(suggestionsHtml)[0], 'http://localhost');
+
+        expect(nextSuggestions.searchParams.get('page')).toBe('2');
+        expect(nextSuggestions.searchParams.get('dispute_page')).toBe('3');
+
+        const disputesHtml = renderToStaticMarkup(
+            <KnowledgePagination
+                pagination={pagination({ page: 2 })}
+                path={paginationPath}
+                filters={filters}
+                label="Matches to review pages"
+                pageParam="dispute_page"
+                otherPages={{ page: 2 }}
+            />,
+        );
+        const disputeHrefs = paginationHrefs(disputesHtml).map((href) => new URL(href, 'http://localhost'));
+
+        expect(disputeHrefs[0].searchParams.get('page')).toBe('2');
+        expect(disputeHrefs[0].searchParams.has('dispute_page')).toBe(false);
+        expect(disputeHrefs[1].searchParams.get('page')).toBe('2');
+        expect(disputeHrefs[1].searchParams.get('dispute_page')).toBe('3');
     });
 });

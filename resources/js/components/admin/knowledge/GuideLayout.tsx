@@ -43,25 +43,39 @@ const paginationLinkClass =
 const paginationDisabledClass =
     'inline-flex items-center rounded-md border border-border/60 px-3 py-1.5 text-sm leading-5 font-medium text-muted-foreground/60';
 
+type PaginationParam = 'page' | 'dispute_page';
+
 export function KnowledgePagination({
     pagination,
     path,
     filters,
     label,
     includeQ = true,
+    pageParam = 'page',
+    otherPages,
 }: {
     pagination: Pagination;
     path: string;
     filters: KnowledgeFilters;
     label: string;
     includeQ?: boolean;
+    pageParam?: PaginationParam;
+    otherPages?: Partial<Record<PaginationParam, number>>;
 }) {
     if (pagination.last_page <= 1) {
         return null;
     }
 
-    const previousHref = knowledgeHref(path, filters, { includeQ, page: pagination.page - 1 });
-    const nextHref = knowledgeHref(path, filters, { includeQ, page: pagination.page + 1 });
+    function pageHref(targetPage: number): string {
+        return knowledgeHref(path, filters, {
+            includeQ,
+            page: pageParam === 'page' ? targetPage : otherPages?.page,
+            dispute_page: pageParam === 'dispute_page' ? targetPage : otherPages?.dispute_page,
+        });
+    }
+
+    const previousHref = pageHref(pagination.page - 1);
+    const nextHref = pageHref(pagination.page + 1);
 
     return (
         <nav

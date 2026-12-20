@@ -693,6 +693,8 @@ export default function KnowledgeSuggestions({
                             path={suggestionsPath}
                             filters={filters}
                             label="Pending subjects pages"
+                            pageParam="page"
+                            otherPages={{ dispute_page: dispute_pagination.page }}
                         />
                     </>
                 ) : (
@@ -735,6 +737,8 @@ export default function KnowledgeSuggestions({
                             path={suggestionsPath}
                             filters={filters}
                             label="Matches to review pages"
+                            pageParam="dispute_page"
+                            otherPages={{ page: pagination.page }}
                         />
                     </>
                 ) : (

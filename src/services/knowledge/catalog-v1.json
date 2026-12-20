@@ -1,116 +1,140 @@
 [
-  {
-    "category": "Languages",
-    "topics": [
-      {
-        "key": "rust",
-        "name": "Rust",
-        "aliases": ["Rustlang"],
-        "children": ["ownership", "lifetimes", "async programming", "postgresql"],
-        "resources": [
-          {"kind": "Book", "title": "The Rust Programming Language", "url": "https://doc.rust-lang.org/book/"},
-          {"kind": "Tutorial", "title": "Rust by Example", "url": "https://doc.rust-lang.org/rust-by-example/"},
-          {"kind": "Docs", "title": "Standard library", "url": "https://doc.rust-lang.org/std/"}
+    {
+        "category": "Languages",
+        "topics": [
+            {
+                "key": "rust",
+                "name": "Rust",
+                "aliases": ["Rustlang"],
+                "children": ["ownership", "lifetimes", "async programming", "postgresql"],
+                "resources": [
+                    {
+                        "kind": "Book",
+                        "title": "The Rust Programming Language",
+                        "url": "https://doc.rust-lang.org/book/"
+                    },
+                    {
+                        "kind": "Tutorial",
+                        "title": "Rust by Example",
+                        "url": "https://doc.rust-lang.org/rust-by-example/"
+                    },
+                    { "kind": "Docs", "title": "Standard library", "url": "https://doc.rust-lang.org/std/" }
+                ]
+            },
+            { "key": "ownership", "name": "Ownership" },
+            { "key": "lifetimes", "name": "Lifetimes" },
+            { "key": "async programming", "name": "Async programming", "children": ["tokio"] },
+            {
+                "key": "python",
+                "name": "Python",
+                "children": ["python fundamentals", "postgresql"],
+                "resources": [{ "kind": "Tutorial", "title": "Python", "url": "https://docs.python.org/3/tutorial/" }]
+            },
+            { "key": "python fundamentals", "name": "Python fundamentals" },
+            {
+                "key": "go",
+                "name": "Go",
+                "aliases": ["Golang"],
+                "resources": [
+                    {
+                        "kind": "Tutorial",
+                        "title": "Getting started with Go",
+                        "url": "https://go.dev/doc/tutorial/getting-started"
+                    }
+                ]
+            },
+            { "key": "c", "name": "C" },
+            { "key": "c++", "name": "C++" },
+            { "key": "c#", "name": "C#" },
+            { "key": "r", "name": "R" },
+            { "key": "java", "name": "Java" },
+            { "key": "javascript", "name": "JavaScript", "aliases": ["JS"] }
         ]
-      },
-      {"key": "ownership", "name": "Ownership"},
-      {"key": "lifetimes", "name": "Lifetimes"},
-      {"key": "async programming", "name": "Async programming", "children": ["tokio"]},
-      {
-        "key": "python",
-        "name": "Python",
-        "children": ["python fundamentals", "postgresql"],
-        "resources": [
-          {"kind": "Tutorial", "title": "Python", "url": "https://docs.python.org/3/tutorial/"}
+    },
+    {
+        "category": "Frameworks and runtimes",
+        "topics": [
+            { "key": "laravel", "name": "Laravel", "children": ["queues", "postgresql"] },
+            {
+                "key": "queues",
+                "name": "Queues",
+                "resources": [
+                    {
+                        "kind": "Docs",
+                        "title": "Laravel for Rust queues",
+                        "url": "https://laravel.com/rust/docs/queues"
+                    },
+                    { "kind": "Docs", "title": "Laravel PHP queues", "url": "https://laravel.com/php/docs/queues" }
+                ]
+            },
+            {
+                "key": "tokio",
+                "name": "Tokio",
+                "resources": [{ "kind": "Tutorial", "title": "Tokio", "url": "https://tokio.rs/tokio/tutorial" }]
+            },
+            { "key": "node.js", "name": "Node.js", "aliases": ["NodeJS"] },
+            { "key": ".net", "name": ".NET" }
         ]
-      },
-      {"key": "python fundamentals", "name": "Python fundamentals"},
-      {
-        "key": "go",
-        "name": "Go",
-        "aliases": ["Golang"],
-        "resources": [
-          {"kind": "Tutorial", "title": "Getting started with Go", "url": "https://go.dev/doc/tutorial/getting-started"}
+    },
+    {
+        "category": "Databases",
+        "topics": [
+            {
+                "key": "postgresql",
+                "name": "PostgreSQL",
+                "aliases": ["Postgres"],
+                "resources": [
+                    {
+                        "kind": "Tutorial",
+                        "title": "PostgreSQL",
+                        "url": "https://www.postgresql.org/docs/current/tutorial.html"
+                    }
+                ]
+            }
         ]
-      },
-      {"key": "c", "name": "C"},
-      {"key": "c++", "name": "C++"},
-      {"key": "c#", "name": "C#"},
-      {"key": "r", "name": "R"},
-      {"key": "java", "name": "Java"},
-      {"key": "javascript", "name": "JavaScript", "aliases": ["JS"]}
-    ]
-  },
-  {
-    "category": "Frameworks and runtimes",
-    "topics": [
-      {"key": "laravel", "name": "Laravel", "children": ["queues", "postgresql"]},
-      {
-        "key": "queues",
-        "name": "Queues",
-        "resources": [
-          {"kind": "Docs", "title": "Laravel for Rust queues", "url": "https://laravel.com/rust/docs/queues"},
-          {"kind": "Docs", "title": "Laravel PHP queues", "url": "https://laravel.com/php/docs/queues"}
+    },
+    {
+        "category": "Infrastructure",
+        "topics": [
+            {
+                "key": "kubernetes",
+                "name": "Kubernetes",
+                "aliases": ["K8s"],
+                "resources": [
+                    {
+                        "kind": "Docs",
+                        "title": "Kubernetes overview",
+                        "url": "https://kubernetes.io/docs/concepts/overview/"
+                    }
+                ]
+            },
+            { "key": "docker", "name": "Docker" }
         ]
-      },
-      {
-        "key": "tokio",
-        "name": "Tokio",
-        "resources": [
-          {"kind": "Tutorial", "title": "Tokio", "url": "https://tokio.rs/tokio/tutorial"}
+    },
+    {
+        "category": "Engineering practices",
+        "topics": [
+            { "key": "ci/cd", "name": "CI/CD" },
+            { "key": "machine learning", "name": "Machine Learning" }
         ]
-      },
-      {"key": "node.js", "name": "Node.js", "aliases": ["NodeJS"]},
-      {"key": ".net", "name": ".NET"}
-    ]
-  },
-  {
-    "category": "Databases",
-    "topics": [
-      {
-        "key": "postgresql",
-        "name": "PostgreSQL",
-        "aliases": ["Postgres"],
-        "resources": [
-          {"kind": "Tutorial", "title": "PostgreSQL", "url": "https://www.postgresql.org/docs/current/tutorial.html"}
+    },
+    {
+        "category": "Professional skills",
+        "topics": [
+            {
+                "key": "mentoring",
+                "name": "Mentoring",
+                "aliases": ["Mentor"],
+                "resources": [
+                    {
+                        "kind": "Docs",
+                        "title": "Writing review comments",
+                        "url": "https://google.github.io/eng-practices/review/reviewer/comments.html"
+                    }
+                ]
+            },
+            { "key": "stakeholder communication", "name": "Stakeholder communication" }
         ]
-      }
-    ]
-  },
-  {
-    "category": "Infrastructure",
-    "topics": [
-      {
-        "key": "kubernetes",
-        "name": "Kubernetes",
-        "aliases": ["K8s"],
-        "resources": [
-          {"kind": "Docs", "title": "Kubernetes overview", "url": "https://kubernetes.io/docs/concepts/overview/"}
-        ]
-      },
-      {"key": "docker", "name": "Docker"}
-    ]
-  },
-  {
-    "category": "Engineering practices",
-    "topics": [
-      {"key": "ci/cd", "name": "CI/CD"},
-      {"key": "machine learning", "name": "Machine Learning"}
-    ]
-  },
-  {
-    "category": "Professional skills",
-    "topics": [
-      {
-        "key": "mentoring",
-        "name": "Mentoring",
-        "aliases": ["Mentor"],
-        "resources": [
-          {"kind": "Docs", "title": "Writing review comments", "url": "https://google.github.io/eng-practices/review/reviewer/comments.html"}
-        ]
-      },
-      {"key": "stakeholder communication", "name": "Stakeholder communication"}
-    ]
-  },
-  {"category": "Other", "topics": []}
+    },
+    { "category": "Other", "topics": [] }
 ]

@@ -1,404 +1,470 @@
 {
-  "cases": [
-    {
-      "id": "acme-platform-engineer",
-      "title": "Platform Engineer",
-      "description": "Rust or Go required. K8s is a plus.",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "alternative", "quote": "Rust or Go required." },
-        { "name": "Go", "intent": "alternative", "quote": "Rust or Go required." },
-        { "name": "Kubernetes", "intent": "preferred", "quote": "K8s is a plus." }
-      ]
-    },
-    {
-      "id": "acme-backend-engineer",
-      "title": "Backend Engineer",
-      "description": "Rust required. Mentor junior engineers.",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "required", "quote": "Rust required." },
-        { "name": "Mentoring", "intent": "responsibility", "quote": "Mentor junior engineers." }
-      ]
-    },
-    {
-      "id": "cedar-systems-engineer",
-      "title": "Systems Engineer",
-      "description": "Rust required. Kubernetes (K8s) required. No prior Go experience necessary.",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "required", "quote": "Rust required." },
-        { "name": "Kubernetes", "intent": "required", "quote": "Kubernetes (K8s) required." },
-        { "name": "Go", "intent": "excluded", "quote": "No prior Go experience necessary." }
-      ]
-    },
-    {
-      "id": "office-manager-negative",
-      "title": "Office Manager",
-      "description": "About us\nWe go the extra mile for every client and keep the office running smoothly.\nResponsibilities\n• Coordinate calendars, supplies, and visitor badges\n• Communicate clearly with facilities partners\nBenefits\n• Free lunch on Fridays\n• Paid volunteer days",
-      "hints": [],
-      "expected": []
-    },
-    {
-      "id": "manufacturing-technician-negative",
-      "title": "Manufacturing Technician",
-      "description": "Responsibilities\n• Apply rust prevention treatment to metal components\n• Support R&D testing for new coatings\n• Maintain a clean and safe workshop",
-      "hints": [],
-      "expected": []
-    },
-    {
-      "id": "program-manager-negative",
-      "title": "Program Manager",
-      "description": "About the role\nLead cross-functional programs and report risks to leadership. If priorities shift, we move to plan C.\nBenefits\n• Flexible schedule\n• Paid time off",
-      "hints": [],
-      "expected": []
-    },
-    {
-      "id": "content-writer-negative",
-      "title": "Content Writer",
-      "description": "Write clear articles and newsletters for our community. We value curiosity, kindness, and attention to detail. A bachelor's degree in English or a related field is preferred.",
-      "hints": [],
-      "expected": []
-    },
-    {
-      "id": "nested-punctuation",
-      "title": "Senior Backend Engineer",
-      "description": "Requirements:\n• C++17 or C# required\n• .NET 8 and Node.js preferred\n• PostgreSQL (including Postgres 16) required",
-      "hints": [],
-      "expected": [
-        { "name": "C++", "intent": "alternative", "quote": "C++17 or C# required" },
-        { "name": "C#", "intent": "alternative", "quote": "C++17 or C# required" },
-        { "name": ".NET", "intent": "preferred", "quote": ".NET 8 and Node.js preferred" },
-        { "name": "Node.js", "intent": "preferred", "quote": ".NET 8 and Node.js preferred" },
-        { "name": "PostgreSQL", "intent": "required", "quote": "PostgreSQL (including Postgres 16) required" }
-      ]
-    },
-    {
-      "id": "alternatives-requirements",
-      "title": "Software Engineer",
-      "description": "Requirements:\n• Python or JavaScript required\n• PostgreSQL and Docker preferred",
-      "hints": [],
-      "expected": [
-        { "name": "Python", "intent": "alternative", "quote": "Python or JavaScript required" },
-        { "name": "JavaScript", "intent": "alternative", "quote": "Python or JavaScript required" },
-        { "name": "PostgreSQL", "intent": "preferred", "quote": "PostgreSQL and Docker preferred" },
-        { "name": "Docker", "intent": "preferred", "quote": "PostgreSQL and Docker preferred" }
-      ]
-    },
-    {
-      "id": "flat-comma-list",
-      "title": "Data Analyst",
-      "description": "PostgreSQL, Machine Learning, and CI/CD required. Docker preferred.",
-      "hints": [],
-      "expected": [
-        { "name": "PostgreSQL", "intent": "required", "quote": "PostgreSQL, Machine Learning, and CI/CD required." },
-        { "name": "Machine Learning", "intent": "required", "quote": "PostgreSQL, Machine Learning, and CI/CD required." },
-        { "name": "CI/CD", "intent": "required", "quote": "PostgreSQL, Machine Learning, and CI/CD required." },
-        { "name": "Docker", "intent": "preferred", "quote": "Docker preferred." }
-      ]
-    },
-    {
-      "id": "structured-headings",
-      "title": "Platform Engineer",
-      "description": "Requirements:\n• Rust\n• PostgreSQL\nNice to have\n• Kubernetes\n• Docker\nResponsibilities\n• Mentor junior engineers\n• Own stakeholder communication",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "required", "quote": "Rust" },
-        { "name": "PostgreSQL", "intent": "required", "quote": "PostgreSQL" },
-        { "name": "Kubernetes", "intent": "preferred", "quote": "Kubernetes" },
-        { "name": "Docker", "intent": "preferred", "quote": "Docker" },
-        { "name": "Mentoring", "intent": "responsibility", "quote": "Mentor junior engineers" },
-        { "name": "Stakeholder communication", "intent": "responsibility", "quote": "Own stakeholder communication" }
-      ]
-    },
-    {
-      "id": "benefits-and-mention",
-      "title": "Backend Engineer",
-      "description": "Requirements:\n• Rust required\nBenefits:\n• You will receive mentoring from senior engineers.\n• Kubernetes training budget",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "required", "quote": "Rust required" },
-        { "name": "Mentoring", "intent": "mention", "quote": "You will receive mentoring from senior engineers." },
-        { "name": "Kubernetes", "intent": "mention", "quote": "Kubernetes training budget" }
-      ]
-    },
-    {
-      "id": "nontechnical-duties",
-      "title": "Engineering Manager",
-      "description": "Responsibilities:\n• Mentor junior engineers and review their designs\n• Lead stakeholder communication across product teams\n• Coordinate quarterly planning sessions",
-      "hints": [],
-      "expected": [
-        { "name": "Mentoring", "intent": "responsibility", "quote": "Mentor junior engineers and review their designs" },
-        { "name": "Stakeholder communication", "intent": "responsibility", "quote": "Lead stakeholder communication across product teams" }
-      ]
-    },
-    {
-      "id": "unfamiliar-skills-hints",
-      "title": "Infrastructure Engineer",
-      "description": "Requirements:\n• OpenTofu required\n• Kubernetes preferred\nNice to have\n• Terraform",
-      "hints": [
-        { "term": "OpenTofu", "category": "Infrastructure", "intent": "required", "evidence": "OpenTofu required" },
-        { "term": "Terraform", "category": "Infrastructure", "intent": "preferred", "evidence": "Terraform" }
-      ],
-      "expected": [
-        { "name": "OpenTofu", "intent": "required", "quote": "OpenTofu required" },
-        { "name": "Kubernetes", "intent": "preferred", "quote": "Kubernetes preferred" },
-        { "name": "Terraform", "intent": "preferred", "quote": "Terraform" }
-      ]
-    },
-    {
-      "id": "unfamiliar-hint-preferred-sentence",
-      "title": "Site Reliability Engineer",
-      "description": "Requirements:\n• Docker required\nPreferred:\n• Experience with OpenTofu is a plus.",
-      "hints": [
-        { "term": "OpenTofu", "category": "Infrastructure", "intent": "preferred", "evidence": "Experience with OpenTofu is a plus." }
-      ],
-      "expected": [
-        { "name": "Docker", "intent": "required", "quote": "Docker required" },
-        { "name": "OpenTofu", "intent": "preferred", "quote": "Experience with OpenTofu is a plus." }
-      ]
-    },
-    {
-      "id": "unicode",
-      "title": "Ingénieur Plateforme",
-      "description": "🚀 Cafe\u0301 équipe — Requirements:\n• Rust (backend systems) required\n• Kubernetes (K8s) required\n• Python 3.12 preferred",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "required", "quote": "Rust (backend systems) required" },
-        { "name": "Kubernetes", "intent": "required", "quote": "Kubernetes (K8s) required" },
-        { "name": "Python", "intent": "preferred", "quote": "Python 3.12 preferred" }
-      ]
-    },
-    {
-      "id": "title-only-mention",
-      "title": "Rust Engineer",
-      "description": "We build reliable developer tools for teams around the world.",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "mention", "quote": "Rust Engineer" }
-      ]
-    },
-    {
-      "id": "title-and-description-aggregate",
-      "title": "Rust Engineer",
-      "description": "Requirements:\n• Rust\n• PostgreSQL preferred",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "required", "quote": "Rust" },
-        { "name": "PostgreSQL", "intent": "preferred", "quote": "PostgreSQL preferred" }
-      ]
-    },
-    {
-      "id": "historical-and-excluded",
-      "title": "Frontend Engineer",
-      "description": "Requirements:\n• Python required\nLegacy:\n• Node.js\n• Docker\nWe migrated away from JavaScript.",
-      "hints": [],
-      "expected": [
-        { "name": "Python", "intent": "required", "quote": "Python required" },
-        { "name": "Node.js", "intent": "excluded", "quote": "Node.js" },
-        { "name": "Docker", "intent": "excluded", "quote": "Docker" },
-        { "name": "JavaScript", "intent": "excluded", "quote": "We migrated away from JavaScript." }
-      ]
-    },
-    {
-      "id": "contradiction-review",
-      "title": "DevOps Engineer",
-      "description": "Requirements:\n• Kubernetes required\n• Kubernetes not required",
-      "hints": [],
-      "expected": [
-        { "name": "Kubernetes", "intent": "review", "quote": "Kubernetes not required" }
-      ]
-    },
-    {
-      "id": "exclusion-plus-preference",
-      "title": "Backend Engineer",
-      "description": "Requirements:\n• Rust required\n• No Docker experience required; Docker familiarity is a plus.",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "required", "quote": "Rust required" },
-        { "name": "Docker", "intent": "preferred", "quote": "Docker familiarity is a plus." }
-      ]
-    },
-    {
-      "id": "comma-list-prose",
-      "title": "Backend Developer",
-      "description": "We are looking for engineers with hands-on experience in Rust, PostgreSQL, and Docker. You will mentor junior engineers.",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "required", "quote": "We are looking for engineers with hands-on experience in Rust, PostgreSQL, and Docker." },
-        { "name": "PostgreSQL", "intent": "required", "quote": "We are looking for engineers with hands-on experience in Rust, PostgreSQL, and Docker." },
-        { "name": "Docker", "intent": "required", "quote": "We are looking for engineers with hands-on experience in Rust, PostgreSQL, and Docker." },
-        { "name": "Mentoring", "intent": "responsibility", "quote": "You will mentor junior engineers." }
-      ]
-    },
-    {
-      "id": "cloud-preferred",
-      "title": "Cloud Engineer",
-      "description": "Requirements:\n• Python\n• Docker preferred, Kubernetes a plus",
-      "hints": [],
-      "expected": [
-        { "name": "Python", "intent": "required", "quote": "Python" },
-        { "name": "Docker", "intent": "preferred", "quote": "Docker preferred" },
-        { "name": "Kubernetes", "intent": "preferred", "quote": "Kubernetes a plus" }
-      ]
-    },
-    {
-      "id": "alternative-comma-continuation",
-      "title": "Systems Engineer",
-      "description": "Rust or Go, PostgreSQL required.",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "alternative", "quote": "Rust or Go, PostgreSQL required." },
-        { "name": "Go", "intent": "alternative", "quote": "Rust or Go, PostgreSQL required." },
-        { "name": "PostgreSQL", "intent": "required", "quote": "Rust or Go, PostgreSQL required." }
-      ]
-    },
-    {
-      "id": "inline-heading",
-      "title": "Site Engineer",
-      "description": "Requirements: Rust required. Docker preferred.",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "required", "quote": "Rust required." },
-        { "name": "Docker", "intent": "preferred", "quote": "Docker preferred." }
-      ]
-    },
-    {
-      "id": "inline-preferred-heading",
-      "title": "Application Engineer",
-      "description": "Requirements:\n• Rust required\nNice to have: Kubernetes and Docker",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "required", "quote": "Rust required" },
-        { "name": "Kubernetes", "intent": "preferred", "quote": "Nice to have: Kubernetes and Docker" },
-        { "name": "Docker", "intent": "preferred", "quote": "Nice to have: Kubernetes and Docker" }
-      ]
-    },
-    {
-      "id": "slash-technical-punctuation",
-      "title": "Build Engineer",
-      "description": "Requirements:\n• C++17 required\n• C# preferred\n• Node.js/Express required\n• CI/CD required",
-      "hints": [],
-      "expected": [
-        { "name": "C++", "intent": "required", "quote": "C++17 required" },
-        { "name": "C#", "intent": "preferred", "quote": "C# preferred" },
-        { "name": "Node.js", "intent": "required", "quote": "Node.js/Express required" },
-        { "name": "CI/CD", "intent": "required", "quote": "CI/CD required" }
-      ]
-    },
-    {
-      "id": "flat-semicolon-list",
-      "title": "ML Engineer",
-      "description": "Experience with Python; Machine Learning required; Kubernetes preferred; Docker a plus",
-      "hints": [],
-      "expected": [
-        { "name": "Python", "intent": "required", "quote": "Experience with Python" },
-        { "name": "Machine Learning", "intent": "required", "quote": "Machine Learning required" },
-        { "name": "Kubernetes", "intent": "preferred", "quote": "Kubernetes preferred" },
-        { "name": "Docker", "intent": "preferred", "quote": "Docker a plus" }
-      ]
-    },
-    {
-      "id": "tech-sense-go-docker",
-      "title": "Go Developer",
-      "description": "You will develop APIs in Go and deploy them with Docker.",
-      "hints": [],
-      "expected": [
-        { "name": "Go", "intent": "responsibility", "quote": "You will develop APIs in Go and deploy them with Docker." },
-        { "name": "Docker", "intent": "responsibility", "quote": "You will develop APIs in Go and deploy them with Docker." }
-      ]
-    },
-    {
-      "id": "duty-prose-required-responsibility",
-      "title": "Product Engineer",
-      "description": "You will present technical plans to stakeholders and mentor two junior engineers. Stakeholder communication is required.",
-      "hints": [],
-      "expected": [
-        { "name": "Mentoring", "intent": "responsibility", "quote": "You will present technical plans to stakeholders and mentor two junior engineers." },
-        { "name": "Stakeholder communication", "intent": "required", "quote": "Stakeholder communication is required." }
-      ]
-    },
-    {
-      "id": "what-youll-do-heading",
-      "title": "Engineering Lead",
-      "description": "What you'll be doing:\n• Mentor junior engineers\n• Lead stakeholder communication",
-      "hints": [],
-      "expected": [
-        { "name": "Mentoring", "intent": "responsibility", "quote": "Mentor junior engineers" },
-        { "name": "Stakeholder communication", "intent": "responsibility", "quote": "Lead stakeholder communication" }
-      ]
-    },
-    {
-      "id": "tech-stack-mention",
-      "title": "Developer",
-      "description": "Tech stack:\n• Rust\n• PostgreSQL\n• Docker\nBenefits:\n• Remote work",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "mention", "quote": "Rust" },
-        { "name": "PostgreSQL", "intent": "mention", "quote": "PostgreSQL" },
-        { "name": "Docker", "intent": "mention", "quote": "Docker" }
-      ]
-    },
-    {
-      "id": "punctuation-brackets",
-      "title": "Support Engineer",
-      "description": "Requirements:\n• [Rust] required\n• Docker (optional)\n• Kubernetes — preferred",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "required", "quote": "[Rust] required" },
-        { "name": "Docker", "intent": "preferred", "quote": "Docker (optional)" },
-        { "name": "Kubernetes", "intent": "preferred", "quote": "Kubernetes — preferred" }
-      ]
-    },
-    {
-      "id": "flat-listing-pipes",
-      "title": "Data Engineer",
-      "description": "Requirements: Python required | PostgreSQL required | Docker preferred",
-      "hints": [],
-      "expected": [
-        { "name": "Python", "intent": "required", "quote": "Python required" },
-        { "name": "PostgreSQL", "intent": "required", "quote": "PostgreSQL required" },
-        { "name": "Docker", "intent": "preferred", "quote": "Docker preferred" }
-      ]
-    },
-    {
-      "id": "french-title",
-      "title": "Développeur Rust",
-      "description": "Requirements:\n• Rust required\n• PostgreSQL preferred",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "required", "quote": "Rust required" },
-        { "name": "PostgreSQL", "intent": "preferred", "quote": "PostgreSQL preferred" }
-      ]
-    },
-    {
-      "id": "flat-no-heading",
-      "title": "Full Stack Developer",
-      "description": "We need strong Rust and Python skills. Docker experience is a plus.",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "required", "quote": "We need strong Rust and Python skills." },
-        { "name": "Python", "intent": "required", "quote": "We need strong Rust and Python skills." },
-        { "name": "Docker", "intent": "preferred", "quote": "Docker experience is a plus." }
-      ]
-    },
-    {
-      "id": "combined-coverage",
-      "title": "Staff Platform Engineer",
-      "description": "🚀 Cafe\u0301 team — Requirements:\n• Rust or Go required\n• C++17 or C# required\n• .NET 8 and Node.js preferred\n• PostgreSQL (including Postgres 16) required\nResponsibilities:\n• Mentor junior engineers\n• Lead stakeholder communication\nBenefits:\n• Kubernetes training budget",
-      "hints": [],
-      "expected": [
-        { "name": "Rust", "intent": "alternative", "quote": "Rust or Go required" },
-        { "name": "Go", "intent": "alternative", "quote": "Rust or Go required" },
-        { "name": "C++", "intent": "alternative", "quote": "C++17 or C# required" },
-        { "name": "C#", "intent": "alternative", "quote": "C++17 or C# required" },
-        { "name": ".NET", "intent": "preferred", "quote": ".NET 8 and Node.js preferred" },
-        { "name": "Node.js", "intent": "preferred", "quote": ".NET 8 and Node.js preferred" },
-        { "name": "PostgreSQL", "intent": "required", "quote": "PostgreSQL (including Postgres 16) required" },
-        { "name": "Mentoring", "intent": "responsibility", "quote": "Mentor junior engineers" },
-        { "name": "Stakeholder communication", "intent": "responsibility", "quote": "Lead stakeholder communication" },
-        { "name": "Kubernetes", "intent": "mention", "quote": "Kubernetes training budget" }
-      ]
-    }
-  ]
+    "cases": [
+        {
+            "id": "acme-platform-engineer",
+            "title": "Platform Engineer",
+            "description": "Rust or Go required. K8s is a plus.",
+            "hints": [],
+            "expected": [
+                { "name": "Rust", "intent": "alternative", "quote": "Rust or Go required." },
+                { "name": "Go", "intent": "alternative", "quote": "Rust or Go required." },
+                { "name": "Kubernetes", "intent": "preferred", "quote": "K8s is a plus." }
+            ]
+        },
+        {
+            "id": "acme-backend-engineer",
+            "title": "Backend Engineer",
+            "description": "Rust required. Mentor junior engineers.",
+            "hints": [],
+            "expected": [
+                { "name": "Rust", "intent": "required", "quote": "Rust required." },
+                { "name": "Mentoring", "intent": "responsibility", "quote": "Mentor junior engineers." }
+            ]
+        },
+        {
+            "id": "cedar-systems-engineer",
+            "title": "Systems Engineer",
+            "description": "Rust required. Kubernetes (K8s) required. No prior Go experience necessary.",
+            "hints": [],
+            "expected": [
+                { "name": "Rust", "intent": "required", "quote": "Rust required." },
+                { "name": "Kubernetes", "intent": "required", "quote": "Kubernetes (K8s) required." },
+                { "name": "Go", "intent": "excluded", "quote": "No prior Go experience necessary." }
+            ]
+        },
+        {
+            "id": "office-manager-negative",
+            "title": "Office Manager",
+            "description": "About us\nWe go the extra mile for every client and keep the office running smoothly.\nResponsibilities\n• Coordinate calendars, supplies, and visitor badges\n• Communicate clearly with facilities partners\nBenefits\n• Free lunch on Fridays\n• Paid volunteer days",
+            "hints": [],
+            "expected": []
+        },
+        {
+            "id": "manufacturing-technician-negative",
+            "title": "Manufacturing Technician",
+            "description": "Responsibilities\n• Apply rust prevention treatment to metal components\n• Support R&D testing for new coatings\n• Maintain a clean and safe workshop",
+            "hints": [],
+            "expected": []
+        },
+        {
+            "id": "program-manager-negative",
+            "title": "Program Manager",
+            "description": "About the role\nLead cross-functional programs and report risks to leadership. If priorities shift, we move to plan C.\nBenefits\n• Flexible schedule\n• Paid time off",
+            "hints": [],
+            "expected": []
+        },
+        {
+            "id": "content-writer-negative",
+            "title": "Content Writer",
+            "description": "Write clear articles and newsletters for our community. We value curiosity, kindness, and attention to detail. A bachelor's degree in English or a related field is preferred.",
+            "hints": [],
+            "expected": []
+        },
+        {
+            "id": "nested-punctuation",
+            "title": "Senior Backend Engineer",
+            "description": "Requirements:\n• C++17 or C# required\n• .NET 8 and Node.js preferred\n• PostgreSQL (including Postgres 16) required",
+            "hints": [],
+            "expected": [
+                { "name": "C++", "intent": "alternative", "quote": "C++17 or C# required" },
+                { "name": "C#", "intent": "alternative", "quote": "C++17 or C# required" },
+                { "name": ".NET", "intent": "preferred", "quote": ".NET 8 and Node.js preferred" },
+                { "name": "Node.js", "intent": "preferred", "quote": ".NET 8 and Node.js preferred" },
+                { "name": "PostgreSQL", "intent": "required", "quote": "PostgreSQL (including Postgres 16) required" }
+            ]
+        },
+        {
+            "id": "alternatives-requirements",
+            "title": "Software Engineer",
+            "description": "Requirements:\n• Python or JavaScript required\n• PostgreSQL and Docker preferred",
+            "hints": [],
+            "expected": [
+                { "name": "Python", "intent": "alternative", "quote": "Python or JavaScript required" },
+                { "name": "JavaScript", "intent": "alternative", "quote": "Python or JavaScript required" },
+                { "name": "PostgreSQL", "intent": "preferred", "quote": "PostgreSQL and Docker preferred" },
+                { "name": "Docker", "intent": "preferred", "quote": "PostgreSQL and Docker preferred" }
+            ]
+        },
+        {
+            "id": "flat-comma-list",
+            "title": "Data Analyst",
+            "description": "PostgreSQL, Machine Learning, and CI/CD required. Docker preferred.",
+            "hints": [],
+            "expected": [
+                {
+                    "name": "PostgreSQL",
+                    "intent": "required",
+                    "quote": "PostgreSQL, Machine Learning, and CI/CD required."
+                },
+                {
+                    "name": "Machine Learning",
+                    "intent": "required",
+                    "quote": "PostgreSQL, Machine Learning, and CI/CD required."
+                },
+                { "name": "CI/CD", "intent": "required", "quote": "PostgreSQL, Machine Learning, and CI/CD required." },
+                { "name": "Docker", "intent": "preferred", "quote": "Docker preferred." }
+            ]
+        },
+        {
+            "id": "structured-headings",
+            "title": "Platform Engineer",
+            "description": "Requirements:\n• Rust\n• PostgreSQL\nNice to have\n• Kubernetes\n• Docker\nResponsibilities\n• Mentor junior engineers\n• Own stakeholder communication",
+            "hints": [],
+            "expected": [
+                { "name": "Rust", "intent": "required", "quote": "Rust" },
+                { "name": "PostgreSQL", "intent": "required", "quote": "PostgreSQL" },
+                { "name": "Kubernetes", "intent": "preferred", "quote": "Kubernetes" },
+                { "name": "Docker", "intent": "preferred", "quote": "Docker" },
+                { "name": "Mentoring", "intent": "responsibility", "quote": "Mentor junior engineers" },
+                {
+                    "name": "Stakeholder communication",
+                    "intent": "responsibility",
+                    "quote": "Own stakeholder communication"
+                }
+            ]
+        },
+        {
+            "id": "benefits-and-mention",
+            "title": "Backend Engineer",
+            "description": "Requirements:\n• Rust required\nBenefits:\n• You will receive mentoring from senior engineers.\n• Kubernetes training budget",
+            "hints": [],
+            "expected": [
+                { "name": "Rust", "intent": "required", "quote": "Rust required" },
+                {
+                    "name": "Mentoring",
+                    "intent": "mention",
+                    "quote": "You will receive mentoring from senior engineers."
+                },
+                { "name": "Kubernetes", "intent": "mention", "quote": "Kubernetes training budget" }
+            ]
+        },
+        {
+            "id": "nontechnical-duties",
+            "title": "Engineering Manager",
+            "description": "Responsibilities:\n• Mentor junior engineers and review their designs\n• Lead stakeholder communication across product teams\n• Coordinate quarterly planning sessions",
+            "hints": [],
+            "expected": [
+                {
+                    "name": "Mentoring",
+                    "intent": "responsibility",
+                    "quote": "Mentor junior engineers and review their designs"
+                },
+                {
+                    "name": "Stakeholder communication",
+                    "intent": "responsibility",
+                    "quote": "Lead stakeholder communication across product teams"
+                }
+            ]
+        },
+        {
+            "id": "unfamiliar-skills-hints",
+            "title": "Infrastructure Engineer",
+            "description": "Requirements:\n• OpenTofu required\n• Kubernetes preferred\nNice to have\n• Terraform",
+            "hints": [
+                {
+                    "term": "OpenTofu",
+                    "category": "Infrastructure",
+                    "intent": "required",
+                    "evidence": "OpenTofu required"
+                },
+                { "term": "Terraform", "category": "Infrastructure", "intent": "preferred", "evidence": "Terraform" }
+            ],
+            "expected": [
+                { "name": "OpenTofu", "intent": "required", "quote": "OpenTofu required" },
+                { "name": "Kubernetes", "intent": "preferred", "quote": "Kubernetes preferred" },
+                { "name": "Terraform", "intent": "preferred", "quote": "Terraform" }
+            ]
+        },
+        {
+            "id": "unfamiliar-hint-preferred-sentence",
+            "title": "Site Reliability Engineer",
+            "description": "Requirements:\n• Docker required\nPreferred:\n• Experience with OpenTofu is a plus.",
+            "hints": [
+                {
+                    "term": "OpenTofu",
+                    "category": "Infrastructure",
+                    "intent": "preferred",
+                    "evidence": "Experience with OpenTofu is a plus."
+                }
+            ],
+            "expected": [
+                { "name": "Docker", "intent": "required", "quote": "Docker required" },
+                { "name": "OpenTofu", "intent": "preferred", "quote": "Experience with OpenTofu is a plus." }
+            ]
+        },
+        {
+            "id": "unicode",
+            "title": "Ingénieur Plateforme",
+            "description": "🚀 Cafe\u0301 équipe — Requirements:\n• Rust (backend systems) required\n• Kubernetes (K8s) required\n• Python 3.12 preferred",
+            "hints": [],
+            "expected": [
+                { "name": "Rust", "intent": "required", "quote": "Rust (backend systems) required" },
+                { "name": "Kubernetes", "intent": "required", "quote": "Kubernetes (K8s) required" },
+                { "name": "Python", "intent": "preferred", "quote": "Python 3.12 preferred" }
+            ]
+        },
+        {
+            "id": "title-only-mention",
+            "title": "Rust Engineer",
+            "description": "We build reliable developer tools for teams around the world.",
+            "hints": [],
+            "expected": [{ "name": "Rust", "intent": "mention", "quote": "Rust Engineer" }]
+        },
+        {
+            "id": "title-and-description-aggregate",
+            "title": "Rust Engineer",
+            "description": "Requirements:\n• Rust\n• PostgreSQL preferred",
+            "hints": [],
+            "expected": [
+                { "name": "Rust", "intent": "required", "quote": "Rust" },
+                { "name": "PostgreSQL", "intent": "preferred", "quote": "PostgreSQL preferred" }
+            ]
+        },
+        {
+            "id": "historical-and-excluded",
+            "title": "Frontend Engineer",
+            "description": "Requirements:\n• Python required\nLegacy:\n• Node.js\n• Docker\nWe migrated away from JavaScript.",
+            "hints": [],
+            "expected": [
+                { "name": "Python", "intent": "required", "quote": "Python required" },
+                { "name": "Node.js", "intent": "excluded", "quote": "Node.js" },
+                { "name": "Docker", "intent": "excluded", "quote": "Docker" },
+                { "name": "JavaScript", "intent": "excluded", "quote": "We migrated away from JavaScript." }
+            ]
+        },
+        {
+            "id": "contradiction-review",
+            "title": "DevOps Engineer",
+            "description": "Requirements:\n• Kubernetes required\n• Kubernetes not required",
+            "hints": [],
+            "expected": [{ "name": "Kubernetes", "intent": "review", "quote": "Kubernetes not required" }]
+        },
+        {
+            "id": "exclusion-plus-preference",
+            "title": "Backend Engineer",
+            "description": "Requirements:\n• Rust required\n• No Docker experience required; Docker familiarity is a plus.",
+            "hints": [],
+            "expected": [
+                { "name": "Rust", "intent": "required", "quote": "Rust required" },
+                { "name": "Docker", "intent": "preferred", "quote": "Docker familiarity is a plus." }
+            ]
+        },
+        {
+            "id": "comma-list-prose",
+            "title": "Backend Developer",
+            "description": "We are looking for engineers with hands-on experience in Rust, PostgreSQL, and Docker. You will mentor junior engineers.",
+            "hints": [],
+            "expected": [
+                {
+                    "name": "Rust",
+                    "intent": "required",
+                    "quote": "We are looking for engineers with hands-on experience in Rust, PostgreSQL, and Docker."
+                },
+                {
+                    "name": "PostgreSQL",
+                    "intent": "required",
+                    "quote": "We are looking for engineers with hands-on experience in Rust, PostgreSQL, and Docker."
+                },
+                {
+                    "name": "Docker",
+                    "intent": "required",
+                    "quote": "We are looking for engineers with hands-on experience in Rust, PostgreSQL, and Docker."
+                },
+                { "name": "Mentoring", "intent": "responsibility", "quote": "You will mentor junior engineers." }
+            ]
+        },
+        {
+            "id": "cloud-preferred",
+            "title": "Cloud Engineer",
+            "description": "Requirements:\n• Python\n• Docker preferred, Kubernetes a plus",
+            "hints": [],
+            "expected": [
+                { "name": "Python", "intent": "required", "quote": "Python" },
+                { "name": "Docker", "intent": "preferred", "quote": "Docker preferred" },
+                { "name": "Kubernetes", "intent": "preferred", "quote": "Kubernetes a plus" }
+            ]
+        },
+        {
+            "id": "alternative-comma-continuation",
+            "title": "Systems Engineer",
+            "description": "Rust or Go, PostgreSQL required.",
+            "hints": [],
+            "expected": [
+                { "name": "Rust", "intent": "alternative", "quote": "Rust or Go, PostgreSQL required." },
+                { "name": "Go", "intent": "alternative", "quote": "Rust or Go, PostgreSQL required." },
+                { "name": "PostgreSQL", "intent": "required", "quote": "Rust or Go, PostgreSQL required." }
+            ]
+        },
+        {
+            "id": "inline-heading",
+            "title": "Site Engineer",
+            "description": "Requirements: Rust required. Docker preferred.",
+            "hints": [],
+            "expected": [
+                { "name": "Rust", "intent": "required", "quote": "Rust required." },
+                { "name": "Docker", "intent": "preferred", "quote": "Docker preferred." }
+            ]
+        },
+        {
+            "id": "inline-preferred-heading",
+            "title": "Application Engineer",
+            "description": "Requirements:\n• Rust required\nNice to have: Kubernetes and Docker",
+            "hints": [],
+            "expected": [
+                { "name": "Rust", "intent": "required", "quote": "Rust required" },
+                { "name": "Kubernetes", "intent": "preferred", "quote": "Nice to have: Kubernetes and Docker" },
+                { "name": "Docker", "intent": "preferred", "quote": "Nice to have: Kubernetes and Docker" }
+            ]
+        },
+        {
+            "id": "slash-technical-punctuation",
+            "title": "Build Engineer",
+            "description": "Requirements:\n• C++17 required\n• C# preferred\n• Node.js/Express required\n• CI/CD required",
+            "hints": [],
+            "expected": [
+                { "name": "C++", "intent": "required", "quote": "C++17 required" },
+                { "name": "C#", "intent": "preferred", "quote": "C# preferred" },
+                { "name": "Node.js", "intent": "required", "quote": "Node.js/Express required" },
+                { "name": "CI/CD", "intent": "required", "quote": "CI/CD required" }
+            ]
+        },
+        {
+            "id": "flat-semicolon-list",
+            "title": "ML Engineer",
+            "description": "Experience with Python; Machine Learning required; Kubernetes preferred; Docker a plus",
+            "hints": [],
+            "expected": [
+                { "name": "Python", "intent": "required", "quote": "Experience with Python" },
+                { "name": "Machine Learning", "intent": "required", "quote": "Machine Learning required" },
+                { "name": "Kubernetes", "intent": "preferred", "quote": "Kubernetes preferred" },
+                { "name": "Docker", "intent": "preferred", "quote": "Docker a plus" }
+            ]
+        },
+        {
+            "id": "tech-sense-go-docker",
+            "title": "Go Developer",
+            "description": "You will develop APIs in Go and deploy them with Docker.",
+            "hints": [],
+            "expected": [
+                {
+                    "name": "Go",
+                    "intent": "responsibility",
+                    "quote": "You will develop APIs in Go and deploy them with Docker."
+                },
+                {
+                    "name": "Docker",
+                    "intent": "responsibility",
+                    "quote": "You will develop APIs in Go and deploy them with Docker."
+                }
+            ]
+        },
+        {
+            "id": "duty-prose-required-responsibility",
+            "title": "Product Engineer",
+            "description": "You will present technical plans to stakeholders and mentor two junior engineers. Stakeholder communication is required.",
+            "hints": [],
+            "expected": [
+                {
+                    "name": "Mentoring",
+                    "intent": "responsibility",
+                    "quote": "You will present technical plans to stakeholders and mentor two junior engineers."
+                },
+                {
+                    "name": "Stakeholder communication",
+                    "intent": "required",
+                    "quote": "Stakeholder communication is required."
+                }
+            ]
+        },
+        {
+            "id": "what-youll-do-heading",
+            "title": "Engineering Lead",
+            "description": "What you'll be doing:\n• Mentor junior engineers\n• Lead stakeholder communication",
+            "hints": [],
+            "expected": [
+                { "name": "Mentoring", "intent": "responsibility", "quote": "Mentor junior engineers" },
+                {
+                    "name": "Stakeholder communication",
+                    "intent": "responsibility",
+                    "quote": "Lead stakeholder communication"
+                }
+            ]
+        },
+        {
+            "id": "tech-stack-mention",
+            "title": "Developer",
+            "description": "Tech stack:\n• Rust\n• PostgreSQL\n• Docker\nBenefits:\n• Remote work",
+            "hints": [],
+            "expected": [
+                { "name": "Rust", "intent": "mention", "quote": "Rust" },
+                { "name": "PostgreSQL", "intent": "mention", "quote": "PostgreSQL" },
+                { "name": "Docker", "intent": "mention", "quote": "Docker" }
+            ]
+        },
+        {
+            "id": "punctuation-brackets",
+            "title": "Support Engineer",
+            "description": "Requirements:\n• [Rust] required\n• Docker (optional)\n• Kubernetes — preferred",
+            "hints": [],
+            "expected": [
+                { "name": "Rust", "intent": "required", "quote": "[Rust] required" },
+                { "name": "Docker", "intent": "preferred", "quote": "Docker (optional)" },
+                { "name": "Kubernetes", "intent": "preferred", "quote": "Kubernetes — preferred" }
+            ]
+        },
+        {
+            "id": "flat-listing-pipes",
+            "title": "Data Engineer",
+            "description": "Requirements: Python required | PostgreSQL required | Docker preferred",
+            "hints": [],
+            "expected": [
+                { "name": "Python", "intent": "required", "quote": "Python required" },
+                { "name": "PostgreSQL", "intent": "required", "quote": "PostgreSQL required" },
+                { "name": "Docker", "intent": "preferred", "quote": "Docker preferred" }
+            ]
+        },
+        {
+            "id": "french-title",
+            "title": "Développeur Rust",
+            "description": "Requirements:\n• Rust required\n• PostgreSQL preferred",
+            "hints": [],
+            "expected": [
+                { "name": "Rust", "intent": "required", "quote": "Rust required" },
+                { "name": "PostgreSQL", "intent": "preferred", "quote": "PostgreSQL preferred" }
+            ]
+        },
+        {
+            "id": "flat-no-heading",
+            "title": "Full Stack Developer",
+            "description": "We need strong Rust and Python skills. Docker experience is a plus.",
+            "hints": [],
+            "expected": [
+                { "name": "Rust", "intent": "required", "quote": "We need strong Rust and Python skills." },
+                { "name": "Python", "intent": "required", "quote": "We need strong Rust and Python skills." },
+                { "name": "Docker", "intent": "preferred", "quote": "Docker experience is a plus." }
+            ]
+        },
+        {
+            "id": "combined-coverage",
+            "title": "Staff Platform Engineer",
+            "description": "🚀 Cafe\u0301 team — Requirements:\n• Rust or Go required\n• C++17 or C# required\n• .NET 8 and Node.js preferred\n• PostgreSQL (including Postgres 16) required\nResponsibilities:\n• Mentor junior engineers\n• Lead stakeholder communication\nBenefits:\n• Kubernetes training budget",
+            "hints": [],
+            "expected": [
+                { "name": "Rust", "intent": "alternative", "quote": "Rust or Go required" },
+                { "name": "Go", "intent": "alternative", "quote": "Rust or Go required" },
+                { "name": "C++", "intent": "alternative", "quote": "C++17 or C# required" },
+                { "name": "C#", "intent": "alternative", "quote": "C++17 or C# required" },
+                { "name": ".NET", "intent": "preferred", "quote": ".NET 8 and Node.js preferred" },
+                { "name": "Node.js", "intent": "preferred", "quote": ".NET 8 and Node.js preferred" },
+                { "name": "PostgreSQL", "intent": "required", "quote": "PostgreSQL (including Postgres 16) required" },
+                { "name": "Mentoring", "intent": "responsibility", "quote": "Mentor junior engineers" },
+                {
+                    "name": "Stakeholder communication",
+                    "intent": "responsibility",
+                    "quote": "Lead stakeholder communication"
+                },
+                { "name": "Kubernetes", "intent": "mention", "quote": "Kubernetes training budget" }
+            ]
+        }
+    ]
 }

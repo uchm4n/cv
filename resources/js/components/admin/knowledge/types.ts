@@ -12,6 +12,7 @@ export interface GuideLayoutProps {
 interface HrefOptions {
     includeQ?: boolean;
     page?: number;
+    dispute_page?: number;
 }
 
 export function knowledgeHref(path: string, filters: Partial<KnowledgeFilters>, options: HrefOptions = {}): string {
@@ -35,6 +36,9 @@ export function knowledgeHref(path: string, filters: Partial<KnowledgeFilters>, 
     }
     if (options.page && options.page > 1) {
         params.set('page', String(options.page));
+    }
+    if (options.dispute_page && options.dispute_page > 1) {
+        params.set('dispute_page', String(options.dispute_page));
     }
 
     const query = params.toString();
