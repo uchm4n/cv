@@ -38,7 +38,7 @@ pub async fn execute_scan_run<S: JobSource>(mut run: ScanRun, source: &S, cv: &C
     };
 
     for url in prepared.urls {
-        match scan_url(source, cv, &url, &options).await {
+        match Box::pin(scan_url(source, cv, &url, &options)).await {
             Ok(report) => {
                 for outcome in &report.outcomes {
                     counts.record(outcome);

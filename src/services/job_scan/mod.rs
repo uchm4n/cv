@@ -202,7 +202,7 @@ pub async fn scan_url<S: JobSource>(
             });
         }
         PageType::Listing => {
-            process_listing(
+            Box::pin(process_listing(
                 source,
                 cv,
                 &normalized,
@@ -210,7 +210,7 @@ pub async fn scan_url<S: JobSource>(
                 extraction.jobs,
                 options,
                 &mut outcomes,
-            )
+            ))
             .await?;
         }
         PageType::Job => {
@@ -225,7 +225,7 @@ pub async fn scan_url<S: JobSource>(
                 });
             };
 
-            outcomes.push(save_job(source, cv, &normalized, raw_url, None, &page.text, job).await?);
+            outcomes.push(Box::pin(save_job(source, cv, &normalized, raw_url, None, &page.text, job)).await?);
         }
     }
 
@@ -377,7 +377,7 @@ async fn process_listing<S: JobSource>(
                 };
 
                 outcomes.push(
-                    save_job(
+                    Box::pin(save_job(
                         source,
                         cv,
                         &normalized,
@@ -385,7 +385,7 @@ async fn process_listing<S: JobSource>(
                         Some(listing_url),
                         &page.text,
                         job,
-                    )
+                    ))
                     .await?,
                 );
             }
