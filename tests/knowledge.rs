@@ -3340,6 +3340,91 @@ async fn knowledge_pages_counts(app: Application) -> laravel::Result<()> {
         .equals("pagination.total", 26)
         .equals("pagination.last_page", 2);
 
+    let version = legacy_page.page().version.clone();
+    let partial_multi = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}"))
+        .header("x-inertia", "true")
+        .header("x-inertia-version", &version)
+        .header("x-inertia-partial-component", "admin/Knowledge/Show")
+        .header("x-inertia-partial-data", "evidence,topic")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    partial_multi
+        .has_count("evidence.data", 3)
+        .equals("topic.name", "Rust")
+        .missing("navigation");
+    let wrong_component = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}"))
+        .header("x-inertia", "true")
+        .header("x-inertia-version", &version)
+        .header("x-inertia-partial-component", "admin/Knowledge/Index")
+        .header("x-inertia-partial-data", "evidence")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    wrong_component
+        .has_count("evidence.data", 3)
+        .equals("topic.name", "Rust")
+        .has_count("navigation.categories", 6);
+
+    for index in 0..25 {
+        let job = job_with_company(Some("Acme"), Some("Backend Engineer"), Some("Rust required."));
+        indexed_job(
+            &catalog,
+            &job,
+            &format!("https://example.org/jobs/pages-legacy-{index}"),
+        )
+        .await?;
+    }
+    let legacy_second = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}?page=2"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    legacy_second
+        .has_count("evidence.data", 25)
+        .equals("pagination.total", 51)
+        .equals("pagination.last_page", 3);
+    let legacy_scroll = legacy_second
+        .page()
+        .metadata
+        .scroll_props
+        .get("evidence")
+        .expect("legacy scroll metadata");
+    assert_eq!(legacy_scroll.metadata.next_page, Some(json!(3)));
+    let legacy_third = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}?page=3"))
+        .header("x-inertia", "true")
+        .header("x-inertia-version", legacy_second.page().version.clone())
+        .header("x-inertia-partial-component", "admin/Knowledge/Show")
+        .header("x-inertia-partial-data", "evidence")
+        .header("x-inertia-infinite-scroll-merge-intent", "append")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    legacy_third
+        .has_count("evidence.data", 1)
+        .missing("navigation")
+        .missing("topic");
+    let legacy_second_ids: HashSet<i64> = legacy_second.page().props["evidence"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["pipeline_id"].as_i64().unwrap())
+        .collect();
+    let legacy_third_ids: HashSet<i64> = legacy_third.page().props["evidence"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["pipeline_id"].as_i64().unwrap())
+        .collect();
+    assert!(legacy_second_ids.is_disjoint(&legacy_third_ids));
+
     for index in 0..26 {
         create!(KnowledgeTopic {
             name: format!("Paged {index:02}"),

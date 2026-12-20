@@ -762,6 +762,11 @@ fn evidence_links(filters: &NormalizedFilters, topic_id: i64) -> db::Builder {
         .order_by(db::col("knowledge_topic_pipeline.pipeline_id").asc())
 }
 
+pub async fn evidence_total(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<u64> {
+    let filters = NormalizedFilters::from_query(query);
+    Ok(link_counts(&filters, topic_id).await?.postings)
+}
+
 pub async fn show_evidence(
     topic_id: i64,
     query: &KnowledgeQuery,

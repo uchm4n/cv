@@ -35,17 +35,26 @@ pub async fn show(
     request: Request,
 ) -> laravel::Result<Page> {
     ensure_knowledge_access(&user)?;
-    let partial_evidence = request
-        .header("x-inertia-partial-data")
-        .is_some_and(|props| props.split(',').any(|prop| prop.trim() == "evidence"));
+    let partial_evidence = request.header("x-inertia-partial-component") == Some("admin/Knowledge/Show")
+        && request.header("x-inertia-partial-data").is_some_and(|props| {
+            let mut props = props.split(',').map(str::trim).filter(|prop| !prop.is_empty());
+            props.next() == Some("evidence") && props.next().is_none()
+        });
     let per_page = if query.cursor.is_some() {
         EVIDENCE_PAGE_SIZE
     } else {
         EVIDENCE_PREVIEW_SIZE
     };
     if partial_evidence {
-        let evidence =
-            inertia::scroll_with(move || async move { knowledge::show_evidence(topic_id, &query, per_page).await });
+        let legacy_page = query.page.max(1);
+        let evidence = if query.cursor.is_none() && legacy_page > 1 {
+            let total = knowledge::evidence_total(topic_id, &query).await?;
+            inertia::scroll_with(move || async move {
+                knowledge::show_evidence_page(topic_id, &query, legacy_page, total).await
+            })
+        } else {
+            inertia::scroll_with(move || async move { knowledge::show_evidence(topic_id, &query, per_page).await })
+        };
         return Ok(inertia::render(
             "admin/Knowledge/Show",
             inertia::props! { evidence => evidence },

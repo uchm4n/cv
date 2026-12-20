@@ -47,6 +47,8 @@ describe('EmployerEvidence', () => {
         expect(html).toContain('View all 4 postings');
         expect(html).toContain('aria-expanded="false"');
         expect(html).toContain('aria-controls="employer-evidence-panel"');
+        expect(html).toContain('id="employer-evidence-panel"');
+        expect(html).toContain('class="hidden"');
         expect(html).toContain('View job');
     });
 
