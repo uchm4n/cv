@@ -12,6 +12,7 @@ pub struct FakeSource {
 }
 
 impl FakeSource {
+    #[cfg_attr(feature = "standalone", allow(dead_code))]
     pub fn modes(&self) -> Vec<String> {
         self.modes.lock().unwrap().clone()
     }

@@ -1,12 +1,22 @@
 use app::actions::knowledge as knowledge_actions;
+#[cfg(not(feature = "standalone"))]
+use app::models::{ChapterKind, ChapterState, KnowledgeChapter, User};
 use app::models::{
-    ChapterKind, ChapterState, Confidence, Cv, Decision, Evaluation, Finding, Importance, Intent, JobPayload,
-    KnowledgeChapter, KnowledgeExtraction, KnowledgeResource, KnowledgeTopic, KnowledgeTopicAlias,
-    KnowledgeTopicRelation, Match, Observation, PageType, Passage, Pipeline, PipelineStatus, RequirementMatch, Scan,
-    TopicEvidence, TopicStatus, User,
+    Confidence, Cv, Decision, Evaluation, Finding, Importance, Intent, JobPayload, KnowledgeExtraction,
+    KnowledgeResource, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation, Match, Observation, PageType,
+    Passage, Pipeline, PipelineStatus, RequirementMatch, Scan, TopicEvidence, TopicStatus,
 };
 use app::services::job_scan::ai::ScoreMode;
+#[cfg(not(feature = "standalone"))]
+use app::services::job_scan::ai::{AiError, ExtractedJob, PageExtraction, ScoredJob};
+#[cfg(not(feature = "standalone"))]
+use app::services::job_scan::fetch::{FetchError, FetchedPage};
+#[cfg(not(feature = "standalone"))]
+use app::services::job_scan::source::JobSource;
+#[cfg(not(feature = "standalone"))]
+use app::services::job_scan::{Outcome, ScanOptions, scan_url};
 use app::services::knowledge::extraction::{EXTRACTION_CONTRACT, fingerprint, prepare};
+#[cfg(not(feature = "standalone"))]
 use app::services::knowledge::handbook::Content;
 use app::services::knowledge::{
     Catalog, Field, Mention, aggregate_intent, classify, enabled, key, push_passage, select_passages,
@@ -18,12 +28,17 @@ use laravel::testing::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
+#[cfg(not(feature = "standalone"))]
 use std::sync::Arc;
+#[cfg(not(feature = "standalone"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(not(feature = "standalone"))]
+use std::time::Duration;
+use std::time::Instant;
 
 mod support;
 
+#[cfg(not(feature = "standalone"))]
 use support::ai_http::{CapturedRequest, serve_dynamic};
 
 fn sqlite() -> Application {
@@ -2180,6 +2195,7 @@ async fn knowledge_scan_history_indexes_null_payloads_once(_app: Application) ->
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
 async fn pending_topic_count() -> laravel::Result<usize> {
     Ok(KnowledgeTopic::query()
         .filter(KnowledgeTopic::status.eq(TopicStatus::Pending))
@@ -2187,6 +2203,7 @@ async fn pending_topic_count() -> laravel::Result<usize> {
         .await? as usize)
 }
 
+#[cfg(not(feature = "standalone"))]
 async fn positive_votes(topic_id: i64) -> laravel::Result<usize> {
     let rows: Vec<(Option<String>, String)> = db::table("knowledge_topic_pipeline")
         .select(["decision", "intent"])
@@ -2326,11 +2343,7 @@ async fn review_concurrent_accept_merge() -> laravel::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "standalone")]
-async fn review_concurrent_accept_merge() -> laravel::Result<()> {
-    Ok(())
-}
-
+#[cfg(not(feature = "standalone"))]
 #[laravel::test(app = sqlite)]
 async fn knowledge_review_merges_once(app: Application) -> laravel::Result<()> {
     let catalog = Catalog::load().await?;
@@ -2403,6 +2416,7 @@ async fn knowledge_review_merges_once(app: Application) -> laravel::Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
 #[laravel::test(app = sqlite)]
 async fn knowledge_review_decisions_persist(app: Application) -> laravel::Result<()> {
     let catalog = Catalog::load().await?;
@@ -2637,6 +2651,7 @@ async fn knowledge_review_decisions_persist(app: Application) -> laravel::Result
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
 fn disabled_knowledge_app() -> Application {
     app::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -2654,6 +2669,7 @@ fn disabled_knowledge_app() -> Application {
         .create()
 }
 
+#[cfg(not(feature = "standalone"))]
 #[laravel::test(app = sqlite)]
 async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
     let http = client::fake();
@@ -2788,18 +2804,21 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
 async fn indexed_job(catalog: &Catalog, job: &JobPayload, url: &str) -> laravel::Result<(Pipeline, Scan)> {
     let (pipeline, scan) = evaluated_job(job, url).await?;
     knowledge_actions::replace(catalog, &pipeline, &scan, job, Some(&[]), true).await?;
     Ok((pipeline, scan))
 }
 
+#[cfg(not(feature = "standalone"))]
 fn job_with_company(company: Option<&str>, title: Option<&str>, description: Option<&str>) -> JobPayload {
     let mut job = knowledge_job(title, description);
     job.company = company.map(str::to_string);
     job
 }
 
+#[cfg(not(feature = "standalone"))]
 fn topics_prop(page: &laravel::inertia::AssertablePage) -> Vec<serde_json::Value> {
     page.page()
         .props
@@ -2809,6 +2828,7 @@ fn topics_prop(page: &laravel::inertia::AssertablePage) -> Vec<serde_json::Value
         .unwrap_or_default()
 }
 
+#[cfg(not(feature = "standalone"))]
 #[laravel::test(app = sqlite)]
 async fn knowledge_pages_counts(app: Application) -> laravel::Result<()> {
     let catalog = Catalog::load().await?;
@@ -2976,6 +2996,7 @@ async fn knowledge_pages_counts(app: Application) -> laravel::Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
 #[laravel::test(app = sqlite)]
 async fn knowledge_pages_privacy_and_scope(app: Application) -> laravel::Result<()> {
     let catalog = Catalog::load().await?;
@@ -3199,6 +3220,7 @@ async fn knowledge_pages_privacy_and_scope(app: Application) -> laravel::Result<
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
 #[laravel::test(app = sqlite)]
 async fn knowledge_pages_boundaries(app: Application) -> laravel::Result<()> {
     let catalog = Catalog::load().await?;
@@ -3363,6 +3385,7 @@ async fn knowledge_pages_boundaries(app: Application) -> laravel::Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
 #[laravel::test(app = sqlite)]
 async fn knowledge_pages_suggestions(app: Application) -> laravel::Result<()> {
     let catalog = Catalog::load().await?;
@@ -3476,6 +3499,7 @@ async fn knowledge_pages_suggestions(app: Application) -> laravel::Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
 #[laravel::test(app = sqlite)]
 async fn knowledge_pages_stale_extraction_state(app: Application) -> laravel::Result<()> {
     let catalog = Catalog::load().await?;
@@ -3581,6 +3605,7 @@ async fn knowledge_pages_stale_extraction_state(app: Application) -> laravel::Re
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
 #[laravel::test(app = sqlite)]
 async fn knowledge_pages_independent_dispute_pagination(app: Application) -> laravel::Result<()> {
     let catalog = Catalog::load().await?;
@@ -3663,11 +3688,13 @@ async fn knowledge_pages_independent_dispute_pagination(app: Application) -> lar
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
 struct ChapterDatabase {
     _dir: tempfile::TempDir,
     url: String,
 }
 
+#[cfg(not(feature = "standalone"))]
 impl ChapterDatabase {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -3709,6 +3736,7 @@ impl ChapterDatabase {
     }
 }
 
+#[cfg(not(feature = "standalone"))]
 async fn chapter_setup(ai_base_url: &str) -> laravel::Result<(ChapterDatabase, Application)> {
     let database = ChapterDatabase::new();
     let app = database.app(Some(ai_base_url));
@@ -3741,6 +3769,7 @@ async fn chapter_setup(ai_base_url: &str) -> laravel::Result<(ChapterDatabase, A
     Ok((database, app))
 }
 
+#[cfg(not(feature = "standalone"))]
 fn chapter_chat_body(content: &str) -> String {
     json!({
         "id": "chatcmpl-chapter",
@@ -3757,6 +3786,7 @@ fn chapter_chat_body(content: &str) -> String {
     .to_string()
 }
 
+#[cfg(not(feature = "standalone"))]
 fn chapter_lesson_json(solution: &str) -> String {
     json!({
         "explanation": "A lesson explanation.",
@@ -3767,10 +3797,12 @@ fn chapter_lesson_json(solution: &str) -> String {
     .to_string()
 }
 
+#[cfg(not(feature = "standalone"))]
 fn chapter_outline_json(objectives: &[&str]) -> String {
     json!({ "objectives": objectives }).to_string()
 }
 
+#[cfg(not(feature = "standalone"))]
 fn chapter_prompt_data(body: &serde_json::Value) -> serde_json::Value {
     body["messages"]
         .as_array()
@@ -3780,12 +3812,14 @@ fn chapter_prompt_data(body: &serde_json::Value) -> serde_json::Value {
         .unwrap_or(serde_json::Value::Null)
 }
 
+#[cfg(not(feature = "standalone"))]
 fn chapter_is_outline(body: &serde_json::Value) -> bool {
     body["messages"][0]["content"]
         .as_str()
         .is_some_and(|system| system.contains("learning outline"))
 }
 
+#[cfg(not(feature = "standalone"))]
 fn counted_chapter_server<F>(handler: F) -> (String, std::sync::mpsc::Receiver<CapturedRequest>, Arc<AtomicUsize>)
 where
     F: Fn(usize, &serde_json::Value) -> (u16, &'static str, String) + Send + 'static,
@@ -3800,6 +3834,7 @@ where
 }
 
 #[derive(db::FromRow)]
+#[cfg(not(feature = "standalone"))]
 struct ChapterRow {
     id: i64,
     kind: String,
@@ -3813,6 +3848,7 @@ struct ChapterRow {
     generated_at: Option<laravel::time::Timestamp>,
 }
 
+#[cfg(not(feature = "standalone"))]
 async fn chapter_rows(app: &Application, topic_id: i64) -> laravel::Result<Vec<ChapterRow>> {
     app.scope(async || {
         db::table("knowledge_chapters")
@@ -3836,6 +3872,7 @@ async fn chapter_rows(app: &Application, topic_id: i64) -> laravel::Result<Vec<C
     .await
 }
 
+#[cfg(not(feature = "standalone"))]
 async fn chapter_row(app: &Application, topic_id: i64, objective_key: &str) -> laravel::Result<ChapterRow> {
     app.scope(async || {
         db::table("knowledge_chapters")
@@ -3861,6 +3898,7 @@ async fn chapter_row(app: &Application, topic_id: i64, objective_key: &str) -> l
     .await
 }
 
+#[cfg(not(feature = "standalone"))]
 #[laravel::test(app = sqlite)]
 async fn knowledge_chapter_idempotent(_app: Application) -> laravel::Result<()> {
     let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
@@ -4136,6 +4174,7 @@ async fn knowledge_chapter_idempotent(_app: Application) -> laravel::Result<()> 
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
 #[laravel::test(app = sqlite)]
 async fn knowledge_chapter_lease(_app: Application) -> laravel::Result<()> {
     let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
@@ -4320,6 +4359,7 @@ async fn knowledge_chapter_lease(_app: Application) -> laravel::Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
 #[laravel::test(app = sqlite)]
 async fn knowledge_chapter_access(_app: Application) -> laravel::Result<()> {
     let (base, requests, calls) = counted_chapter_server(move |_call, body| {
@@ -4637,6 +4677,7 @@ async fn knowledge_chapter_access(_app: Application) -> laravel::Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
 #[laravel::test(app = sqlite)]
 async fn knowledge_chapter_corrupt_ready_retry(_app: Application) -> laravel::Result<()> {
     let (base, _requests, calls) = counted_chapter_server(|call, _body| {
@@ -4783,4 +4824,917 @@ fn knowledge_chapter_content_parser_shared() {
     let value: Content = serde_json::from_str(&lesson).unwrap();
     assert!(handbook::checked(value.clone(), "lesson").is_some());
     assert!(handbook::checked(value, "outline").is_none());
+}
+
+#[cfg(not(feature = "standalone"))]
+const RELEASE_PLATFORM_URL: &str = "https://example.org/jobs/release-platform";
+#[cfg(not(feature = "standalone"))]
+const RELEASE_BACKEND_URL: &str = "https://example.org/jobs/release-backend";
+#[cfg(not(feature = "standalone"))]
+const RELEASE_CEDAR_URL: &str = "https://example.org/jobs/release-cedar";
+#[cfg(not(feature = "standalone"))]
+const RELEASE_OPEN_TOFU_URL: &str = "https://example.org/jobs/release-open-tofu";
+
+#[cfg(not(feature = "standalone"))]
+fn release_case<'a>(corpus: &'a QualityCorpus, id: &str) -> &'a QualityCase {
+    corpus
+        .cases
+        .iter()
+        .find(|case| case.id == id)
+        .unwrap_or_else(|| panic!("missing quality fixture case {id}"))
+}
+
+#[cfg(not(feature = "standalone"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReleaseCounts {
+    postings: u64,
+    companies: u64,
+    required: u64,
+    alternative: u64,
+    preferred: u64,
+    responsibility: u64,
+}
+
+#[cfg(not(feature = "standalone"))]
+impl ReleaseCounts {
+    fn from_topic(topic: &serde_json::Value) -> Self {
+        let counts = &topic["counts"];
+        let field = |name: &str| {
+            counts
+                .get(name)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_else(|| panic!("missing count {name} in {topic}"))
+        };
+        Self {
+            postings: field("postings"),
+            companies: field("companies"),
+            required: field("required"),
+            alternative: field("alternative"),
+            preferred: field("preferred"),
+            responsibility: field("responsibility"),
+        }
+    }
+}
+
+#[cfg(not(feature = "standalone"))]
+fn release_index_topic<'a>(props: &'a serde_json::Map<String, serde_json::Value>, name: &str) -> &'a serde_json::Value {
+    props["topics"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["name"] == name))
+        .unwrap_or_else(|| panic!("missing index topic {name} in {props:?}"))
+}
+
+#[cfg(not(feature = "standalone"))]
+fn assert_release_evidence(
+    props: &serde_json::Map<String, serde_json::Value>,
+    company: &str,
+    title: &str,
+    intent: &str,
+    quotes: &[&str],
+) {
+    let row = props["evidence"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["company"] == company && row["title"] == title)
+        })
+        .unwrap_or_else(|| panic!("missing evidence for {company} · {title} in {props:?}"));
+    assert_eq!(row["intent"], intent, "intent for {company} · {title}");
+    let passages = row["passages"].as_array().expect("evidence passages");
+    let actual: Vec<&str> = passages
+        .iter()
+        .map(|passage| passage["quote"].as_str().expect("passage quote"))
+        .collect();
+    assert_eq!(actual, quotes, "saved quotes for {company} · {title}");
+    assert!(
+        row["evaluated_at"].as_str().is_some_and(|value| !value.is_empty()),
+        "evaluation date is exposed for {company} · {title}"
+    );
+}
+
+#[cfg(not(feature = "standalone"))]
+fn release_ai_calls(
+    outline: &Arc<AtomicUsize>,
+    lesson: &Arc<AtomicUsize>,
+    unexpected: &Arc<AtomicUsize>,
+) -> (usize, usize) {
+    assert_eq!(
+        unexpected.load(Ordering::SeqCst),
+        0,
+        "no unexpected AI requests may reach the provider"
+    );
+    (outline.load(Ordering::SeqCst), lesson.load(Ordering::SeqCst))
+}
+
+#[cfg(not(feature = "standalone"))]
+struct ReleaseSource {
+    pages: std::sync::Mutex<std::collections::HashMap<String, PageExtraction>>,
+    scored: ScoredJob,
+}
+
+#[cfg(not(feature = "standalone"))]
+impl ReleaseSource {
+    fn new(title: &str, company: &str, description: &str, url: &str, scored: ScoredJob) -> Self {
+        let page = PageExtraction {
+            page_type: PageType::Job,
+            reason: None,
+            jobs: vec![ExtractedJob {
+                url: None,
+                title: Some(title.into()),
+                company: Some(company.into()),
+                location: None,
+                description: Some(description.into()),
+                employment_type: None,
+                salary: None,
+                posted_at: None,
+                apply_url: None,
+                metadata: Default::default(),
+                description_html: None,
+            }],
+        };
+        Self {
+            pages: std::sync::Mutex::new(std::collections::HashMap::from([(url.to_string(), page)])),
+            scored,
+        }
+    }
+}
+
+#[cfg(not(feature = "standalone"))]
+impl JobSource for ReleaseSource {
+    async fn fetch(&self, url: &url::Url) -> Result<FetchedPage, FetchError> {
+        Ok(FetchedPage {
+            final_url: url.clone(),
+            text: url.to_string(),
+            raw: url.to_string(),
+            content_type: "text/html".into(),
+        })
+    }
+
+    async fn extract(&self, _text: &str, source_url: &str) -> Result<PageExtraction, AiError> {
+        self.pages
+            .lock()
+            .unwrap()
+            .get(source_url)
+            .cloned()
+            .ok_or_else(|| AiError::InvalidResponse("missing release fixture".into()))
+    }
+
+    async fn score(&self, _cv: &Cv, _job: &JobPayload, _mode: &ScoreMode) -> Result<ScoredJob, AiError> {
+        Ok(self.scored.clone())
+    }
+
+    fn model_id(&self) -> &str {
+        "test/model"
+    }
+}
+
+#[cfg(not(feature = "standalone"))]
+fn release_scored() -> ScoredJob {
+    ScoredJob {
+        evaluation: Evaluation {
+            score: 4.0,
+            decision: Decision::Apply,
+            archetype: "ai".into(),
+            confidence: Confidence::High,
+            summary: "Strong fit".into(),
+            dimensions: vec![],
+            strengths: vec![],
+            gaps: vec![],
+            red_flags: vec![],
+            requirements: vec![],
+            next_action: "Apply.".into(),
+        },
+        observations: Some(vec![]),
+        complete: true,
+    }
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_release_journey(_app: Application) -> laravel::Result<()> {
+    let outline_calls = Arc::new(AtomicUsize::new(0));
+    let lesson_calls = Arc::new(AtomicUsize::new(0));
+    let unexpected_calls = Arc::new(AtomicUsize::new(0));
+    let (base, requests) = serve_dynamic({
+        let outline_calls = Arc::clone(&outline_calls);
+        let lesson_calls = Arc::clone(&lesson_calls);
+        let unexpected_calls = Arc::clone(&unexpected_calls);
+        move |body| {
+            let system = body["messages"][0]["content"].as_str().unwrap_or_default();
+            if system.contains("learning outline") {
+                outline_calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    200,
+                    "application/json",
+                    chapter_chat_body(&chapter_outline_json(&["Ownership basics", "Borrowing", "Lifetimes"])),
+                )
+            } else if system.contains("one lesson chapter") {
+                lesson_calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    200,
+                    "application/json",
+                    chapter_chat_body(&chapter_lesson_json("RELEASE_LESSON_SOLUTION_CANARY")),
+                )
+            } else {
+                unexpected_calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    500,
+                    "application/json",
+                    json!({ "error": { "message": "UNEXPECTED_AI_CALL" } }).to_string(),
+                )
+            }
+        }
+    });
+    let (database, app) = chapter_setup(&base).await?;
+
+    let corpus: QualityCorpus =
+        serde_json::from_str(include_str!("fixtures/knowledge/jobs.json")).expect("valid quality corpus");
+    let platform_case = release_case(&corpus, "acme-platform-engineer");
+    let backend_case = release_case(&corpus, "acme-backend-engineer");
+    let cedar_case = release_case(&corpus, "cedar-systems-engineer");
+    let open_tofu_case = release_case(&corpus, "unfamiliar-hint-preferred-sentence");
+
+    let admin = app.scope(async || User::factory().admin().create().await).await?;
+    let (rust_id, kubernetes_id, go_id, mentoring_id) = app
+        .scope(async || -> laravel::Result<(i64, i64, i64, i64)> {
+            let catalog = Catalog::load().await?;
+            let platform = job_with_company(
+                Some("Acme"),
+                Some(&platform_case.title),
+                Some(&platform_case.description),
+            );
+            evaluated_job(&platform, RELEASE_PLATFORM_URL).await?;
+            let backend = job_with_company(Some("Acme"), Some(&backend_case.title), Some(&backend_case.description));
+            evaluated_job(&backend, RELEASE_BACKEND_URL).await?;
+            let cedar = job_with_company(Some("Cedar"), Some(&cedar_case.title), Some(&cedar_case.description));
+            evaluated_job(&cedar, RELEASE_CEDAR_URL).await?;
+            let open_tofu = job_with_company(
+                Some("Orbit"),
+                Some(&open_tofu_case.title),
+                Some(&open_tofu_case.description),
+            );
+            let requirements = vec![RequirementMatch {
+                requirement: "OpenTofu".into(),
+                importance: Importance::Critical,
+                matched: Match::Missing,
+                evidence: open_tofu_case
+                    .hints
+                    .first()
+                    .map(|hint| hint.evidence.clone())
+                    .unwrap_or_default(),
+            }];
+            evaluated_job_with_requirements(&open_tofu, RELEASE_OPEN_TOFU_URL, requirements).await?;
+            Ok((
+                catalog.lookup("Rust").unwrap().id,
+                catalog.lookup("Kubernetes").unwrap().id,
+                catalog.lookup("Go").unwrap().id,
+                catalog.lookup("Mentoring").unwrap().id,
+            ))
+        })
+        .await?;
+
+    let seeded = app
+        .get("/admin/knowledge-vault")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(seeded.page().props["remaining"], 4);
+    assert_eq!(seeded.page().props["pending_count"], 0);
+    assert_eq!(
+        release_ai_calls(&outline_calls, &lesson_calls, &unexpected_calls),
+        (0, 0)
+    );
+
+    app.post("/admin/knowledge-vault/indexes")
+        .acting_as(&admin)
+        .form(std::collections::HashMap::<String, String>::new())
+        .await
+        .assert_redirect()
+        .assert_session_has("status", "Indexed 4 saved jobs.");
+    assert_eq!(
+        release_ai_calls(&outline_calls, &lesson_calls, &unexpected_calls),
+        (0, 0)
+    );
+
+    let index_page = app
+        .get("/admin/knowledge-vault")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let index_props = index_page.page().props.clone();
+    assert_eq!(index_props["remaining"], 0);
+    assert_eq!(index_props["pending_count"], 1);
+    let rust = ReleaseCounts::from_topic(release_index_topic(&index_props, "Rust"));
+    assert_eq!(
+        (rust.postings, rust.companies, rust.required, rust.alternative),
+        (3, 2, 2, 1)
+    );
+    assert_eq!((rust.preferred, rust.responsibility), (0, 0));
+    let kubernetes = ReleaseCounts::from_topic(release_index_topic(&index_props, "Kubernetes"));
+    let go = ReleaseCounts::from_topic(release_index_topic(&index_props, "Go"));
+    assert_eq!((kubernetes.postings, go.alternative), (2, 1));
+    assert_eq!(
+        (kubernetes.companies, kubernetes.required, kubernetes.preferred),
+        (2, 1, 1)
+    );
+
+    let rust_page = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let rust_props = rust_page.page().props.clone();
+    let rust_show = ReleaseCounts::from_topic(&rust_props["topic"]);
+    assert_eq!(
+        (
+            rust_show.postings,
+            rust_show.companies,
+            rust_show.required,
+            rust_show.alternative
+        ),
+        (3, 2, 2, 1)
+    );
+    assert_eq!(rust_props["evidence"].as_array().unwrap().len(), 3);
+    assert_release_evidence(
+        &rust_props,
+        "Acme",
+        "Platform Engineer",
+        "alternative",
+        &["Rust or Go required."],
+    );
+    assert_release_evidence(&rust_props, "Acme", "Backend Engineer", "required", &["Rust required."]);
+    assert_release_evidence(
+        &rust_props,
+        "Cedar",
+        "Systems Engineer",
+        "required",
+        &["Rust required."],
+    );
+
+    let kube_props = app
+        .get(format!("/admin/knowledge-vault/topics/{kubernetes_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .page()
+        .props
+        .clone();
+    assert_eq!(kube_props["evidence"].as_array().unwrap().len(), 2);
+    assert_release_evidence(
+        &kube_props,
+        "Acme",
+        "Platform Engineer",
+        "preferred",
+        &["K8s is a plus."],
+    );
+    assert_release_evidence(
+        &kube_props,
+        "Cedar",
+        "Systems Engineer",
+        "required",
+        &["Kubernetes (K8s) required."],
+    );
+
+    let go_props = app
+        .get(format!("/admin/knowledge-vault/topics/{go_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .page()
+        .props
+        .clone();
+    let go_show = ReleaseCounts::from_topic(&go_props["topic"]);
+    assert_eq!((go_show.postings, go_show.alternative, go_show.companies), (1, 1, 1));
+    assert_eq!(go_props["evidence"].as_array().unwrap().len(), 1);
+    assert_release_evidence(
+        &go_props,
+        "Acme",
+        "Platform Engineer",
+        "alternative",
+        &["Rust or Go required."],
+    );
+    app.scope(async || -> laravel::Result<()> {
+        let cedar = Pipeline::first_where(Pipeline::url.eq(RELEASE_CEDAR_URL))
+            .await?
+            .expect("cedar pipeline");
+        let saved_job: JobPayload = serde_json::from_value(cedar.payload.clone().expect("saved payload"))?;
+        assert_eq!(saved_job.title.as_deref(), Some(cedar_case.title.as_str()));
+        assert_eq!(saved_job.description.as_deref(), Some(cedar_case.description.as_str()));
+        let catalog = Catalog::load().await?;
+        let findings = classify(&catalog, &saved_job, &[]);
+        let excluded = finding(&findings, "Go").expect("excluded Go finding");
+        assert_eq!(excluded.intent, Intent::Excluded);
+        assert_eq!(excluded.passages[0].excerpt, "No prior Go experience necessary.");
+        assert!(link(&cedar, go_id).await?.is_none());
+        Ok(())
+    })
+    .await?;
+
+    let mentoring_props = app
+        .get(format!("/admin/knowledge-vault/topics/{mentoring_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .page()
+        .props
+        .clone();
+    let mentoring = ReleaseCounts::from_topic(&mentoring_props["topic"]);
+    assert_eq!(
+        (mentoring.postings, mentoring.responsibility, mentoring.companies),
+        (1, 1, 1)
+    );
+    assert_release_evidence(
+        &mentoring_props,
+        "Acme",
+        "Backend Engineer",
+        "responsibility",
+        &["Mentor junior engineers."],
+    );
+
+    let suggestions_page = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let suggestions_props = suggestions_page.page().props.clone();
+    assert_eq!(suggestions_props["pending_count"], 1);
+    let suggestions = suggestions_props["suggestions"].as_array().unwrap();
+    assert_eq!(suggestions.len(), 1);
+    let suggestion = &suggestions[0];
+    assert_eq!(suggestion["name"], "OpenTofu");
+    let suggestion_id = suggestion["id"].as_i64().expect("OpenTofu suggestion id");
+    assert_eq!(suggestion["counts"]["postings"], 1);
+    assert_eq!(suggestion["counts"]["preferred"], 1);
+    assert_eq!(suggestion["decisions"], json!(["accept", "merge", "dismiss"]));
+    let excerpts = suggestion["excerpts"].as_array().unwrap();
+    assert_eq!(excerpts.len(), 1);
+    assert_eq!(excerpts[0]["quote"], "Experience with OpenTofu is a plus.");
+    assert_eq!(excerpts[0]["company"], "Orbit");
+    assert_eq!(excerpts[0]["title"], "Site Reliability Engineer");
+    assert_eq!(excerpts[0]["intent"], "preferred");
+    assert_eq!(
+        release_ai_calls(&outline_calls, &lesson_calls, &unexpected_calls),
+        (0, 0)
+    );
+
+    app.patch(format!("/admin/knowledge-vault/suggestions/{suggestion_id}"))
+        .acting_as(&admin)
+        .from("/admin/knowledge-vault/suggestions")
+        .form([("action", "accept")])
+        .await
+        .assert_redirect();
+    assert_eq!(
+        release_ai_calls(&outline_calls, &lesson_calls, &unexpected_calls),
+        (0, 0)
+    );
+    let open_tofu_page = app
+        .get(format!("/admin/knowledge-vault/topics/{suggestion_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let open_tofu_props = open_tofu_page.page().props.clone();
+    let open_tofu = ReleaseCounts::from_topic(&open_tofu_props["topic"]);
+    assert_eq!(
+        (open_tofu.postings, open_tofu.preferred, open_tofu.companies),
+        (1, 1, 1)
+    );
+    assert_release_evidence(
+        &open_tofu_props,
+        "Orbit",
+        "Site Reliability Engineer",
+        "preferred",
+        &["Experience with OpenTofu is a plus."],
+    );
+    let reviewed_suggestions = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(reviewed_suggestions.page().props["pending_count"], 0);
+    assert!(
+        reviewed_suggestions.page().props["suggestions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        release_ai_calls(&outline_calls, &lesson_calls, &unexpected_calls),
+        (0, 0)
+    );
+
+    let chapters_url = format!("/admin/knowledge-vault/topics/{rust_id}/chapters");
+    let outline_response = app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "outline" }))
+        .await;
+    assert_eq!(outline_response.status().as_u16(), 200, "{}", outline_response.text());
+    let outline_body = outline_response.json();
+    let outline_id = outline_body["id"].as_i64().expect("outline id");
+    assert_eq!(outline_body.as_object().unwrap().len(), 1);
+    assert_eq!(
+        release_ai_calls(&outline_calls, &lesson_calls, &unexpected_calls),
+        (1, 0)
+    );
+
+    let lesson_response = app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Ownership basics" }))
+        .await;
+    assert_eq!(lesson_response.status().as_u16(), 200, "{}", lesson_response.text());
+    let lesson_body = lesson_response.json();
+    let lesson_id = lesson_body["id"].as_i64().expect("lesson id");
+    assert_ne!(lesson_id, outline_id);
+    assert_eq!(
+        release_ai_calls(&outline_calls, &lesson_calls, &unexpected_calls),
+        (1, 1)
+    );
+
+    let reopened = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}?chapter={lesson_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let reopened_props = reopened.page().props.clone();
+    let reopened_rust = ReleaseCounts::from_topic(&reopened_props["topic"]);
+    assert_eq!(
+        (
+            reopened_rust.postings,
+            reopened_rust.companies,
+            reopened_rust.required,
+            reopened_rust.alternative
+        ),
+        (3, 2, 2, 1)
+    );
+    assert_eq!(reopened_props["evidence"].as_array().unwrap().len(), 3);
+    assert_eq!(reopened_props["outline"]["id"], outline_id);
+    assert_eq!(reopened_props["outline"]["state"], "ready");
+    assert_eq!(reopened_props["outline"]["model"], "knowledge-test");
+    assert!(reopened_props["outline"]["generated_at"].is_string());
+    let objectives = reopened_props["outline"]["objectives"].as_array().unwrap();
+    assert_eq!(objectives.len(), 3);
+    assert_eq!(objectives[0]["objective"], "Ownership basics");
+    assert_eq!(objectives[0]["chapter_id"], lesson_id);
+    assert_eq!(objectives[1]["objective"], "Borrowing");
+    assert_eq!(objectives[1]["chapter_id"], serde_json::Value::Null);
+    assert_eq!(objectives[2]["objective"], "Lifetimes");
+    assert_eq!(objectives[2]["chapter_id"], serde_json::Value::Null);
+    assert_eq!(reopened_props["chapter"]["id"], lesson_id);
+    assert_eq!(reopened_props["chapter"]["kind"], "lesson");
+    assert_eq!(reopened_props["chapter"]["objective"], "Ownership basics");
+    assert_eq!(
+        reopened_props["chapter"]["content"]["solution"],
+        "RELEASE_LESSON_SOLUTION_CANARY"
+    );
+    assert_eq!(reopened_props["chapter"]["model"], "knowledge-test");
+    assert!(reopened_props["chapter"]["generated_at"].is_string());
+    assert_eq!(reopened_props["chapters"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        release_ai_calls(&outline_calls, &lesson_calls, &unexpected_calls),
+        (1, 1)
+    );
+
+    let outline_only = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert!(outline_only.page().props["chapter"].is_null());
+    assert_eq!(outline_only.page().props["outline"]["id"], outline_id);
+    assert_eq!(
+        release_ai_calls(&outline_calls, &lesson_calls, &unexpected_calls),
+        (1, 1)
+    );
+
+    let source = ReleaseSource::new(
+        "Platform Engineer",
+        "Acme",
+        "Rust required. K8s is a plus.",
+        RELEASE_PLATFORM_URL,
+        release_scored(),
+    );
+    app.scope(async || -> laravel::Result<()> {
+        let cv = Cv::query().first_or_fail().await?;
+        let rescored = scan_url(
+            &source,
+            &cv,
+            RELEASE_PLATFORM_URL,
+            &ScanOptions {
+                force: true,
+                max_jobs: 20,
+            },
+        )
+        .await?;
+        assert!(matches!(rescored.outcomes[0], Outcome::Evaluated { .. }));
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        release_ai_calls(&outline_calls, &lesson_calls, &unexpected_calls),
+        (1, 1)
+    );
+
+    let after_rescore = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}?chapter={lesson_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let after_props = after_rescore.page().props.clone();
+    let rescored_rust = ReleaseCounts::from_topic(&after_props["topic"]);
+    assert_eq!(
+        (
+            rescored_rust.postings,
+            rescored_rust.companies,
+            rescored_rust.required,
+            rescored_rust.alternative
+        ),
+        (3, 2, 3, 0)
+    );
+    assert_eq!(after_props["evidence"].as_array().unwrap().len(), 3);
+    assert_release_evidence(
+        &after_props,
+        "Acme",
+        "Platform Engineer",
+        "required",
+        &["Rust required."],
+    );
+    assert_release_evidence(
+        &after_props,
+        "Acme",
+        "Backend Engineer",
+        "required",
+        &["Rust required."],
+    );
+    assert_release_evidence(
+        &after_props,
+        "Cedar",
+        "Systems Engineer",
+        "required",
+        &["Rust required."],
+    );
+    assert_eq!(after_props["outline"]["id"], outline_id);
+    assert_eq!(after_props["chapter"]["id"], lesson_id);
+    assert_eq!(
+        after_props["chapter"]["content"]["solution"],
+        "RELEASE_LESSON_SOLUTION_CANARY"
+    );
+    let go_after_props = app
+        .get(format!("/admin/knowledge-vault/topics/{go_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .page()
+        .props
+        .clone();
+    let go_after = ReleaseCounts::from_topic(&go_after_props["topic"]);
+    assert_eq!((go_after.postings, go_after.alternative), (0, 0));
+    assert!(go_after_props["evidence"].as_array().unwrap().is_empty());
+
+    let offline = database.app(None);
+    let offline_page = offline
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}?chapter={lesson_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let offline_props = offline_page.page().props.clone();
+    assert_eq!(offline_props["ai_configured"], false);
+    assert_eq!(offline_props["outline"]["id"], outline_id);
+    assert_eq!(offline_props["chapter"]["id"], lesson_id);
+    assert_eq!(
+        offline_props["chapter"]["content"]["solution"],
+        "RELEASE_LESSON_SOLUTION_CANARY"
+    );
+
+    let captured: Vec<CapturedRequest> = requests.try_iter().collect();
+    assert_eq!(captured.len(), 2, "only the requested outline and lesson may call AI");
+    let prompts: Vec<serde_json::Value> = captured
+        .iter()
+        .map(|request| chapter_prompt_data(&request.body))
+        .collect();
+    assert!(prompts.iter().any(|prompt| prompt["topic"] == "Rust"
+        && prompt.get("objective").is_none()
+        && prompt["titles"].as_array().is_some_and(|titles| titles.is_empty())));
+    assert!(prompts.iter().any(|prompt| {
+        prompt["topic"] == "Rust"
+            && prompt["objective"] == "Ownership basics"
+            && prompt["titles"]
+                .as_array()
+                .is_some_and(|titles| titles.iter().any(|title| title == "Ownership basics"))
+    }));
+    let prompt_text = captured
+        .iter()
+        .map(|request| request.body.to_string())
+        .collect::<String>();
+    assert!(!prompt_text.contains("Rust or Go required."));
+    assert!(!prompt_text.contains("Cedar"));
+
+    let outline_calls = outline_calls.load(Ordering::SeqCst);
+    let lesson_calls = lesson_calls.load(Ordering::SeqCst);
+    assert_eq!((outline_calls, lesson_calls), (1, 1));
+    assert_eq!(unexpected_calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn seed_release_query_postings(app: &Application, start: usize, count: usize) -> laravel::Result<()> {
+    app.scope(async move || -> laravel::Result<()> {
+        let cv = Cv::query().first_or_fail().await?;
+        let topics = KnowledgeTopic::query()
+            .filter(KnowledgeTopic::status.eq(TopicStatus::Accepted))
+            .order_by(KnowledgeTopic::id.asc())
+            .limit(25)
+            .get()
+            .await?;
+        assert_eq!(topics.len(), 25, "query cost fixture needs at least 25 accepted topics");
+        let evaluation = Evaluation {
+            score: 4.0,
+            decision: Decision::Apply,
+            archetype: "ai".into(),
+            confidence: Confidence::High,
+            summary: "Strong fit".into(),
+            dimensions: vec![],
+            strengths: vec![],
+            gaps: vec![],
+            red_flags: vec![],
+            requirements: vec![],
+            next_action: "Apply.".into(),
+        };
+        db::transaction(async move |_| {
+            for index in start..start + count {
+                let topic = &topics[index % 25];
+                let url = format!("https://example.org/jobs/release-cost-{index}");
+                let title = format!("Engineer {index}");
+                let company = format!("Company {}", index % 17);
+                let description = format!("{} required.", topic.name);
+                let job = JobPayload {
+                    title: Some(title.clone()),
+                    company: Some(company.clone()),
+                    location: None,
+                    description: Some(description.clone()),
+                    employment_type: None,
+                    salary: None,
+                    posted_at: None,
+                    apply_url: None,
+                    page_type: PageType::Job,
+                    raw_text: String::new(),
+                    extra: Default::default(),
+                };
+                let pipeline = create!(Pipeline {
+                    url: &url,
+                    original_url: &url,
+                    status: PipelineStatus::Evaluated,
+                    payload: Some(serde_json::to_value(&job)?),
+                })
+                .await?;
+                let scan = create!(Scan {
+                    pipeline_id: pipeline.id,
+                    cv_id: cv.id,
+                    score: 4.0,
+                    decision: Decision::Apply,
+                    archetype: "ai",
+                    confidence: Confidence::High,
+                    summary: "Strong fit",
+                    evaluation: db::Json(evaluation.clone()),
+                    model: "test/model",
+                    evaluated_at: laravel::now(),
+                })
+                .await?;
+                let extraction = create!(KnowledgeExtraction {
+                    pipeline_id: pipeline.id,
+                    scan_id: scan.id,
+                    fingerprint: format!("release-cost-{index}"),
+                    contract: EXTRACTION_CONTRACT,
+                    observations: None::<serde_json::Value>,
+                    complete: false,
+                    company: Some(company.clone()),
+                    company_key: Some(key(&company)),
+                    title: Some(title.clone()),
+                    title_key: Some(key(&title)),
+                })
+                .await?;
+                let passage = Passage {
+                    field: Field::Description,
+                    excerpt: description.clone(),
+                    span: 0..description.len(),
+                    intent: Intent::Required,
+                    heading: None,
+                    version: None,
+                    group: None,
+                };
+                let evidence = joined!(TopicEvidence {
+                    extraction_id: extraction.id,
+                    intent: "required",
+                    passages: db::Json(vec![serde_json::to_value(passage)?]),
+                    decision: None::<String>,
+                });
+                pipeline.topics().attach((topic, evidence)).await?;
+            }
+            Ok(())
+        })
+        .await
+    })
+    .await
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_release_query_cost(app: Application) -> laravel::Result<()> {
+    let admin = User::factory().admin().create().await?;
+    seed_release_query_postings(&app, 0, 25).await?;
+
+    let measuring = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let read_count = Arc::new(AtomicUsize::new(0));
+    {
+        let measuring = Arc::clone(&measuring);
+        let read_count = Arc::clone(&read_count);
+        app.scope(async move || -> laravel::Result<()> {
+            db::listen(move |query| {
+                if measuring.load(Ordering::SeqCst) && query.read {
+                    read_count.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            Ok(())
+        })
+        .await?;
+    }
+
+    measuring.store(false, Ordering::SeqCst);
+    read_count.store(0, Ordering::SeqCst);
+    measuring.store(true, Ordering::SeqCst);
+    let small_started = Instant::now();
+    let small_response = app.get("/admin/knowledge-vault").acting_as(&admin).await;
+    let small_elapsed = small_started.elapsed();
+    measuring.store(false, Ordering::SeqCst);
+    let small_query_count = read_count.load(Ordering::SeqCst);
+    small_response.assert_ok();
+    let small_page = small_response.assert_inertia();
+    let small_rows = small_page.page().props["topics"].as_array().unwrap();
+    let small_props_bytes = serde_json::to_vec(&small_page.page().props)?.len();
+    let small_response_bytes = small_response.text().len();
+    assert_eq!(small_rows.len(), 25);
+
+    seed_release_query_postings(&app, 25, 975).await?;
+    app.scope(async || -> laravel::Result<()> {
+        assert_eq!(db::table("pipelines").count().await?, 1000);
+        let linked_topics = db::table("knowledge_topic_pipeline")
+            .select(["topic_id"])
+            .distinct()
+            .count()
+            .await?;
+        assert_eq!(linked_topics, 25);
+        Ok(())
+    })
+    .await?;
+
+    measuring.store(false, Ordering::SeqCst);
+    read_count.store(0, Ordering::SeqCst);
+    measuring.store(true, Ordering::SeqCst);
+    let large_started = Instant::now();
+    let large_response = app.get("/admin/knowledge-vault").acting_as(&admin).await;
+    let large_elapsed = large_started.elapsed();
+    measuring.store(false, Ordering::SeqCst);
+    let large_query_count = read_count.load(Ordering::SeqCst);
+    large_response.assert_ok();
+    let large_page = large_response.assert_inertia();
+    let large_rows = large_page.page().props["topics"].as_array().unwrap();
+    let large_props_bytes = serde_json::to_vec(&large_page.page().props)?.len();
+    let large_response_bytes = large_response.text().len();
+    println!(
+        "knowledge_release_query_cost small: postings=25 rows={} queries={} time_ms={:.3} props_bytes={} response_bytes={}",
+        small_rows.len(),
+        small_query_count,
+        small_elapsed.as_secs_f64() * 1000.0,
+        small_props_bytes,
+        small_response_bytes
+    );
+    println!(
+        "knowledge_release_query_cost large: postings=1000 rows={} queries={} time_ms={:.3} props_bytes={} response_bytes={}",
+        large_rows.len(),
+        large_query_count,
+        large_elapsed.as_secs_f64() * 1000.0,
+        large_props_bytes,
+        large_response_bytes
+    );
+
+    let rows = large_rows;
+    assert_eq!(rows.len(), 25);
+    assert_eq!(large_query_count, small_query_count);
+    let first = ReleaseCounts::from_topic(&rows[0]);
+    assert_eq!(first.postings, 40);
+    Ok(())
 }
