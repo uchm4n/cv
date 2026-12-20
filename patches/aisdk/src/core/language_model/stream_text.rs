@@ -112,11 +112,12 @@ impl<M: LanguageModel> LanguageModelRequest<M> {
                         return Err(e);
                     }
                 };
+                let mut pending_tool_calls = Vec::new();
+                let mut had_tool_call = false;
 
                 while let Some(ref chunk) = response.next().await {
                     match chunk {
                         Ok(chunk) => {
-                            let mut had_tool_call = false;
                             for output in chunk {
                                 match output {
                                     LanguageModelStreamChunk::Done(final_msg) => {
@@ -153,7 +154,6 @@ impl<M: LanguageModel> LanguageModelRequest<M> {
                                             LanguageModelResponseContentType::ToolCall(
                                                 ref tool_info,
                                             ) => {
-                                                // add tool message
                                                 let usage = final_msg.usage.clone();
                                                 let _ = &options.messages.push(TaggedMessage::new(
                                                     current_step_id.to_owned(),
@@ -171,23 +171,7 @@ impl<M: LanguageModel> LanguageModelRequest<M> {
                                                     ),
                                                 );
 
-                                                options
-                                                    .handle_tool_call(tool_info, Some(tx.clone()))
-                                                    .await;
-
-                                                // Emit tool result AFTER execution (last message is the result)
-                                                if let Some(TaggedMessage {
-                                                    message: Message::Tool(result_info),
-                                                    ..
-                                                }) = options.messages.last()
-                                                {
-                                                    let _ = tx.send(
-                                                        LanguageModelStreamChunkType::ToolCallEnd(
-                                                            result_info.clone(),
-                                                        ),
-                                                    );
-                                                }
-
+                                                pending_tool_calls.push(tool_info.clone());
                                                 had_tool_call = true;
                                             }
                                             _ => {}
@@ -211,15 +195,20 @@ impl<M: LanguageModel> LanguageModelRequest<M> {
                                         }
                                     }
                                     LanguageModelStreamChunk::Delta(other) => {
+                                        let terminal = matches!(
+                                            other,
+                                            LanguageModelStreamChunkType::Failed(_)
+                                                | LanguageModelStreamChunkType::Incomplete(_)
+                                        );
                                         let _ = tx.send(other.clone());
+                                        if terminal {
+                                            options.stop_reason = Some(StopReason::Other(
+                                                "provider stream terminated".to_string(),
+                                            ));
+                                            break;
+                                        }
                                     }
                                 }
-                            }
-                            // Prioritize continued tool call execution over text finishes
-                            if had_tool_call
-                                && matches!(options.stop_reason, Some(StopReason::Finish))
-                            {
-                                options.stop_reason = None;
                             }
                         }
                         Err(e) => {
@@ -233,6 +222,38 @@ impl<M: LanguageModel> LanguageModelRequest<M> {
                         None => {}
                         _ => break,
                     };
+                }
+
+                // Execute a model response's tool calls only after all assistant
+                // tool-call messages for that response have been recorded together,
+                // and never after a failed or incomplete response.
+                let aborted = matches!(
+                    options.stop_reason,
+                    Some(StopReason::Error(_))
+                        | Some(StopReason::Other(_))
+                        | Some(StopReason::Provider(_))
+                );
+                if !aborted {
+                    for tool_info in pending_tool_calls {
+                        options
+                            .handle_tool_call(&tool_info, Some(tx.clone()))
+                            .await;
+
+                        if let Some(TaggedMessage {
+                            message: Message::Tool(result_info),
+                            ..
+                        }) = options.messages.last()
+                        {
+                            let _ = tx.send(LanguageModelStreamChunkType::ToolCallEnd(
+                                result_info.clone(),
+                            ));
+                        }
+                    }
+                }
+
+                // Prioritize continued tool call execution over text finishes
+                if had_tool_call && matches!(options.stop_reason, Some(StopReason::Finish)) {
+                    options.stop_reason = None;
                 }
 
                 match options.stop_reason {

@@ -6,7 +6,7 @@ use laravel::queue::{IntoMiddleware, Queueable, job};
 
 use crate::config::services::Ai as AiConfig;
 use crate::models::{AssistantMessage, AssistantRole, AssistantStatus};
-use crate::services::ai::{STREAM_FAILED, STREAM_INCOMPLETE, StreamWatch};
+use crate::services::ai::{STREAM_INCOMPLETE, StreamWatch, stream_failed_message};
 use crate::services::assistant::state::AssistantTurnState;
 use crate::services::assistant::tools::tools;
 use crate::services::assistant::turn::{
@@ -59,7 +59,6 @@ impl RunAssistantTurn {
         views.reverse();
 
         let recent_results = build_recent_results(&views, 10);
-        let history = build_history(&views);
         let base_profiles = crate::models::Cv::query()
             .filter(crate::models::Cv::pipeline_id.is_null())
             .order_by(crate::models::Cv::id.asc())
@@ -74,77 +73,87 @@ impl RunAssistantTurn {
             Ok(ai) => ai,
             Err(error) => return fail_turn(&message, &error.to_string()).await,
         };
+        let history = build_history(&views, ai.supports_reasoning_replay());
 
-        let response = match ai.stream_chat(system, history, tools(message.user_id)).await {
+        let mut response = match ai.stream_chat(system, history, tools(message.user_id)).await {
             Ok(response) => response,
             Err(error) => return fail_turn(&message, &error.to_string()).await,
         };
 
-        let mut stream = response.stream;
         let mut state = AssistantTurnState::new(message.id);
         let mut watch = StreamWatch::default();
         let mut last_flush = Instant::now();
+        let mut stream_failed = false;
 
-        while let Some(chunk) = stream.next().await {
-            if let Err(error) = watch.observe(&chunk) {
-                return fail_turn_with_state(&message, &state, error).await;
+        {
+            let stream = &mut response.stream;
+            while let Some(chunk) = stream.next().await {
+                if let Err(error) = watch.observe(&chunk) {
+                    return fail_turn_with_state(&message, &state, error).await;
+                }
+
+                match chunk {
+                    LanguageModelStreamChunkType::ReasoningDelta(delta) => state.push_reasoning(&delta),
+                    LanguageModelStreamChunkType::TextDelta(delta) => state.push_text(&delta),
+                    LanguageModelStreamChunkType::ToolCallAvailable(info) => {
+                        state.tool_started(&info.tool.name, info.input.clone());
+                        broadcast_assistant(
+                            message.user_id,
+                            AssistantFrame::ToolStart {
+                                message_id: message.id,
+                                tool: info.tool.name,
+                                input: info.input,
+                            },
+                        )
+                        .await;
+                    }
+                    LanguageModelStreamChunkType::ToolCallEnd(info) => {
+                        let raw = match &info.output {
+                            Ok(value) => value.clone(),
+                            Err(error) => {
+                                serde_json::json!({ "kind": "error", "message": error.to_string() })
+                            }
+                        };
+                        let (output, error) = parse_tool_output(&raw);
+
+                        state.tool_finished(&info.tool.name, &output);
+                        broadcast_assistant(
+                            message.user_id,
+                            AssistantFrame::ToolEnd {
+                                message_id: message.id,
+                                tool: info.tool.name,
+                                output,
+                                error,
+                            },
+                        )
+                        .await;
+                    }
+                    LanguageModelStreamChunkType::Failed(_) => {
+                        stream_failed = true;
+                        break;
+                    }
+                    LanguageModelStreamChunkType::Incomplete(_) => {
+                        return fail_turn_with_state(&message, &state, STREAM_INCOMPLETE).await;
+                    }
+                    _ => {}
+                }
+
+                if state.should_flush(last_flush.elapsed()) {
+                    let frames = state.drain_frames();
+                    persist_progress(&message, &state).await?;
+
+                    for frame in frames {
+                        broadcast_assistant(message.user_id, frame).await;
+                    }
+
+                    last_flush = Instant::now();
+                }
             }
+        }
 
-            match chunk {
-                LanguageModelStreamChunkType::ReasoningDelta(delta) => state.push_reasoning(&delta),
-                LanguageModelStreamChunkType::TextDelta(delta) => state.push_text(&delta),
-                LanguageModelStreamChunkType::ToolCallAvailable(info) => {
-                    state.tool_started(&info.tool.name, info.input.clone());
-                    broadcast_assistant(
-                        message.user_id,
-                        AssistantFrame::ToolStart {
-                            message_id: message.id,
-                            tool: info.tool.name,
-                            input: info.input,
-                        },
-                    )
-                    .await;
-                }
-                LanguageModelStreamChunkType::ToolCallEnd(info) => {
-                    let raw = match &info.output {
-                        Ok(value) => value.clone(),
-                        Err(error) => {
-                            serde_json::json!({ "kind": "error", "message": error.to_string() })
-                        }
-                    };
-                    let (output, error) = parse_tool_output(&raw);
-
-                    state.tool_finished(&info.tool.name, &output);
-                    broadcast_assistant(
-                        message.user_id,
-                        AssistantFrame::ToolEnd {
-                            message_id: message.id,
-                            tool: info.tool.name,
-                            output,
-                            error,
-                        },
-                    )
-                    .await;
-                }
-                LanguageModelStreamChunkType::Failed(_) => {
-                    return fail_turn_with_state(&message, &state, STREAM_FAILED).await;
-                }
-                LanguageModelStreamChunkType::Incomplete(_) => {
-                    return fail_turn_with_state(&message, &state, STREAM_INCOMPLETE).await;
-                }
-                _ => {}
-            }
-
-            if state.should_flush(last_flush.elapsed()) {
-                let frames = state.drain_frames();
-                persist_progress(&message, &state).await?;
-
-                for frame in frames {
-                    broadcast_assistant(message.user_id, frame).await;
-                }
-
-                last_flush = Instant::now();
-            }
+        if stream_failed {
+            let error = stream_failed_message(&response).await;
+            return fail_turn_with_state(&message, &state, &error).await;
         }
 
         if let Err(error) = watch.finish() {

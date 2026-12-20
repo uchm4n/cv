@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use aisdk::core::language_model::{
     LanguageModelOptions, LanguageModelResponse, LanguageModelResponseContentType, LanguageModelStreamChunk,
-    ProviderStream,
+    ProviderStream, StopReason,
 };
 use aisdk::core::tools::{Tool, ToolCallInfo, ToolContext, ToolDetails, ToolExecute};
 use aisdk::core::{
@@ -610,6 +610,54 @@ fn header_value(value: &str, field: &str, max_chars: usize) -> Result<String, Ai
     Ok(value.to_string())
 }
 
+fn safe_stream_error(error: &aisdk::Error) -> String {
+    match error {
+        aisdk::Error::ApiError {
+            status_code: Some(status),
+            ..
+        } => {
+            let status = status.as_u16();
+            match status {
+                401 => "AI provider rejected your API key.".into(),
+                402 => "AI provider quota or balance exhausted.".into(),
+                403 => "AI provider refused the request (HTTP 403).".into(),
+                404 => "AI provider rejected the model or endpoint (HTTP 404).".into(),
+                408 => "AI provider request timed out.".into(),
+                429 => "AI provider rate limit reached.".into(),
+                400 | 409 | 422 => format!("AI provider rejected the request (HTTP {status})."),
+                300..=399 => "AI provider redirect was blocked.".into(),
+                500..=599 => format!("AI provider temporarily unavailable (HTTP {status})."),
+                _ => format!("AI provider returned HTTP {status}."),
+            }
+        }
+        aisdk::Error::ApiError {
+            status_code: None,
+            details,
+            ..
+        } => {
+            let lower = details.to_ascii_lowercase();
+            if lower.contains("timed out") || lower.contains("timeout") {
+                "AI provider request timed out.".into()
+            } else if lower.contains("invalid json")
+                || lower.contains("failed to parse")
+                || lower.contains("invalid header")
+            {
+                "AI provider returned an invalid streaming response.".into()
+            } else {
+                "AI stream interrupted before completion.".into()
+            }
+        }
+        _ => "AI provider returned an invalid streaming response.".into(),
+    }
+}
+
+pub(crate) async fn stream_failed_message(response: &StreamTextResponse) -> String {
+    match response.stop_reason().await {
+        Some(StopReason::Error(error)) => safe_stream_error(&error),
+        _ => STREAM_FAILED.to_string(),
+    }
+}
+
 fn safe_request_error(error: &aisdk::Error) -> AiError {
     match error {
         aisdk::Error::ApiError {
@@ -719,6 +767,10 @@ impl AiClient {
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    pub fn supports_reasoning_replay(&self) -> bool {
+        self.provider.protocol() == AiProtocol::Compatible
     }
 
     pub fn reasoning_effort(&self) -> Option<AiEffort> {

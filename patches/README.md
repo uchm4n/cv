@@ -34,6 +34,16 @@ Local deviations from the published 0.6.20 sources:
    bodies (preserving status, provider body, and `Retry-After`) instead of
    reducing them to an error string.
 
+5. **Preserve parallel tool-call responses and reasoning** — the core stream
+   loop records a response's assistant tool calls before executing any tools,
+   and the Chat Completions adapter groups calls from one step back into one
+   assistant message with its text, `reasoning_content`, and ordered
+   `tool_calls`. All tool arguments are validated as JSON objects before any
+   tool runs; malformed or non-object arguments and duplicate call IDs fail the
+   stream without side effects, and failed/incomplete responses discard buffered
+   tools. This fixes DeepSeek thinking-mode HTTP 400s on parallel tool calls and
+   keeps historical reasoning when replaying conversations.
+
 Upstream tracking: on every aisdk upgrade, re-diff `patches/aisdk/src`
 against the new published sources and re-apply only deviations still
 missing upstream. Delete each deviation (or the whole patch and the

@@ -35,7 +35,7 @@ pub fn build_system_prompt(cv: &Cv, base_profiles: &[(u64, String)], recent_resu
     prompt
 }
 
-pub fn build_history(messages: &[AssistantMessageView]) -> Messages {
+pub fn build_history(messages: &[AssistantMessageView], replay_reasoning: bool) -> Messages {
     let mut history = Vec::new();
 
     for message in messages {
@@ -45,10 +45,27 @@ pub fn build_history(messages: &[AssistantMessageView]) -> Messages {
 
         match message.role {
             AssistantRole::User => history.push(Message::User(UserMessage::new(message.content.clone()))),
-            AssistantRole::Assistant => history.push(Message::Assistant(AisdkAssistantMessage::new(
-                LanguageModelResponseContentType::Text(message.content.clone()),
-                None,
-            ))),
+            AssistantRole::Assistant => {
+                if replay_reasoning
+                    && let Some(reasoning) = message
+                        .reasoning
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|reasoning| !reasoning.is_empty())
+                {
+                    history.push(Message::Assistant(AisdkAssistantMessage::new(
+                        LanguageModelResponseContentType::Reasoning {
+                            content: reasoning.to_string(),
+                            extensions: Default::default(),
+                        },
+                        None,
+                    )));
+                }
+                history.push(Message::Assistant(AisdkAssistantMessage::new(
+                    LanguageModelResponseContentType::Text(message.content.clone()),
+                    None,
+                )));
+            }
         }
     }
 

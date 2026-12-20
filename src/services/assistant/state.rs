@@ -57,7 +57,6 @@ impl AssistantTurnState {
         if let Some(activity) = self
             .activities
             .iter_mut()
-            .rev()
             .find(|activity| activity.tool == tool && activity.output.is_none())
         {
             activity.output = parsed.clone();

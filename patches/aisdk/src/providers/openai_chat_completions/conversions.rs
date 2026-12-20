@@ -3,9 +3,15 @@
 use crate::core::language_model::{
     LanguageModelOptions, LanguageModelResponseContentType, ReasoningEffort, Usage,
 };
-use crate::core::messages::Message;
-use crate::core::tools::Tool as SdkTool;
+use crate::core::messages::{AssistantMessage, Message, TaggedMessage};
+use crate::core::tools::{Tool as SdkTool, ToolCallInfo};
 use crate::providers::openai_chat_completions::client::{self, types};
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OpenAIChatAssistantMetadata {
+    pub text: Option<String>,
+    pub reasoning_content: Option<String>,
+}
 
 // ============================================================================
 // LanguageModelOptions -> ChatCompletionsOptions
@@ -22,18 +28,14 @@ impl From<LanguageModelOptions> for client::ChatCompletionsOptions {
             messages.push(types::ChatMessage {
                 role: types::Role::System,
                 content: Some(system_prompt),
+                reasoning_content: None,
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,
             });
         }
 
-        messages.extend(
-            options
-                .messages
-                .into_iter()
-                .map(|tagged| tagged.message.into()),
-        );
+        messages.extend(convert_messages(options.messages));
 
         let tools: Option<Vec<types::Tool>> = options.tools.map(|tool_list| {
             tool_list
@@ -131,12 +133,104 @@ impl From<LanguageModelOptions> for client::ChatCompletionsOptions {
 // SDK Message -> ChatMessage
 // ============================================================================
 
+fn wire_tool_call(tool_info: &ToolCallInfo) -> types::ToolCall {
+    types::ToolCall {
+        id: tool_info.tool.id.clone(),
+        type_: "function".to_string(),
+        function: types::FunctionCall {
+            name: tool_info.tool.name.clone(),
+            arguments: tool_info.input.to_string(),
+        },
+    }
+}
+
+fn assistant_group_to_message(group: Vec<AssistantMessage>) -> types::ChatMessage {
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut has_text = false;
+    let mut has_reasoning = false;
+    let mut metadata_text = None;
+    let mut metadata_reasoning = None;
+    let mut tool_calls = Vec::new();
+
+    for message in group {
+        match message.content {
+            LanguageModelResponseContentType::Text(content) => {
+                has_text = true;
+                text.push_str(&content);
+            }
+            LanguageModelResponseContentType::Reasoning { content, .. } => {
+                has_reasoning = true;
+                reasoning.push_str(&content);
+            }
+            LanguageModelResponseContentType::ToolCall(tool_info) => {
+                let metadata = tool_info
+                    .extensions
+                    .get::<OpenAIChatAssistantMetadata>();
+                if metadata_text.is_none() {
+                    metadata_text.clone_from(&metadata.text);
+                }
+                if metadata_reasoning.is_none() {
+                    metadata_reasoning.clone_from(&metadata.reasoning_content);
+                }
+                drop(metadata);
+                tool_calls.push(wire_tool_call(&tool_info));
+            }
+            _ => {}
+        }
+    }
+
+    let content = metadata_text
+        .or_else(|| has_text.then_some(text))
+        .or_else(|| (!tool_calls.is_empty() || has_reasoning || metadata_reasoning.is_some()).then_some(String::new()));
+    let reasoning_content = metadata_reasoning.or_else(|| has_reasoning.then_some(reasoning));
+
+    types::ChatMessage {
+        role: types::Role::Assistant,
+        content,
+        reasoning_content,
+        name: None,
+        tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+        tool_call_id: None,
+    }
+}
+
+fn convert_messages(tagged: Vec<TaggedMessage>) -> Vec<types::ChatMessage> {
+    let mut messages = Vec::new();
+    let mut iter = tagged.into_iter().peekable();
+
+    while let Some(tagged) = iter.next() {
+        if let Message::Assistant(first) = tagged.message {
+            let mut group = vec![first];
+            while let Some(next) = iter.peek() {
+                if next.step_id == tagged.step_id
+                    && matches!(next.message, Message::Assistant(_))
+                    && let Some(TaggedMessage {
+                        message: Message::Assistant(message),
+                        ..
+                    }) = iter.next()
+                {
+                    group.push(message);
+                } else {
+                    break;
+                }
+            }
+            messages.push(assistant_group_to_message(group));
+        } else {
+            messages.push(tagged.message.into());
+        }
+    }
+
+    messages
+}
+
 impl From<Message> for types::ChatMessage {
     fn from(msg: Message) -> Self {
         match msg {
             Message::System(s) => types::ChatMessage {
                 role: types::Role::System,
                 content: Some(s.content),
+                reasoning_content: None,
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,
@@ -144,51 +238,12 @@ impl From<Message> for types::ChatMessage {
             Message::User(u) => types::ChatMessage {
                 role: types::Role::User,
                 content: Some(u.content),
+                reasoning_content: None,
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,
             },
-            Message::Assistant(a) => match a.content {
-                LanguageModelResponseContentType::Text(text) => types::ChatMessage {
-                    role: types::Role::Assistant,
-                    content: Some(text),
-                    name: None,
-                    tool_calls: None,
-                    tool_call_id: None,
-                },
-                LanguageModelResponseContentType::ToolCall(tool_info) => types::ChatMessage {
-                    role: types::Role::Assistant,
-                    content: Some("".to_string()),
-                    name: None,
-                    tool_calls: Some(vec![types::ToolCall {
-                        id: tool_info.tool.id.clone(),
-                        type_: "function".to_string(),
-                        function: types::FunctionCall {
-                            name: tool_info.tool.name.clone(),
-                            arguments: tool_info.input.to_string(),
-                        },
-                    }]),
-                    tool_call_id: None,
-                },
-                LanguageModelResponseContentType::Reasoning { content, .. } => {
-                    // Chat Completions doesn't have separate reasoning messages
-                    // Include as text with prefix
-                    types::ChatMessage {
-                        role: types::Role::Assistant,
-                        content: Some(format!("[Reasoning]: {content}")),
-                        name: None,
-                        tool_calls: None,
-                        tool_call_id: None,
-                    }
-                }
-                _ => types::ChatMessage {
-                    role: types::Role::Assistant,
-                    content: None,
-                    name: None,
-                    tool_calls: None,
-                    tool_call_id: None,
-                },
-            },
+            Message::Assistant(a) => assistant_group_to_message(vec![a]),
             Message::Tool(tool_result) => types::ChatMessage {
                 role: types::Role::Tool,
                 content: Some(
@@ -197,6 +252,7 @@ impl From<Message> for types::ChatMessage {
                         .unwrap_or_else(|e| serde_json::Value::String(e.to_string()))
                         .to_string(),
                 ),
+                reasoning_content: None,
                 name: Some(tool_result.tool.name),
                 tool_calls: None,
                 tool_call_id: Some(tool_result.tool.id),
@@ -204,6 +260,7 @@ impl From<Message> for types::ChatMessage {
             Message::Developer(d) => types::ChatMessage {
                 role: types::Role::Developer,
                 content: Some(d),
+                reasoning_content: None,
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,

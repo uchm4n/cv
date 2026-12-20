@@ -28,7 +28,7 @@ use std::time::Duration;
 
 mod support;
 
-use support::ai_http::{CapturedRequest, serve_sse_sequence};
+use support::ai_http::{CapturedRequest, serve_responses, serve_sse_sequence};
 
 #[laravel::test]
 async fn a_new_assistant_message_streams_with_empty_content(_app: Application) -> laravel::Result<()> {
@@ -569,6 +569,22 @@ async fn turn_state_records_tool_activity_and_results(_app: Application) {
 }
 
 #[laravel::test]
+async fn turn_state_pairs_simultaneous_tool_results_in_order(_app: Application) {
+    let mut state = AssistantTurnState::new(9);
+    state.tool_started("search_pipelines", json!({"query": "first"}));
+    state.tool_started("search_pipelines", json!({"query": "second"}));
+
+    let first = json!({"kind": "error", "message": "first-result"});
+    let second = json!({"kind": "error", "message": "second-result"});
+    state.tool_finished("search_pipelines", &first);
+    assert_eq!(state.activities[0].output, Some(first));
+    assert!(state.activities[1].output.is_none());
+
+    state.tool_finished("search_pipelines", &second);
+    assert_eq!(state.activities[1].output, Some(second));
+}
+
+#[laravel::test]
 async fn history_skips_incomplete_assistant_messages(_app: Application) {
     let base = AssistantMessageView {
         id: 1,
@@ -596,7 +612,63 @@ async fn history_skips_incomplete_assistant_messages(_app: Application) {
         ..base.clone()
     };
 
-    assert_eq!(build_history(&[base, complete, streaming]).len(), 2);
+    assert_eq!(build_history(&[base, complete, streaming], true).len(), 2);
+}
+
+#[laravel::test]
+async fn history_replays_completed_assistant_reasoning(_app: Application) {
+    use aisdk::core::Message;
+    use aisdk::core::language_model::LanguageModelResponseContentType;
+
+    let base = AssistantMessageView {
+        id: 1,
+        role: AssistantRole::User,
+        status: AssistantStatus::Complete,
+        content: "hello".into(),
+        reasoning: None,
+        activities: vec![],
+        results: vec![],
+        error: None,
+        created_at: laravel::now().timestamp(),
+    };
+    let assistant = AssistantMessageView {
+        id: 2,
+        role: AssistantRole::Assistant,
+        content: "answer".into(),
+        reasoning: Some("thought".into()),
+        ..base.clone()
+    };
+
+    let history = build_history(&[base.clone(), assistant.clone()], true);
+    assert_eq!(history.len(), 3);
+
+    match &history[1] {
+        Message::Assistant(message) => match &message.content {
+            LanguageModelResponseContentType::Reasoning { content, .. } => {
+                assert_eq!(content, "thought");
+            }
+            other => panic!("expected reasoning message, got {other:?}"),
+        },
+        other => panic!("expected assistant message, got {other:?}"),
+    }
+    match &history[2] {
+        Message::Assistant(message) => match &message.content {
+            LanguageModelResponseContentType::Text(content) => assert_eq!(content, "answer"),
+            other => panic!("expected text message, got {other:?}"),
+        },
+        other => panic!("expected assistant message, got {other:?}"),
+    }
+
+    let without_reasoning = build_history(&[base, assistant], false);
+    assert_eq!(without_reasoning.len(), 2);
+    assert!(matches!(
+        &without_reasoning[1],
+        Message::Assistant(message)
+            if matches!(
+                &message.content,
+                LanguageModelResponseContentType::Text(content) if content == "answer"
+            )
+    ));
 }
 
 #[laravel::test]
@@ -638,6 +710,8 @@ fn openai_chunk(delta: serde_json::Value, finish_reason: Option<&str>) -> String
 
 static INTERRUPTED_BASE_URL: OnceLock<String> = OnceLock::new();
 static INTERRUPTED_REQUESTS: Mutex<Option<std::sync::mpsc::Receiver<CapturedRequest>>> = Mutex::new(None);
+static REJECTED_BASE_URL: OnceLock<String> = OnceLock::new();
+static REJECTED_REQUESTS: Mutex<Option<std::sync::mpsc::Receiver<CapturedRequest>>> = Mutex::new(None);
 
 fn interrupted_stream_app() -> Application {
     let base_url = INTERRUPTED_BASE_URL.get_or_init(|| {
@@ -727,6 +801,61 @@ fn no_key_app() -> Application {
         .with_env("AI_API_KEY", "")
         .with_env("SCAN_FETCHER", "http")
         .create()
+}
+
+fn rejected_stream_app() -> Application {
+    let base_url = REJECTED_BASE_URL.get_or_init(|| {
+        let rejection = json!({
+            "error": {
+                "message": "upstream-canary-secret reasoning_content must be passed back"
+            }
+        })
+        .to_string();
+        let (base_url, requests) = serve_responses(vec![(400, "application/json", rejection)]);
+        *REJECTED_REQUESTS.lock().unwrap() = Some(requests);
+        base_url
+    });
+
+    app::testing::configure()
+        .with_env("AI_PROVIDER", "openai")
+        .with_env("AI_API_KEY", "synthetic-key")
+        .with_env("AI_MODEL", "test-model")
+        .with_env("AI_BASE_URL", format!("{base_url}/v1"))
+        .with_env("SCAN_FETCHER", "http")
+        .create()
+}
+
+#[laravel::test(app = rejected_stream_app)]
+async fn rejected_assistant_turn_reports_a_sanitized_provider_error(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let message = create!(AssistantMessage {
+        user_id: user.id,
+        role: AssistantRole::Assistant,
+        activities: laravel::db::Json(Vec::new()),
+        results: laravel::db::Json(Vec::new()),
+    })
+    .await?;
+    let broadcasts = broadcast::fake();
+
+    app.job(RunAssistantTurn {
+        message_id: message.id,
+        ai_revision: None,
+    })
+    .await
+    .assert_failed();
+
+    let message = AssistantMessage::find_or_fail(message.id).await?;
+    assert_eq!(message.status, AssistantStatus::Failed);
+    let error = message.error.clone().expect("rejected turn records an error");
+    assert_eq!(error, "AI provider rejected the request (HTTP 400).");
+    assert!(!error.contains("upstream-canary-secret"), "{error}");
+
+    let frames = broadcasts.broadcast_named("AssistantStream");
+    let failed = frames.last().expect("failed frame");
+    assert_eq!(failed.payload["type"], "failed");
+    assert_eq!(failed.payload["error"], "AI provider rejected the request (HTTP 400).");
+
+    Ok(())
 }
 
 #[laravel::test(app = no_key_app)]

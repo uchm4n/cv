@@ -15,7 +15,7 @@ use futures::StreamExt;
 use tokio::sync::Mutex;
 
 use crate::models::ApplyRun;
-use crate::services::ai::{STREAM_FAILED, STREAM_INCOMPLETE, StreamWatch};
+use crate::services::ai::{STREAM_INCOMPLETE, StreamWatch, stream_failed_message};
 use crate::services::application::browser::{ApplyBrowser, ensure_visible};
 use crate::services::application::files::ApplyFiles;
 use crate::services::application::tabs::TabResolution;
@@ -349,30 +349,41 @@ pub async fn run_phase(
 /// cancelled, or the stream fails. A stream that ends without a terminal event
 /// and without an outcome is interrupted: it must not be treated as a clean
 /// finish, and the phase gate stopping afterwards refuses late tool callbacks.
-pub async fn consume_phase_stream(response: StreamTextResponse, state: Arc<Mutex<RunState>>) -> Result<(), ApplyError> {
-    let mut stream = response.stream;
+pub async fn consume_phase_stream(
+    mut response: StreamTextResponse,
+    state: Arc<Mutex<RunState>>,
+) -> Result<(), ApplyError> {
     let mut watch = StreamWatch::default();
+    let mut stream_failed = false;
 
-    while let Some(chunk) = stream.next().await {
-        if let Err(error) = watch.observe(&chunk) {
-            return Err(ApplyError::Ai(error.into()));
-        }
+    {
+        let stream = &mut response.stream;
+        while let Some(chunk) = stream.next().await {
+            if let Err(error) = watch.observe(&chunk) {
+                return Err(ApplyError::Ai(error.into()));
+            }
 
-        match chunk {
-            LanguageModelStreamChunkType::ToolCallEnd(_) => {
-                let state = state.lock().await;
-                if state.outcome.is_some() || state.cancelled {
+            match chunk {
+                LanguageModelStreamChunkType::ToolCallEnd(_) => {
+                    let state = state.lock().await;
+                    if state.outcome.is_some() || state.cancelled {
+                        break;
+                    }
+                }
+                LanguageModelStreamChunkType::Failed(_) => {
+                    stream_failed = true;
                     break;
                 }
+                LanguageModelStreamChunkType::Incomplete(_) => {
+                    return Err(ApplyError::Ai(STREAM_INCOMPLETE.into()));
+                }
+                _ => {}
             }
-            LanguageModelStreamChunkType::Failed(_) => {
-                return Err(ApplyError::Ai(STREAM_FAILED.into()));
-            }
-            LanguageModelStreamChunkType::Incomplete(_) => {
-                return Err(ApplyError::Ai(STREAM_INCOMPLETE.into()));
-            }
-            _ => {}
         }
+    }
+
+    if stream_failed {
+        return Err(ApplyError::Ai(stream_failed_message(&response).await));
     }
 
     if let Err(error) = watch.finish() {

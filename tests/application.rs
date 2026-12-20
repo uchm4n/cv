@@ -11,7 +11,7 @@ use url::Url;
 
 mod support;
 
-use support::ai_http::serve_sse_sequence;
+use support::ai_http::{serve_responses, serve_sse_sequence};
 
 /// Ignored Chrome tests share one process-global browser, so `--ignored` needs serialization.
 static BROWSER_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -3666,6 +3666,114 @@ async fn an_interrupted_apply_stream_fails_without_replaying_the_tool(_app: Appl
         captured.push(request);
     }
     assert_eq!(captured.len(), 2);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn an_apply_stream_reports_a_sanitized_provider_rejection(_app: Application) -> laravel::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use aisdk::core::tools::{Tool, ToolContext, ToolExecute};
+    use aisdk::core::{Message, UserMessage};
+    use tokio::sync::Mutex;
+
+    use app::config::services::{Ai, AiProvider};
+    use app::services::application::consume_phase_stream;
+    use app::services::application::files::ApplyFiles;
+    use app::services::application::tools::RunState;
+    use app::services::job_scan::ai::AiClient;
+
+    fn chunk(delta: serde_json::Value, finish_reason: Option<&str>) -> String {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "id": "chatcmpl-probe",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "test-model",
+                "choices": [{ "index": 0, "delta": delta, "finish_reason": finish_reason }]
+            })
+        )
+    }
+
+    let step1 = [
+        chunk(
+            json!({ "tool_calls": [{ "index": 0, "id": "call_probe", "type": "function", "function": { "name": "probe", "arguments": "{\"value\":\"x\"}" } }] }),
+            None,
+        ),
+        chunk(json!({}), Some("tool_calls")),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+    let rejection = json!({
+        "error": {
+            "message": "upstream-canary-secret reasoning_content must be passed back"
+        }
+    })
+    .to_string();
+    let (base_url, _requests) = serve_responses(vec![
+        (200, "text/event-stream", step1),
+        (400, "application/json", rejection),
+    ]);
+    let config = Ai {
+        provider: AiProvider::OpenAi,
+        api_key: Some("synthetic-key".into()),
+        model: "test-model".into(),
+        base_url: Some(format!("{base_url}/v1")),
+        reasoning_effort: None,
+        session_id: None,
+    };
+    let client = AiClient::new(&config).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
+    struct ProbeInput {
+        #[allow(dead_code)]
+        value: String,
+    }
+    let probe_calls = calls.clone();
+    let probe = Tool {
+        name: "probe".into(),
+        description: "Synthetic probe tool".into(),
+        input_schema: schemars::schema_for!(ProbeInput),
+        execute: ToolExecute::from_sync(move |_ctx: ToolContext, _params: serde_json::Value| {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            Ok("probe-result".to_string())
+        }),
+    };
+    let state = Arc::new(Mutex::new(RunState::for_run(
+        ApplyFiles {
+            cv: "/tmp/cv.pdf".into(),
+            cover_letter: None,
+        },
+        "https://example.com/jobs/1".into(),
+        0,
+        0,
+        0,
+        Default::default(),
+    )));
+
+    let response = client
+        .stream_chat(
+            "You are a probe.".into(),
+            vec![Message::User(UserMessage::new("run the probe"))],
+            vec![probe],
+        )
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        consume_phase_stream(response, state),
+    )
+    .await
+    .expect("apply stream timed out")
+    .unwrap_err();
+
+    assert_eq!(error.to_string(), "AI provider rejected the request (HTTP 400).");
+    assert!(!format!("{error:?}").contains("upstream-canary"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     Ok(())
 }

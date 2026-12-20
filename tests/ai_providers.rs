@@ -34,6 +34,37 @@ fn config(provider: AiProvider, base_url: Option<&str>) -> Ai {
 }
 
 #[test]
+fn reasoning_replay_is_limited_to_compatible_protocols() {
+    for provider in [
+        AiProvider::OpenAi,
+        AiProvider::OpenRouter,
+        AiProvider::OpenCode,
+        AiProvider::OpenCodeGo,
+        AiProvider::DeepSeek,
+        AiProvider::Mistral,
+        AiProvider::Groq,
+        AiProvider::Xai,
+        AiProvider::Custom,
+    ] {
+        let mut config = config(provider, Some("https://example.com/v1"));
+        config.model = "test-model".into();
+        assert!(
+            AiClient::new(&config).unwrap().supports_reasoning_replay(),
+            "{provider:?}"
+        );
+    }
+
+    for provider in [AiProvider::Anthropic, AiProvider::Gemini] {
+        let mut config = config(provider, None);
+        config.model = "test-model".into();
+        assert!(
+            !AiClient::new(&config).unwrap().supports_reasoning_replay(),
+            "{provider:?}"
+        );
+    }
+}
+
+#[test]
 fn provider_presets_are_distinct() {
     let expected = [
         (
@@ -1821,6 +1852,381 @@ async fn streamed_tool_round_trip_per_protocol(_app: Application) {
             script.provider
         );
     }
+}
+
+fn openai_two_tool_step() -> String {
+    [
+        openai_chunk(
+            json!({ "reasoning_content": "check both", "content": "working" }),
+            None,
+        ),
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 0, "id": "call_alpha", "type": "function", "function": { "name": "probe", "arguments": "{\"value\":\"" } }] }),
+            None,
+        ),
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 1, "id": "call_beta", "type": "function", "function": { "name": "probe", "arguments": "{\"value\":" } }] }),
+            None,
+        ),
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 0, "function": { "arguments": "alpha\"}" } }] }),
+            None,
+        ),
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 1, "function": { "arguments": "\"beta\"}" } }] }),
+            None,
+        ),
+        openai_chunk(json!({}), Some("tool_calls")),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat()
+}
+
+fn openai_single_tool_step(id: &str, value: &str) -> String {
+    [
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": { "name": "probe", "arguments": format!("{{\"value\":\"{value}\"}}") } }] }),
+            None,
+        ),
+        openai_chunk(json!({}), Some("tool_calls")),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat()
+}
+
+#[laravel::test]
+async fn streamed_multiple_tool_rounds_preserve_each_response(_app: Application) {
+    let (base_url, requests) = serve_sse_sequence(vec![
+        openai_two_tool_step(),
+        openai_single_tool_step("call_gamma", "gamma"),
+        compatible_final(),
+    ]);
+    let config = wire_config(AiProvider::DeepSeek, base_url, "deepseek-flash");
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let reply = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_stream(&AiClient::new(&config).unwrap(), calls.clone()),
+    )
+    .await
+    .expect("stream timed out")
+    .expect("multi-round tool stream should complete");
+
+    assert_eq!(reply, "probe complete");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    let captured = drain_requests(&requests);
+    assert_eq!(captured.len(), 3);
+    let second = captured[1].body["messages"]
+        .as_array()
+        .expect("second request messages");
+    assert_eq!(second.len(), 5, "{second:?}");
+    assert_eq!(second[2]["tool_calls"].as_array().unwrap().len(), 2);
+    assert_eq!(second[3]["tool_call_id"], "call_alpha");
+    assert_eq!(second[4]["tool_call_id"], "call_beta");
+
+    let third = captured[2].body["messages"].as_array().expect("third request messages");
+    assert_eq!(third.len(), 7, "{third:?}");
+    assert_eq!(third[2]["tool_calls"].as_array().unwrap().len(), 2);
+    assert_eq!(third[5]["tool_calls"][0]["id"], "call_gamma");
+    assert_eq!(third[6]["role"], "tool");
+    assert_eq!(third[6]["tool_call_id"], "call_gamma");
+}
+
+#[laravel::test]
+async fn streamed_interleaved_tool_arguments_keep_provider_order(_app: Application) {
+    let step = [
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 1, "id": "call_second", "type": "function", "function": { "name": "probe", "arguments": "{\"value\":" } }] }),
+            None,
+        ),
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 0, "id": "call_first", "type": "function", "function": { "name": "probe", "arguments": "{\"value\":\"one\"}" } }] }),
+            None,
+        ),
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 1, "function": { "arguments": "\"two\"}" } }] }),
+            None,
+        ),
+        openai_chunk(json!({}), Some("tool_calls")),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+    let (base_url, requests) = serve_sse_sequence(vec![step, compatible_final()]);
+    let config = wire_config(AiProvider::DeepSeek, base_url, "deepseek-flash");
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_stream(&AiClient::new(&config).unwrap(), calls.clone()),
+    )
+    .await
+    .expect("stream timed out")
+    .expect("interleaved tool stream should complete");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let captured = drain_requests(&requests);
+    let messages = captured[1].body["messages"].as_array().expect("messages");
+    let tool_calls = messages[2]["tool_calls"].as_array().expect("tool calls");
+    assert_eq!(tool_calls.len(), 2);
+    assert_eq!(tool_calls[0]["id"], "call_first");
+    assert_eq!(tool_calls[0]["function"]["arguments"], "{\"value\":\"one\"}");
+    assert_eq!(tool_calls[1]["id"], "call_second");
+    assert_eq!(tool_calls[1]["function"]["arguments"], "{\"value\":\"two\"}");
+    assert_eq!(messages[3]["tool_call_id"], "call_first");
+    assert_eq!(messages[4]["tool_call_id"], "call_second");
+}
+
+#[laravel::test]
+async fn streamed_invalid_tool_arguments_execute_no_tool(_app: Application) {
+    let step = [
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 0, "id": "call_good", "type": "function", "function": { "name": "probe", "arguments": "{\"value\":\"good\"}" } }] }),
+            None,
+        ),
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 1, "id": "call_bad", "type": "function", "function": { "name": "probe", "arguments": "{\"value\":" } }] }),
+            None,
+        ),
+        openai_chunk(json!({}), Some("tool_calls")),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+    let (base_url, requests) = serve_sse_sequence(vec![step, compatible_final()]);
+    let config = wire_config(AiProvider::DeepSeek, base_url, "deepseek-flash");
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_stream(&AiClient::new(&config).unwrap(), calls.clone()),
+    )
+    .await
+    .expect("stream timed out")
+    .expect_err("malformed tool arguments must fail the stream");
+
+    assert!(error.contains("Invalid tool call"), "{error}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        drain_requests(&requests).len(),
+        1,
+        "a failed tool batch must not send a follow-up"
+    );
+}
+
+#[laravel::test]
+async fn streamed_non_object_tool_arguments_execute_no_tool(_app: Application) {
+    let step = [
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 0, "id": "call_good", "type": "function", "function": { "name": "probe", "arguments": "{\"value\":\"good\"}" } }] }),
+            None,
+        ),
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 1, "id": "call_null", "type": "function", "function": { "name": "probe", "arguments": "null" } }] }),
+            None,
+        ),
+        openai_chunk(json!({}), Some("tool_calls")),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+    let (base_url, requests) = serve_sse_sequence(vec![step, compatible_final()]);
+    let config = wire_config(AiProvider::DeepSeek, base_url, "deepseek-flash");
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_stream(&AiClient::new(&config).unwrap(), calls.clone()),
+    )
+    .await
+    .expect("stream timed out")
+    .expect_err("non-object tool arguments must fail the stream");
+
+    assert!(error.contains("Invalid tool call"), "{error}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        drain_requests(&requests).len(),
+        1,
+        "a failed tool batch must not send a follow-up"
+    );
+}
+
+#[laravel::test]
+async fn streamed_failed_response_does_not_execute_buffered_tool(_app: Application) {
+    let step = [
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 0, "id": "call_alpha", "type": "function", "function": { "name": "probe", "arguments": "{\"value\":\"alpha\"}" } }] }),
+            None,
+        ),
+        openai_chunk(json!({}), Some("tool_calls")),
+        "data: {not-json}\n\n".to_string(),
+    ]
+    .concat();
+    let (base_url, requests) = serve_sse_sequence(vec![step, compatible_final()]);
+    let config = wire_config(AiProvider::DeepSeek, base_url, "deepseek-flash");
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_stream(&AiClient::new(&config).unwrap(), calls.clone()),
+    )
+    .await
+    .expect("stream timed out")
+    .expect_err("a malformed terminal event must fail the stream");
+
+    assert!(!error.is_empty());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        drain_requests(&requests).len(),
+        1,
+        "a failed response must not execute or send a follow-up"
+    );
+}
+
+#[laravel::test]
+async fn streamed_duplicate_tool_ids_execute_no_tool(_app: Application) {
+    let step = [
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 0, "id": "call_duplicate", "type": "function", "function": { "name": "probe", "arguments": "{\"value\":\"one\"}" } }] }),
+            None,
+        ),
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 1, "id": "call_duplicate", "type": "function", "function": { "name": "probe", "arguments": "{\"value\":\"two\"}" } }] }),
+            None,
+        ),
+        openai_chunk(json!({}), Some("tool_calls")),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+    let (base_url, requests) = serve_sse_sequence(vec![step, compatible_final()]);
+    let config = wire_config(AiProvider::DeepSeek, base_url, "deepseek-flash");
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_stream(&AiClient::new(&config).unwrap(), calls.clone()),
+    )
+    .await
+    .expect("stream timed out")
+    .expect_err("duplicate tool ids must fail the stream");
+
+    assert!(error.contains("Invalid tool call"), "{error}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        drain_requests(&requests).len(),
+        1,
+        "a failed tool batch must not send a follow-up"
+    );
+}
+
+#[laravel::test]
+async fn streamed_empty_tool_arguments_are_accepted(_app: Application) {
+    let step = [
+        openai_chunk(
+            json!({ "tool_calls": [{ "index": 0, "id": "call_empty", "type": "function", "function": { "name": "probe", "arguments": "" } }] }),
+            None,
+        ),
+        openai_chunk(json!({}), Some("tool_calls")),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+    let (base_url, _requests) = serve_sse_sequence(vec![step, compatible_final()]);
+    let config = wire_config(AiProvider::DeepSeek, base_url, "deepseek-flash");
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let reply = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_stream(&AiClient::new(&config).unwrap(), calls.clone()),
+    )
+    .await
+    .expect("stream timed out")
+    .expect("empty arguments should still execute the tool");
+
+    assert_eq!(reply, "probe complete");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[laravel::test]
+async fn assistant_history_reasoning_is_replayed_once(_app: Application) {
+    use aisdk::core::language_model::LanguageModelResponseContentType;
+    use aisdk::core::messages::AssistantMessage;
+
+    let (base_url, requests) = serve_sse_sequence(vec![compatible_final()]);
+    let client = AiClient::new(&wire_config(AiProvider::DeepSeek, base_url, "deepseek-flash")).unwrap();
+    let history = vec![
+        Message::User(UserMessage::new("earlier")),
+        Message::Assistant(AssistantMessage::new(
+            LanguageModelResponseContentType::Reasoning {
+                content: "thought".into(),
+                extensions: Default::default(),
+            },
+            None,
+        )),
+        Message::Assistant(AssistantMessage::new(
+            LanguageModelResponseContentType::Text("answer".into()),
+            None,
+        )),
+        Message::User(UserMessage::new("next")),
+    ];
+
+    let response = client
+        .stream_chat("You are a probe.".into(), history, vec![])
+        .await
+        .unwrap();
+    let mut stream = response.stream;
+    while stream.next().await.is_some() {}
+
+    let captured = drain_requests(&requests);
+    assert_eq!(captured.len(), 1);
+    let messages = captured[0].body["messages"].as_array().expect("messages array");
+    assert_eq!(messages.len(), 4, "{messages:?}");
+    assert_eq!(messages[2]["role"], "assistant");
+    assert_eq!(messages[2]["content"], "answer");
+    assert_eq!(messages[2]["reasoning_content"], "thought");
+}
+
+#[laravel::test]
+async fn streamed_parallel_tool_calls_preserve_their_response(_app: Application) {
+    let (base_url, requests) = serve_sse_sequence(vec![openai_two_tool_step(), compatible_final()]);
+    let config = wire_config(AiProvider::DeepSeek, base_url, "deepseek-flash");
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let reply = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect_stream(&AiClient::new(&config).unwrap(), calls.clone()),
+    )
+    .await
+    .expect("stream timed out")
+    .expect("parallel tool stream should complete");
+
+    assert_eq!(reply, "probe complete");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let captured = drain_requests(&requests);
+    assert_eq!(captured.len(), 2);
+    let messages = captured[1].body["messages"].as_array().expect("messages array");
+    assert_eq!(messages.len(), 5, "{messages:?}");
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[1]["role"], "user");
+
+    let assistant = &messages[2];
+    assert_eq!(assistant["role"], "assistant");
+    assert_eq!(assistant["content"], "working");
+    assert_eq!(assistant["reasoning_content"], "check both");
+    let tool_calls = assistant["tool_calls"].as_array().expect("tool calls");
+    assert_eq!(tool_calls.len(), 2);
+    assert_eq!(tool_calls[0]["id"], "call_alpha");
+    assert_eq!(tool_calls[0]["type"], "function");
+    assert_eq!(tool_calls[0]["function"]["name"], "probe");
+    assert_eq!(tool_calls[0]["function"]["arguments"], "{\"value\":\"alpha\"}");
+    assert_eq!(tool_calls[1]["id"], "call_beta");
+    assert_eq!(tool_calls[1]["function"]["arguments"], "{\"value\":\"beta\"}");
+    assert_eq!(messages[3]["role"], "tool");
+    assert_eq!(messages[3]["tool_call_id"], "call_alpha");
+    assert_eq!(messages[4]["role"], "tool");
+    assert_eq!(messages[4]["tool_call_id"], "call_beta");
 }
 
 #[laravel::test]

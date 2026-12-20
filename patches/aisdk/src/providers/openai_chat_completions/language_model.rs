@@ -11,6 +11,7 @@ use crate::core::tools::{ToolCallInfo, ToolDetails};
 use crate::error::Result;
 use crate::providers::openai_chat_completions::OpenAIChatCompletions;
 use crate::providers::openai_chat_completions::client::{self, types};
+use crate::providers::openai_chat_completions::conversions::OpenAIChatAssistantMetadata;
 use async_trait::async_trait;
 use futures::StreamExt;
 
@@ -74,14 +75,15 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
         let stream = self.send_and_stream(&self.settings.base_url).await?;
 
         // State for accumulating tool calls across chunks
-        use std::collections::HashMap;
-        use std::collections::HashSet;
-        let mut accumulated_tool_calls: HashMap<u32, (String, String, String)> = HashMap::new();
+        use std::collections::{BTreeMap, HashSet};
+        let mut accumulated_tool_calls: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
         // Track which tool-call indices have had ToolCallStart emitted
         let mut tool_call_start_emitted: HashSet<u32> = HashSet::new();
         // Track open text / reasoning blocks so we can emit the matching End events
         let mut text_open = false;
         let mut reasoning_open = false;
+        let mut accumulated_reasoning = String::new();
+        let mut accumulated_text = String::new();
 
         // Map stream events to SDK stream chunks
         let stream = stream.map(move |evt_res| match evt_res {
@@ -93,6 +95,7 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
                     if let Some(reasoning) = choice.delta.reasoning_content
                         && !reasoning.is_empty()
                     {
+                        accumulated_reasoning.push_str(&reasoning);
                         if !reasoning_open {
                             reasoning_open = true;
                             results.push(LanguageModelStreamChunk::Delta(
@@ -108,6 +111,7 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
                     if let Some(content) = choice.delta.content
                         && !content.is_empty()
                     {
+                        accumulated_text.push_str(&content);
                         // Reasoning concluded once text begins
                         if reasoning_open {
                             reasoning_open = false;
@@ -231,37 +235,72 @@ impl<M: ModelName> LanguageModel for OpenAIChatCompletions<M> {
                                 }));
                             }
                             "tool_calls" | "function_call" => {
-                                // Send accumulated tool calls
+                                let metadata = OpenAIChatAssistantMetadata {
+                                    text: (!accumulated_text.is_empty())
+                                        .then(|| accumulated_text.clone()),
+                                    reasoning_content: (!accumulated_reasoning.is_empty())
+                                        .then(|| accumulated_reasoning.clone()),
+                                };
+                                let mut parsed_calls = Vec::with_capacity(
+                                    accumulated_tool_calls.len(),
+                                );
+                                let mut seen_ids = HashSet::new();
+                                let mut invalid = false;
+
                                 for (index, (id, name, args)) in &accumulated_tool_calls {
                                     let resolved_id = if id.is_empty() {
                                         format!("openai-tool-call-{index}")
                                     } else {
                                         id.clone()
                                     };
-                                    let resolved_name = if name.is_empty() {
-                                        "unknown".to_string()
+                                    if name.is_empty() || !seen_ids.insert(resolved_id.clone()) {
+                                        invalid = true;
+                                        break;
+                                    }
+                                    let input = if args.trim().is_empty() {
+                                        serde_json::Value::Object(serde_json::Map::new())
                                     } else {
-                                        name.clone()
+                                        match serde_json::from_str::<serde_json::Value>(args) {
+                                            Ok(input) if input.is_object() => input,
+                                            _ => {
+                                                invalid = true;
+                                                break;
+                                            }
+                                        }
                                     };
+                                    parsed_calls.push((resolved_id, name.clone(), input));
+                                }
 
-                                    let mut tool_info = ToolCallInfo::new(resolved_name);
-                                    tool_info.id(resolved_id);
-                                    tool_info.input(serde_json::from_str(args).unwrap_or_else(
-                                        |_| serde_json::Value::Object(serde_json::Map::new()),
+                                if invalid {
+                                    results.push(LanguageModelStreamChunk::Delta(
+                                        LanguageModelStreamChunkType::Failed(
+                                            "Invalid tool call arguments in provider response"
+                                                .to_string(),
+                                        ),
                                     ));
-                                    results.push(LanguageModelStreamChunk::Done(
-                                        AssistantMessage {
-                                            content: LanguageModelResponseContentType::ToolCall(
-                                                tool_info,
-                                            ),
-                                            usage: usage.clone(),
-                                        },
-                                    ));
+                                } else {
+                                    for (id, name, input) in parsed_calls {
+                                        let mut tool_info = ToolCallInfo::new(name);
+                                        tool_info.id(id);
+                                        tool_info.input(input);
+                                        tool_info.extensions.insert(metadata.clone());
+                                        results.push(LanguageModelStreamChunk::Done(
+                                            AssistantMessage {
+                                                content:
+                                                    LanguageModelResponseContentType::ToolCall(
+                                                        tool_info,
+                                                    ),
+                                                usage: usage.clone(),
+                                            },
+                                        ));
+                                    }
                                 }
                                 // Some OpenAI-compatible providers (OpenRouter) repeat
                                 // finish_reason tool_calls. Drain once emitted so a repeated
                                 // finish event cannot replay already-executed tool calls.
                                 accumulated_tool_calls.clear();
+                                accumulated_text.clear();
+                                accumulated_reasoning.clear();
                             }
                             "content_filter" => {
                                 results.push(LanguageModelStreamChunk::Done(AssistantMessage {
