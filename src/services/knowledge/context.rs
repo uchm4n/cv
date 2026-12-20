@@ -325,10 +325,13 @@ fn classify_with(catalog: &Catalog, job: &JobPayload, hints: &[Observation], anc
                     }
                     seen_spans.push(span.clone());
 
-                    if let Some(existing) = occurrences.iter_mut().find(|occurrence| {
-                        occurrence.field == field && occurrence.key == unit_key && overlaps(&occurrence.span, &span)
-                    }) {
-                        if let Some(intent) = claimed {
+                    if let Some(existing) = occurrences
+                        .iter_mut()
+                        .find(|occurrence| occurrence.field == field && overlaps(&occurrence.span, &span))
+                    {
+                        if existing.key == unit_key
+                            && let Some(intent) = claimed
+                        {
                             existing.hint_intents.push(intent);
                         }
                         continue;
@@ -576,6 +579,15 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
     sorted.sort_by_key(|&index| {
         let occurrence = &occurrences[index];
         (occurrence.span.start, occurrence.span.end, occurrence.order)
+    });
+    let mut previous_end = 0;
+    sorted.retain(|&index| {
+        let span = &occurrences[index].span;
+        if span.start < previous_end {
+            return false;
+        }
+        previous_end = span.end;
+        true
     });
 
     let mut units: Vec<Unit> = Vec::new();
@@ -862,7 +874,14 @@ fn orphan_cue_can_attach(words: &[Word], start: usize, end: usize) -> bool {
     let Some(&first) = clause.first() else {
         return false;
     };
-    if !matches!(
+    // "but a plus" continues the previous subject; "and a degree is a plus" does not.
+    if PREFERRED_PHRASES
+        .iter()
+        .any(|phrase| contains_sequence(&clause, phrase))
+    {
+        return is_preference_ellipsis(&clause);
+    }
+    !matches!(
         first,
         "a" | "an"
             | "the"
@@ -892,12 +911,7 @@ fn orphan_cue_can_attach(words: &[Word], start: usize, end: usize) -> bool {
             | "team"
             | "degree"
             | "benefits"
-    ) {
-        return true;
-    }
-    // "but a plus"/"but is a plus" continues the previous subject, while
-    // "and a degree is a plus" introduces a new one.
-    is_preference_ellipsis(&clause)
+    )
 }
 
 fn is_preference_ellipsis(clause: &[&str]) -> bool {
@@ -958,13 +972,27 @@ fn is_preference_ellipsis(clause: &[&str]) -> bool {
 
 fn receives_benefit(words: &[Word], unit: &Range<usize>) -> bool {
     let texts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+    let prefix = texts
+        .iter()
+        .take_while(|&&word| {
+            matches!(
+                word,
+                "a" | "an" | "the" | "free" | "unlimited" | "complimentary" | "full"
+            )
+        })
+        .count();
+    if words.get(prefix).is_some_and(|word| word.start == unit.start)
+        && matches!(texts[..prefix].last(), Some(&"free" | &"complimentary" | &"unlimited"))
+    {
+        return true;
+    }
     texts.iter().enumerate().any(|(index, &word)| match word {
         "receive" | "receives" | "received" | "receiving" | "enjoy" | "enjoys" | "enjoyed" | "enjoying" | "gain"
-        | "gains" | "gained" | "gaining" => recipient_governed(&texts, index) || index == 0,
+        | "gains" | "gained" | "gaining" => recipient_governed(&texts, index) || index == prefix,
         "get" | "gets" | "getting" => {
             (recipient_governed(&texts, index) || index == 0) && texts.get(index + 1) != Some(&"to")
         }
-        "access" => texts.get(index + 1) == Some(&"to") && (recipient_governed(&texts, index) || index == 0),
+        "access" => texts.get(index + 1) == Some(&"to") && (recipient_governed(&texts, index) || index == prefix),
         "offer" | "offers" | "offering" | "offered" | "provide" | "provides" | "providing" | "provided" | "fund"
         | "funds" | "funded" | "funding" | "reimburse" | "reimburses" | "reimbursed" => {
             passive_or_provider(&texts, index) || preceded_by_unit(words, index, unit)
@@ -1552,32 +1580,34 @@ fn technical_sense(
             preceding_tech || tech_after || demand_section || !lowercase_surface
         }
         "Rust" => {
-            let metal_context = all.iter().any(|word| {
+            let metal_context = near_before.last().is_some_and(|word| {
                 matches!(
                     *word,
-                    "metal"
-                        | "metals"
-                        | "steel"
-                        | "iron"
-                        | "corrosion"
-                        | "prevention"
-                        | "prevent"
-                        | "remove"
-                        | "removing"
-                        | "removal"
-                        | "clean"
-                        | "cleaning"
-                        | "paint"
-                        | "painting"
-                        | "treatment"
-                        | "treat"
-                        | "oxide"
-                        | "rusting"
-                        | "rusty"
-                        | "weathering"
-                        | "alloy"
+                    "prevent" | "remove" | "removing" | "clean" | "cleaning" | "paint" | "painting" | "treat"
                 )
-            });
+            }) || near_after
+                .first()
+                .is_some_and(|word| matches!(*word, "prevention" | "removal" | "treatment"))
+                || near_before
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .chain(near_after.iter().take(3))
+                    .any(|word| {
+                        matches!(
+                            *word,
+                            "metal"
+                                | "metals"
+                                | "steel"
+                                | "iron"
+                                | "corrosion"
+                                | "oxide"
+                                | "rusting"
+                                | "rusty"
+                                | "weathering"
+                                | "alloy"
+                        )
+                    });
             let tech_context = near_before
                 .last()
                 .is_some_and(|word| matches!(*word, "in" | "with" | "using" | "via" | "language"))

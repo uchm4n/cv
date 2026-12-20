@@ -830,6 +830,8 @@ async fn knowledge_context_duty_lines_are_not_benefit_receipts(_app: Application
 async fn knowledge_context_elided_benefit_receipts(_app: Application) -> laravel::Result<()> {
     let catalog = Catalog::load().await?;
     for text in [
+        "Benefits:\n• Free access to mentoring from senior engineers.",
+        "Benefits:\n• Free mentoring from senior engineers.",
         "Benefits:\n• Access to mentoring from senior engineers.",
         "Benefits:\n• Receive mentoring from senior engineers.",
         "Benefits:\n• Mentoring provided by senior engineers.",
@@ -845,6 +847,7 @@ async fn knowledge_context_elided_benefit_receipts(_app: Application) -> laravel
     }
     for (text, term) in [
         ("Benefits:\n• Mentoring from senior engineers.", "Mentoring"),
+        ("Benefits:\n• You will mentor junior engineers.", "Mentoring"),
         (
             "Benefits:\n• You will mentor junior engineers provided by partner teams.",
             "Mentoring",
@@ -878,9 +881,57 @@ async fn knowledge_context_article_ellipsis_continuation(_app: Application) -> l
         "Rust is required, and a degree is a plus.",
         "Rust is required, but a degree is a plus.",
         "Rust is required, and a bonus is offered.",
+        "Rust required and having a bachelor's degree is preferred.",
+        "Rust required and bachelor's degree preferred.",
+        "Rust required and possession of a degree is preferred.",
     ] {
         let findings = classify(&catalog, &knowledge_job(None, Some(text)), &[]);
         assert_eq!(finding(&findings, "Rust").unwrap().intent, Intent::Required, "{text}");
+    }
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_rust_sense_tracks_local_usage(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    for text in ["We use Rust to prevent memory bugs.", "Rust to remove boilerplate."] {
+        let job = knowledge_job(None, Some(&format!("Requirements:\n• {text}")));
+        let findings = classify(&catalog, &job, &[]);
+        let rust = finding(&findings, "Rust").unwrap();
+        assert_eq!(rust.intent, Intent::Required);
+        assert_eq!(rust.passages[0].excerpt, text);
+    }
+    let job = knowledge_job(
+        None,
+        Some("Requirements:\n• Apply rust prevention treatment to metal components."),
+    );
+    assert!(finding(&classify(&catalog, &job, &[]), "Rust").is_none());
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_overlapping_observations(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    for term in ["C++17", "Python 3.12", "Rust or Go", "Alpha Alpha"] {
+        let text = if term == "Alpha Alpha" {
+            "Alpha Alpha Alpha required.".into()
+        } else {
+            format!("{term} required.")
+        };
+        let job = knowledge_job(None, Some(&text));
+        let raw = json!([{"term":term,"category":"Other","intent":"required","evidence":text}]);
+        let (hints, complete) = app::services::knowledge::observations::ground(&job, Some(&raw));
+        assert!(complete);
+        let findings = classify(&catalog, &job, &hints.unwrap());
+        assert!(!findings.is_empty());
+        for result in &findings {
+            assert_eq!(result.passages[0].excerpt, text);
+        }
+        if term == "Alpha Alpha" {
+            assert_eq!(findings.len(), 1);
+        } else {
+            assert_eq!(findings, classify(&catalog, &job, &[]));
+        }
     }
     Ok(())
 }
@@ -1077,6 +1128,7 @@ async fn knowledge_quality_corpus(_app: Application) -> laravel::Result<()> {
 
     assert!(total_cases >= 30, "corpus must contain at least 30 cases");
     assert!(negative_cases > 0, "corpus must contain negative-only cases");
+    assert_eq!((positive_cases, expected_tuples), (33, 103));
     assert_eq!(
         (false_positives, false_negatives, duplicate_links, unsupported_quotes),
         (0, 0, 0, 0)
@@ -1956,9 +2008,15 @@ async fn knowledge_scan_history_local_hints(_app: Application) -> laravel::Resul
     let catalog = Catalog::load().await?;
     let job = knowledge_job(
         Some("Platform Engineer"),
-        Some("OpenTofu is a plus. Terraform required. Offer training budget."),
+        Some("OpenTofu is a plus. Terraform required. Offer training budget. Node.js/Express required."),
     );
     let requirements = vec![
+        RequirementMatch {
+            requirement: "Node.js/Express".into(),
+            importance: Importance::Critical,
+            matched: Match::Strong,
+            evidence: String::new(),
+        },
         RequirementMatch {
             requirement: "OpenTofu".into(),
             importance: Importance::Critical,
@@ -2013,7 +2071,9 @@ async fn knowledge_scan_history_local_hints(_app: Application) -> laravel::Resul
     assert!(pipeline.topics().joined().find(docker.id).await?.is_none());
     let rust = catalog.lookup("Rust").unwrap();
     assert!(pipeline.topics().joined().find(rust.id).await?.is_none());
-    assert_eq!(pipeline_link_count(pipeline.id).await?, 2);
+    let node = catalog.lookup("Node.js").unwrap();
+    assert!(pipeline.topics().joined().find(node.id).await?.is_some());
+    assert_eq!(pipeline_link_count(pipeline.id).await?, 3);
 
     let empty_extraction = extraction_for(empty_pipeline.id).await?.unwrap();
     assert!(!empty_extraction.complete);
