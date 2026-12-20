@@ -394,7 +394,7 @@ pub async fn resolve(topic_id: i64, pipeline_id: i64, extraction_id: i64, decisi
     .await
 }
 
-async fn eligible_for_indexing(limit: u64) -> laravel::Result<Vec<i64>> {
+pub(crate) fn indexable_pipelines() -> db::Builder<Pipeline> {
     let scan = db::table("scans")
         .select(["id"])
         .filter(db::col("scans.pipeline_id").eq(db::col("pipelines.id")));
@@ -406,6 +406,10 @@ async fn eligible_for_indexing(limit: u64) -> laravel::Result<Vec<i64>> {
         .filter(Pipeline::status.eq(PipelineStatus::Evaluated))
         .filter(db::exists(scan))
         .filter(!db::exists(extraction))
+}
+
+async fn eligible_for_indexing(limit: u64) -> laravel::Result<Vec<i64>> {
+    indexable_pipelines()
         .order_by(Pipeline::id.asc())
         .limit(limit)
         .pluck(Pipeline::id)

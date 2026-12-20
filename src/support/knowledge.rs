@@ -305,64 +305,7 @@ fn apply_topic_filters(mut query: db::Builder, filters: &NormalizedFilters) -> d
     query
 }
 
-fn eligible_links(filters: &NormalizedFilters, topic_id: Option<i64>) -> db::Builder {
-    let mut query = db::table("knowledge_topic_pipeline")
-        .join(
-            "knowledge_topics",
-            db::col("knowledge_topics.id").eq(db::col("knowledge_topic_pipeline.topic_id")),
-        )
-        .join(
-            "knowledge_extractions",
-            db::col("knowledge_extractions.id").eq(db::col("knowledge_topic_pipeline.extraction_id")),
-        )
-        .join(
-            "pipelines",
-            db::col("pipelines.id").eq(db::col("knowledge_topic_pipeline.pipeline_id")),
-        )
-        .join(
-            "scans",
-            db::col("scans.id").eq(db::col("knowledge_extractions.scan_id")),
-        )
-        .select((
-            "knowledge_topic_pipeline.topic_id",
-            "knowledge_topic_pipeline.pipeline_id",
-            "knowledge_topic_pipeline.passages",
-            db::raw!("coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent)")
-                .alias("effective_intent"),
-            "knowledge_extractions.company",
-            "knowledge_extractions.title",
-            "knowledge_extractions.company_key",
-            "scans.evaluated_at",
-            db::raw!("json_extract(pipelines.payload, '$.title')").alias("job_title"),
-            db::raw!("json_extract(pipelines.payload, '$.description')").alias("job_description"),
-        ))
-        .filter(db::col("knowledge_topics.status").eq("accepted"))
-        .filter(db::raw!(
-            "coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) in ('required', 'alternative', 'preferred', 'responsibility')"
-        ))
-        .filter(db::col("pipelines.status").eq("evaluated"))
-        .filter(
-            db::col("knowledge_extractions.pipeline_id").eq(db::col("knowledge_topic_pipeline.pipeline_id")),
-        )
-        .filter(db::col("knowledge_extractions.scan_id").eq(db::col("scans.id")))
-        .filter(
-            db::col("scans.pipeline_id").eq(db::col("knowledge_topic_pipeline.pipeline_id")),
-        )
-        .filter(db::col("knowledge_extractions.contract").eq(EXTRACTION_CONTRACT));
-    query = apply_topic_filters(query, filters);
-    if let Some(topic_id) = topic_id {
-        query = query.filter(db::col("knowledge_topic_pipeline.topic_id").eq(topic_id));
-    }
-    if let Some(company_key) = &filters.company_key {
-        query = query.filter(db::col("knowledge_extractions.company_key").eq(company_key));
-    }
-    if let Some(role_key) = &filters.role_key {
-        query = query.filter(db::raw!("instr(knowledge_extractions.title_key, {role_key}) > 0"));
-    }
-    query
-}
-
-fn current_source_links() -> db::Builder {
+fn live_links() -> db::Builder {
     db::table("knowledge_topic_pipeline")
         .join(
             "knowledge_topics",
@@ -380,6 +323,47 @@ fn current_source_links() -> db::Builder {
             "scans",
             db::col("scans.id").eq(db::col("knowledge_extractions.scan_id")),
         )
+        .filter(db::col("pipelines.status").eq("evaluated"))
+        .filter(db::col("knowledge_extractions.pipeline_id").eq(db::col("knowledge_topic_pipeline.pipeline_id")))
+        .filter(db::col("knowledge_extractions.scan_id").eq(db::col("scans.id")))
+        .filter(db::col("scans.pipeline_id").eq(db::col("knowledge_topic_pipeline.pipeline_id")))
+        .filter(db::col("knowledge_extractions.contract").eq(EXTRACTION_CONTRACT))
+}
+
+fn eligible_links(filters: &NormalizedFilters, topic_id: Option<i64>) -> db::Builder {
+    let mut query = live_links()
+        .select((
+            "knowledge_topic_pipeline.topic_id",
+            "knowledge_topic_pipeline.pipeline_id",
+            "knowledge_topic_pipeline.passages",
+            db::raw!("coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent)")
+                .alias("effective_intent"),
+            "knowledge_extractions.company",
+            "knowledge_extractions.title",
+            "knowledge_extractions.company_key",
+            "scans.evaluated_at",
+            db::raw!("json_extract(pipelines.payload, '$.title')").alias("job_title"),
+            db::raw!("json_extract(pipelines.payload, '$.description')").alias("job_description"),
+        ))
+        .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::raw!(
+            "coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) in ('required', 'alternative', 'preferred', 'responsibility')"
+        ));
+    query = apply_topic_filters(query, filters);
+    if let Some(topic_id) = topic_id {
+        query = query.filter(db::col("knowledge_topic_pipeline.topic_id").eq(topic_id));
+    }
+    if let Some(company_key) = &filters.company_key {
+        query = query.filter(db::col("knowledge_extractions.company_key").eq(company_key));
+    }
+    if let Some(role_key) = &filters.role_key {
+        query = query.filter(db::raw!("instr(knowledge_extractions.title_key, {role_key}) > 0"));
+    }
+    query
+}
+
+fn current_source_links() -> db::Builder {
+    live_links()
         .select((
             "knowledge_topics.id as topic_id",
             "knowledge_topics.name as topic_name",
@@ -395,15 +379,6 @@ fn current_source_links() -> db::Builder {
             "scans.evaluated_at",
             "pipelines.payload",
         ))
-        .filter(db::col("pipelines.status").eq("evaluated"))
-        .filter(
-            db::col("knowledge_extractions.pipeline_id").eq(db::col("knowledge_topic_pipeline.pipeline_id")),
-        )
-        .filter(db::col("knowledge_extractions.scan_id").eq(db::col("scans.id")))
-        .filter(
-            db::col("scans.pipeline_id").eq(db::col("knowledge_topic_pipeline.pipeline_id")),
-        )
-        .filter(db::col("knowledge_extractions.contract").eq(EXTRACTION_CONTRACT))
         .filter(db::raw!(
             "coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) not in ('excluded', 'mention')"
         ))
@@ -427,19 +402,7 @@ fn dispute_links() -> db::Builder {
 }
 
 async fn remaining() -> laravel::Result<u64> {
-    let scan = db::table("scans")
-        .select(["id"])
-        .filter(db::col("scans.pipeline_id").eq(db::col("pipelines.id")));
-    let extraction = db::table("knowledge_extractions")
-        .select(["id"])
-        .filter(db::col("knowledge_extractions.pipeline_id").eq(db::col("pipelines.id")))
-        .filter(db::col("knowledge_extractions.contract").eq(EXTRACTION_CONTRACT));
-    db::table("pipelines")
-        .filter(db::col("pipelines.status").eq("evaluated"))
-        .filter(db::exists(scan))
-        .filter(!db::exists(extraction))
-        .count()
-        .await
+    crate::actions::knowledge::indexable_pipelines().count().await
 }
 
 async fn pending_count() -> laravel::Result<u64> {

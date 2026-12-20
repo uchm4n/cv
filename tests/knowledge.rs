@@ -3467,3 +3467,108 @@ async fn knowledge_pages_suggestions(app: Application) -> laravel::Result<()> {
 
     Ok(())
 }
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_pages_stale_extraction_state(app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let admin = User::factory().admin().create().await?;
+    let rust_id = catalog.lookup("Rust").unwrap().id;
+    let job = job_with_company(
+        Some("Acme"),
+        Some("Platform Engineer"),
+        Some("Rust required. Experience with OpenTofu is a plus."),
+    );
+    let observation = [Observation {
+        term: "OpenTofu".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Preferred,
+        evidence: "Experience with OpenTofu is a plus.".into(),
+    }];
+    let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/pages-stale-state").await?;
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&observation), true).await?;
+
+    let index_links = app
+        .get("/admin/knowledge-vault?q=rust")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    index_links
+        .has_count("topics", 1)
+        .equals("topics.0.counts.postings", 1)
+        .equals("remaining", 0)
+        .equals("pending_count", 1);
+    let show_links = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    show_links.has_count("evidence", 1).equals("topic.counts.postings", 1);
+
+    let mut extraction = extraction_for(pipeline.id).await?.unwrap();
+    let stale_contract = EXTRACTION_CONTRACT - 1;
+    update!(extraction {
+        contract: stale_contract
+    })
+    .await?;
+
+    let stale_index = app
+        .get("/admin/knowledge-vault?q=rust")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    stale_index
+        .has_count("topics", 0)
+        .equals("remaining", 1)
+        .equals("pending_count", 0);
+    let stale_show = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    stale_show
+        .has_count("evidence", 0)
+        .equals("topic.counts.postings", 0)
+        .equals("remaining", 1)
+        .equals("pending_count", 0);
+    let stale_suggestions = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    stale_suggestions
+        .has_count("suggestions", 0)
+        .equals("pending_count", 0)
+        .equals("remaining", 1);
+
+    update!(extraction {
+        contract: EXTRACTION_CONTRACT
+    })
+    .await?;
+    let restored = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    restored
+        .has_count("suggestions", 1)
+        .equals("pending_count", 1)
+        .equals("remaining", 0);
+    let restored_index = app
+        .get("/admin/knowledge-vault?q=rust")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    restored_index
+        .has_count("topics", 1)
+        .equals("topics.0.counts.postings", 1)
+        .equals("remaining", 0);
+
+    Ok(())
+}
