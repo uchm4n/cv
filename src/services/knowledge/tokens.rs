@@ -72,7 +72,11 @@ fn is_word(ch: char) -> bool {
     ch.is_alphanumeric() || is_combining_mark(ch)
 }
 
-fn tokenize(text: &str) -> Vec<Token> {
+fn is_separator(ch: char) -> bool {
+    matches!(ch, '/' | '+' | '#')
+}
+
+fn tokenize(text: &str, index: &Index) -> Vec<Token> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut tokens = Vec::new();
     let mut at = 0;
@@ -96,14 +100,61 @@ fn tokenize(text: &str) -> Vec<Token> {
             at += 1;
         }
         let end = chars.get(at).map_or(text.len(), |(offset, _)| *offset);
-        let raw = &text[start..end];
-        tokens.push(Token {
-            start,
-            end,
-            key: key(raw),
-        });
+        push_segments(text, start, end, index, &mut tokens);
     }
     tokens
+}
+
+fn is_known_key(key: &str, index: &Index) -> bool {
+    if index.contains_key(key) {
+        return true;
+    }
+    split_version_suffix(key).is_some_and(|(base, _)| {
+        index.get(base).is_some_and(|candidates| {
+            candidates
+                .iter()
+                .any(|candidate| candidate.versionable && candidate.tokens.len() == 1)
+        })
+    })
+}
+
+fn push_segments(text: &str, start: usize, end: usize, index: &Index, tokens: &mut Vec<Token>) {
+    let mut at = start;
+    while at < end {
+        let ch = text[at..end].chars().next().expect("non-empty token");
+        let next_is_word = text[at + ch.len_utf8()..end].chars().next().is_some_and(is_word);
+        if !is_word(ch) && !(ch == '.' && next_is_word) {
+            at += ch.len_utf8();
+            continue;
+        }
+        let mut known_end = None;
+        for (offset, current) in text[at..end].char_indices() {
+            let stop = at + offset + current.len_utf8();
+            let boundary = stop == end || text[stop..end].chars().next().is_some_and(is_separator);
+            if boundary && is_known_key(&key(&text[at..stop]), index) {
+                known_end = Some(stop);
+            }
+        }
+        if let Some(stop) = known_end {
+            tokens.push(Token {
+                start: at,
+                end: stop,
+                key: key(&text[at..stop]),
+            });
+            at = stop;
+            continue;
+        }
+        let stop = text[at..end]
+            .char_indices()
+            .find(|(offset, current)| *offset > 0 && is_separator(*current))
+            .map_or(end, |(offset, _)| at + offset);
+        tokens.push(Token {
+            start: at,
+            end: stop,
+            key: key(&text[at..stop]),
+        });
+        at = stop;
+    }
 }
 
 fn horizontal_gap(text: &str, left_end: usize, right_start: usize) -> bool {
@@ -269,7 +320,7 @@ impl Context {
 }
 
 fn scan(catalog: &Catalog, field: Field, text: &str, mentions: &mut Vec<Mention>) {
-    let tokens = tokenize(text);
+    let tokens = tokenize(text, &catalog.index);
     if tokens.is_empty() {
         return;
     }

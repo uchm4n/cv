@@ -136,6 +136,30 @@ async fn knowledge_tokens_keep_technical_names(_app: Application) -> laravel::Re
 }
 
 #[laravel::test(app = sqlite)]
+async fn knowledge_tokens_keep_terms_delimited_by_technical_punctuation(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    for (text, expected) in [
+        ("C/C++", &["C", "C++"][..]),
+        ("Node.js/Express", &["Node.js"][..]),
+        ("Machine Learning/Python", &["Machine Learning", "Python"][..]),
+        ("C++/C#/CI/CD and .NET", &["C++", "C#", "CI/CD", ".NET"][..]),
+    ] {
+        let mentions = catalog.mentions(&knowledge_job(None, Some(text)));
+        let spellings: Vec<_> = mentions.iter().map(|mention| &text[mention.span.clone()]).collect();
+        assert_eq!(spellings, expected, "{text}");
+    }
+
+    let text = "C++17/Python 3.12";
+    let mentions = catalog.mentions(&knowledge_job(None, Some(text)));
+    let versions: Vec<_> = mentions
+        .iter()
+        .map(|mention| (&text[mention.span.clone()], mention.version.as_deref().unwrap()))
+        .collect();
+    assert_eq!(versions, [("C++", "17"), ("Python", "3.12")]);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
 async fn knowledge_tokens_versions(_app: Application) -> laravel::Result<()> {
     let catalog = Catalog::load().await?;
     let text = "C++17 and Python 3.12";
