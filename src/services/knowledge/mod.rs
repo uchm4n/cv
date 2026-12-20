@@ -7,9 +7,11 @@ use unicode_normalization::UnicodeNormalization;
 use crate::models::{JobPayload, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation};
 
 mod context;
+pub mod extraction;
 pub mod observations;
 mod tokens;
 pub use context::classify;
+pub use extraction::{EXTRACTION_CONTRACT, Prepared, fingerprint, prepare};
 pub use observations::ground;
 pub use tokens::{Field, Mention};
 

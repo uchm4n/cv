@@ -1,11 +1,14 @@
+use app::actions::knowledge as knowledge_actions;
 use app::models::{
     Confidence, Cv, Decision, Finding, Intent, JobPayload, KnowledgeExtraction, KnowledgeResource, KnowledgeTopic,
     KnowledgeTopicAlias, KnowledgeTopicRelation, Observation, PageType, Passage, Pipeline, PipelineStatus, Scan,
     TopicEvidence, TopicStatus,
 };
+use app::services::job_scan::ai::ScoreMode;
+use app::services::knowledge::extraction::{EXTRACTION_CONTRACT, fingerprint, prepare};
 use app::services::knowledge::{Catalog, Field, Mention, classify, enabled, key};
 use laravel::db;
-use laravel::model::{create, joined};
+use laravel::model::{create, joined, update};
 use laravel::testing::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
@@ -1200,6 +1203,496 @@ async fn knowledge_catalog_shares_evidence_until_the_extraction_is_deleted(_app:
     assert!(topic.pipelines().attach((&pipeline, evidence())).await.is_err());
     extraction.delete().await?;
     assert!(pipeline.topics().get().await?.is_empty());
+    Ok(())
+}
+
+async fn evaluated_job(job: &JobPayload, url: &str) -> laravel::Result<(Pipeline, Scan)> {
+    let pipeline = create!(Pipeline {
+        url,
+        original_url: url,
+        status: PipelineStatus::Evaluated,
+        payload: Some(serde_json::to_value(job)?),
+    })
+    .await?;
+    let cv = Cv::query().first_or_fail().await?;
+    let scan = create!(Scan {
+        pipeline_id: pipeline.id,
+        cv_id: cv.id,
+        score: 3.0,
+        decision: Decision::Consider,
+        archetype: "ai",
+        confidence: Confidence::Medium,
+        summary: "Strong fit",
+        evaluation: db::Json(serde_json::from_value(json!({
+            "score": 3.0, "decision": "consider", "archetype": "ai", "confidence": "medium",
+            "summary": "Strong fit", "dimensions": [], "strengths": [], "gaps": [], "red_flags": [],
+            "requirements": [], "next_action": "Apply."
+        }))?),
+        model: "test/model",
+        evaluated_at: laravel::now(),
+    })
+    .await?;
+    Ok((pipeline, scan))
+}
+
+async fn extraction_for(pipeline_id: i64) -> laravel::Result<Option<KnowledgeExtraction>> {
+    KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(pipeline_id)).await
+}
+
+async fn link(
+    pipeline: &Pipeline,
+    topic_id: i64,
+) -> laravel::Result<Option<laravel::model::Joined<KnowledgeTopic, TopicEvidence>>> {
+    pipeline.topics().joined().find(topic_id).await
+}
+
+async fn topic_link_count(topic_id: i64) -> laravel::Result<usize> {
+    Ok(db::table("knowledge_topic_pipeline")
+        .filter(db::col("topic_id").eq(topic_id))
+        .count()
+        .await? as usize)
+}
+
+async fn pipeline_link_count(pipeline_id: i64) -> laravel::Result<usize> {
+    Ok(db::table("knowledge_topic_pipeline")
+        .filter(db::col("pipeline_id").eq(pipeline_id))
+        .count()
+        .await? as usize)
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_reuse_exact_inputs(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let job = knowledge_job(Some("Platform Engineer"), Some("Rust required. K8s is a plus."));
+    let (candidate, scan) = evaluated_job(&job, "https://example.org/jobs/reuse-hit").await?;
+    let (incomplete, incomplete_scan) = evaluated_job(&job, "https://example.org/jobs/reuse-incomplete").await?;
+    let partial = [Observation {
+        term: "K8s".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Preferred,
+        evidence: "K8s is a plus.".into(),
+    }];
+
+    knowledge_actions::replace(&catalog, &incomplete, &incomplete_scan, &job, Some(&partial), false).await?;
+    knowledge_actions::replace(&catalog, &candidate, &scan, &job, Some(&[]), true).await?;
+
+    let prepared = prepare(&job).await?;
+    assert_eq!(prepared.cached, Some(vec![]));
+    assert!(matches!(prepared.mode, ScoreMode::Standard));
+
+    let mut other_company = job.clone();
+    other_company.company = Some("Globex".into());
+    other_company.location = Some("Elsewhere".into());
+    other_company.apply_url = Some("https://example.org/apply".into());
+    let prepared = prepare(&other_company).await?;
+    assert_eq!(prepared.cached, Some(vec![]));
+    assert!(matches!(prepared.mode, ScoreMode::Standard));
+
+    for changed in [
+        knowledge_job(Some("Platform Engineer"), Some("Rust is not required. K8s is a plus.")),
+        knowledge_job(Some("Platform Engineer"), Some("rust required. K8s is a plus.")),
+        knowledge_job(Some("Platform Engineer"), Some("Rust required.\nK8s is a plus.")),
+        knowledge_job(Some("Senior Platform Engineer"), Some("Rust required. K8s is a plus.")),
+    ] {
+        let prepared = prepare(&changed).await?;
+        assert!(prepared.cached.is_none());
+        assert!(matches!(prepared.mode, ScoreMode::Discover(_)));
+    }
+
+    let mut stored = extraction_for(candidate.id).await?.unwrap();
+    update!(stored { complete: false }).await?;
+    let prepared = prepare(&job).await?;
+    assert!(prepared.cached.is_none());
+    assert!(matches!(prepared.mode, ScoreMode::Discover(_)));
+
+    let mut stored = extraction_for(candidate.id).await?.unwrap();
+    update!(stored { complete: true }).await?;
+    let changed = knowledge_job(Some("Staff Platform Engineer"), Some("Rust required. K8s is a plus."));
+    let forced = fingerprint(&changed);
+    let mut stored = extraction_for(candidate.id).await?.unwrap();
+    update!(stored { fingerprint: forced }).await?;
+    let prepared = prepare(&changed).await?;
+    assert!(prepared.cached.is_none());
+    assert!(matches!(prepared.mode, ScoreMode::Discover(_)));
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_reuse_supplies_only_visible_spellings(_app: Application) -> laravel::Result<()> {
+    let mut job = knowledge_job(
+        Some("Rust Engineer"),
+        Some(&format!("Python required. {} Docker required.", "a".repeat(30_000))),
+    );
+    job.company = Some("Kubernetes".into());
+    let prepared = prepare(&job).await?;
+    assert!(prepared.cached.is_none());
+    match &prepared.mode {
+        ScoreMode::Discover(known) => {
+            let spellings: Vec<&str> = known.iter().map(String::as_str).collect();
+            assert_eq!(spellings, ["Rust", "Python"]);
+        }
+        ScoreMode::Standard => panic!("expected discovery mode"),
+    }
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_reuse_lookup_failure_falls_back_safely(_app: Application) -> laravel::Result<()> {
+    let job = knowledge_job(Some("Platform Engineer"), Some("Rust required."));
+    db::query!("DROP TABLE knowledge_extractions").statement().await?;
+    let prepared = prepare(&job).await?;
+    assert!(prepared.cached.is_none());
+    assert!(matches!(prepared.mode, ScoreMode::Standard));
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_reuse_replaces_one_vote(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let kubernetes_id = catalog.lookup("K8s").unwrap().id;
+    let original_job = knowledge_job(Some("Platform Engineer"), Some("K8s and Kubernetes required."));
+    let (first, first_scan) = evaluated_job(&original_job, "https://example.org/jobs/vote-1").await?;
+    let second_job = knowledge_job(Some("Backend Engineer"), Some("Kubernetes preferred."));
+    let (second, second_scan) = evaluated_job(&second_job, "https://example.org/jobs/vote-2").await?;
+
+    let mut counts = Vec::new();
+    knowledge_actions::replace(&catalog, &first, &first_scan, &original_job, Some(&[]), true).await?;
+    let first_extraction_id = extraction_for(first.id).await?.unwrap().id;
+    counts.push(topic_link_count(kubernetes_id).await?);
+
+    knowledge_actions::replace(&catalog, &first, &first_scan, &original_job, Some(&[]), true).await?;
+    let second_extraction = extraction_for(first.id).await?.unwrap();
+    assert_ne!(second_extraction.id, first_extraction_id);
+    counts.push(topic_link_count(kubernetes_id).await?);
+
+    knowledge_actions::replace(&catalog, &second, &second_scan, &second_job, Some(&[]), true).await?;
+    counts.push(topic_link_count(kubernetes_id).await?);
+
+    let no_requirements = knowledge_job(Some("Platform Engineer"), Some("We build reliable tools for teams."));
+    let mut first_row = Pipeline::find_or_fail(first.id).await?;
+    let payload = Some(serde_json::to_value(&no_requirements)?);
+    update!(first_row { payload }).await?;
+    knowledge_actions::replace(&catalog, &first, &first_scan, &no_requirements, Some(&[]), true).await?;
+    counts.push(topic_link_count(kubernetes_id).await?);
+    assert_eq!(counts, [1, 1, 2, 1]);
+
+    let zero_match = extraction_for(first.id).await?.unwrap();
+    assert!(zero_match.complete);
+    assert_eq!(zero_match.observations, Some(json!([])));
+    assert_eq!(zero_match.fingerprint, fingerprint(&no_requirements));
+    assert_eq!(zero_match.contract, EXTRACTION_CONTRACT);
+
+    let second_row = Pipeline::find_or_fail(second.id).await?;
+    second_row.delete().await?;
+    assert_eq!(topic_link_count(kubernetes_id).await?, 0);
+    assert!(KnowledgeTopic::find(kubernetes_id).await?.is_some());
+    let prepared = prepare(&original_job).await?;
+    assert!(prepared.cached.is_none());
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_replace_claims_pending_terms_once_and_suppresses_dismissed(
+    _app: Application,
+) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let job = knowledge_job(
+        Some("Platform Engineer"),
+        Some("Experience with OpenTofu is a plus. Kubernetes required."),
+    );
+    let (first, first_scan) = evaluated_job(&job, "https://example.org/jobs/pending-1").await?;
+    let (second, second_scan) = evaluated_job(&job, "https://example.org/jobs/pending-2").await?;
+    let observations = [Observation {
+        term: "OpenTofu".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Preferred,
+        evidence: "Experience with OpenTofu is a plus.".into(),
+    }];
+
+    knowledge_actions::replace(&catalog, &first, &first_scan, &job, Some(&observations), true).await?;
+    knowledge_actions::replace(&catalog, &second, &second_scan, &job, Some(&observations), true).await?;
+
+    let pending = KnowledgeTopic::query()
+        .filter(KnowledgeTopic::name.eq("OpenTofu"))
+        .get()
+        .await?;
+    assert_eq!(pending.len(), 1);
+    let open_tofu = &pending[0];
+    assert_eq!(open_tofu.status, TopicStatus::Pending);
+    assert_eq!(open_tofu.category, "Infrastructure");
+    let aliases = KnowledgeTopicAlias::query()
+        .filter(KnowledgeTopicAlias::topic_id.eq(open_tofu.id))
+        .get()
+        .await?;
+    assert_eq!(aliases.len(), 1);
+    assert_eq!(aliases[0].key, "opentofu");
+    assert_eq!(
+        db::table("knowledge_topic_pipeline")
+            .filter(db::col("topic_id").eq(open_tofu.id))
+            .count()
+            .await?,
+        2
+    );
+
+    let alternate = knowledge_job(Some("Platform Engineer"), Some("K8s and Kubernetes required."));
+    let (third, third_scan) = evaluated_job(&alternate, "https://example.org/jobs/pending-3").await?;
+    let hints = [
+        Observation {
+            term: "K8s".into(),
+            category: "Infrastructure".into(),
+            intent: Intent::Required,
+            evidence: "K8s and Kubernetes required.".into(),
+        },
+        Observation {
+            term: "Kubernetes".into(),
+            category: "Infrastructure".into(),
+            intent: Intent::Required,
+            evidence: "K8s and Kubernetes required.".into(),
+        },
+    ];
+    knowledge_actions::replace(&Catalog::default(), &third, &third_scan, &alternate, Some(&hints), true).await?;
+    let kubernetes = catalog.lookup("Kubernetes").unwrap();
+    assert_eq!(pipeline_link_count(third.id).await?, 1);
+    let linked = link(&third, kubernetes.id).await?.unwrap();
+    assert_eq!(linked.join.intent, "required");
+
+    let docker = catalog.lookup("Docker").unwrap();
+    let mut docker_topic = KnowledgeTopic::find_or_fail(docker.id).await?;
+    let status = TopicStatus::Dismissed;
+    update!(docker_topic { status }).await?;
+    let docker_job = knowledge_job(Some("Backend Engineer"), Some("Docker required."));
+    let (dismissed, dismissed_scan) = evaluated_job(&docker_job, "https://example.org/jobs/pending-4").await?;
+    knowledge_actions::replace(&catalog, &dismissed, &dismissed_scan, &docker_job, Some(&[]), true).await?;
+    assert!(link(&dismissed, docker.id).await?.is_none());
+    assert!(KnowledgeTopic::find(docker.id).await?.is_some());
+
+    let historical = knowledge_job(
+        Some("Backend Engineer"),
+        Some("Requirements:\n• Rust required\nLegacy:\n• Docker\nWe migrated away from Angular."),
+    );
+    let angular_hint = [Observation {
+        term: "Angular".into(),
+        category: "Frameworks and runtimes".into(),
+        intent: Intent::Required,
+        evidence: "We migrated away from Angular.".into(),
+    }];
+    let (skipped, skipped_scan) = evaluated_job(&historical, "https://example.org/jobs/pending-5").await?;
+    knowledge_actions::replace(
+        &catalog,
+        &skipped,
+        &skipped_scan,
+        &historical,
+        Some(&angular_hint),
+        true,
+    )
+    .await?;
+    assert!(link(&skipped, catalog.lookup("Rust").unwrap().id).await?.is_some());
+    assert!(link(&skipped, docker.id).await?.is_none());
+    assert!(
+        KnowledgeTopic::query()
+            .filter(KnowledgeTopic::name.eq("Angular"))
+            .first()
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_replace_stores_bounded_passages_with_context(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let description = "Requirements:\n• C++17 or C# required\n• Rust required\n• Rust required for backend.\n• Rust required for services.\n• Rust required in production.\n• Rust preferred for tooling.\n• Rust required for deployment.";
+    let job = knowledge_job(Some("Platform Engineer"), Some(description));
+    let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/passages").await?;
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&[]), true).await?;
+
+    let cpp = catalog.lookup("C++").unwrap();
+    let cpp_link = link(&pipeline, cpp.id).await?.unwrap();
+    assert_eq!(cpp_link.join.intent, "alternative");
+    let cpp_passages: Vec<Passage> = cpp_link
+        .join
+        .passages
+        .iter()
+        .cloned()
+        .map(serde_json::from_value)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(cpp_passages.len(), 1);
+    let passage = &cpp_passages[0];
+    assert_eq!(passage.field, Field::Description);
+    assert_eq!(passage.intent, Intent::Alternative);
+    assert_eq!(passage.version.as_deref(), Some("17"));
+    assert_eq!(passage.excerpt, "C++17 or C# required");
+    assert_eq!(
+        passage.heading.as_ref().map(|range| &description[range.clone()]),
+        Some("Requirements:")
+    );
+    assert_eq!(
+        passage.group.as_ref().map(|range| &description[range.clone()]),
+        Some("C++17 or C#")
+    );
+
+    let rust = catalog.lookup("Rust").unwrap();
+    let rust_link = link(&pipeline, rust.id).await?.unwrap();
+    assert_eq!(rust_link.join.intent, "required");
+    let rust_passages: Vec<Passage> = rust_link
+        .join
+        .passages
+        .iter()
+        .cloned()
+        .map(serde_json::from_value)
+        .collect::<Result<_, _>>()?;
+    assert!(!rust_passages.is_empty());
+    assert!(rust_passages.len() <= 5);
+    assert!(rust_passages.iter().any(|passage| passage.intent == Intent::Required));
+    for passage in &rust_passages {
+        assert_eq!(passage.field, Field::Description);
+        assert_eq!(&description[passage.span.clone()], passage.excerpt);
+    }
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_replace_saves_extraction_metadata_and_observations_independently(
+    _app: Application,
+) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let mut job = knowledge_job(
+        Some("  Backend   Engineer "),
+        Some("Rust required. Experience with OpenTofu is a plus."),
+    );
+    job.company = Some("  Äcme  GmbH ".into());
+    let observation = Observation {
+        term: "OpenTofu".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Preferred,
+        evidence: "Experience with OpenTofu is a plus.".into(),
+    };
+    let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/metadata").await?;
+    knowledge_actions::replace(
+        &catalog,
+        &pipeline,
+        &scan,
+        &job,
+        Some(std::slice::from_ref(&observation)),
+        true,
+    )
+    .await?;
+
+    let extraction = extraction_for(pipeline.id).await?.unwrap();
+    assert_eq!(extraction.scan_id, scan.id);
+    assert_eq!(extraction.fingerprint, fingerprint(&job));
+    assert_eq!(extraction.contract, EXTRACTION_CONTRACT);
+    assert!(extraction.complete);
+    assert_eq!(extraction.company.as_deref(), Some("  Äcme  GmbH "));
+    assert_eq!(extraction.company_key.as_deref(), Some("äcme gmbh"));
+    assert_eq!(extraction.title.as_deref(), Some("  Backend   Engineer "));
+    assert_eq!(extraction.title_key.as_deref(), Some("backend engineer"));
+    let stored: Vec<Observation> = serde_json::from_value(extraction.observations.clone().unwrap())?;
+    assert_eq!(stored, vec![observation]);
+
+    let partial_job = knowledge_job(Some("Other Engineer"), Some("Rust required."));
+    let (partial_pipeline, partial_scan) = evaluated_job(&partial_job, "https://example.org/jobs/incomplete").await?;
+    knowledge_actions::replace(&catalog, &partial_pipeline, &partial_scan, &partial_job, None, false).await?;
+    let partial = extraction_for(partial_pipeline.id).await?.unwrap();
+    assert!(!partial.complete);
+    assert!(partial.observations.is_none());
+    assert_eq!(partial.company_key.as_deref(), Some("acme"));
+    let prepared = prepare(&partial_job).await?;
+    assert!(prepared.cached.is_none());
+    assert!(matches!(prepared.mode, ScoreMode::Discover(_)));
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_replace_retains_decisions_only_on_current_links(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let rust_id = catalog.lookup("Rust").unwrap().id;
+    let docker_id = catalog.lookup("Docker").unwrap().id;
+    let job = knowledge_job(Some("Platform Engineer"), Some("Rust and Docker required."));
+    let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/decisions").await?;
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&[]), true).await?;
+    let old_extraction_id = extraction_for(pipeline.id).await?.unwrap().id;
+
+    let decision = "required";
+    let pipeline_id = pipeline.id;
+    let topic_id = rust_id;
+    db::query!(
+        "UPDATE knowledge_topic_pipeline SET decision = {decision} WHERE pipeline_id = {pipeline_id} AND topic_id = {topic_id}"
+    )
+    .update()
+    .await?;
+    let decision = "excluded";
+    let topic_id = docker_id;
+    db::query!(
+        "UPDATE knowledge_topic_pipeline SET decision = {decision} WHERE pipeline_id = {pipeline_id} AND topic_id = {topic_id}"
+    )
+    .update()
+    .await?;
+
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&[]), true).await?;
+    let next_extraction = extraction_for(pipeline.id).await?.unwrap();
+    assert_ne!(next_extraction.id, old_extraction_id);
+    let rust_link = link(&pipeline, rust_id).await?.unwrap();
+    assert_eq!(rust_link.join.extraction_id, next_extraction.id);
+    assert_eq!(rust_link.join.decision.as_deref(), Some("required"));
+    let docker_link = link(&pipeline, docker_id).await?.unwrap();
+    assert_eq!(docker_link.join.decision.as_deref(), Some("excluded"));
+    assert_eq!(pipeline_link_count(pipeline.id).await?, 2);
+
+    let zero_job = knowledge_job(Some("Platform Engineer"), Some("We build reliable tools for teams."));
+    let mut row = Pipeline::find_or_fail(pipeline.id).await?;
+    let payload = Some(serde_json::to_value(&zero_job)?);
+    update!(row { payload }).await?;
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &zero_job, Some(&[]), true).await?;
+    assert_eq!(pipeline_link_count(pipeline.id).await?, 0);
+    assert!(KnowledgeTopic::find(rust_id).await?.is_some());
+    assert!(KnowledgeTopic::find(docker_id).await?.is_some());
+    let zero_extraction = extraction_for(pipeline.id).await?.unwrap();
+    assert!(zero_extraction.complete);
+    assert_eq!(zero_extraction.observations, Some(json!([])));
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_replace_validates_pipeline_scan_and_saved_job(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let job = knowledge_job(Some("Platform Engineer"), Some("Rust required."));
+    let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/validated").await?;
+    let other_job = knowledge_job(Some("Backend Engineer"), Some("Docker required."));
+    let (_other_pipeline, other_scan) = evaluated_job(&other_job, "https://example.org/jobs/other").await?;
+
+    assert!(
+        knowledge_actions::replace(&catalog, &pipeline, &other_scan, &job, Some(&[]), true)
+            .await
+            .is_err()
+    );
+    assert!(
+        knowledge_actions::replace(&catalog, &pipeline, &scan, &other_job, Some(&[]), true)
+            .await
+            .is_err()
+    );
+
+    let mut row = Pipeline::find_or_fail(pipeline.id).await?;
+    let status = PipelineStatus::Fetched;
+    update!(row { status }).await?;
+    assert!(
+        knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&[]), true)
+            .await
+            .is_err()
+    );
+    assert!(extraction_for(pipeline.id).await?.is_none());
+
+    let mut row = Pipeline::find_or_fail(pipeline.id).await?;
+    let status = PipelineStatus::Evaluated;
+    update!(row { status }).await?;
+    let stored_scan = Scan::find_or_fail(scan.id).await?;
+    stored_scan.delete().await?;
+    assert!(
+        knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&[]), true)
+            .await
+            .is_err()
+    );
+    assert!(extraction_for(pipeline.id).await?.is_none());
     Ok(())
 }
 
