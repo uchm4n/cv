@@ -678,6 +678,9 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
         let unit_segment = (unit_rel.start - segment_start)..(unit_rel.end - segment_start);
         let historical = historical_cue(&segment_words, &unit_segment);
         let exclusion = negation_cue(&segment_words, &unit_segment);
+        let benefit_receipt = receives_benefit(&segment_words);
+        let will = unit.cues.will && !benefit_receipt;
+        let action = unit.cues.action && !benefit_receipt;
         let alternative = unit.group.is_some();
         let requirement_context = unit.cues.required || section == Some(SectionKind::Required);
 
@@ -691,13 +694,13 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
             (Intent::Alternative, true)
         } else if unit.cues.required {
             (Intent::Required, true)
-        } else if matches!(section, Some(SectionKind::Mention | SectionKind::Excluded)) {
-            (section_intent(section.expect("matched section")), true)
-        } else if unit.cues.will {
+        } else if section == Some(SectionKind::Excluded) {
+            (Intent::Excluded, true)
+        } else if will || (section == Some(SectionKind::Mention) && action) {
             (Intent::Responsibility, true)
         } else if let Some(kind) = section {
             (section_intent(kind), true)
-        } else if unit.cues.action {
+        } else if action {
             (Intent::Responsibility, true)
         } else if is_heading_line {
             (Intent::Mention, true)
@@ -786,6 +789,9 @@ fn assign_cues(
             .map(|(index, _)| index)
             .collect();
         if candidates.is_empty() {
+            if !orphan_cue_can_attach(words, start, end) {
+                continue;
+            }
             candidates.extend(0..units.len());
         }
         let Some(index) = candidates
@@ -822,6 +828,73 @@ fn negated_cue(words: &[Word], segment: Range<usize>, cue: &Range<usize>) -> boo
             pair[0],
             "isn" | "aren" | "don" | "doesn" | "didn" | "won" | "couldn" | "shouldn" | "wouldn" | "can"
         ) && pair[1] == "t"
+    })
+}
+
+fn orphan_cue_can_attach(words: &[Word], start: usize, end: usize) -> bool {
+    let Some(first) = words.iter().find(|word| word.start >= start && word.end <= end) else {
+        return false;
+    };
+    !matches!(
+        first.text.as_str(),
+        "a" | "an"
+            | "the"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "our"
+            | "your"
+            | "their"
+            | "its"
+            | "his"
+            | "her"
+            | "we"
+            | "you"
+            | "they"
+            | "i"
+            | "it"
+            | "some"
+            | "any"
+            | "every"
+            | "each"
+            | "no"
+            | "free"
+            | "access"
+            | "company"
+            | "team"
+            | "degree"
+            | "benefits"
+    )
+}
+
+fn receives_benefit(words: &[Word]) -> bool {
+    words.iter().any(|word| {
+        matches!(
+            word.text.as_str(),
+            "receive"
+                | "receives"
+                | "received"
+                | "receiving"
+                | "get"
+                | "gets"
+                | "getting"
+                | "enjoy"
+                | "enjoys"
+                | "gain"
+                | "gains"
+                | "access"
+                | "provided"
+                | "offer"
+                | "offers"
+                | "offered"
+                | "funded"
+                | "funding"
+                | "reimbursed"
+                | "reimbursement"
+                | "allowance"
+                | "stipend"
+        )
     })
 }
 
@@ -1484,15 +1557,11 @@ fn select_passages(passages: Vec<Passage>, aggregate: Intent) -> Vec<Passage> {
 
 fn looks_like_heading_label(label: &str) -> bool {
     let trimmed = label.trim();
-    let trailing_colon = trimmed.ends_with(':');
     let base = trimmed.trim_end_matches(':').trim();
     if base.is_empty() || base.contains(':') {
         return false;
     }
-    if trailing_colon {
-        return true;
-    }
-    if base.chars().last().is_some_and(|ch| matches!(ch, '.' | '!' | '?')) {
+    if base.chars().any(|ch| matches!(ch, '.' | '!' | '?')) {
         return false;
     }
     let count = plain_words(base).split_whitespace().count();
@@ -1504,7 +1573,7 @@ fn semantic_section(label: &str) -> Option<SectionKind> {
     if words.is_empty() {
         return None;
     }
-    let heading_like = looks_like_heading_label(label);
+    let heading_like = looks_like_heading_label(label) || label.trim().ends_with(':');
     let bare = label.trim().trim_end_matches(':').trim();
     let sentence_punctuation = bare.chars().any(|ch| matches!(ch, '.' | '!' | '?'));
     let padded = format!(" {words} ");

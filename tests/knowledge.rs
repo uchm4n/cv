@@ -684,6 +684,44 @@ async fn knowledge_context_local_cues_override_explicit_sections(_app: Applicati
     let benefits = "Benefits:\n• Rust required.";
     let findings = classify(&catalog, &knowledge_job(None, Some(benefits)), &[]);
     assert_eq!(finding(&findings, "Rust").unwrap().intent, Intent::Required);
+
+    let mentor = "Benefits:\n• You will mentor junior engineers.";
+    let findings = classify(&catalog, &knowledge_job(None, Some(mentor)), &[]);
+    let mentoring = finding(&findings, "Mentoring").unwrap();
+    assert_eq!(mentoring.intent, Intent::Responsibility);
+    assert_eq!(
+        mentoring.passages[0]
+            .heading
+            .as_ref()
+            .map(|range| &mentor[range.clone()]),
+        Some("Benefits:")
+    );
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_colon_prose_does_not_reset_heading(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let text = "Requirements:\nJoin us to build reliable systems:\n• Rust";
+    let findings = classify(&catalog, &knowledge_job(None, Some(text)), &[]);
+    let rust = finding(&findings, "Rust").unwrap();
+    assert_eq!(rust.intent, Intent::Required);
+    let passage = rust.passages.iter().find(|passage| passage.excerpt == "Rust").unwrap();
+    assert_eq!(
+        passage.heading.as_ref().map(|range| &text[range.clone()]),
+        Some("Requirements:")
+    );
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_unrelated_clause_cue_does_not_attach(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let text = "Rust is required, and a degree is a plus.";
+    let findings = classify(&catalog, &knowledge_job(None, Some(text)), &[]);
+    let rust = finding(&findings, "Rust").unwrap();
+    assert_eq!(rust.intent, Intent::Required);
+    assert_eq!(rust.passages[0].excerpt, text);
     Ok(())
 }
 
