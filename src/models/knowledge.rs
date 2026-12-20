@@ -1,0 +1,91 @@
+use laravel::Enum;
+use laravel::db;
+use laravel::model::{BelongsTo, BelongsToMany, join_row, model};
+use laravel::time::Timestamp;
+use serde::{Deserialize, Serialize};
+
+use crate::models::{Pipeline, Scan};
+
+#[model]
+pub struct KnowledgeTopic {
+    pub id: i64,
+    pub name: String,
+    pub category: String,
+    pub status: TopicStatus,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+
+    #[belongs_to_many(foreign_join_key = "topic_id", related_join_key = "pipeline_id")]
+    pub pipelines: BelongsToMany<Pipeline, TopicEvidence>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicStatus {
+    Accepted,
+    Pending,
+    Dismissed,
+}
+
+#[model(table = "knowledge_topic_aliases")]
+pub struct KnowledgeTopicAlias {
+    pub id: i64,
+    pub key: String,
+    pub topic_id: i64,
+    pub spelling: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+#[model]
+pub struct KnowledgeTopicRelation {
+    pub id: i64,
+    pub parent_id: i64,
+    pub child_id: i64,
+    pub position: i64,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+#[model]
+pub struct KnowledgeResource {
+    pub id: i64,
+    pub topic_id: i64,
+    pub kind: String,
+    pub title: String,
+    pub url: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+#[model]
+pub struct KnowledgeExtraction {
+    pub id: i64,
+    pub pipeline_id: i64,
+    pub scan_id: i64,
+    pub fingerprint: String,
+    pub contract: i64,
+    pub observations: Option<serde_json::Value>,
+    pub complete: bool,
+    pub company: Option<String>,
+    pub company_key: Option<String>,
+    pub title: Option<String>,
+    pub title_key: Option<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+
+    #[belongs_to]
+    pub pipeline: BelongsTo<Pipeline>,
+    #[belongs_to]
+    pub scan: BelongsTo<Scan>,
+}
+
+#[join_row(table = "knowledge_topic_pipeline")]
+pub struct TopicEvidence {
+    pub extraction_id: i64,
+    pub intent: String,
+    pub passages: db::Json<Vec<serde_json::Value>>,
+    pub decision: Option<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}

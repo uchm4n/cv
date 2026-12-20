@@ -1,0 +1,88 @@
+use std::collections::HashMap;
+use std::hash::Hash;
+
+use laravel::db;
+use unicode_normalization::UnicodeNormalization;
+
+use crate::models::{KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation};
+
+pub fn enabled() -> laravel::Result<bool> {
+    Ok(db::default_connection()?.driver() == db::Driver::Sqlite)
+}
+
+pub fn key(text: &str) -> String {
+    text.nfc()
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+        .nfc()
+        .collect()
+}
+
+#[derive(Default)]
+pub struct Catalog {
+    topics: HashMap<i64, KnowledgeTopic>,
+    aliases: HashMap<String, i64>,
+}
+
+impl Catalog {
+    pub async fn load() -> laravel::Result<Self> {
+        if !enabled()? {
+            return Ok(Self::default());
+        }
+        let topics = KnowledgeTopic::all().await?;
+        let relations = KnowledgeTopicRelation::all().await?;
+        validate_paths(
+            topics.iter().map(|topic| topic.id),
+            relations.iter().map(|edge| (edge.parent_id, edge.child_id)),
+        )?;
+        let topics = topics.into_iter().map(|topic| (topic.id, topic)).collect();
+        let aliases = KnowledgeTopicAlias::all()
+            .await?
+            .into_iter()
+            .map(|alias| (alias.key, alias.topic_id))
+            .collect();
+        Ok(Self { topics, aliases })
+    }
+
+    pub fn lookup(&self, spelling: &str) -> Option<&KnowledgeTopic> {
+        self.topics.get(self.aliases.get(&key(spelling))?)
+    }
+}
+
+pub(crate) fn validate_paths<T: Copy + Eq + Hash>(
+    topics: impl Iterator<Item = T>,
+    edges: impl Iterator<Item = (T, T)>,
+) -> laravel::Result<()> {
+    let missing = || laravel::Error::new(500, std::io::Error::other("Unknown topic in knowledge path"));
+    let mut nodes: HashMap<_, _> = topics.map(|id| (id, (0usize, Vec::new()))).collect();
+    for (parent, child) in edges {
+        nodes.get_mut(&parent).ok_or_else(missing)?.1.push(child);
+        nodes.get_mut(&child).ok_or_else(missing)?.0 += 1;
+    }
+
+    // A shared child becomes a root only after all its parents have been removed.
+    let mut roots: Vec<_> = nodes
+        .iter()
+        .filter_map(|(&id, (count, _))| (*count == 0).then_some(id))
+        .collect();
+    while let Some(root) = roots.pop() {
+        let (_, children) = nodes.remove(&root).unwrap();
+        for child in children {
+            let (count, _) = nodes.get_mut(&child).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                roots.push(child);
+            }
+        }
+    }
+    if !nodes.is_empty() {
+        return Err(laravel::Error::new(
+            500,
+            std::io::Error::other("Cycle in knowledge paths"),
+        ));
+    }
+    Ok(())
+}

@@ -45,6 +45,7 @@ pub const EMBEDDED_MIGRATIONS: &[&str] = &[
     "2026_12_13_000004_add_local_applicant_contact",
     "2026_12_19_000000_add_scan_schedule_to_scan_sources_table",
     "2026_12_19_000001_add_fetch_claim_token_to_scan_sources_table",
+    "2026_12_20_000000_create_knowledge_catalog",
 ];
 
 pub const RECOVERY_FILE: &str = "database-recovery.json";

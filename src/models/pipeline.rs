@@ -1,10 +1,10 @@
 use laravel::Enum;
-use laravel::model::{BelongsTo, HasOne, model};
+use laravel::model::{BelongsTo, BelongsToMany, HasOne, model};
 use laravel::time::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{Scan, ScanSource};
+use crate::models::{KnowledgeTopic, Scan, ScanSource, TopicEvidence};
 
 #[model]
 pub struct Pipeline {
@@ -26,6 +26,8 @@ pub struct Pipeline {
     pub scan: HasOne<Option<Scan>>,
     #[belongs_to]
     pub source: BelongsTo<Option<ScanSource>>,
+    #[belongs_to_many(foreign_join_key = "pipeline_id", related_join_key = "topic_id")]
+    pub topics: BelongsToMany<KnowledgeTopic, TopicEvidence>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Enum, JsonSchema)]

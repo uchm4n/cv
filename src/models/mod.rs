@@ -2,6 +2,7 @@ mod apply_run;
 mod assistant_message;
 mod cover_letter;
 mod cv;
+mod knowledge;
 mod local_workspace;
 mod pipeline;
 mod scan;
@@ -14,6 +15,10 @@ pub use apply_run::{ApplyRun, ApplyRunStatus, ApplyRunStep};
 pub use assistant_message::{AssistantMessage, AssistantRole, AssistantStatus};
 pub use cover_letter::{CoverLetter, CoverLetterContent};
 pub use cv::{Certificate, Cv, CvType, Education, Project, SkillGroup, WorkExperience, WorkType};
+pub use knowledge::{
+    KnowledgeExtraction, KnowledgeResource, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation, TopicEvidence,
+    TopicStatus,
+};
 pub use local_workspace::{LocalWorkspace, OnboardingStep, SESSION_EPOCH_KEY};
 pub use pipeline::{JobPayload, PageType, Pipeline, PipelineStatus};
 pub use scan::{

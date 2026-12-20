@@ -1917,6 +1917,7 @@ dependencies = [
  "tracing",
  "tray-icon",
  "tungstenite 0.29.0",
+ "unicode-normalization",
  "url",
  "windows",
  "windows-sys 0.61.2",

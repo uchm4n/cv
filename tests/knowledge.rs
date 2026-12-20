@@ -1,0 +1,222 @@
+use app::models::{
+    Confidence, Cv, Decision, KnowledgeExtraction, KnowledgeResource, KnowledgeTopic, KnowledgeTopicAlias,
+    KnowledgeTopicRelation, Pipeline, PipelineStatus, Scan, TopicEvidence, TopicStatus,
+};
+use app::services::knowledge::{Catalog, enabled, key};
+use laravel::db;
+use laravel::model::{create, joined};
+use laravel::testing::prelude::*;
+use serde_json::json;
+
+fn sqlite() -> Application {
+    app::testing::configure()
+        .with_env("DATABASE_URL", "sqlite::memory:")
+        .create()
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_catalog_migrates_on_sqlite(_app: Application) -> laravel::Result<()> {
+    assert!(enabled()?);
+    let vault_table_count: i64 = db::query!(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name IN (
+            'knowledge_topics', 'knowledge_topic_aliases', 'knowledge_topic_relations',
+            'knowledge_resources', 'knowledge_extractions', 'knowledge_topic_pipeline'
+        )"
+    )
+    .scalar()
+    .await?
+    .unwrap();
+    assert_eq!(vault_table_count, 6);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_catalog_shares_names_and_paths(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    assert_eq!(
+        catalog.lookup(" K8s ").unwrap().id,
+        catalog.lookup("Kubernetes").unwrap().id
+    );
+    assert_eq!(catalog.lookup("machine\tLearning").unwrap().name, "Machine Learning");
+    assert!(catalog.lookup("OpenTofu").is_none());
+    let postgres = catalog.lookup("Postgres").unwrap();
+    assert_eq!(postgres.name, "PostgreSQL");
+    let postgres_parent_count = KnowledgeTopicRelation::query()
+        .filter(KnowledgeTopicRelation::child_id.eq(postgres.id))
+        .count()
+        .await?;
+    assert_eq!(postgres_parent_count, 3);
+
+    for (parent, children) in [
+        (
+            "Rust",
+            &["Ownership", "Lifetimes", "Async programming", "PostgreSQL"][..],
+        ),
+        ("Async programming", &["Tokio"]),
+        ("Python", &["Python fundamentals", "PostgreSQL"]),
+        ("Laravel", &["Queues", "PostgreSQL"]),
+    ] {
+        let ids = KnowledgeTopicRelation::query()
+            .filter(KnowledgeTopicRelation::parent_id.eq(catalog.lookup(parent).unwrap().id))
+            .order_by(KnowledgeTopicRelation::position)
+            .pluck(KnowledgeTopicRelation::child_id)
+            .await?;
+        assert_eq!(
+            ids,
+            children
+                .iter()
+                .map(|name| catalog.lookup(name).unwrap().id)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    let collision = db::transaction(async |_| {
+        create!(KnowledgeTopicAlias {
+            key: "rust",
+            spelling: "RUST",
+            topic_id: postgres.id
+        })
+        .await
+    })
+    .await;
+    assert!(collision.is_err());
+    Ok(())
+}
+
+#[test]
+fn knowledge_catalog_normalizes_unicode_without_losing_technical_punctuation() {
+    assert_eq!(key(" \tCAFE\u{301}\u{a0} \nÉCOLE "), "café école");
+    assert_eq!(key("C C++ C# .NET Node.js CI/CD"), "c c++ c# .net node.js ci/cd");
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_catalog_rejects_cycle(_app: Application) -> laravel::Result<()> {
+    let a = create!(KnowledgeTopic {
+        name: "A",
+        category: "Other",
+        status: TopicStatus::Accepted
+    })
+    .await?;
+    let b = create!(KnowledgeTopic {
+        name: "B",
+        category: "Other",
+        status: TopicStatus::Accepted
+    })
+    .await?;
+    for (parent_id, child_id) in [(a.id, b.id), (b.id, a.id)] {
+        create!(KnowledgeTopicRelation {
+            parent_id,
+            child_id,
+            position: 0
+        })
+        .await?;
+    }
+    let result = Catalog::load().await;
+    assert!(result.is_err());
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_catalog_has_reviewed_resources_once_per_topic(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let rust = catalog.lookup("Rustlang").unwrap();
+    assert_eq!(rust.status, TopicStatus::Accepted);
+    let rust_resources = KnowledgeResource::query()
+        .filter(KnowledgeResource::topic_id.eq(rust.id))
+        .get()
+        .await?;
+    assert_eq!(rust_resources.len(), 3);
+    let duplicate = db::transaction(async |_| {
+        create!(KnowledgeResource {
+            topic_id: rust.id,
+            kind: "Book",
+            title: "Another title",
+            url: "https://doc.rust-lang.org/book/",
+        })
+        .await
+    })
+    .await;
+    assert!(duplicate.is_err());
+
+    let unreviewed = create!(KnowledgeResource {
+        topic_id: rust.id,
+        kind: "Tutorial",
+        title: "Outside the catalog",
+        url: "https://example.org/unknown",
+    })
+    .await;
+    assert!(unreviewed.is_err());
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_catalog_shares_evidence_until_the_extraction_is_deleted(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let topic = catalog.lookup("K8s").unwrap();
+    let url = "https://example.org/jobs/1";
+    let pipeline = create!(Pipeline {
+        url,
+        original_url: url,
+        status: PipelineStatus::Evaluated
+    })
+    .await?;
+    let cv = Cv::query().first_or_fail().await?;
+    let scan = create!(Scan {
+        pipeline_id: pipeline.id,
+        cv_id: cv.id,
+        score: 3.0,
+        decision: Decision::Consider,
+        archetype: "ai",
+        confidence: Confidence::Medium,
+        summary: "Strong fit",
+        evaluation: db::Json(serde_json::from_value(json!({
+            "score": 3.0, "decision": "consider", "archetype": "ai", "confidence": "medium",
+            "summary": "Strong fit", "dimensions": [], "strengths": [], "gaps": [], "red_flags": [],
+            "requirements": [], "next_action": "Apply."
+        }))?),
+        model: "test/model",
+        evaluated_at: laravel::now(),
+    })
+    .await?;
+    let extraction = create!(KnowledgeExtraction {
+        pipeline_id: pipeline.id,
+        scan_id: scan.id,
+        fingerprint: "test",
+        contract: 1,
+        complete: true,
+    })
+    .await?;
+    let evidence = || {
+        joined!(TopicEvidence {
+            extraction_id: extraction.id,
+            intent: "required",
+            passages: db::Json(vec![]),
+            decision: None::<String>,
+        })
+    };
+    pipeline.topics().attach((topic, evidence())).await?;
+    let linked = topic.pipelines().joined().find_or_fail(pipeline.id).await?;
+    assert_eq!(linked.join.extraction_id, extraction.id);
+    assert_eq!(linked.join.intent, "required");
+    assert!(linked.join.passages.is_empty());
+    assert!(topic.pipelines().attach((&pipeline, evidence())).await.is_err());
+    extraction.delete().await?;
+    assert!(pipeline.topics().get().await?.is_empty());
+    Ok(())
+}
+
+#[laravel::test]
+async fn knowledge_postgres_disabled(_app: Application) -> laravel::Result<()> {
+    if app::testing::postgres_url().is_none() {
+        return Ok(());
+    }
+    assert!(!enabled()?);
+    let vault_table_count: i64 = db::query!(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() AND starts_with(table_name, 'knowledge_')"
+    )
+    .scalar()
+    .await?
+    .unwrap();
+    assert_eq!(vault_table_count, 0);
+    Ok(())
+}

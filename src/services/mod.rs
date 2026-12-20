@@ -7,5 +7,6 @@ pub mod cv_import;
 pub mod cv_pdf;
 pub mod cv_tailoring;
 pub mod job_scan;
+pub mod knowledge;
 pub mod realtime;
 pub mod scan_map;
