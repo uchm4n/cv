@@ -532,6 +532,144 @@ async fn knowledge_context_hints_and_consolidation(_app: Application) -> laravel
 }
 
 #[laravel::test(app = sqlite)]
+async fn knowledge_context_alternative_group_ends_before_comma_continuation(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let text = "Rust or Go, PostgreSQL required.";
+    let job = knowledge_job(None, Some(text));
+    let findings = classify(&catalog, &job, &[]);
+    let labels: Vec<_> = findings
+        .iter()
+        .map(|finding| (finding.term.as_str(), finding.intent.as_str()))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            ("Rust", "alternative"),
+            ("Go", "alternative"),
+            ("PostgreSQL", "required")
+        ]
+    );
+    let rust = first_passage(&findings, "Rust");
+    let go = first_passage(&findings, "Go");
+    assert_eq!(rust.group, go.group);
+    assert_eq!(&text[rust.group.clone().unwrap()], "Rust or Go");
+    assert_eq!(rust.excerpt, text);
+    assert_eq!(finding(&findings, "PostgreSQL").unwrap().passages[0].group, None);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_exclusion_stays_in_clause(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let text = "Docker is not required and Kubernetes is required.";
+    let job = knowledge_job(None, Some(text));
+    let findings = classify(&catalog, &job, &[]);
+    assert_eq!(finding(&findings, "Docker").unwrap().intent, Intent::Excluded);
+    assert_eq!(finding(&findings, "Kubernetes").unwrap().intent, Intent::Required);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_local_cues_respect_clauses(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let findings = classify(
+        &catalog,
+        &knowledge_job(None, Some("Rust is required, but not preferred.")),
+        &[],
+    );
+    assert_eq!(finding(&findings, "Rust").unwrap().intent, Intent::Required);
+
+    let findings = classify(
+        &catalog,
+        &knowledge_job(None, Some("Rust required, preferred experience with Go.")),
+        &[],
+    );
+    assert_eq!(finding(&findings, "Rust").unwrap().intent, Intent::Required);
+    assert_eq!(finding(&findings, "Go").unwrap().intent, Intent::Preferred);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_benefit_and_responsibility_sections(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let benefits = "Benefits:\n• You will receive mentoring from senior engineers.";
+    let job = knowledge_job(None, Some(benefits));
+    let findings = classify(&catalog, &job, &[]);
+    let mentoring = finding(&findings, "Mentoring").unwrap();
+    assert_eq!(mentoring.intent, Intent::Mention);
+    assert_eq!(
+        mentoring.passages[0]
+            .heading
+            .as_ref()
+            .map(|range| &benefits[range.clone()]),
+        Some("Benefits:")
+    );
+
+    let legacy = "Legacy:\n• You will use Rust.";
+    let findings = classify(&catalog, &knowledge_job(None, Some(legacy)), &[]);
+    assert_eq!(finding(&findings, "Rust").unwrap().intent, Intent::Excluded);
+
+    let findings = classify(
+        &catalog,
+        &knowledge_job(None, Some("You will mentor junior engineers and build strong teams.")),
+        &[],
+    );
+    assert_eq!(finding(&findings, "Mentoring").unwrap().intent, Intent::Responsibility);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_prose_does_not_reset_heading(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let text = "Requirements:\nJoin us to build reliable systems.\n• Rust\n• PostgreSQL";
+    let job = knowledge_job(None, Some(text));
+    let findings = classify(&catalog, &job, &[]);
+    assert_eq!(finding(&findings, "Rust").unwrap().intent, Intent::Required);
+    assert_eq!(finding(&findings, "PostgreSQL").unwrap().intent, Intent::Required);
+    for term in ["Rust", "PostgreSQL"] {
+        let passage = &finding(&findings, term).unwrap().passages[0];
+        assert_eq!(
+            passage.heading.as_ref().map(|range| &text[range.clone()]),
+            Some("Requirements:"),
+            "{term}"
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_hint_grounding_technical_boundaries(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let text = "Rust/Go required.";
+    let job = knowledge_job(None, Some(text));
+    let hints = [Observation {
+        term: "Rust".into(),
+        category: "Languages".into(),
+        intent: Intent::Preferred,
+        evidence: text.into(),
+    }];
+    let findings = classify(&catalog, &job, &hints);
+    assert_eq!(finding(&findings, "Rust").unwrap().intent, Intent::Review);
+    let go = finding(&findings, "Go").unwrap();
+    assert_eq!(go.intent, Intent::Alternative);
+    assert_eq!(&text[go.passages[0].group.clone().unwrap()], "Rust/Go");
+
+    let text = "C++17 required.";
+    let job = knowledge_job(None, Some(text));
+    let hints = [Observation {
+        term: "C++".into(),
+        category: "Languages".into(),
+        intent: Intent::Preferred,
+        evidence: text.into(),
+    }];
+    let findings = classify(&catalog, &job, &hints);
+    let cpp = finding(&findings, "C++").unwrap();
+    assert_eq!(cpp.intent, Intent::Review);
+    assert_eq!(cpp.passages[0].version.as_deref(), Some("17"));
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
 async fn knowledge_catalog_rejects_cycle(_app: Application) -> laravel::Result<()> {
     let a = create!(KnowledgeTopic {
         name: "A",

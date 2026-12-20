@@ -76,7 +76,7 @@ struct Unit {
     cues: Cues,
 }
 
-const BOUNDARY_WORDS: &[&str] = &["but", "while", "whereas", "however", "although", "though"];
+const BOUNDARY_WORDS: &[&str] = &["and", "but", "while", "whereas", "however", "although", "though"];
 
 const PREFERRED_PHRASES: &[&[&str]] = &[
     &["preferred"],
@@ -116,8 +116,6 @@ const REQUIRED_PHRASES: &[&[&str]] = &[
     &["proficiency"],
     &["expertise"],
     &["skilled"],
-    &["strong"],
-    &["solid"],
     &["knowledge", "of"],
     &["experience", "with"],
     &["experience", "in"],
@@ -584,8 +582,8 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
                     run_has_or = true;
                     run_end += 1;
                 }
-                Gap::List => run_end += 1,
-                Gap::And | Gap::Other => break,
+                Gap::List if !run_has_or => run_end += 1,
+                Gap::List | Gap::And | Gap::Other => break,
             }
         }
         let members: Vec<usize> = sorted[run_start..=run_end].to_vec();
@@ -611,21 +609,31 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
 
     let sentence_words = words(sentence_text);
     let unit_rel_spans: Vec<Range<usize>> = units.iter().map(|unit| relative(&unit.span, sentence.start)).collect();
+    let unit_segments: Vec<(usize, usize)> = unit_rel_spans
+        .iter()
+        .map(|span| segment_bounds(sentence_text, span, &sentence_words))
+        .collect();
     assign_cues(
         &mut units,
         &unit_rel_spans,
+        &unit_segments,
+        &sentence_words,
         phrase_ranges(&sentence_words, PREFERRED_PHRASES),
         |unit| unit.cues.preferred = true,
     );
     assign_cues(
         &mut units,
         &unit_rel_spans,
+        &unit_segments,
+        &sentence_words,
         phrase_ranges(&sentence_words, REQUIRED_PHRASES),
         |unit| unit.cues.required = true,
     );
     assign_cues(
         &mut units,
         &unit_rel_spans,
+        &unit_segments,
+        &sentence_words,
         phrase_ranges(&sentence_words, &[&["will"]]),
         |unit| unit.cues.will = true,
     );
@@ -634,7 +642,14 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
         .filter(|word| ACTION_VERBS.contains(&word.text.as_str()))
         .map(|word| word.start..word.end)
         .collect();
-    assign_cues(&mut units, &unit_rel_spans, actions, |unit| unit.cues.action = true);
+    assign_cues(
+        &mut units,
+        &unit_rel_spans,
+        &unit_segments,
+        &sentence_words,
+        actions,
+        |unit| unit.cues.action = true,
+    );
 
     propagate_cues(&mut units);
 
@@ -646,7 +661,7 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
         let section = occurrences[first].section;
         let is_heading_line = unit.members.iter().any(|&index| occurrences[index].is_heading_line);
         let unit_rel = &unit_rel_spans[unit_index];
-        let (segment_start, segment_end) = segment_bounds(sentence_text, unit_rel, &sentence_words);
+        let (segment_start, segment_end) = unit_segments[unit_index];
         let segment_words: Vec<Word> = sentence_words
             .iter()
             .filter(|word| word.start >= segment_start && word.end <= segment_end)
@@ -662,7 +677,9 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
         let alternative = unit.group.is_some();
         let requirement_context = unit.cues.required || section == Some(SectionKind::Required);
 
-        let (intent, clear) = if historical {
+        let (intent, clear) = if section == Some(SectionKind::Mention) {
+            (Intent::Mention, true)
+        } else if section == Some(SectionKind::Excluded) || historical {
             (Intent::Excluded, true)
         } else if unit.cues.preferred {
             (Intent::Preferred, true)
@@ -747,20 +764,61 @@ fn relative(range: &Range<usize>, offset: usize) -> Range<usize> {
 fn assign_cues(
     units: &mut [Unit],
     unit_spans: &[Range<usize>],
+    segments: &[(usize, usize)],
+    words: &[Word],
     cues: Vec<Range<usize>>,
     mut mark: impl FnMut(&mut Unit),
 ) {
     for cue in cues {
-        let Some((index, _)) = unit_spans
+        let candidates: Vec<usize> = segments
             .iter()
             .enumerate()
-            .map(|(index, unit)| (index, cue_distance(unit, &cue)))
-            .min_by_key(|(index, distance)| (*distance, *index))
+            .filter(|(_, (start, end))| *start <= cue.start && cue.end <= *end)
+            .map(|(index, _)| index)
+            .collect();
+        let Some(&first) = candidates.first() else {
+            continue;
+        };
+        let (start, end) = segments[first];
+        if negated_cue(words, start..end, &cue) {
+            continue;
+        }
+        let Some(index) = candidates
+            .into_iter()
+            .min_by_key(|&index| (cue_distance(&unit_spans[index], &cue), index))
         else {
             continue;
         };
         mark(&mut units[index]);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn negated_cue(words: &[Word], segment: Range<usize>, cue: &Range<usize>) -> bool {
+    let preceding: Vec<&str> = words
+        .iter()
+        .filter(|word| word.start >= segment.start && word.end <= segment.end && word.end <= cue.start)
+        .map(|word| word.text.as_str())
+        .collect();
+    let tail = &preceding[preceding.len().saturating_sub(3)..];
+    if contains_sequence(tail, &["not", "only"]) || contains_sequence(tail, &["no", "doubt"]) {
+        return false;
+    }
+    if contains_sequence(tail, &["no", "longer"]) {
+        return true;
+    }
+    if tail
+        .iter()
+        .any(|word| matches!(*word, "not" | "never" | "no" | "without" | "neither"))
+    {
+        return true;
+    }
+    tail.windows(2).any(|pair| {
+        matches!(
+            pair[0],
+            "isn" | "aren" | "don" | "doesn" | "didn" | "won" | "couldn" | "shouldn" | "wouldn" | "can"
+        ) && pair[1] == "t"
+    })
 }
 
 fn cue_distance(unit: &Range<usize>, cue: &Range<usize>) -> usize {
@@ -1420,13 +1478,31 @@ fn select_passages(passages: Vec<Passage>, aggregate: Intent) -> Vec<Passage> {
     selected.into_iter().map(|index| passages[index].clone()).collect()
 }
 
+fn looks_like_heading_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    let base = trimmed.trim_end_matches(':').trim();
+    if base.is_empty() || base.contains(':') {
+        return false;
+    }
+    if base.chars().any(|ch| matches!(ch, '.' | '!' | '?')) {
+        return false;
+    }
+    let count = plain_words(base).split_whitespace().count();
+    (1..=5).contains(&count)
+}
+
 fn semantic_section(label: &str) -> Option<SectionKind> {
     let words = plain_words(label);
     if words.is_empty() {
         return None;
     }
+    let heading_like = looks_like_heading_label(label);
     let padded = format!(" {words} ");
-    let has = |phrases: &[&str]| phrases.iter().any(|phrase| padded.contains(&format!(" {phrase} ")));
+    let has = |phrases: &[&str]| {
+        phrases
+            .iter()
+            .any(|phrase| words.as_str() == *phrase || (heading_like && padded.contains(&format!(" {phrase} "))))
+    };
 
     const PREFERRED: &[&str] = &[
         "preferred",
@@ -1595,6 +1671,7 @@ impl<'a> FieldContext<'a> {
             let semantic = (!*is_bullet).then(|| semantic_section(line_text)).flatten();
             let trailing_colon = !*is_bullet && line_text.ends_with(':');
             let followed_by_bullet = raw_lines.get(index + 1).is_some_and(|(_, bullet)| *bullet);
+            let heading_like = !*is_bullet && looks_like_heading_label(line_text);
             let inline = if !*is_bullet && !trailing_colon {
                 inline_heading(text, range)
             } else {
@@ -1610,7 +1687,7 @@ impl<'a> FieldContext<'a> {
                     section: Some(kind),
                     is_heading_line: false,
                 });
-            } else if !*is_bullet && (semantic.is_some() || trailing_colon || followed_by_bullet) {
+            } else if !*is_bullet && (semantic.is_some() || ((trailing_colon || followed_by_bullet) && heading_like)) {
                 current_heading = Some(range.clone());
                 current_section = semantic;
                 lines.push(LineInfo {
@@ -1739,14 +1816,17 @@ fn atoms(text: &str) -> Vec<Atom> {
             continue;
         }
         if is_word(ch) || (ch == '.' && chars.get(at + 1).is_some_and(|(_, next)| is_word(*next))) {
+            let starts_with_digit = ch.is_ascii_digit();
             at += 1;
             while at < chars.len() {
                 let current = chars[at].1;
+                if !starts_with_digit && current.is_ascii_digit() {
+                    break;
+                }
                 let continues = is_word(current)
                     || current == '+'
                     || current == '#'
-                    || ((current == '.' || current == '/')
-                        && chars.get(at + 1).is_some_and(|(_, next)| is_word(*next)));
+                    || (current == '.' && chars.get(at + 1).is_some_and(|(_, next)| is_word(*next)));
                 if !continues {
                     break;
                 }
