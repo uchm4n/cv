@@ -1,20 +1,12 @@
 import { Form, Head, Link, usePage } from '@inertiajs/react';
-import type { MouseEvent } from 'react';
 import { useEffect, useRef, useState } from 'react';
 
 import CategorySelect from '@/components/admin/knowledge/CategorySelect';
-import GuideLayout, { KnowledgePagination, SavedPassage } from '@/components/admin/knowledge/GuideLayout';
+import EmployerEvidence from '@/components/admin/knowledge/EmployerEvidence';
+import GuideLayout from '@/components/admin/knowledge/GuideLayout';
 import Handbook from '@/components/admin/knowledge/Handbook';
-import {
-    companiesLabel,
-    filterSummary,
-    formatKnowledgeDate,
-    intentLabel,
-    knowledgeHref,
-    postingsLabel,
-} from '@/components/admin/knowledge/types';
+import { companiesLabel, filterSummary, knowledgeHref, postingsLabel } from '@/components/admin/knowledge/types';
 import PipelineDetailSheet from '@/components/admin/scan-map/PipelineDetailSheet';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import type { SharedData, ShowPage } from '@/types';
@@ -45,7 +37,6 @@ export default function KnowledgeShow({
     evidence,
     paths,
     resources,
-    pagination,
     ai_configured,
     outline,
     chapters,
@@ -237,63 +228,14 @@ export default function KnowledgeShow({
                     Quotes come from the saved posting at evaluation time, not from a live page.
                 </p>
 
-                {evidence.length > 0 ? (
-                    <div className="mt-4">
-                        {evidence.map((row) => (
-                            <article
-                                key={row.pipeline_id}
-                                className="border-t border-border/70 py-6 first:border-t-0 first:pt-0"
-                            >
-                                <header className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                                    <Badge
-                                        variant="outline"
-                                        className="border-vault-rule/60 bg-vault-callout text-vault-callout-foreground"
-                                    >
-                                        {intentLabel(row.intent)}
-                                    </Badge>
-                                    <h3 className="text-base leading-7 font-semibold">
-                                        {row.company || 'Unknown company'}
-                                        <span className="font-normal text-muted-foreground">
-                                            {' '}
-                                            · {row.title || 'Unknown role'}
-                                        </span>
-                                    </h3>
-                                    <time
-                                        dateTime={row.evaluated_at}
-                                        title={row.evaluated_at}
-                                        className="text-sm leading-5 text-muted-foreground"
-                                    >
-                                        {formatKnowledgeDate(row.evaluated_at)}
-                                    </time>
-                                </header>
-
-                                <div className="mt-3 space-y-3">
-                                    {row.passages.map((passage, index) => (
-                                        <SavedPassage key={`${row.pipeline_id}-${index}`} passage={passage} />
-                                    ))}
-                                </div>
-
-                                <div className="mt-3">
-                                    <Button
-                                        type="button"
-                                        variant="outline"
-                                        size="sm"
-                                        onClick={(event: MouseEvent<HTMLButtonElement>) =>
-                                            openJob(event.currentTarget, row.pipeline_id)
-                                        }
-                                    >
-                                        View job
-                                    </Button>
-                                </div>
-                            </article>
-                        ))}
-                        <KnowledgePagination
-                            pagination={pagination}
-                            path={topicPath}
-                            filters={filters}
-                            label="Employer evidence pages"
-                        />
-                    </div>
+                {topic.counts.postings > 0 ? (
+                    <EmployerEvidence
+                        total={topic.counts.postings}
+                        rows={evidence.data}
+                        filters={filters}
+                        topicPath={topicPath}
+                        onOpenJob={openJob}
+                    />
                 ) : (
                     <div className="mt-4 rounded-lg border border-dashed border-border px-4 py-6 text-base leading-7">
                         {activeFilters.length > 0 ? (

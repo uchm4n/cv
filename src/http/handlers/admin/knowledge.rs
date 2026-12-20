@@ -6,7 +6,7 @@ use crate::http::handlers::admin::ensure_knowledge_access;
 use crate::http::handlers::admin::requests::knowledge::{KnowledgeQuery, UpdateTopic};
 use crate::models::User;
 use crate::services::knowledge::CATEGORIES;
-use crate::support::knowledge;
+use crate::support::knowledge::{self, EVIDENCE_PAGE_SIZE, EVIDENCE_PREVIEW_SIZE};
 
 pub async fn index(
     Authenticated(user): Authenticated<User>,
@@ -32,10 +32,40 @@ pub async fn show(
     Params(topic_id): Params<i64>,
     Authenticated(user): Authenticated<User>,
     Query(query): Query<KnowledgeQuery>,
+    request: Request,
 ) -> laravel::Result<Page> {
     ensure_knowledge_access(&user)?;
-    let Some(page) = knowledge::show(topic_id, &query).await? else {
+    let partial_evidence = request
+        .header("x-inertia-partial-data")
+        .is_some_and(|props| props.split(',').any(|prop| prop.trim() == "evidence"));
+    let per_page = if query.cursor.is_some() {
+        EVIDENCE_PAGE_SIZE
+    } else {
+        EVIDENCE_PREVIEW_SIZE
+    };
+    if partial_evidence {
+        let evidence =
+            inertia::scroll_with(move || async move { knowledge::show_evidence(topic_id, &query, per_page).await });
+        return Ok(inertia::render(
+            "admin/Knowledge/Show",
+            inertia::props! { evidence => evidence },
+        ));
+    }
+
+    let page = knowledge::show(topic_id, &query).await?;
+    let Some(page) = page else {
         return Err(laravel::abort(404));
+    };
+    let legacy_page = query.page.max(1);
+    let evidence = if legacy_page > 1 {
+        let total = page.pagination.total;
+        inertia::scroll_with(move || async move {
+            knowledge::show_evidence_page(topic_id, &query, legacy_page, total).await
+        })
+    } else {
+        inertia::scroll_with(
+            move || async move { knowledge::show_evidence(topic_id, &query, EVIDENCE_PREVIEW_SIZE).await },
+        )
     };
 
     Ok(inertia::render(
@@ -47,7 +77,7 @@ pub async fn show(
             navigation => page.navigation,
             topic => page.topic,
             categories => CATEGORIES,
-            evidence => page.evidence,
+            evidence => evidence,
             paths => page.paths,
             resources => page.resources,
             pagination => page.pagination,

@@ -3155,7 +3155,7 @@ async fn knowledge_pages_counts(app: Application) -> laravel::Result<()> {
         .equals("topic.counts.companies", 2)
         .equals("topic.counts.required", 2)
         .equals("topic.counts.alternative", 1)
-        .has_count("evidence", 3)
+        .has_count("evidence.data", 3)
         .has_count("paths", 0)
         .has_count("resources", 3);
 
@@ -3183,10 +3183,10 @@ async fn knowledge_pages_counts(app: Application) -> laravel::Result<()> {
         .equals("topic.counts.companies", 1)
         .equals("topic.counts.required", 1)
         .equals("topic.counts.alternative", 0)
-        .has_count("evidence", 1)
-        .equals("evidence.0.company", "Acme")
-        .equals("evidence.0.title", "Backend Engineer")
-        .equals("evidence.0.intent", "required");
+        .has_count("evidence.data", 1)
+        .equals("evidence.data.0.company", "Acme")
+        .equals("evidence.data.0.title", "Backend Engineer")
+        .equals("evidence.data.0.intent", "required");
     assert_eq!(nav(&filtered_show), expected(1, 0));
 
     let missing_company = job_with_company(None, Some("Backend Engineer"), Some("Rust required."));
@@ -3206,6 +3206,55 @@ async fn knowledge_pages_counts(app: Application) -> laravel::Result<()> {
         .equals("topics.0.counts.postings", 4)
         .equals("topics.0.counts.companies", 2);
 
+    let preview = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    preview
+        .has_count("evidence.data", 3)
+        .equals("topic.counts.postings", 4)
+        .equals("pagination.total", 4);
+    let preview_scroll = preview
+        .page()
+        .metadata
+        .scroll_props
+        .get("evidence")
+        .expect("evidence scroll metadata");
+    assert_eq!(preview_scroll.metadata.page_name, "cursor");
+    let next_cursor = preview_scroll
+        .metadata
+        .next_page
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .expect("next cursor for the remaining posting")
+        .to_string();
+    let version = preview.page().version.clone();
+    let remaining_preview = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}?cursor={next_cursor}"))
+        .header("x-inertia", "true")
+        .header("x-inertia-version", &version)
+        .header("x-inertia-partial-component", "admin/Knowledge/Show")
+        .header("x-inertia-partial-data", "evidence")
+        .header("x-inertia-infinite-scroll-merge-intent", "append")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    remaining_preview
+        .has_count("evidence.data", 1)
+        .missing("navigation")
+        .missing("topic");
+    assert!(
+        remaining_preview
+            .page()
+            .metadata
+            .scroll_props
+            .get("evidence")
+            .is_some_and(|scroll| scroll.metadata.next_page.is_none())
+    );
+
     for index in 0..22 {
         let job = job_with_company(Some("Acme"), Some("Backend Engineer"), Some("Rust required."));
         indexed_job(
@@ -3222,19 +3271,71 @@ async fn knowledge_pages_counts(app: Application) -> laravel::Result<()> {
         .assert_ok()
         .assert_inertia();
     first_page
-        .has_count("evidence", 25)
+        .has_count("evidence.data", 3)
         .equals("pagination.page", 1)
         .equals("pagination.per_page", 25)
         .equals("pagination.total", 26)
         .equals("pagination.last_page", 2);
+    let first_scroll = first_page
+        .page()
+        .metadata
+        .scroll_props
+        .get("evidence")
+        .expect("first scroll metadata");
+    let next_cursor = first_scroll
+        .metadata
+        .next_page
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .expect("next cursor after the preview")
+        .to_string();
+    let version = first_page.page().version.clone();
     let second_page = app
-        .get(format!("/admin/knowledge-vault/topics/{rust_id}?page=2"))
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}?cursor={next_cursor}"))
+        .header("x-inertia", "true")
+        .header("x-inertia-version", &version)
+        .header("x-inertia-partial-component", "admin/Knowledge/Show")
+        .header("x-inertia-partial-data", "evidence")
+        .header("x-inertia-infinite-scroll-merge-intent", "append")
         .acting_as(&admin)
         .await
         .assert_ok()
         .assert_inertia();
     second_page
-        .has_count("evidence", 1)
+        .has_count("evidence.data", 23)
+        .missing("navigation")
+        .missing("topic")
+        .missing("pagination");
+    let second_scroll = second_page
+        .page()
+        .metadata
+        .scroll_props
+        .get("evidence")
+        .expect("second scroll metadata");
+    assert!(second_scroll.metadata.next_page.is_none());
+    let first_ids: HashSet<i64> = first_page.page().props["evidence"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["pipeline_id"].as_i64().unwrap())
+        .collect();
+    let second_ids: HashSet<i64> = second_page.page().props["evidence"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["pipeline_id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(first_ids.len(), 3);
+    assert_eq!(second_ids.len(), 23);
+    assert!(first_ids.is_disjoint(&second_ids));
+    let legacy_page = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}?page=2"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    legacy_page
+        .has_count("evidence.data", 1)
         .equals("pagination.page", 2)
         .equals("pagination.total", 26)
         .equals("pagination.last_page", 2);
@@ -3347,7 +3448,7 @@ async fn knowledge_pages_privacy_and_scope(app: Application) -> laravel::Result<
         .await
         .assert_ok()
         .assert_inertia();
-    kube_show.has_count("evidence", 1);
+    kube_show.has_count("evidence.data", 1);
 
     let all_postgres = app
         .get("/admin/knowledge-vault?scope=all&q=postgres")
@@ -3578,7 +3679,9 @@ async fn knowledge_pages_boundaries(app: Application) -> laravel::Result<()> {
         .await
         .assert_ok()
         .assert_inertia();
-    docker_show.equals("topic.counts.postings", 0).has_count("evidence", 0);
+    docker_show
+        .equals("topic.counts.postings", 0)
+        .has_count("evidence.data", 0);
     let docker_demand = app
         .get("/admin/knowledge-vault?q=docker")
         .acting_as(&admin)
@@ -3607,7 +3710,7 @@ async fn knowledge_pages_boundaries(app: Application) -> laravel::Result<()> {
     go_show
         .equals("topic.counts.postings", 0)
         .equals("pagination.page", 1)
-        .has_count("evidence", 0);
+        .has_count("evidence.data", 0);
     knowledge_actions::resolve(
         go_id,
         go_pipeline.id,
@@ -3624,8 +3727,8 @@ async fn knowledge_pages_boundaries(app: Application) -> laravel::Result<()> {
     go_resolved
         .equals("topic.counts.postings", 1)
         .equals("topic.counts.required", 1)
-        .has_count("evidence", 1)
-        .equals("evidence.0.intent", "required");
+        .has_count("evidence.data", 1)
+        .equals("evidence.data.0.intent", "required");
 
     let cpp_job = job_with_company(
         Some("Acme"),
@@ -3641,7 +3744,7 @@ async fn knowledge_pages_boundaries(app: Application) -> laravel::Result<()> {
         .assert_ok()
         .assert_inertia();
     let props = cpp_show.page().props.clone();
-    let passage = &props["evidence"][0]["passages"][0];
+    let passage = &props["evidence"]["data"][0]["passages"][0];
     assert_eq!(
         passage
             .as_object()
@@ -3818,7 +3921,9 @@ async fn knowledge_pages_stale_extraction_state(app: Application) -> laravel::Re
         .await
         .assert_ok()
         .assert_inertia();
-    show_links.has_count("evidence", 1).equals("topic.counts.postings", 1);
+    show_links
+        .has_count("evidence.data", 1)
+        .equals("topic.counts.postings", 1);
 
     let mut extraction = extraction_for(pipeline.id).await?.unwrap();
     let stale_contract = EXTRACTION_CONTRACT - 1;
@@ -3844,7 +3949,7 @@ async fn knowledge_pages_stale_extraction_state(app: Application) -> laravel::Re
         .assert_ok()
         .assert_inertia();
     stale_show
-        .has_count("evidence", 0)
+        .has_count("evidence.data", 0)
         .equals("topic.counts.postings", 0)
         .equals("remaining", 1)
         .equals("pending_count", 0);
@@ -5258,7 +5363,7 @@ fn assert_release_evidence(
     intent: &str,
     quotes: &[&str],
 ) {
-    let row = props["evidence"]
+    let row = props["evidence"]["data"]
         .as_array()
         .and_then(|rows| {
             rows.iter()
@@ -5523,7 +5628,7 @@ async fn knowledge_release_journey(_app: Application) -> laravel::Result<()> {
         ),
         (3, 2, 2, 1)
     );
-    assert_eq!(rust_props["evidence"].as_array().unwrap().len(), 3);
+    assert_eq!(rust_props["evidence"]["data"].as_array().unwrap().len(), 3);
     assert_release_evidence(
         &rust_props,
         "Acme",
@@ -5549,7 +5654,7 @@ async fn knowledge_release_journey(_app: Application) -> laravel::Result<()> {
         .page()
         .props
         .clone();
-    assert_eq!(kube_props["evidence"].as_array().unwrap().len(), 2);
+    assert_eq!(kube_props["evidence"]["data"].as_array().unwrap().len(), 2);
     assert_release_evidence(
         &kube_props,
         "Acme",
@@ -5576,7 +5681,7 @@ async fn knowledge_release_journey(_app: Application) -> laravel::Result<()> {
         .clone();
     let go_show = ReleaseCounts::from_topic(&go_props["topic"]);
     assert_eq!((go_show.postings, go_show.alternative, go_show.companies), (1, 1, 1));
-    assert_eq!(go_props["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(go_props["evidence"]["data"].as_array().unwrap().len(), 1);
     assert_release_evidence(
         &go_props,
         "Acme",
@@ -5743,7 +5848,7 @@ async fn knowledge_release_journey(_app: Application) -> laravel::Result<()> {
         ),
         (3, 2, 2, 1)
     );
-    assert_eq!(reopened_props["evidence"].as_array().unwrap().len(), 3);
+    assert_eq!(reopened_props["evidence"]["data"].as_array().unwrap().len(), 3);
     assert_eq!(reopened_props["outline"]["id"], outline_id);
     assert_eq!(reopened_props["outline"]["state"], "ready");
     assert_eq!(reopened_props["outline"]["model"], "knowledge-test");
@@ -5829,7 +5934,7 @@ async fn knowledge_release_journey(_app: Application) -> laravel::Result<()> {
         ),
         (3, 2, 3, 0)
     );
-    assert_eq!(after_props["evidence"].as_array().unwrap().len(), 3);
+    assert_eq!(after_props["evidence"]["data"].as_array().unwrap().len(), 3);
     assert_release_evidence(
         &after_props,
         "Acme",
@@ -5868,7 +5973,7 @@ async fn knowledge_release_journey(_app: Application) -> laravel::Result<()> {
         .clone();
     let go_after = ReleaseCounts::from_topic(&go_after_props["topic"]);
     assert_eq!((go_after.postings, go_after.alternative), (0, 0));
-    assert!(go_after_props["evidence"].as_array().unwrap().is_empty());
+    assert!(go_after_props["evidence"]["data"].as_array().unwrap().is_empty());
 
     let offline = database.app(None);
     let offline_page = offline
@@ -5917,7 +6022,12 @@ async fn knowledge_release_journey(_app: Application) -> laravel::Result<()> {
 }
 
 #[cfg(not(feature = "standalone"))]
-async fn seed_release_query_postings(app: &Application, start: usize, count: usize) -> laravel::Result<()> {
+async fn seed_release_postings(
+    app: &Application,
+    start: usize,
+    count: usize,
+    focus_topic: Option<i64>,
+) -> laravel::Result<()> {
     app.scope(async move || -> laravel::Result<()> {
         let cv = Cv::query().first_or_fail().await?;
         let topics = KnowledgeTopic::query()
@@ -5927,6 +6037,7 @@ async fn seed_release_query_postings(app: &Application, start: usize, count: usi
             .get()
             .await?;
         assert_eq!(topics.len(), 25, "query cost fixture needs at least 25 accepted topics");
+        let focus = focus_topic.map(|id| topics.iter().find(|topic| topic.id == id).cloned().unwrap());
         let evaluation = Evaluation {
             score: 4.0,
             decision: Decision::Apply,
@@ -5942,7 +6053,7 @@ async fn seed_release_query_postings(app: &Application, start: usize, count: usi
         };
         db::transaction(async move |_| {
             for index in start..start + count {
-                let topic = &topics[index % 25];
+                let topic = focus.as_ref().unwrap_or(&topics[index % 25]);
                 let url = format!("https://example.org/jobs/release-cost-{index}");
                 let title = format!("Engineer {index}");
                 let company = format!("Company {}", index % 17);
@@ -6021,7 +6132,7 @@ async fn seed_release_query_postings(app: &Application, start: usize, count: usi
 #[laravel::test(app = sqlite)]
 async fn knowledge_release_query_cost(app: Application) -> laravel::Result<()> {
     let admin = User::factory().admin().create().await?;
-    seed_release_query_postings(&app, 0, 25).await?;
+    seed_release_postings(&app, 0, 25, None).await?;
 
     let measuring = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let read_count = Arc::new(AtomicUsize::new(0));
@@ -6054,7 +6165,7 @@ async fn knowledge_release_query_cost(app: Application) -> laravel::Result<()> {
     let small_response_bytes = small_response.text().len();
     assert_eq!(small_rows.len(), 25);
 
-    seed_release_query_postings(&app, 25, 975).await?;
+    seed_release_postings(&app, 25, 975, None).await?;
     app.scope(async || -> laravel::Result<()> {
         assert_eq!(db::table("pipelines").count().await?, 1000);
         let linked_topics = db::table("knowledge_topic_pipeline")
@@ -6102,5 +6213,137 @@ async fn knowledge_release_query_cost(app: Application) -> laravel::Result<()> {
     assert_eq!(large_query_count, small_query_count);
     let first = ReleaseCounts::from_topic(&rows[0]);
     assert_eq!(first.postings, 40);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_release_evidence_cost(app: Application) -> laravel::Result<()> {
+    let admin = User::factory().admin().create().await?;
+    let rust_id = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Rust"))
+        .await?
+        .expect("Rust topic")
+        .id;
+    seed_release_postings(&app, 0, 1000, Some(rust_id)).await?;
+    app.scope(async || -> laravel::Result<()> {
+        assert_eq!(
+            db::table("knowledge_topic_pipeline")
+                .filter(db::col("topic_id").eq(rust_id))
+                .count()
+                .await?,
+            1000
+        );
+        Ok(())
+    })
+    .await?;
+
+    let measuring = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let read_count = Arc::new(AtomicUsize::new(0));
+    {
+        let measuring = Arc::clone(&measuring);
+        let read_count = Arc::clone(&read_count);
+        app.scope(async move || -> laravel::Result<()> {
+            db::listen(move |query| {
+                if measuring.load(Ordering::SeqCst) && query.read {
+                    read_count.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            Ok(())
+        })
+        .await?;
+    }
+
+    measuring.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    let response = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}"))
+        .acting_as(&admin)
+        .await;
+    let elapsed = started.elapsed();
+    measuring.store(false, Ordering::SeqCst);
+    let full_queries = read_count.load(Ordering::SeqCst);
+    response.assert_ok();
+    let page = response.assert_inertia();
+    let props_bytes = serde_json::to_vec(&page.page().props)?.len();
+    let response_bytes = response.text().len();
+    page.has_count("evidence.data", 3)
+        .equals("topic.counts.postings", 1000)
+        .equals("pagination.total", 1000);
+    let next_cursor = page
+        .page()
+        .metadata
+        .scroll_props
+        .get("evidence")
+        .and_then(|scroll| scroll.metadata.next_page.as_ref())
+        .and_then(serde_json::Value::as_str)
+        .expect("next cursor")
+        .to_string();
+
+    read_count.store(0, Ordering::SeqCst);
+    measuring.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    let partial = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}?cursor={next_cursor}"))
+        .header("x-inertia", "true")
+        .header("x-inertia-version", page.page().version.clone())
+        .header("x-inertia-partial-component", "admin/Knowledge/Show")
+        .header("x-inertia-partial-data", "evidence")
+        .header("x-inertia-infinite-scroll-merge-intent", "append")
+        .acting_as(&admin)
+        .await;
+    let partial_elapsed = started.elapsed();
+    measuring.store(false, Ordering::SeqCst);
+    let partial_queries = read_count.load(Ordering::SeqCst);
+    partial.assert_ok();
+    let partial_page = partial.assert_inertia();
+    let partial_props_bytes = serde_json::to_vec(&partial_page.page().props)?.len();
+    let partial_response_bytes = partial.text().len();
+    partial_page
+        .has_count("evidence.data", 25)
+        .missing("navigation")
+        .missing("topic")
+        .missing("paths")
+        .missing("resources")
+        .missing("chapters");
+    assert!(partial_page.page().metadata.scroll_props.contains_key("evidence"));
+    assert!(partial_queries < full_queries);
+
+    println!(
+        "knowledge_release_evidence_cost: postings=1000 full_rows=3 full_queries={} full_time_ms={:.3} full_props_bytes={} full_response_bytes={} next_rows=25 next_queries={} next_time_ms={:.3} next_props_bytes={} next_response_bytes={}",
+        full_queries,
+        elapsed.as_secs_f64() * 1000.0,
+        props_bytes,
+        response_bytes,
+        partial_queries,
+        partial_elapsed.as_secs_f64() * 1000.0,
+        partial_props_bytes,
+        partial_response_bytes
+    );
+
+    seed_release_postings(&app, 1000, 9000, Some(rust_id)).await?;
+    read_count.store(0, Ordering::SeqCst);
+    measuring.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    let response = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}"))
+        .acting_as(&admin)
+        .await;
+    let ten_thousand_elapsed = started.elapsed();
+    measuring.store(false, Ordering::SeqCst);
+    let ten_thousand_queries = read_count.load(Ordering::SeqCst);
+    response.assert_ok();
+    let page = response.assert_inertia();
+    let ten_thousand_props_bytes = serde_json::to_vec(&page.page().props)?.len();
+    let ten_thousand_response_bytes = response.text().len();
+    page.has_count("evidence.data", 3)
+        .equals("topic.counts.postings", 10000)
+        .equals("pagination.total", 10000);
+    println!(
+        "knowledge_release_evidence_cost: postings=10000 full_rows=3 full_queries={} full_time_ms={:.3} full_props_bytes={} full_response_bytes={}",
+        ten_thousand_queries,
+        ten_thousand_elapsed.as_secs_f64() * 1000.0,
+        ten_thousand_props_bytes,
+        ten_thousand_response_bytes
+    );
     Ok(())
 }

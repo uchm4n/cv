@@ -3563,6 +3563,7 @@ async fn knowledge_workspace_legacy_and_tampering() -> Result<(), Box<dyn std::e
         page: 1,
         dispute_page: 1,
         chapter: None,
+        cursor: None,
     };
     let (remaining, indexed, remaining_after) = app
         .scope(async || {

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use laravel::db;
+use laravel::pagination::{CursorPaginator, Paginator};
 use laravel::time::{Dates, Timestamp, ToSpan};
 use serde::Serialize;
 
@@ -14,6 +15,8 @@ use crate::services::knowledge::handbook::{self, Content};
 use crate::services::knowledge::{EXTRACTION_CONTRACT, Field, key};
 
 pub const PAGE_SIZE: usize = 25;
+pub const EVIDENCE_PREVIEW_SIZE: u64 = 3;
+pub const EVIDENCE_PAGE_SIZE: u64 = 25;
 
 const DECISIONS: [&str; 3] = ["accept", "merge", "dismiss"];
 const MATCH_DECISIONS: [&str; 5] = ["required", "alternative", "preferred", "responsibility", "excluded"];
@@ -153,7 +156,6 @@ pub struct ShowPage {
     pub pending_count: u64,
     pub navigation: Navigation,
     pub topic: TopicSummary,
-    pub evidence: Vec<EvidenceRow>,
     pub paths: Vec<Vec<TopicLink>>,
     pub resources: Vec<ResourceView>,
     pub pagination: Pagination,
@@ -275,6 +277,16 @@ struct TopicCountRow {
     responsibility: i64,
 }
 
+#[derive(db::FromRow, Default)]
+struct TopicStatsRow {
+    postings: i64,
+    companies: i64,
+    required: i64,
+    alternative: i64,
+    preferred: i64,
+    responsibility: i64,
+}
+
 #[derive(db::FromRow)]
 struct EvidenceLinkRow {
     pipeline_id: i64,
@@ -282,7 +294,6 @@ struct EvidenceLinkRow {
     effective_intent: String,
     company: Option<String>,
     title: Option<String>,
-    company_key: Option<String>,
     evaluated_at: Timestamp,
     job_title: Option<String>,
     job_description: Option<String>,
@@ -401,8 +412,16 @@ fn demand_links(filters: &NormalizedFilters) -> db::Builder {
     query
 }
 
+fn scoped_demand_links(filters: &NormalizedFilters, topic_id: Option<i64>) -> db::Builder {
+    let mut query = apply_topic_filters(demand_links(filters), filters);
+    if let Some(topic_id) = topic_id {
+        query = query.filter(db::col("knowledge_topic_pipeline.topic_id").eq(topic_id));
+    }
+    query
+}
+
 fn eligible_links(filters: &NormalizedFilters, topic_id: Option<i64>) -> db::Builder {
-    let mut query = demand_links(filters).select((
+    scoped_demand_links(filters, topic_id).select((
         "knowledge_topic_pipeline.topic_id",
         "knowledge_topic_pipeline.pipeline_id",
         "knowledge_topic_pipeline.passages",
@@ -414,12 +433,7 @@ fn eligible_links(filters: &NormalizedFilters, topic_id: Option<i64>) -> db::Bui
         "scans.evaluated_at",
         db::raw!("json_extract(pipelines.payload, '$.title')").alias("job_title"),
         db::raw!("json_extract(pipelines.payload, '$.description')").alias("job_description"),
-    ));
-    query = apply_topic_filters(query, filters);
-    if let Some(topic_id) = topic_id {
-        query = query.filter(db::col("knowledge_topic_pipeline.topic_id").eq(topic_id));
-    }
-    query
+    ))
 }
 
 fn current_source_links() -> db::Builder {
@@ -696,6 +710,88 @@ fn counts_from_links(rows: impl Iterator<Item = (String, Option<String>)>) -> To
     counts
 }
 
+async fn link_counts(filters: &NormalizedFilters, topic_id: i64) -> laravel::Result<TopicCounts> {
+    let row = scoped_demand_links(filters, Some(topic_id))
+        .select((
+            db::raw!("count(knowledge_topic_pipeline.pipeline_id)").alias("postings"),
+            db::raw!(
+                "count(distinct case when knowledge_extractions.company_key is not null and knowledge_extractions.company_key <> '' then knowledge_extractions.company_key end)"
+            )
+            .alias("companies"),
+            db::raw!("coalesce(sum(case when coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) = 'required' then 1 else 0 end), 0)")
+                .alias("required"),
+            db::raw!("coalesce(sum(case when coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) = 'alternative' then 1 else 0 end), 0)")
+                .alias("alternative"),
+            db::raw!("coalesce(sum(case when coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) = 'preferred' then 1 else 0 end), 0)")
+                .alias("preferred"),
+            db::raw!("coalesce(sum(case when coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) = 'responsibility' then 1 else 0 end), 0)")
+                .alias("responsibility"),
+        ))
+        .first::<TopicStatsRow>()
+        .await?
+        .unwrap_or_default();
+    Ok(TopicCounts {
+        postings: row.postings.max(0) as u64,
+        companies: row.companies.max(0) as u64,
+        required: row.required.max(0) as u64,
+        alternative: row.alternative.max(0) as u64,
+        preferred: row.preferred.max(0) as u64,
+        responsibility: row.responsibility.max(0) as u64,
+    })
+}
+
+fn evidence_from_link(row: EvidenceLinkRow) -> EvidenceRow {
+    let passages = project_passages(
+        &row.passages.0,
+        row.job_title.as_deref(),
+        row.job_description.as_deref(),
+    );
+    EvidenceRow {
+        pipeline_id: row.pipeline_id,
+        company: row.company,
+        title: row.title,
+        evaluated_at: row.evaluated_at,
+        intent: row.effective_intent,
+        passages,
+    }
+}
+
+fn evidence_links(filters: &NormalizedFilters, topic_id: i64) -> db::Builder {
+    eligible_links(filters, Some(topic_id))
+        .order_by(db::col("scans.evaluated_at").desc())
+        .order_by(db::col("knowledge_topic_pipeline.pipeline_id").asc())
+}
+
+pub async fn show_evidence(
+    topic_id: i64,
+    query: &KnowledgeQuery,
+    per_page: u64,
+) -> laravel::Result<CursorPaginator<EvidenceRow>> {
+    let filters = NormalizedFilters::from_query(query);
+    let page = evidence_links(&filters, topic_id)
+        .cursor_paginate::<EvidenceLinkRow>(per_page)
+        .await?;
+    Ok(page.map(evidence_from_link))
+}
+
+pub async fn show_evidence_page(
+    topic_id: i64,
+    query: &KnowledgeQuery,
+    page: u32,
+    total: u64,
+) -> laravel::Result<Paginator<EvidenceRow>> {
+    let filters = NormalizedFilters::from_query(query);
+    let page = page.max(1);
+    let items: Vec<EvidenceRow> = evidence_links(&filters, topic_id)
+        .for_page(page as u64, PAGE_SIZE as u64)
+        .get::<EvidenceLinkRow>()
+        .await?
+        .into_iter()
+        .map(evidence_from_link)
+        .collect();
+    Ok(Paginator::new(items, total, PAGE_SIZE as u64, page as u64))
+}
+
 pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Option<ShowPage>> {
     let filters = NormalizedFilters::from_query(query);
     let page = query.page.max(1);
@@ -711,33 +807,8 @@ pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Opti
     let remaining = remaining().await?;
     let pending_count = pending_count().await?;
     let navigation = navigation(&filters).await?;
-
-    let rows: Vec<EvidenceLinkRow> = eligible_links(&filters, Some(topic_id))
-        .order_by(db::col("scans.evaluated_at").desc())
-        .order_by(db::col("knowledge_topic_pipeline.pipeline_id").asc())
-        .get()
-        .await?;
-    let counts = counts_from_links(
-        rows.iter()
-            .map(|row| (row.effective_intent.clone(), row.company_key.clone())),
-    );
-    let total = rows.len() as u64;
-    let mut evidence = Vec::new();
-    for row in page_slice(rows, page) {
-        let passages = project_passages(
-            &row.passages.0,
-            row.job_title.as_deref(),
-            row.job_description.as_deref(),
-        );
-        evidence.push(EvidenceRow {
-            pipeline_id: row.pipeline_id,
-            company: row.company,
-            title: row.title,
-            evaluated_at: row.evaluated_at,
-            intent: row.effective_intent,
-            passages,
-        });
-    }
+    let counts = link_counts(&filters, topic_id).await?;
+    let total = counts.postings;
     let paths = paths_for(topic_id).await?;
     let resources: Vec<ResourceView> = db::table("knowledge_resources")
         .select(["id", "kind", "title", "url"])
@@ -787,7 +858,6 @@ pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Opti
             category: topic.category,
             counts,
         },
-        evidence,
         paths,
         resources,
         pagination: pagination(page, total),

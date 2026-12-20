@@ -597,6 +597,10 @@ export interface ChapterView {
     generated_at: string;
 }
 
+export interface EvidenceScroll {
+    data: EvidenceRow[];
+}
+
 export interface ShowPage {
     categories: string[];
     filters: KnowledgeFilters;
@@ -604,7 +608,7 @@ export interface ShowPage {
     pending_count: number;
     navigation: Navigation;
     topic: TopicSummary;
-    evidence: EvidenceRow[];
+    evidence: EvidenceScroll;
     paths: TopicLink[][];
     resources: ResourceView[];
     pagination: Pagination;
