@@ -198,6 +198,7 @@ impl Intent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Observation {
     pub term: String,
     pub category: String,
@@ -206,6 +207,7 @@ pub struct Observation {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Passage {
     pub field: Field,
     pub excerpt: String,

@@ -11,6 +11,7 @@ use zip::write::SimpleFileOptions;
 use super::Paths;
 use super::StandaloneError;
 use super::database;
+use super::knowledge::{KnowledgeCounts, KnowledgeRecords};
 use super::settings::{InstallationSecrets, Settings};
 use crate::models::{ApplyRunStep, CoverLetterContent, Evaluation, SourceMapping};
 use crate::services::cv_import::ProfileDraft;
@@ -52,6 +53,8 @@ pub struct Counts {
     pub assistant_messages: u64,
     pub apply_runs: u64,
     pub documents: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knowledge: Option<KnowledgeCounts>,
 }
 
 /// Archive manifest. `uncompressed_size` is the sum of member sizes
@@ -256,6 +259,8 @@ pub struct Records {
     pub source_settings: Vec<SourceSettingsRecord>,
     pub assistant_messages: Vec<AssistantRecord>,
     pub apply_runs: Vec<ApplyRunRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knowledge: Option<KnowledgeRecords>,
 }
 
 /// Export logical workspace records from a consistent Plan 03 snapshot
@@ -389,6 +394,7 @@ fn write_archive(
             assistant_messages: records.assistant_messages.len() as u64,
             apply_runs: records.apply_runs.len() as u64,
             documents: documents.len() as u64,
+            knowledge: None,
         },
         uncompressed_size: members.iter().map(|member| member.bytes).sum(),
         members,
@@ -779,6 +785,7 @@ fn read_records(conn: &Connection, paths: &Paths) -> Result<Records, StandaloneE
         source_settings,
         assistant_messages,
         apply_runs,
+        knowledge: None,
     })
 }
 

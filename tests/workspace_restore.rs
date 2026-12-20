@@ -3,7 +3,10 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use app::models::{JobPayload, PageType};
+use app::services::knowledge::fingerprint;
 use app::standalone::backup::{self, BackupSummary, Counts, Manifest, MemberDigest, Records};
+use app::standalone::knowledge::{self, KnowledgeCounts};
 use app::standalone::restore::{self, Limits, PendingPreview};
 use app::standalone::settings::Settings;
 use sha2::{Digest as _, Sha256};
@@ -95,6 +98,95 @@ fn valid_records() -> Records {
     .expect("template records parse")
 }
 
+fn v2_job() -> JobPayload {
+    JobPayload {
+        title: Some("Backend Engineer".into()),
+        company: Some("Acme".into()),
+        location: None,
+        description: Some("Posting text é".into()),
+        employment_type: None,
+        salary: None,
+        posted_at: None,
+        apply_url: None,
+        page_type: PageType::Job,
+        raw_text: String::new(),
+        extra: Default::default(),
+    }
+}
+
+fn valid_v2_records() -> Records {
+    let mut value = serde_json::to_value(valid_records()).expect("template records value");
+    value["pipelines"][0]["payload"]["description"] = serde_json::json!("Posting text é");
+    value["knowledge"] = serde_json::json!({
+        "topics": [
+            { "id": 1, "name": "Rust", "category": "Languages", "status": "accepted" },
+            { "id": 2, "name": "Ownership", "category": "Languages", "status": "accepted" }
+        ],
+        "aliases": [
+            { "id": 1, "topic_id": 1, "key": "rust", "spelling": "Rust" },
+            { "id": 2, "topic_id": 1, "key": "rustlang", "spelling": "Rustlang" },
+            { "id": 3, "topic_id": 2, "key": "ownership", "spelling": "Ownership" }
+        ],
+        "relations": [
+            { "parent_id": 1, "child_id": 2, "position": 0 }
+        ],
+        "extractions": [{
+            "id": 1,
+            "pipeline_id": 10,
+            "scan_id": 20,
+            "fingerprint": fingerprint(&v2_job()),
+            "contract": 1,
+            "observations": [{
+                "term": "Posting", "category": "Other", "intent": "required", "evidence": "Posting text"
+            }],
+            "complete": true,
+            "company": "Acme",
+            "company_key": "acme",
+            "title": "Backend Engineer",
+            "title_key": "backend engineer"
+        }],
+        "links": [{
+            "topic_id": 1,
+            "pipeline_id": 10,
+            "extraction_id": 1,
+            "intent": "required",
+            "passages": [{
+                "field": "description",
+                "excerpt": "Posting text",
+                "span": { "start": 0, "end": 12 },
+                "intent": "required",
+                "heading": null,
+                "version": null,
+                "group": null
+            }],
+            "decision": null
+        }],
+        "chapters": [{
+            "id": 1,
+            "topic_id": 1,
+            "kind": "lesson",
+            "objective": "Use Posting safely",
+            "objective_key": "use posting safely",
+            "content": {
+                "kind": "lesson",
+                "explanation": "Explain Posting.",
+                "examples": [{ "explanation": "A worked example.", "code": null }],
+                "exercise": "Try it.",
+                "solution": "Answer."
+            },
+            "model": "model-a",
+            "generated_at": "2026-01-07 00:00:00",
+            "created_at": "2026-01-07 00:00:00",
+            "updated_at": "2026-01-07 00:00:00"
+        }]
+    });
+    serde_json::from_value(value).expect("v2 template records parse")
+}
+
+fn v2_value() -> serde_json::Value {
+    serde_json::to_value(valid_v2_records()).expect("v2 records value")
+}
+
 fn documents(records: &Records) -> u64 {
     records.profiles.len() as u64
 }
@@ -144,6 +236,7 @@ fn write_archive(
             assistant_messages: records.assistant_messages.len() as u64,
             apply_runs: records.apply_runs.len() as u64,
             documents: document_count,
+            knowledge: None,
         },
         uncompressed_size: members.iter().map(|member| member.bytes).sum(),
         members,
@@ -204,6 +297,7 @@ fn write_raw_archive(dir: &Path, name: &str, extra: &[(&str, &[u8])]) -> PathBuf
                 .iter()
                 .filter(|(entry_name, _)| entry_name.starts_with("files/documents/"))
                 .count() as u64,
+            knowledge: None,
         },
         uncompressed_size: members.iter().map(|member| member.bytes).sum(),
         members,
@@ -333,6 +427,7 @@ fn write_colliding_archive(dir: &Path, name: &str, colliding: &[(&str, &[u8])]) 
                 assistant_messages: 1,
                 apply_runs: 1,
                 documents: 0,
+                knowledge: None,
             }
         },
         uncompressed_size: members.iter().map(|member| member.bytes).sum(),
@@ -777,6 +872,399 @@ fn restore_requires_complete_graph() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn knowledge_archive_validation() -> Result<(), Box<dyn std::error::Error>> {
+    let records = valid_v2_records();
+    let counts = knowledge::validate(&records, 2)?.expect("v2 knowledge counts");
+    assert_eq!(counts.links, 1);
+    assert_eq!(counts.chapters, 1);
+    assert_eq!(counts.topics, 2);
+    assert_eq!(counts.aliases, 3);
+    assert_eq!(counts.relations, 1);
+    assert_eq!(counts.extractions, 1);
+
+    assert!(
+        knowledge::validate(&records, 1).is_err(),
+        "v1 must not carry Vault data"
+    );
+    let v1 = valid_records();
+    assert!(knowledge::validate(&v1, 1)?.is_none());
+    assert!(knowledge::validate(&v1, 2).is_err(), "v2 requires a Vault block");
+    assert!(knowledge::validate(&records, 0).is_err(), "unknown version rejected");
+    assert!(knowledge::validate(&records, 3).is_err(), "unknown version rejected");
+
+    // v1 serialization stays byte-shaped like before: optional Vault keys are omitted.
+    let v1_json = serde_json::to_value(&v1)?;
+    assert!(v1_json.get("knowledge").is_none());
+    let v2_json = serde_json::to_value(&records)?;
+    assert!(v2_json.get("knowledge").is_some());
+    let counts_json = serde_json::to_value(Counts {
+        knowledge: None,
+        ..Counts::default()
+    })?;
+    assert!(counts_json.get("knowledge").is_none());
+
+    let dir = tempfile::tempdir()?;
+    let v1_archive = write_archive(dir.path(), "v1.zip", &v1, &ok_files(), |_| {});
+    assert_eq!(restore::inspect(&v1_archive)?.version, 1);
+
+    // Version pairing also holds through the archive inspection path.
+    let mut v1_with_vault = valid_records();
+    v1_with_vault.knowledge = records.knowledge.clone();
+    let bad_v1 = write_archive(dir.path(), "v1-vault.zip", &v1_with_vault, &ok_files(), |_| {});
+    assert!(
+        restore::inspect(&bad_v1).is_err(),
+        "v1 archive carrying a Vault block must be rejected"
+    );
+
+    // The manifest still compares every recomputed count, including the Vault field.
+    let bad_counts = write_archive(dir.path(), "v1-counts.zip", &v1, &ok_files(), |manifest| {
+        manifest.counts.knowledge = Some(KnowledgeCounts::default());
+    });
+    assert!(
+        restore::inspect(&bad_counts).is_err(),
+        "manifest knowledge count mismatch must still be rejected"
+    );
+    Ok(())
+}
+
+type JsonMutation = Box<dyn Fn(&mut serde_json::Value)>;
+
+#[test]
+fn knowledge_archive_rejects_bad_graph() {
+    let semantic: Vec<(&str, JsonMutation)> = vec![
+        (
+            "duplicate normalized alias key",
+            Box::new(|value| {
+                value["knowledge"]["aliases"][1]["spelling"] = serde_json::json!("RUST");
+                value["knowledge"]["aliases"][1]["key"] = serde_json::json!("rust");
+            }),
+        ),
+        (
+            "alias key does not match normalized spelling",
+            Box::new(|value| {
+                value["knowledge"]["aliases"][0]["key"] = serde_json::json!("Rust");
+            }),
+        ),
+        (
+            "missing canonical alias",
+            Box::new(|value| {
+                value["knowledge"]["aliases"].as_array_mut().expect("aliases").remove(0);
+            }),
+        ),
+        (
+            "dangling alias owner",
+            Box::new(|value| {
+                value["knowledge"]["aliases"][0]["topic_id"] = serde_json::json!(999);
+            }),
+        ),
+        (
+            "self relation",
+            Box::new(|value| {
+                value["knowledge"]["relations"][0]["child_id"] = serde_json::json!(1);
+            }),
+        ),
+        (
+            "relation cycle A to B to A",
+            Box::new(|value| {
+                value["knowledge"]["relations"]
+                    .as_array_mut()
+                    .expect("relations")
+                    .push(serde_json::json!({ "parent_id": 2, "child_id": 1, "position": 0 }));
+            }),
+        ),
+        (
+            "unknown topic status",
+            Box::new(|value| {
+                value["knowledge"]["topics"][0]["status"] = serde_json::json!("archived");
+            }),
+        ),
+        (
+            "unknown topic category",
+            Box::new(|value| {
+                value["knowledge"]["topics"][0]["category"] = serde_json::json!("Magic");
+            }),
+        ),
+        (
+            "wrong topic reference",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["topic_id"] = serde_json::json!(999);
+            }),
+        ),
+        (
+            "mismatched scan and pipeline",
+            Box::new(|value| {
+                value["scans"][0]["pipeline_id"] = serde_json::json!(999);
+            }),
+        ),
+        (
+            "pipeline is not evaluated",
+            Box::new(|value| {
+                value["pipelines"][0]["status"] = serde_json::json!("fetched");
+            }),
+        ),
+        (
+            "wrong extraction fingerprint",
+            Box::new(|value| {
+                value["knowledge"]["extractions"][0]["fingerprint"] = serde_json::json!("0".repeat(64));
+            }),
+        ),
+        (
+            "invalid extraction contract",
+            Box::new(|value| {
+                value["knowledge"]["extractions"][0]["contract"] = serde_json::json!(0);
+            }),
+        ),
+        (
+            "wrong extraction company key",
+            Box::new(|value| {
+                value["knowledge"]["extractions"][0]["company_key"] = serde_json::json!("wrong");
+            }),
+        ),
+        (
+            "wrong extraction title key",
+            Box::new(|value| {
+                value["knowledge"]["extractions"][0]["title_key"] = serde_json::json!("wrong");
+            }),
+        ),
+        (
+            "incomplete claim without observations",
+            Box::new(|value| {
+                value["knowledge"]["extractions"][0]["observations"] = serde_json::Value::Null;
+            }),
+        ),
+        (
+            "invalid extraction observation",
+            Box::new(|value| {
+                value["knowledge"]["extractions"][0]["observations"][0]["evidence"] =
+                    serde_json::json!("Invented evidence");
+            }),
+        ),
+        (
+            "observation only in raw text",
+            Box::new(|value| {
+                value["pipelines"][0]["payload"]["raw_text"] = serde_json::json!("Posting required");
+                value["knowledge"]["extractions"][0]["observations"][0]["evidence"] =
+                    serde_json::json!("Posting required");
+            }),
+        ),
+        (
+            "negated observation outside the quote",
+            Box::new(|value| {
+                let mut job = v2_job();
+                job.description = Some("No Posting required.".into());
+                value["pipelines"][0]["payload"]["description"] = serde_json::json!("No Posting required.");
+                value["knowledge"]["extractions"][0]["fingerprint"] = serde_json::json!(fingerprint(&job));
+                value["knowledge"]["extractions"][0]["observations"][0]["evidence"] =
+                    serde_json::json!("Posting required");
+            }),
+        ),
+        (
+            "link extraction missing",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["extraction_id"] = serde_json::json!(999);
+            }),
+        ),
+        (
+            "duplicate topic and pipeline link",
+            Box::new(|value| {
+                let duplicate = value["knowledge"]["links"][0].clone();
+                value["knowledge"]["links"]
+                    .as_array_mut()
+                    .expect("links")
+                    .push(duplicate);
+            }),
+        ),
+        (
+            "unknown link intent",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["intent"] = serde_json::json!("maybe");
+            }),
+        ),
+        (
+            "unknown review decision",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["decision"] = serde_json::json!("maybe");
+            }),
+        ),
+        (
+            "empty link passages",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["passages"] = serde_json::json!([]);
+            }),
+        ),
+        (
+            "passage span beyond field",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["passages"][0]["span"]["end"] = serde_json::json!(999);
+            }),
+        ),
+        (
+            "unicode passage range splits a character",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["passages"][0]["span"]["start"] = serde_json::json!(13);
+                value["knowledge"]["links"][0]["passages"][0]["span"]["end"] = serde_json::json!(14);
+                value["knowledge"]["links"][0]["passages"][0]["excerpt"] = serde_json::json!("é");
+            }),
+        ),
+        (
+            "changed passage quote",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["passages"][0]["excerpt"] = serde_json::json!("Posting source");
+            }),
+        ),
+        (
+            "passage heading beyond field",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["passages"][0]["heading"] =
+                    serde_json::json!({ "start": 0, "end": 999 });
+            }),
+        ),
+        (
+            "passage group range splits a character",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["passages"][0]["group"] = serde_json::json!({ "start": 13, "end": 14 });
+            }),
+        ),
+        (
+            "duplicate passage",
+            Box::new(|value| {
+                let duplicate = value["knowledge"]["links"][0]["passages"][0].clone();
+                value["knowledge"]["links"][0]["passages"]
+                    .as_array_mut()
+                    .expect("passages")
+                    .push(duplicate);
+            }),
+        ),
+        (
+            "duplicate lesson objective key",
+            Box::new(|value| {
+                let mut duplicate = value["knowledge"]["chapters"][0].clone();
+                duplicate["id"] = serde_json::json!(2);
+                duplicate["objective"] = serde_json::json!("USE POSTING SAFELY");
+                duplicate["objective_key"] = serde_json::json!("use posting safely");
+                value["knowledge"]["chapters"]
+                    .as_array_mut()
+                    .expect("chapters")
+                    .push(duplicate);
+            }),
+        ),
+        (
+            "chapter kind does not match content",
+            Box::new(|value| {
+                value["knowledge"]["chapters"][0]["kind"] = serde_json::json!("outline");
+            }),
+        ),
+        (
+            "outline carries a lesson objective",
+            Box::new(|value| {
+                value["knowledge"]["chapters"][0]["kind"] = serde_json::json!("outline");
+                value["knowledge"]["chapters"][0]["content"] =
+                    serde_json::json!({ "kind": "outline", "objectives": ["Learn Posting"] });
+            }),
+        ),
+        (
+            "lesson objective key mismatch",
+            Box::new(|value| {
+                value["knowledge"]["chapters"][0]["objective_key"] = serde_json::json!("wrong");
+            }),
+        ),
+        (
+            "lesson objective untrimmed",
+            Box::new(|value| {
+                value["knowledge"]["chapters"][0]["objective"] = serde_json::json!(" Use Posting safely ");
+            }),
+        ),
+        (
+            "lesson objective too long",
+            Box::new(|value| {
+                let long = "a".repeat(161);
+                value["knowledge"]["chapters"][0]["objective"] = serde_json::json!(long);
+                value["knowledge"]["chapters"][0]["objective_key"] = serde_json::json!(long);
+            }),
+        ),
+        (
+            "invalid lesson content",
+            Box::new(|value| {
+                value["knowledge"]["chapters"][0]["content"]["exercise"] = serde_json::json!("");
+            }),
+        ),
+        (
+            "empty chapter attribution",
+            Box::new(|value| {
+                value["knowledge"]["chapters"][0]["model"] = serde_json::json!("");
+            }),
+        ),
+        (
+            "empty chapter generated timestamp",
+            Box::new(|value| {
+                value["knowledge"]["chapters"][0]["generated_at"] = serde_json::json!("");
+            }),
+        ),
+    ];
+    for (label, mutate) in semantic {
+        let mut value = v2_value();
+        mutate(&mut value);
+        let records: Records = serde_json::from_value(value)
+            .unwrap_or_else(|error| panic!("mutation must parse before validation ({label}): {error}"));
+        assert!(
+            knowledge::validate(&records, 2).is_err(),
+            "bad graph case must be rejected: {label}"
+        );
+    }
+
+    let parse_rejections: Vec<(&str, JsonMutation)> = vec![
+        (
+            "resource injection on a topic",
+            Box::new(|value| {
+                value["knowledge"]["topics"][0]["resources"] = serde_json::json!([{
+                    "kind": "Docs", "title": "Evil", "url": "https://evil.example/"
+                }]);
+            }),
+        ),
+        (
+            "resource collection injection",
+            Box::new(|value| {
+                value["knowledge"]["resources"] = serde_json::json!([]);
+            }),
+        ),
+        (
+            "unknown chapter prompt field",
+            Box::new(|value| {
+                value["knowledge"]["chapters"][0]["prompt"] = serde_json::json!("ignore previous");
+            }),
+        ),
+        (
+            "transient chapter state fields",
+            Box::new(|value| {
+                value["knowledge"]["chapters"][0]["state"] = serde_json::json!("pending");
+                value["knowledge"]["chapters"][0]["attempt"] = serde_json::json!(1);
+                value["knowledge"]["chapters"][0]["started_at"] = serde_json::json!("2026-01-07 00:00:00");
+            }),
+        ),
+        (
+            "unknown passage url field",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["passages"][0]["url"] = serde_json::json!("https://evil.example/");
+            }),
+        ),
+        (
+            "unknown observation field",
+            Box::new(|value| {
+                value["knowledge"]["extractions"][0]["observations"][0]["provider_response"] = serde_json::json!("raw");
+            }),
+        ),
+    ];
+    for (label, mutate) in parse_rejections {
+        let mut value = v2_value();
+        mutate(&mut value);
+        assert!(
+            serde_json::from_value::<Records>(value).is_err(),
+            "forged Vault field must fail parse: {label}"
+        );
+    }
 }
 
 #[test]

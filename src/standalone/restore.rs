@@ -15,7 +15,7 @@ use super::backup::{
 };
 use super::child::{self, ChildConfig};
 use super::settings;
-use super::{Paths, database};
+use super::{Paths, database, knowledge};
 use crate::config::services::AiProvider;
 use crate::models::{CvType, PICKED_MAPPING_VERSION};
 use crate::support::rich_text::sanitize_rich_text;
@@ -450,7 +450,7 @@ fn load_archive(source: &Path, limits: &Limits) -> Result<LoadedArchive, Standal
 
     let records: Records = serde_json::from_slice(&records_bytes).map_err(|_| StandaloneError::InvalidArchive)?;
     let documents = kinds.values().filter(|kind| **kind == MemberKind::Document).count() as u64;
-    let mut recomputed = validate_records(&records)?;
+    let mut recomputed = validate_records(&records, manifest.version)?;
     recomputed.documents = documents;
     if recomputed != manifest.counts {
         return bad();
@@ -627,7 +627,7 @@ fn check_non_empty(value: &str) -> Result<(), StandaloneError> {
 /// history (queued/running work is an export-time impossibility and
 /// a hand-made archive's executable state), and counts are recomputed
 /// here for comparison against the manifest.
-fn validate_records(records: &Records) -> Result<Counts, StandaloneError> {
+fn validate_records(records: &Records, version: u32) -> Result<Counts, StandaloneError> {
     // -- id sets first: pipelines and sources are reference targets.
     let mut pipeline_ids: HashSet<i64> = HashSet::new();
     for pipeline in &records.pipelines {
@@ -876,6 +876,7 @@ fn validate_records(records: &Records) -> Result<Counts, StandaloneError> {
         assistant_messages: records.assistant_messages.len() as u64,
         apply_runs: records.apply_runs.len() as u64,
         documents: 0,
+        knowledge: knowledge::validate(records, version)?,
     })
 }
 
@@ -2246,6 +2247,7 @@ pub fn import_records(
         assistant_messages: records.assistant_messages.len() as u64,
         apply_runs: records.apply_runs.len() as u64,
         documents: 0,
+        knowledge: None,
     };
     let check = rusqlite::Connection::open_with_flags(
         staging_database,

@@ -5,6 +5,7 @@ pub mod control;
 pub mod credentials;
 pub mod database;
 pub mod handoff;
+pub mod knowledge;
 pub mod paths;
 pub mod ports;
 pub mod restore;
