@@ -13,6 +13,7 @@ export type SharedData = {
     auth: { user: User | null };
     local_password: boolean;
     local_standalone: boolean;
+    knowledge_vault: boolean;
 };
 
 export type CvType = 'full_stack_developer' | 'ai_developer' | 'custom';
@@ -460,3 +461,161 @@ export type ApplyRunFrame =
     | { type: 'started'; run: ApplyRunCard }
     | { type: 'progress'; run: ApplyRunCard }
     | { type: 'finished'; run: ApplyRunCard };
+
+export type KnowledgeScope = 'demand' | 'all';
+
+export type SuggestionDecision = 'accept' | 'merge' | 'dismiss';
+
+export type KnowledgeReviewDecision = 'required' | 'alternative' | 'preferred' | 'responsibility' | 'excluded';
+
+export interface TopicCounts {
+    postings: number;
+    companies: number;
+    required: number;
+    alternative: number;
+    preferred: number;
+    responsibility: number;
+}
+
+export interface TopicSummary {
+    id: number;
+    name: string;
+    category: string;
+    counts: TopicCounts;
+}
+
+export interface KnowledgeFilters {
+    q: string;
+    category: string;
+    company: string;
+    role: string;
+    scope: KnowledgeScope;
+}
+
+export interface NavigationTopic {
+    id: number;
+    name: string;
+}
+
+export interface NavigationCategory {
+    name: string;
+    topics: NavigationTopic[];
+}
+
+export interface Navigation {
+    categories: NavigationCategory[];
+}
+
+export interface Pagination {
+    page: number;
+    per_page: number;
+    total: number;
+    last_page: number;
+}
+
+export interface IndexPage {
+    filters: KnowledgeFilters;
+    remaining: number;
+    pending_count: number;
+    navigation: Navigation;
+    topics: TopicSummary[];
+    pagination: Pagination;
+}
+
+export interface EvidencePassage {
+    heading: string | null;
+    quote: string;
+    version: string | null;
+    group: string | null;
+}
+
+export interface EvidenceRow {
+    pipeline_id: number;
+    company: string | null;
+    title: string | null;
+    evaluated_at: string;
+    intent: string;
+    passages: EvidencePassage[];
+}
+
+export interface TopicLink {
+    id: number;
+    name: string;
+}
+
+export interface ResourceView {
+    id: number;
+    kind: string;
+    title: string;
+    url: string;
+}
+
+export interface ShowPage {
+    filters: KnowledgeFilters;
+    remaining: number;
+    pending_count: number;
+    navigation: Navigation;
+    topic: TopicSummary;
+    evidence: EvidenceRow[];
+    paths: TopicLink[][];
+    resources: ResourceView[];
+    pagination: Pagination;
+}
+
+export interface KnowledgeExcerpt {
+    pipeline_id: number;
+    extraction_id: number;
+    company: string | null;
+    title: string | null;
+    evaluated_at: string;
+    intent: string;
+    heading: string | null;
+    quote: string;
+    version: string | null;
+    group: string | null;
+}
+
+export interface Suggestion {
+    id: number;
+    name: string;
+    category: string;
+    counts: TopicCounts;
+    excerpts: KnowledgeExcerpt[];
+    decisions: SuggestionDecision[];
+}
+
+export interface Dispute {
+    topic_id: number;
+    topic_name: string;
+    topic_category: string;
+    pipeline_id: number;
+    extraction_id: number;
+    company: string | null;
+    title: string | null;
+    evaluated_at: string;
+    intent: string;
+    excerpts: KnowledgeExcerpt[];
+    decisions: KnowledgeReviewDecision[];
+}
+
+export interface MergeTarget {
+    id: number;
+    name: string;
+    category: string;
+}
+
+export interface SuggestionsPage {
+    filters: KnowledgeFilters;
+    remaining: number;
+    pending_count: number;
+    navigation: Navigation;
+    suggestions: Suggestion[];
+    disputes: Dispute[];
+    merge_targets: MergeTarget[];
+    pagination: Pagination;
+    dispute_pagination: Pagination;
+}
+
+export type KnowledgePageProps = IndexPage;
+export type KnowledgeShowProps = ShowPage;
+export type KnowledgeSuggestionsProps = SuggestionsPage;

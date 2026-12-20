@@ -1,0 +1,293 @@
+import { Link, router, usePage } from '@inertiajs/react';
+import { Search } from 'lucide-react';
+import type { FormEvent } from 'react';
+import { useEffect, useState } from 'react';
+
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import AdminLayout from '@/layouts/AdminLayout';
+import { cn } from '@/lib/utils';
+import type { KnowledgeFilters, Navigation, Pagination, SharedData } from '@/types';
+
+import { knowledgeHref, type GuideLayoutProps } from './types';
+
+export interface SavedPassageData {
+    heading: string | null;
+    quote: string;
+    version: string | null;
+    group: string | null;
+}
+
+export function SavedPassage({ passage }: { passage: SavedPassageData }) {
+    return (
+        <figure className="rounded-lg border border-border bg-card/70 p-4">
+            <figcaption className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm leading-5">
+                <span className="font-semibold text-vault-link">From saved job</span>
+                {passage.heading && <span className="text-muted-foreground">Heading: {passage.heading}</span>}
+            </figcaption>
+            <blockquote className="mt-2 text-base leading-7 break-words whitespace-pre-wrap text-foreground/90">
+                {passage.quote}
+            </blockquote>
+            {(passage.version || passage.group) && (
+                <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm leading-5 text-muted-foreground">
+                    {passage.version && <span>Version {passage.version}</span>}
+                    {passage.group && <span>Choice group: {passage.group}</span>}
+                </div>
+            )}
+        </figure>
+    );
+}
+
+const paginationLinkClass =
+    'inline-flex items-center rounded-md border border-border bg-background px-3 py-1.5 text-sm leading-5 font-medium text-foreground transition-colors hover:bg-vault-callout hover:text-vault-callout-foreground';
+const paginationDisabledClass =
+    'inline-flex items-center rounded-md border border-border/60 px-3 py-1.5 text-sm leading-5 font-medium text-muted-foreground/60';
+
+export function KnowledgePagination({
+    pagination,
+    path,
+    filters,
+    label,
+    includeQ = true,
+}: {
+    pagination: Pagination;
+    path: string;
+    filters: KnowledgeFilters;
+    label: string;
+    includeQ?: boolean;
+}) {
+    if (pagination.last_page <= 1) {
+        return null;
+    }
+
+    const previousHref = knowledgeHref(path, filters, { includeQ, page: pagination.page - 1 });
+    const nextHref = knowledgeHref(path, filters, { includeQ, page: pagination.page + 1 });
+
+    return (
+        <nav
+            aria-label={label}
+            className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-4"
+        >
+            {pagination.page > 1 ? (
+                <Link href={previousHref} className={paginationLinkClass} preserveScroll>
+                    Previous
+                </Link>
+            ) : (
+                <span className={paginationDisabledClass} aria-disabled="true">
+                    Previous
+                </span>
+            )}
+            <span className="text-sm leading-5 text-muted-foreground">
+                Page {pagination.page} of {pagination.last_page}
+            </span>
+            {pagination.page < pagination.last_page ? (
+                <Link href={nextHref} className={paginationLinkClass} preserveScroll>
+                    Next
+                </Link>
+            ) : (
+                <span className={paginationDisabledClass} aria-disabled="true">
+                    Next
+                </span>
+            )}
+        </nav>
+    );
+}
+
+interface SubjectNavigationProps {
+    navigation: Navigation;
+    filters: KnowledgeFilters;
+    pending_count: number;
+    idPrefix: string;
+    isIndex: boolean;
+    isSuggestions: boolean;
+    activeTopicId: number | null;
+}
+
+function subjectLinkClass(active: boolean) {
+    return cn(
+        'block rounded-r-md border-l-2 py-1 pr-2 pl-3 text-sm leading-5 transition-colors',
+        active
+            ? 'border-vault-rule bg-vault-callout/70 font-semibold text-vault-link'
+            : 'border-transparent text-foreground/80 hover:border-vault-rule/50 hover:text-vault-link',
+    );
+}
+
+function SubjectNavigation({
+    navigation,
+    filters,
+    pending_count,
+    idPrefix,
+    isIndex,
+    isSuggestions,
+    activeTopicId,
+}: SubjectNavigationProps) {
+    const [search, setSearch] = useState(filters.q);
+    const [openCategories, setOpenCategories] = useState<Record<string, boolean>>({});
+    const activeCategory =
+        navigation.categories.find((category) => category.topics.some((topic) => topic.id === activeTopicId))?.name ??
+        null;
+
+    useEffect(() => {
+        setSearch(filters.q);
+    }, [filters.q]);
+
+    useEffect(() => {
+        if (!activeCategory) {
+            return;
+        }
+        setOpenCategories((current) =>
+            current[activeCategory] === true ? current : { ...current, [activeCategory]: true },
+        );
+    }, [activeCategory]);
+
+    function submitSearch(event: FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        const nextFilters = { ...filters, q: search.trim() };
+        router.get(knowledgeHref('/admin/knowledge-vault', nextFilters), {}, { preserveState: true });
+    }
+
+    const allSubjectsHref = knowledgeHref('/admin/knowledge-vault', { ...filters, scope: 'all' });
+    const suggestionsHref = knowledgeHref('/admin/knowledge-vault/suggestions', filters, { includeQ: false });
+
+    return (
+        <div className="space-y-4 text-sm leading-5">
+            <form role="search" onSubmit={submitSearch} className="space-y-1.5">
+                <label htmlFor={`${idPrefix}-search`} className="sr-only">
+                    Search subjects
+                </label>
+                <div className="flex items-center gap-1.5">
+                    <Input
+                        id={`${idPrefix}-search`}
+                        type="search"
+                        value={search}
+                        onChange={(event) => setSearch(event.target.value)}
+                        placeholder="Search subjects…"
+                        className="h-8 min-w-0 flex-1 bg-background/60 text-sm leading-5"
+                    />
+                    <Button
+                        type="submit"
+                        variant="outline"
+                        size="icon"
+                        className="size-8 shrink-0"
+                        aria-label="Search subjects"
+                    >
+                        <Search className="size-4" aria-hidden="true" />
+                    </Button>
+                </div>
+            </form>
+
+            <nav aria-label="Subject navigation" className="space-y-2">
+                <ul className="space-y-0.5 border-b border-border/60 pb-2">
+                    <li>
+                        <Link
+                            href={allSubjectsHref}
+                            aria-current={isIndex && filters.scope === 'all' ? 'page' : undefined}
+                            className={subjectLinkClass(isIndex && filters.scope === 'all')}
+                        >
+                            All subjects
+                        </Link>
+                    </li>
+                    <li>
+                        <Link
+                            href={suggestionsHref}
+                            aria-current={isSuggestions ? 'page' : undefined}
+                            className={subjectLinkClass(isSuggestions)}
+                        >
+                            Suggestions{pending_count > 0 ? ` (${pending_count})` : ''}
+                        </Link>
+                    </li>
+                </ul>
+
+                {navigation.categories.map((category) => (
+                    <details
+                        key={category.name}
+                        open={openCategories[category.name] ?? category.name === activeCategory}
+                        onToggle={(event) => {
+                            const open = event.currentTarget.open;
+                            setOpenCategories((current) =>
+                                current[category.name] === open ? current : { ...current, [category.name]: open },
+                            );
+                        }}
+                        className="border-b border-border/40 pb-1 last:border-b-0"
+                    >
+                        <summary className="cursor-pointer rounded-sm py-1 text-sm leading-5 font-medium text-foreground/85 transition-colors hover:text-vault-link">
+                            {category.name}{' '}
+                            <span className="text-xs text-muted-foreground">({category.topics.length})</span>
+                        </summary>
+                        <ul className="mt-1 space-y-0.5">
+                            {category.topics.map((topic) => {
+                                const active = topic.id === activeTopicId;
+                                return (
+                                    <li key={topic.id}>
+                                        <Link
+                                            href={knowledgeHref(`/admin/knowledge-vault/topics/${topic.id}`, filters, {
+                                                includeQ: false,
+                                            })}
+                                            aria-current={active ? 'page' : undefined}
+                                            className={subjectLinkClass(active)}
+                                        >
+                                            {topic.name}
+                                        </Link>
+                                    </li>
+                                );
+                            })}
+                        </ul>
+                    </details>
+                ))}
+            </nav>
+        </div>
+    );
+}
+
+export default function GuideLayout({ navigation, filters, pending_count, children }: GuideLayoutProps) {
+    const { url } = usePage<SharedData>();
+    const path = (url ?? '').split('?')[0];
+    const topicMatch = path.match(/^\/admin\/knowledge-vault\/topics\/(\d+)\/?$/);
+    const activeTopicId = topicMatch ? Number(topicMatch[1]) : null;
+    const isIndex = path === '/admin/knowledge-vault' || path === '/admin/knowledge-vault/';
+    const isSuggestions =
+        path === '/admin/knowledge-vault/suggestions' || path === '/admin/knowledge-vault/suggestions/';
+
+    return (
+        <AdminLayout active="knowledge-vault">
+            <div className="knowledge-vault">
+                <div className="xl:grid xl:grid-cols-[14rem_minmax(0,1fr)] xl:gap-8">
+                    <aside className="hidden xl:block">
+                        <div className="sticky top-6 max-h-[calc(100vh-3rem)] overflow-y-auto pr-2">
+                            <SubjectNavigation
+                                navigation={navigation}
+                                filters={filters}
+                                pending_count={pending_count}
+                                idPrefix="rail"
+                                isIndex={isIndex}
+                                isSuggestions={isSuggestions}
+                                activeTopicId={activeTopicId}
+                            />
+                        </div>
+                    </aside>
+
+                    <div className="min-w-0">
+                        <details className="mb-6 rounded-lg border border-border bg-card/70 xl:hidden">
+                            <summary className="cursor-pointer rounded-md px-3 py-2 text-sm leading-5 font-medium text-vault-link">
+                                Browse subjects
+                            </summary>
+                            <div className="border-t border-border/70 px-3 py-3">
+                                <SubjectNavigation
+                                    navigation={navigation}
+                                    filters={filters}
+                                    pending_count={pending_count}
+                                    idPrefix="browse"
+                                    isIndex={isIndex}
+                                    isSuggestions={isSuggestions}
+                                    activeTopicId={activeTopicId}
+                                />
+                            </div>
+                        </details>
+
+                        <div className="mx-auto min-w-0 max-w-[46rem]">{children}</div>
+                    </div>
+                </div>
+            </div>
+        </AdminLayout>
+    );
+}

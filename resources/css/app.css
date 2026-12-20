@@ -65,6 +65,11 @@
     --color-chart-3: var(--chart-3);
     --color-chart-4: var(--chart-4);
     --color-chart-5: var(--chart-5);
+    --color-vault-link: var(--vault-link);
+    --color-vault-link-hover: var(--vault-link-hover);
+    --color-vault-rule: var(--vault-rule);
+    --color-vault-callout: var(--vault-callout);
+    --color-vault-callout-foreground: var(--vault-callout-foreground);
     --color-sidebar: var(--sidebar);
     --color-sidebar-foreground: var(--sidebar-foreground);
     --color-sidebar-primary: var(--sidebar-primary);
@@ -153,6 +158,25 @@
     --sidebar-ring: oklch(0.556 0 0);
 }
 
+.knowledge-vault {
+    --vault-link: #7a4a18;
+    --vault-link-hover: #5b3510;
+    --vault-rule: #c98a3f;
+    --vault-callout: #f7e7cf;
+    --vault-callout-foreground: #7a4a18;
+    --ring: #c98a3f;
+    overflow-wrap: anywhere;
+}
+
+.dark .knowledge-vault {
+    --vault-link: #efc27f;
+    --vault-link-hover: #fbe0b3;
+    --vault-rule: #d99a4e;
+    --vault-callout: #302417;
+    --vault-callout-foreground: #f3d6a6;
+    --ring: #d99a4e;
+}
+
 @layer base {
     * {
         @apply border-border outline-ring/50;
@@ -160,5 +184,27 @@
 
     body {
         @apply bg-background text-foreground;
+    }
+
+    .knowledge-vault :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+        outline: 2px solid var(--vault-rule);
+        outline-offset: 2px;
+    }
+
+    .knowledge-vault pre {
+        overflow-x: auto;
+        border-radius: var(--radius-md);
+        background: var(--muted);
+        padding: 0.75rem 1rem;
+        font-size: 13px;
+        line-height: 20px;
+    }
+
+    .knowledge-vault :not(pre) > code {
+        border-radius: calc(var(--radius) * 0.4);
+        background: var(--muted);
+        padding: 0.1rem 0.3rem;
+        font-size: 13px;
+        line-height: 20px;
     }
 }

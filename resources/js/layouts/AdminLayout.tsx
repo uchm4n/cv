@@ -1,6 +1,6 @@
 import { useEcho } from '@laravel/echo-react';
 import { Link, usePage } from '@inertiajs/react';
-import { CalendarClock, FilePenLine, FileText, LayoutDashboard, LogOut, Settings } from 'lucide-react';
+import { BookOpen, CalendarClock, FilePenLine, FileText, LayoutDashboard, LogOut, Settings } from 'lucide-react';
 import type { ReactNode } from 'react';
 
 import UpdateControls from '@/components/admin/settings/UpdateControls';
@@ -9,12 +9,12 @@ import { cn } from '@/lib/utils';
 import type { SharedData } from '@/types';
 
 interface AdminLayoutProps {
-    active: 'dashboard' | 'scheduled-scans' | 'cv' | 'settings' | 'onboarding';
+    active: 'dashboard' | 'scheduled-scans' | 'knowledge-vault' | 'cv' | 'settings' | 'onboarding';
     children: ReactNode;
 }
 
 interface NavItem {
-    key: 'dashboard' | 'scheduled-scans' | 'cv' | 'settings';
+    key: 'dashboard' | 'scheduled-scans' | 'knowledge-vault' | 'cv' | 'settings';
     href: string;
     label: string;
     icon: typeof LayoutDashboard;
@@ -27,6 +27,13 @@ const baseNavItems: NavItem[] = [
     { key: 'scheduled-scans', href: '/admin/scheduled-scans', label: 'Scheduled scans', icon: CalendarClock },
     { key: 'cv', href: '/admin/cv', label: 'CV Editor', icon: FilePenLine },
 ];
+
+const knowledgeVaultNavItem: NavItem = {
+    key: 'knowledge-vault',
+    href: '/admin/knowledge-vault',
+    label: 'Knowledge Vault',
+    icon: BookOpen,
+};
 
 const settingsNavItem: NavItem = { key: 'settings', href: '/admin/settings', label: 'Settings', icon: Settings };
 
@@ -58,9 +65,16 @@ function initials(name: string) {
 }
 
 export default function AdminLayout({ active, children }: AdminLayoutProps) {
-    const { auth, status, local_standalone } = usePage<SharedData>().props;
+    const { auth, status, local_standalone, knowledge_vault } = usePage<SharedData>().props;
     const user = auth.user;
-    const navItems = local_standalone ? [...baseNavItems, settingsNavItem] : baseNavItems;
+    const [dashboard, scheduledScans, cv] = baseNavItems;
+    const navItems: NavItem[] = [
+        dashboard,
+        scheduledScans,
+        ...(knowledge_vault ? [knowledgeVaultNavItem] : []),
+        cv,
+        ...(local_standalone ? [settingsNavItem] : []),
+    ];
 
     return (
         <div className="min-h-screen bg-muted/40">
@@ -99,12 +113,23 @@ export default function AdminLayout({ active, children }: AdminLayoutProps) {
                             );
 
                             return external ? (
-                                <a key={key} href={href} className={className} target={target}>
+                                <a
+                                    key={key}
+                                    href={href}
+                                    className={className}
+                                    target={target}
+                                    aria-current={active === key ? 'page' : undefined}
+                                >
                                     <Icon className="size-4 shrink-0" />
                                     {label}
                                 </a>
                             ) : (
-                                <Link key={key} href={href} className={className}>
+                                <Link
+                                    key={key}
+                                    href={href}
+                                    className={className}
+                                    aria-current={active === key ? 'page' : undefined}
+                                >
                                     <Icon className="size-4 shrink-0" />
                                     {label}
                                 </Link>
