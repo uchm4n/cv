@@ -17,6 +17,21 @@ const MAX_OBJECTIVE_CHARS = 160;
 
 const DISPLAY_STATES: ChapterDisplayState[] = ['ready', 'pending', 'failed', 'retryable'];
 
+export function validateFollowUpObjective(value: string): string | null {
+    const objective = value.trim();
+    if (!objective) {
+        return 'Enter a learning objective.';
+    }
+    if (Array.from(objective).length > MAX_OBJECTIVE_CHARS) {
+        return `Keep the learning objective to ${MAX_OBJECTIVE_CHARS} characters or fewer.`;
+    }
+    return null;
+}
+
+export function busyReloadOptions(clear: () => void): { onFinish: () => void } {
+    return { onFinish: clear };
+}
+
 interface SafeObjective {
     objective: string;
     chapter_id: number | null;
@@ -247,6 +262,95 @@ function Paragraphs({ text, idPrefix }: { text: string; idPrefix: string }) {
     );
 }
 
+function ActionError({ id, message, className }: { id: string; message: string | null; className?: string }) {
+    if (!message) {
+        return null;
+    }
+
+    return (
+        <p id={id} role="alert" className={cn('text-sm leading-5 text-destructive', className)}>
+            {message}
+        </p>
+    );
+}
+
+export interface FollowUpFormProps {
+    context: string;
+    value: string;
+    error: string | null;
+    disabled: boolean;
+    loading: boolean;
+    onChange: (value: string) => void;
+    onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+    onInvalid?: () => void;
+}
+
+export function FollowUpForm({
+    context,
+    value,
+    error,
+    disabled,
+    loading,
+    onChange,
+    onSubmit,
+    onInvalid,
+}: FollowUpFormProps) {
+    const inputRef = useRef<HTMLInputElement>(null);
+
+    return (
+        <>
+            <p id="handbook-follow-up-context" className="mt-2 text-base leading-7 text-muted-foreground">
+                {context}
+            </p>
+            <p id="handbook-follow-up-hint" className="mt-1 text-sm leading-5 text-muted-foreground">
+                Reusing the exact wording of a saved objective opens its existing chapter. Up to {MAX_OBJECTIVE_CHARS}{' '}
+                characters.
+            </p>
+            <form onSubmit={onSubmit} className="mt-3 space-y-3">
+                <div className="space-y-1.5">
+                    <label htmlFor="handbook-follow-up-objective" className="text-sm leading-5 font-medium">
+                        Follow-up objective
+                    </label>
+                    <Input
+                        ref={inputRef}
+                        id="handbook-follow-up-objective"
+                        value={value}
+                        onChange={(event) => onChange(event.target.value)}
+                        required
+                        onInvalid={(event) => {
+                            event.preventDefault();
+                            inputRef.current?.focus();
+                            onInvalid?.();
+                        }}
+                        aria-invalid={error ? true : undefined}
+                        aria-describedby={
+                            error
+                                ? 'handbook-follow-up-context handbook-follow-up-hint handbook-follow-up-error'
+                                : 'handbook-follow-up-context handbook-follow-up-hint'
+                        }
+                        placeholder="e.g. Practice pattern matching"
+                        disabled={disabled}
+                    />
+                    {error && (
+                        <p id="handbook-follow-up-error" role="alert" className="text-sm leading-5 text-destructive">
+                            {error}
+                        </p>
+                    )}
+                </div>
+                <Button
+                    type="submit"
+                    variant="outline"
+                    disabled={disabled}
+                    aria-describedby={error ? 'handbook-follow-up-error' : undefined}
+                >
+                    {loading ? <Loader2 className="animate-spin" aria-hidden="true" /> : null}
+                    Generate chapter
+                </Button>
+            </form>
+        </>
+    );
+}
+
 export default function Handbook({
     topicId,
     outline,
@@ -259,9 +363,9 @@ export default function Handbook({
     topicName,
 }: HandbookProps) {
     const [followUp, setFollowUp] = useState('');
-    const [pending, setPending] = useState<{ kind: ChapterKind; objective?: string } | null>(null);
+    const [pending, setPending] = useState<{ kind: ChapterKind; targetKey: string; objective?: string } | null>(null);
     const [status, setStatus] = useState('');
-    const [error, setError] = useState<string | null>(null);
+    const [actionError, setActionError] = useState<{ targetKey: string; message: string } | null>(null);
     const inFlight = useRef(false);
 
     const parsedOutline = parseOutline(outline);
@@ -367,14 +471,14 @@ export default function Handbook({
         }
     }
 
-    async function generate(kind: ChapterKind, objective?: string) {
+    async function generate(kind: ChapterKind, targetKey: string, objective?: string) {
         if (!aiConfigured || inFlight.current) {
             return;
         }
 
         inFlight.current = true;
-        setPending({ kind, objective });
-        setError(null);
+        setPending({ kind, targetKey, objective });
+        setActionError(null);
         if (kind === 'outline') {
             setStatus('Generating outline…');
         } else {
@@ -382,9 +486,9 @@ export default function Handbook({
         }
 
         const result = await postChapter(kind, objective);
-        inFlight.current = false;
 
         if (result.type === 'ok') {
+            inFlight.current = false;
             if (kind === 'outline') {
                 setStatus('Outline ready. Opening the handbook…');
                 setPending(null);
@@ -397,37 +501,48 @@ export default function Handbook({
             return;
         }
 
-        setPending(null);
         if (result.type === 'busy') {
-            setError(result.message);
+            setActionError({ targetKey, message: result.message });
             setStatus('Refreshing this topic…');
-            router.reload();
+            router.reload(
+                busyReloadOptions(() => {
+                    inFlight.current = false;
+                    setPending(null);
+                    setActionError(null);
+                    setStatus('');
+                }),
+            );
             return;
         }
 
+        inFlight.current = false;
+        setPending(null);
         setStatus('');
-        setError(result.message);
+        setActionError({ targetKey, message: result.message });
     }
 
     function submitFollowUp(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
-        const objective = followUp.trim();
-        if (!objective) {
-            setError('Enter a learning objective.');
+        const validationError = validateFollowUpObjective(followUp);
+        if (validationError) {
+            setStatus('');
+            setActionError({ targetKey: 'follow-up', message: validationError });
             return;
         }
-        if (Array.from(objective).length > MAX_OBJECTIVE_CHARS) {
-            setError(`Keep the learning objective to ${MAX_OBJECTIVE_CHARS} characters or fewer.`);
-            return;
-        }
-        void generate('lesson', objective);
+        void generate('lesson', 'follow-up', followUp.trim());
     }
 
-    function isPendingObjective(objective: string): boolean {
-        return pending?.kind === 'lesson' && pending.objective === objective;
+    function changeFollowUp(value: string) {
+        setFollowUp(value);
+        if (actionError?.targetKey === 'follow-up') {
+            setActionError(null);
+        }
     }
 
     const loading = (active: boolean) => (active ? <Loader2 className="animate-spin" aria-hidden="true" /> : null);
+    const loadingTarget = (targetKey: string) => loading(pending?.targetKey === targetKey);
+    const outlineError = actionError?.targetKey === 'outline' ? actionError.message : null;
+    const followUpError = actionError?.targetKey === 'follow-up' ? actionError.message : null;
 
     const currentChapterInOutline = chapterIsOk && chapterPosition >= 0;
     const previousObjective = currentChapterInOutline ? outlineReadyObjectives[chapterPosition - 1] : undefined;
@@ -466,12 +581,12 @@ export default function Handbook({
             >
                 {status}
             </p>
-            {error && (
+            {actionError && (
                 <p
                     role="alert"
                     className="mt-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm leading-5 text-destructive"
                 >
-                    {error}
+                    {actionError.message}
                 </p>
             )}
 
@@ -481,47 +596,56 @@ export default function Handbook({
                         Saved chapters and follow-ups
                     </h3>
                     <ul className="mt-3 space-y-2">
-                        {standaloneChapters.map((item) => (
-                            <li
-                                key={item.id}
-                                className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-b border-border/50 pb-2 text-base leading-7"
-                            >
-                                <span className="min-w-0 font-medium break-words">
-                                    {item.objective || 'Untitled chapter'}
-                                </span>
-                                {item.state === 'ready' ? (
-                                    <Link
-                                        href={chapterHref(item.id)}
-                                        aria-current={
-                                            chapterIsOk && currentChapter?.id === item.id ? 'page' : undefined
-                                        }
-                                        className={cn(inlineLinkClass, 'text-sm leading-5')}
-                                    >
-                                        Open chapter
-                                    </Link>
-                                ) : item.state === 'pending' ? (
-                                    <span className="text-sm leading-5 text-muted-foreground">Generating chapter…</span>
-                                ) : item.state === 'retryable' || item.state === 'failed' ? (
-                                    <span className="flex flex-wrap items-center gap-2 text-sm leading-5">
-                                        <span className="text-muted-foreground">
-                                            {item.state === 'retryable'
-                                                ? 'The previous attempt expired.'
-                                                : 'Generation failed.'}
-                                        </span>
-                                        <Button
-                                            type="button"
-                                            variant="outline"
-                                            size="sm"
-                                            disabled={controlsDisabled || !item.objective}
-                                            onClick={() => void generate('lesson', item.objective ?? '')}
-                                        >
-                                            {loading(isPendingObjective(item.objective ?? ''))}
-                                            Retry
-                                        </Button>
+                        {standaloneChapters.map((item) => {
+                            const targetKey = `chapter-retry:${item.id}`;
+                            const errorId = `handbook-chapter-${item.id}-error`;
+                            const itemError = actionError?.targetKey === targetKey ? actionError.message : null;
+                            return (
+                                <li
+                                    key={item.id}
+                                    className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-b border-border/50 pb-2 text-base leading-7"
+                                >
+                                    <span className="min-w-0 font-medium break-words">
+                                        {item.objective || 'Untitled chapter'}
                                     </span>
-                                ) : null}
-                            </li>
-                        ))}
+                                    {item.state === 'ready' ? (
+                                        <Link
+                                            href={chapterHref(item.id)}
+                                            aria-current={
+                                                chapterIsOk && currentChapter?.id === item.id ? 'page' : undefined
+                                            }
+                                            className={cn(inlineLinkClass, 'text-sm leading-5')}
+                                        >
+                                            Open chapter
+                                        </Link>
+                                    ) : item.state === 'pending' ? (
+                                        <span className="text-sm leading-5 text-muted-foreground">
+                                            Generating chapter…
+                                        </span>
+                                    ) : item.state === 'retryable' || item.state === 'failed' ? (
+                                        <span className="flex flex-wrap items-center gap-2 text-sm leading-5">
+                                            <span className="text-muted-foreground">
+                                                {item.state === 'retryable'
+                                                    ? 'The previous attempt expired.'
+                                                    : 'Generation failed.'}
+                                            </span>
+                                            <Button
+                                                type="button"
+                                                variant="outline"
+                                                size="sm"
+                                                disabled={controlsDisabled || !item.objective}
+                                                aria-describedby={itemError ? errorId : undefined}
+                                                onClick={() => void generate('lesson', targetKey, item.objective ?? '')}
+                                            >
+                                                {loadingTarget(targetKey)}
+                                                Retry
+                                            </Button>
+                                        </span>
+                                    ) : null}
+                                    <ActionError id={errorId} message={itemError} className="w-full" />
+                                </li>
+                            );
+                        })}
                     </ul>
                 </section>
             )}
@@ -549,12 +673,14 @@ export default function Handbook({
                                 type="button"
                                 variant="outline"
                                 disabled={controlsDisabled}
-                                onClick={() => void generate('outline')}
+                                aria-describedby={outlineError ? 'handbook-outline-error' : undefined}
+                                onClick={() => void generate('outline', 'outline')}
                             >
-                                {loading(pending?.kind === 'outline')}
+                                {loadingTarget('outline')}
                                 Generate outline
                             </Button>
                         </div>
+                        <ActionError id="handbook-outline-error" message={outlineError} className="mt-2" />
                     </>
                 ) : parsedOutline.state === 'pending' ? (
                     <p role="status" className="mt-3 flex items-center gap-2 text-base leading-7 text-muted-foreground">
@@ -573,12 +699,14 @@ export default function Handbook({
                                 type="button"
                                 variant="outline"
                                 disabled={controlsDisabled}
-                                onClick={() => void generate('outline')}
+                                aria-describedby={outlineError ? 'handbook-outline-error' : undefined}
+                                onClick={() => void generate('outline', 'outline')}
                             >
-                                {loading(pending?.kind === 'outline')}
+                                {loadingTarget('outline')}
                                 Retry
                             </Button>
                         </div>
+                        <ActionError id="handbook-outline-error" message={outlineError} className="mt-2" />
                     </>
                 ) : (
                     <>
@@ -602,41 +730,52 @@ export default function Handbook({
                         </p>
                         {parsedOutline.objectives.length > 0 ? (
                             <ol className="mt-4 space-y-3">
-                                {parsedOutline.objectives.map((objective, index) => (
-                                    <li
-                                        key={`${index}-${objective.objective}`}
-                                        id={objectiveAnchorId(index)}
-                                        className="flex min-w-0 scroll-mt-6 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border/50 pb-3"
-                                    >
-                                        <span className="min-w-0 text-base leading-7 font-medium break-words">
-                                            {objective.objective}
-                                        </span>
-                                        {objective.chapter_id !== null ? (
-                                            <Link
-                                                href={chapterHref(objective.chapter_id)}
-                                                aria-current={
-                                                    chapterIsOk && currentChapter?.id === objective.chapter_id
-                                                        ? 'page'
-                                                        : undefined
-                                                }
-                                                className={cn(inlineLinkClass, 'text-sm leading-5')}
-                                            >
-                                                Open chapter
-                                            </Link>
-                                        ) : (
-                                            <Button
-                                                type="button"
-                                                variant="outline"
-                                                size="sm"
-                                                disabled={controlsDisabled}
-                                                onClick={() => void generate('lesson', objective.objective)}
-                                            >
-                                                {loading(isPendingObjective(objective.objective))}
-                                                Generate chapter
-                                            </Button>
-                                        )}
-                                    </li>
-                                ))}
+                                {parsedOutline.objectives.map((objective, index) => {
+                                    const targetKey = `outline-lesson:${index}`;
+                                    const errorId = `${objectiveAnchorId(index)}-error`;
+                                    const rowError = actionError?.targetKey === targetKey ? actionError.message : null;
+                                    return (
+                                        <li
+                                            key={`${index}-${objective.objective}`}
+                                            id={objectiveAnchorId(index)}
+                                            className="flex min-w-0 scroll-mt-6 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border/50 pb-3"
+                                        >
+                                            <span className="min-w-0 text-base leading-7 font-medium break-words">
+                                                {objective.objective}
+                                            </span>
+                                            {objective.chapter_id !== null ? (
+                                                <Link
+                                                    href={chapterHref(objective.chapter_id)}
+                                                    aria-current={
+                                                        chapterIsOk && currentChapter?.id === objective.chapter_id
+                                                            ? 'page'
+                                                            : undefined
+                                                    }
+                                                    className={cn(inlineLinkClass, 'text-sm leading-5')}
+                                                >
+                                                    Open chapter
+                                                </Link>
+                                            ) : (
+                                                <>
+                                                    <Button
+                                                        type="button"
+                                                        variant="outline"
+                                                        size="sm"
+                                                        disabled={controlsDisabled}
+                                                        aria-describedby={rowError ? errorId : undefined}
+                                                        onClick={() =>
+                                                            void generate('lesson', targetKey, objective.objective)
+                                                        }
+                                                    >
+                                                        {loadingTarget(targetKey)}
+                                                        Generate chapter
+                                                    </Button>
+                                                    <ActionError id={errorId} message={rowError} className="w-full" />
+                                                </>
+                                            )}
+                                        </li>
+                                    );
+                                })}
                             </ol>
                         ) : (
                             <p className="mt-3 text-base leading-7 text-muted-foreground">
@@ -649,15 +788,17 @@ export default function Handbook({
                                 variant="outline"
                                 size="sm"
                                 disabled={controlsDisabled}
-                                onClick={() => void generate('outline')}
+                                aria-describedby={outlineError ? 'handbook-outline-error' : undefined}
+                                onClick={() => void generate('outline', 'outline')}
                             >
-                                {loading(pending?.kind === 'outline')}
+                                {loadingTarget('outline')}
                                 Generate outline
                             </Button>
                             <span className="text-sm leading-5 text-muted-foreground">
                                 An existing saved outline is reused.
                             </span>
                         </div>
+                        <ActionError id="handbook-outline-error" message={outlineError} className="mt-2" />
                     </>
                 )}
             </section>
@@ -890,38 +1031,23 @@ export default function Handbook({
                 <h3 id="handbook-follow-up-heading" className="text-xl leading-7 font-semibold tracking-tight">
                     Follow-up chapter
                 </h3>
-                <p id="handbook-follow-up-context" className="mt-2 text-base leading-7 text-muted-foreground">
-                    {chapterIsOk && currentChapter
-                        ? `Go deeper after “${currentChapter.objective}”. This follow-up is related to that objective.`
-                        : `Start a focused chapter with a specific objective for ${topicName ?? 'this topic'}.`}
-                </p>
-                <p id="handbook-follow-up-hint" className="mt-1 text-sm leading-5 text-muted-foreground">
-                    Reusing the exact wording of a saved objective opens its existing chapter. Up to{' '}
-                    {MAX_OBJECTIVE_CHARS} characters.
-                </p>
-                <form onSubmit={submitFollowUp} className="mt-3 space-y-3">
-                    <div className="space-y-1.5">
-                        <label htmlFor="handbook-follow-up-objective" className="text-sm leading-5 font-medium">
-                            Follow-up objective
-                        </label>
-                        <Input
-                            id="handbook-follow-up-objective"
-                            value={followUp}
-                            onChange={(event) => setFollowUp(event.target.value)}
-                            aria-describedby="handbook-follow-up-context handbook-follow-up-hint"
-                            placeholder="e.g. Practice pattern matching"
-                            disabled={controlsDisabled}
-                        />
-                    </div>
-                    <Button type="submit" variant="outline" disabled={controlsDisabled}>
-                        {loading(
-                            pending?.kind === 'lesson' &&
-                                pending.objective === followUp.trim() &&
-                                followUp.trim() !== '',
-                        )}
-                        Generate chapter
-                    </Button>
-                </form>
+                <FollowUpForm
+                    context={
+                        chapterIsOk && currentChapter
+                            ? `Go deeper after “${currentChapter.objective}”. This follow-up is related to that objective.`
+                            : `Start a focused chapter with a specific objective for ${topicName ?? 'this topic'}.`
+                    }
+                    value={followUp}
+                    error={followUpError}
+                    disabled={controlsDisabled}
+                    loading={pending?.targetKey === 'follow-up'}
+                    onChange={changeFollowUp}
+                    onSubmit={submitFollowUp}
+                    onInvalid={() => {
+                        setStatus('');
+                        setActionError({ targetKey: 'follow-up', message: 'Enter a learning objective.' });
+                    }}
+                />
             </section>
         </div>
     );

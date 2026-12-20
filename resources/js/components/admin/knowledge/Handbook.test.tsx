@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vite-plus/test';
 
 import type { ChapterSummaryView, ChapterView, KnowledgeFilters, LessonContent, OutlineView } from '@/types';
 
-import Handbook from './Handbook';
+import Handbook, { busyReloadOptions, FollowUpForm, validateFollowUpObjective } from './Handbook';
 import type { HandbookProps } from './types';
 
 const filters: KnowledgeFilters = {
@@ -338,5 +338,75 @@ describe('Handbook', () => {
 
         expect(fetchSpy).not.toHaveBeenCalled();
         fetchSpy.mockRestore();
+    });
+});
+
+describe('Handbook follow-up validation and busy reload', () => {
+    it('accepts 160 Unicode codepoints including emoji and rejects blank or longer objectives', () => {
+        expect(validateFollowUpObjective('   ')).toBe('Enter a learning objective.');
+        expect(validateFollowUpObjective('  Ownership  ')).toBeNull();
+        expect(validateFollowUpObjective('a'.repeat(160))).toBeNull();
+        expect(validateFollowUpObjective('a'.repeat(161))).toBe(
+            'Keep the learning objective to 160 characters or fewer.',
+        );
+        expect(validateFollowUpObjective('😀'.repeat(160))).toBeNull();
+        expect(validateFollowUpObjective('😀'.repeat(161))).toBe(
+            'Keep the learning objective to 160 characters or fewer.',
+        );
+    });
+
+    it('renders required validation attributes and associates the inline error with the follow-up input', () => {
+        const html = renderToStaticMarkup(
+            <FollowUpForm
+                context="Go deeper after “Ownership”. This follow-up is related to that objective."
+                value="x"
+                error="Keep the learning objective to 160 characters or fewer."
+                disabled={false}
+                loading={false}
+                onChange={() => {}}
+                onSubmit={() => {}}
+            />,
+        );
+
+        expect(html).toContain('required=""');
+        expect(html).toContain('aria-invalid="true"');
+        expect(html).toContain(
+            'aria-describedby="handbook-follow-up-context handbook-follow-up-hint handbook-follow-up-error"',
+        );
+        expect(html).toContain('id="handbook-follow-up-error"');
+        expect(html).toContain('role="alert"');
+        expect(html).toContain('Go deeper after “Ownership”. This follow-up is related to that objective.');
+        expect(html.indexOf('id="handbook-follow-up-objective"')).toBeLessThan(
+            html.indexOf('id="handbook-follow-up-error"'),
+        );
+        expect(html.indexOf('id="handbook-follow-up-error"')).toBeLessThan(html.indexOf('Generate chapter'));
+    });
+
+    it('does not mark the follow-up input invalid when there is no error', () => {
+        const html = renderToStaticMarkup(
+            <FollowUpForm
+                context="Start a focused chapter with a specific objective."
+                value=""
+                error={null}
+                disabled={false}
+                loading={false}
+                onChange={() => {}}
+                onSubmit={() => {}}
+            />,
+        );
+
+        expect(html).toContain('required=""');
+        expect(html).not.toContain('aria-invalid');
+        expect(html).toContain('aria-describedby="handbook-follow-up-context handbook-follow-up-hint"');
+        expect(html).not.toContain('id="handbook-follow-up-error"');
+    });
+
+    it('clears busy-reload status and error state when the read-only reload finishes', () => {
+        const clear = vi.fn();
+        const options = busyReloadOptions(clear);
+
+        expect(options.onFinish).toBe(clear);
+        options.onFinish();
+        expect(clear).toHaveBeenCalledTimes(1);
     });
 });
