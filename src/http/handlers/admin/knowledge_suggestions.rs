@@ -6,6 +6,7 @@ use crate::actions::knowledge::{self, Review};
 use crate::http::handlers::admin::ensure_knowledge_access;
 use crate::http::handlers::admin::requests::knowledge::{KnowledgeQuery, UpdateSuggestion};
 use crate::models::User;
+use crate::services::knowledge::CATEGORIES;
 use crate::support::knowledge as knowledge_pages;
 
 pub async fn index(
@@ -27,6 +28,7 @@ pub async fn index(
             pending_count => page.pending_count,
             navigation => page.navigation,
             suggestions => page.suggestions,
+            categories => CATEGORIES,
             disputes => page.disputes,
             merge_targets => page.merge_targets,
             pagination => page.pagination,
@@ -41,12 +43,15 @@ pub async fn update(
     Valid(form): Valid<UpdateSuggestion>,
 ) -> laravel::Result<Redirect> {
     ensure_knowledge_access(&user)?;
+    if form.action != "accept" && !form.category.is_missing() {
+        return Err(field_error("category", "Only acceptance can set a category."));
+    }
     let decision = match form.action.as_str() {
         "accept" => {
             if form.target_id.is_some() {
                 return Err(field_error("target_id", "Only a merge can choose a target subject."));
             }
-            Review::Accept
+            Review::Accept(form.category.present().map(String::as_str))
         }
         "dismiss" => {
             if form.target_id.is_some() {

@@ -1,7 +1,8 @@
-import { Head, Link, usePage } from '@inertiajs/react';
+import { Form, Head, Link, usePage } from '@inertiajs/react';
 import type { MouseEvent } from 'react';
 import { useEffect, useRef, useState } from 'react';
 
+import CategorySelect from '@/components/admin/knowledge/CategorySelect';
 import GuideLayout, { KnowledgePagination, SavedPassage } from '@/components/admin/knowledge/GuideLayout';
 import Handbook from '@/components/admin/knowledge/Handbook';
 import {
@@ -35,6 +36,7 @@ function isHttps(url: string): boolean {
 }
 
 export default function KnowledgeShow({
+    categories,
     filters,
     remaining,
     pending_count,
@@ -140,6 +142,33 @@ export default function KnowledgeShow({
                 <h1 className="text-[30px] leading-9 font-semibold tracking-tight sm:text-[40px] sm:leading-[44px]">
                     {topic.name}
                 </h1>
+                <Form
+                    key={topic.id}
+                    action={topicPath}
+                    method="patch"
+                    options={{ preserveScroll: true }}
+                    className="mt-3 flex flex-wrap items-center gap-2"
+                >
+                    {({ processing, errors, recentlySuccessful }) => (
+                        <>
+                            <CategorySelect
+                                topic={topic}
+                                categories={categories}
+                                disabled={processing}
+                                errorId={errors.category ? 'category-error' : undefined}
+                            />
+                            <Button type="submit" size="sm" disabled={processing}>
+                                {processing ? 'Saving…' : 'Save category'}
+                            </Button>
+                            {errors.category && (
+                                <span id="category-error" role="alert" className="text-sm text-destructive">
+                                    {errors.category}
+                                </span>
+                            )}
+                            {recentlySuccessful && <span role="status">Category saved.</span>}
+                        </>
+                    )}
+                </Form>
                 <p className="mt-3 text-base leading-7 text-muted-foreground">
                     {postingsLabel(topic.counts.postings)} · {companiesLabel(topic.counts.companies)}
                 </p>

@@ -597,6 +597,7 @@ export interface ChapterView {
 }
 
 export interface ShowPage {
+    categories: string[];
     filters: KnowledgeFilters;
     remaining: number;
     pending_count: number;
@@ -655,6 +656,7 @@ export interface MergeTarget {
 }
 
 export interface SuggestionsPage {
+    categories: string[];
     filters: KnowledgeFilters;
     remaining: number;
     pending_count: number;

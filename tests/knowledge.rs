@@ -2006,6 +2006,112 @@ async fn knowledge_scan_history_batches(_app: Application) -> laravel::Result<()
 }
 
 #[laravel::test(app = sqlite)]
+async fn knowledge_category_defaults(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    for (term, hint, expected) in [
+        ("pHp", "Infrastructure", "Languages"),
+        ("TypeScript", "Other", "Languages"),
+        ("Ruby", "Other", "Languages"),
+        ("Swift", "Other", "Languages"),
+        ("Kotlin", "Other", "Languages"),
+        ("Database   architecture", "Other", "Databases"),
+        ("PHP tools", "infrastructure", "Infrastructure"),
+        ("PHP tools", "Bogus", "Other"),
+    ] {
+        let evidence = format!("{term} required.");
+        let job = knowledge_job(None, Some(&evidence));
+        let hints = [Observation {
+            term: term.into(),
+            category: hint.into(),
+            intent: Intent::Required,
+            evidence,
+        }];
+        let findings = classify(&catalog, &job, &hints);
+        assert_eq!(finding(&findings, term).unwrap().category, expected, "{term}");
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_category_review_and_rescan(app: Application) -> laravel::Result<()> {
+    let http = client::fake();
+    let admin = User::factory().admin().create().await?;
+    let job = knowledge_job(None, Some("PHP required."));
+    let requirements = vec![RequirementMatch {
+        requirement: "PHP".into(),
+        importance: Importance::Critical,
+        matched: Match::Strong,
+        evidence: "PHP required.".into(),
+    }];
+    let (pipeline, scan) = evaluated_job_with_requirements(&job, "https://example.org/jobs/php", requirements).await?;
+    assert_eq!(knowledge_actions::index_batch().await?, 1);
+    let catalog = Catalog::load().await?;
+    let php = catalog.lookup("php").unwrap();
+    assert_eq!(php.status, TopicStatus::Pending);
+    assert_eq!(php.category, "Languages");
+    let suggestion = format!("/admin/knowledge-vault/suggestions/{}", php.id);
+    let topic = format!("/admin/knowledge-vault/topics/{}", php.id);
+    app.patch(&topic)
+        .acting_as(&admin)
+        .json(json!({"category":"Other"}))
+        .await
+        .assert_status(404);
+    for category in ["Invalid", ""] {
+        app.patch(&suggestion)
+            .acting_as(&admin)
+            .json(json!({"action":"accept","category":category}))
+            .await
+            .assert_status(422)
+            .assert_invalid(&["category"]);
+    }
+    for category in ["Infrastructure", "Languages"] {
+        app.patch(&suggestion)
+            .acting_as(&admin)
+            .form([("action", "accept"), ("category", category)])
+            .await
+            .assert_redirect();
+        let saved = KnowledgeTopic::find_or_fail(php.id).await?;
+        assert_eq!(saved.status, TopicStatus::Accepted);
+        assert_eq!(saved.category, "Infrastructure");
+    }
+    for body in [json!({}), json!({"category":"Invalid"})] {
+        app.patch(&topic)
+            .acting_as(&admin)
+            .json(body)
+            .await
+            .assert_status(422)
+            .assert_invalid(&["category"]);
+    }
+    app.patch(&topic)
+        .acting_as(&admin)
+        .from(&format!("{topic}?category=Infrastructure"))
+        .form([("category", "Other")])
+        .await
+        .assert_redirect_to(&topic);
+    app.get(&topic)
+        .acting_as(&admin)
+        .await
+        .assert_inertia()
+        .has_count("categories", 7)
+        .equals("topic.category", "Other")
+        .equals("topic.counts.postings", 1);
+    let hints = [Observation {
+        term: "PHP".into(),
+        category: "Languages".into(),
+        intent: Intent::Required,
+        evidence: "PHP required.".into(),
+    }];
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&hints), true).await?;
+    let refreshed = Catalog::load().await?;
+    assert_eq!(refreshed.lookup("php").unwrap().id, php.id);
+    assert_eq!(refreshed.lookup("php").unwrap().category, "Other");
+    assert!(link(&pipeline, php.id).await?.is_some());
+    http.assert_sent_count(0);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
 async fn knowledge_scan_history_local_hints(_app: Application) -> laravel::Result<()> {
     let http = client::fake();
     let catalog = Catalog::load().await?;
@@ -2543,7 +2649,7 @@ async fn knowledge_review_decisions_persist(app: Application) -> laravel::Result
     );
 
     let open_extraction = extraction_for(pipeline_a.id).await?.expect("pipeline A extraction");
-    knowledge_actions::review(open_tofu.id, knowledge_actions::Review::Accept).await?;
+    knowledge_actions::review(open_tofu.id, knowledge_actions::Review::Accept(None)).await?;
     let accepted = KnowledgeTopic::find_or_fail(open_tofu.id).await?;
     assert_eq!(accepted.status, TopicStatus::Accepted);
     let open_link = link(&pipeline_a, open_tofu.id).await?.expect("accepted OpenTofu link");
@@ -2570,7 +2676,7 @@ async fn knowledge_review_decisions_persist(app: Application) -> laravel::Result
     );
     assert_eq!(topic_link_count(ansible.id).await?, 0);
     assert!(
-        knowledge_actions::review(ansible.id, knowledge_actions::Review::Accept)
+        knowledge_actions::review(ansible.id, knowledge_actions::Review::Accept(None))
             .await
             .is_err()
     );
@@ -2762,6 +2868,23 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
     let suggestion_url = format!("/admin/knowledge-vault/suggestions/{}", kube.id);
     let match_url = format!("/admin/knowledge-vault/topics/{go_id}/matches/{}", go_pipeline.id);
     let extraction_id = go_extraction.id.to_string();
+
+    let topic_url = format!("/admin/knowledge-vault/topics/{go_id}");
+    app.patch(&topic_url)
+        .form([("category", "Other")])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.patch(&topic_url)
+        .acting_as(&member)
+        .form([("category", "Other")])
+        .await
+        .assert_status(404);
+    disabled_knowledge_app()
+        .patch(&topic_url)
+        .acting_as(&admin)
+        .form([("category", "Other")])
+        .await
+        .assert_status(404);
 
     app.patch(&suggestion_url)
         .form([("action", "accept")])
@@ -3168,6 +3291,7 @@ async fn knowledge_pages_privacy_and_scope(app: Application) -> laravel::Result<
         .assert_ok()
         .assert_inertia();
     assert_eq!(suggestions.page().component.as_str(), "admin/Knowledge/Suggestions");
+    suggestions.has_count("categories", 7);
     suggestions
         .equals("pending_count", 1)
         .has_count("suggestions", 1)

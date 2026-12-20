@@ -17,8 +17,8 @@ use crate::services::knowledge::{
 const INDEX_BATCH_LIMIT: u64 = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Review {
-    Accept,
+pub enum Review<'a> {
+    Accept(Option<&'a str>),
     Merge(i64),
     Dismiss,
 }
@@ -171,16 +171,16 @@ pub async fn index_batch() -> laravel::Result<usize> {
     Ok(indexed)
 }
 
-pub async fn review(topic_id: i64, decision: Review) -> laravel::Result<()> {
+pub async fn review(topic_id: i64, decision: Review<'_>) -> laravel::Result<()> {
     db::transaction_with_attempts(3, async move |_| match decision {
-        Review::Accept => accept_topic(topic_id).await,
+        Review::Accept(category) => accept_topic(topic_id, category).await,
         Review::Dismiss => dismiss_topic(topic_id).await,
         Review::Merge(target_id) => merge_topic(topic_id, target_id).await,
     })
     .await
 }
 
-async fn accept_topic(topic_id: i64) -> laravel::Result<()> {
+async fn accept_topic(topic_id: i64, category: Option<&str>) -> laravel::Result<()> {
     let Some(topic) = KnowledgeTopic::find(topic_id).await? else {
         return Err(stale_review());
     };
@@ -188,11 +188,16 @@ async fn accept_topic(topic_id: i64) -> laravel::Result<()> {
         TopicStatus::Accepted => Ok(()),
         TopicStatus::Dismissed => Err(stale_review()),
         TopicStatus::Pending => {
+            let category = category.unwrap_or(&topic.category);
+            if !crate::services::knowledge::CATEGORIES.contains(&category) {
+                return Err(laravel::abort(422));
+            }
             let updated = db::table("knowledge_topics")
                 .filter(db::col("id").eq(topic_id))
                 .filter(db::col("status").eq("pending"))
                 .update(values! {
                     status: "accepted",
+                    category: category,
                     updated_at: laravel::now(),
                 })
                 .await?;

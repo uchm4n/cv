@@ -3,6 +3,7 @@ import { Loader2 } from 'lucide-react';
 import type { FormEvent, RefObject } from 'react';
 import { useEffect, useRef, useState } from 'react';
 
+import CategorySelect from '@/components/admin/knowledge/CategorySelect';
 import GuideLayout, { KnowledgePagination, SavedPassage } from '@/components/admin/knowledge/GuideLayout';
 import {
     bucketSummary,
@@ -135,6 +136,7 @@ function RowError({
 }
 
 interface SuggestionCardProps {
+    categories: string[];
     suggestion: Suggestion;
     mergeTargets: MergeTarget[];
     nextFocusKey: string | null;
@@ -146,6 +148,7 @@ interface SuggestionCardProps {
 }
 
 function SuggestionCard({
+    categories,
     suggestion,
     mergeTargets,
     nextFocusKey,
@@ -169,7 +172,7 @@ function SuggestionCard({
     function handleError(errors: Record<string, unknown>) {
         const message = errorText(
             errors,
-            ['action', 'target_id'],
+            ['action', 'target_id', 'category'],
             'Could not update this suggestion. Refresh and try again.',
         );
         onError(message);
@@ -191,7 +194,6 @@ function SuggestionCard({
                 <h3 id={`${rowKey}-title`} className="min-w-0 text-base leading-7 font-semibold break-words">
                     {suggestion.name}
                 </h3>
-                <Badge variant="outline">{suggestion.category}</Badge>
                 <span className="text-sm leading-5 text-muted-foreground">
                     {postingsLabel(suggestion.counts.postings)} · {companiesLabel(suggestion.counts.companies)}
                 </span>
@@ -207,6 +209,7 @@ function SuggestionCard({
             <div className="mt-4 flex flex-wrap items-center gap-2">
                 {suggestion.decisions.includes('accept') && (
                     <Form
+                        className="flex flex-wrap items-center gap-2"
                         action={`/admin/knowledge-vault/suggestions/${suggestion.id}`}
                         method="patch"
                         options={{ preserveScroll: true, preserveState: true }}
@@ -216,6 +219,12 @@ function SuggestionCard({
                         onError={(errors) => handleError(errors)}
                     >
                         <input type="hidden" name="action" value="accept" />
+                        <CategorySelect
+                            topic={suggestion}
+                            categories={categories}
+                            disabled={busy !== null}
+                            errorId={error ? errorId : undefined}
+                        />
                         <Button
                             type="submit"
                             size="sm"
@@ -433,6 +442,7 @@ function DisputeCard({
 }
 
 export default function KnowledgeSuggestions({
+    categories,
     filters,
     remaining,
     pending_count,
@@ -676,6 +686,7 @@ export default function KnowledgeSuggestions({
                                 return (
                                     <SuggestionCard
                                         key={suggestion.id}
+                                        categories={categories}
                                         suggestion={suggestion}
                                         mergeTargets={merge_targets}
                                         nextFocusKey={nextSuggestionFocus(index)}

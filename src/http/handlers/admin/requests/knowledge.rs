@@ -1,8 +1,9 @@
 use laravel::Enum;
-use laravel::validation::Sometimes;
+use laravel::validation::{Field, RuleError, Sometimes, ValidationRule};
 use serde::{Deserialize, Serialize};
 
 use crate::actions::knowledge::Decision;
+use crate::services::knowledge::CATEGORIES;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +45,26 @@ pub struct UpdateSuggestion {
     pub action: String,
     #[validate(min_value(1))]
     pub target_id: Option<i64>,
+    #[validate(required, TopicCategory)]
+    pub category: Sometimes<String>,
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+pub struct UpdateTopic {
+    #[validate(required, TopicCategory)]
+    pub category: String,
+}
+
+struct TopicCategory;
+
+impl ValidationRule for TopicCategory {
+    async fn validate(&self, field: &Field<'_>) -> Result<(), RuleError> {
+        match field.value.and_then(|value| value.as_str()) {
+            Some(category) if CATEGORIES.contains(&category) => Ok(()),
+            _ => Err(field.reject("Choose a valid category.")),
+        }
+    }
 }
 
 #[laravel::input]

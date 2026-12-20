@@ -10,18 +10,8 @@ use super::backup::{PipelineRecord, Records, ScanRecord, boolean, collect, int, 
 use crate::models::{JobPayload, Observation, PageType, Passage};
 use crate::services::knowledge::handbook::{self, Content};
 use crate::services::knowledge::{
-    EXTRACTION_CONTRACT, Field, aggregate_intent, fingerprint, ground, key, same_passage, validate_paths,
+    CATEGORIES, EXTRACTION_CONTRACT, Field, aggregate_intent, fingerprint, ground, key, same_passage, validate_paths,
 };
-
-const CATEGORIES: &[&str] = &[
-    "Languages",
-    "Frameworks and runtimes",
-    "Databases",
-    "Infrastructure",
-    "Engineering practices",
-    "Professional skills",
-    "Other",
-];
 
 const INTENTS: &[&str] = &[
     "required",
@@ -767,16 +757,19 @@ pub fn import(
     let mut topic_map: HashMap<i64, i64> = HashMap::new();
     for topic in &vault.topics {
         let canonical = key(&topic.name);
-        if canonical.is_empty() {
+        if canonical.is_empty() || !CATEGORIES.contains(&topic.category.as_str()) {
             return Err(StandaloneError::InvalidArchive);
         }
         if let Some(seed) = topics_by_key.get(&canonical) {
-            if topic.name != seed.name
-                || topic.category != seed.category
-                || topic.status != "accepted"
-                || seed.status != "accepted"
-            {
+            if topic.name != seed.name || topic.status != "accepted" || seed.status != "accepted" {
                 return Err(StandaloneError::InvalidArchive);
+            }
+            if topic.category != seed.category {
+                tx.execute(
+                    "UPDATE knowledge_topics SET category = ?1 WHERE id = ?2",
+                    rusqlite::params![topic.category, seed.id],
+                )
+                .map_err(|_| StandaloneError::RestoreFailed)?;
             }
             topic_map.insert(topic.id, seed.id);
         } else {

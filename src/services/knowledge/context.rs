@@ -207,7 +207,7 @@ const ACTION_VERBS: &[&str] = &[
     "working",
 ];
 
-const CATEGORIES: &[&str] = &[
+pub const CATEGORIES: [&str; 7] = [
     "Languages",
     "Frameworks and runtimes",
     "Databases",
@@ -216,6 +216,14 @@ const CATEGORIES: &[&str] = &[
     "Professional skills",
     "Other",
 ];
+
+pub(crate) fn default_category(term: &str) -> Option<&'static str> {
+    match key(term).as_str() {
+        "php" | "typescript" | "ruby" | "swift" | "kotlin" => Some("Languages"),
+        "database architecture" => Some("Databases"),
+        _ => None,
+    }
+}
 
 pub fn classify(catalog: &Catalog, job: &JobPayload, hints: &[Observation]) -> Vec<Finding> {
     classify_with(catalog, job, hints, &[])
@@ -291,7 +299,7 @@ fn classify_with(catalog: &Catalog, job: &JobPayload, hints: &[Observation], anc
             None => (
                 UnitKey::Term(key(term)),
                 term.to_string(),
-                canonical_category(category),
+                default_category(term).map_or_else(|| canonical_category(category), String::from),
                 None,
             ),
         };

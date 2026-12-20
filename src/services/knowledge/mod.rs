@@ -11,7 +11,10 @@ pub mod extraction;
 pub mod handbook;
 pub mod observations;
 mod tokens;
-pub use context::{aggregate_intent, classify, classify_anchors, push_passage, same_passage, select_passages};
+pub(crate) use context::default_category;
+pub use context::{
+    CATEGORIES, aggregate_intent, classify, classify_anchors, push_passage, same_passage, select_passages,
+};
 pub use extraction::{EXTRACTION_CONTRACT, Prepared, fingerprint, prepare};
 pub use observations::ground;
 pub use tokens::{Field, Mention};

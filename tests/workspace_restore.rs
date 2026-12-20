@@ -3103,17 +3103,20 @@ fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn st
     let go = topic_id("Go");
     let docker = topic_id("Docker");
 
+    conn.execute("UPDATE knowledge_topics SET category = 'Other' WHERE id = ?1", [rust])?;
     conn.execute(
         "INSERT INTO knowledge_topics (id, name, category, status, created_at, updated_at) \
          VALUES (400, 'OpenTofu', 'Infrastructure', 'pending', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
-                (401, 'COBOL', 'Languages', 'dismissed', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+                (401, 'COBOL', 'Languages', 'dismissed', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+                (405, 'PHP', 'Other', 'accepted', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
         [],
     )?;
     conn.execute(
         "INSERT INTO knowledge_topic_aliases (id, key, topic_id, spelling, created_at, updated_at) \
          VALUES (402, 'ferris', ?1, 'Ferris', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
                 (403, 'opentofu', 400, 'OpenTofu', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
-                (404, 'cobol', 401, 'COBOL', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+                (404, 'cobol', 401, 'COBOL', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+                (406, 'php', 405, 'PHP', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
         [rust],
     )?;
 
@@ -3252,6 +3255,42 @@ fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn st
 }
 
 #[test]
+fn knowledge_category_upgrade_runs_once() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = dest_fixture();
+    let db = &fixture.paths.database;
+    dest_open(db).execute_batch(
+        "DELETE FROM migrations WHERE migration = '2026_12_21_000000_correct_knowledge_categories';
+         INSERT INTO knowledge_topics (name,category,status,created_at,updated_at) VALUES
+         ('pHp','Other','accepted',1,1),
+         ('Database   architecture','Other','pending',1,1),
+         ('Ruby','Other','dismissed',1,1),
+         ('Swift','Infrastructure','accepted',1,1),
+         ('PHP tools','Other','pending',1,1);",
+    )?;
+    database::initialize(&fixture.paths, &fixture.child)?;
+    assert_eq!(
+        scalar_i64(
+            db,
+            "SELECT COUNT(*) FROM knowledge_topics WHERE
+        (name='pHp' AND category='Languages') OR (name='Database   architecture' AND category='Databases')
+        OR (name='Ruby' AND category='Other') OR (name='Swift' AND category='Infrastructure')
+        OR (name='PHP tools' AND category='Other')"
+        ),
+        5
+    );
+    dest_open(db).execute("UPDATE knowledge_topics SET category='Other' WHERE name='pHp'", [])?;
+    database::initialize(&fixture.paths, &fixture.child)?;
+    assert_eq!(
+        scalar_i64(
+            db,
+            "SELECT COUNT(*) FROM knowledge_topics WHERE name='pHp' AND category='Other'"
+        ),
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn knowledge_workspace_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     let source_dir = tempfile::tempdir()?;
     let (archive, source_db) = source_knowledge_archive(source_dir.path())?;
@@ -3371,6 +3410,13 @@ fn knowledge_workspace_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         ),
         0,
         "every link references remapped live extraction, scan and pipeline rows"
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topics WHERE name IN ('PHP','Rust') AND category = 'Other' AND status = 'accepted'"
+        ),
+        2
     );
     assert_eq!(
         scalar_i64(
@@ -3635,26 +3681,20 @@ async fn knowledge_workspace_legacy_and_tampering() -> Result<(), Box<dyn std::e
     );
 
     // A v2 archive whose shipped topic or alias conflicts with the fresh catalog is rejected.
-    let mut category_conflict = valid_v2_records();
-    category_conflict.knowledge.as_mut().expect("vault").topics[0].category = "Other".into();
-    let category_conflict_path = write_archive(
-        dir.path(),
-        "category-conflict.zip",
-        &category_conflict,
-        &ok_files(),
-        |_| {},
-    );
-    let category_preview = restore::inspect(&category_conflict_path)?;
+    let mut name_conflict = valid_v2_records();
+    name_conflict.knowledge.as_mut().expect("vault").topics[0].name = "RUST".into();
+    let name_conflict_path = write_archive(dir.path(), "name-conflict.zip", &name_conflict, &ok_files(), |_| {});
+    let name_preview = restore::inspect(&name_conflict_path)?;
     let staging = dir.path().join("conflict-staging").join("database.sqlite");
     let mut staging_paths = tamper.paths.clone();
     staging_paths.database = staging.clone();
     database::bootstrap_fresh_at(&staging_paths, &tamper.child)?;
     assert!(
         restore::import_records(
-            &category_conflict_path,
+            &name_conflict_path,
             &staging,
             &tamper.paths.database,
-            &category_preview.digest
+            &name_preview.digest
         )
         .is_err(),
         "conflicting catalog identity must be rejected"
