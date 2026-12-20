@@ -15,12 +15,13 @@ use crate::models::{
 };
 use crate::services::job_scan::ai::truncate_chars;
 use crate::services::job_scan::browser::{BrowserFetcher, BrowserSettings, auth_wall_reason};
-use crate::services::job_scan::fetch::{FetchError, fetch_raw_page, html_to_text};
+use crate::services::job_scan::fetch::{FetchError, fetch_raw_page, html_to_text, structured_text};
 use crate::services::job_scan::fetcher::{FetchMode, PageFetcher};
 use crate::services::job_scan::mapping::{
-    MappedJob, body_hash, detect_kind, ground_description, is_reserved_metadata_key, replay,
+    MappedJob, body_hash, detect_kind, ground_description, is_reserved_metadata_key, replay, split_description_html,
 };
 use crate::services::job_scan::url::{is_public_host, normalize_url};
+use crate::services::knowledge;
 
 pub const MAX_NEW_PER_FETCH: usize = 15;
 
@@ -306,12 +307,19 @@ async fn insert_candidates(
 ) -> laravel::Result<(usize, usize)> {
     let mut inserted = 0;
     let mut remaining_new = 0;
+    let preserve_structure = knowledge::enabled()?;
 
     for candidate in candidates {
-        let captured = crate::services::job_scan::mapping::split_description_html(
+        let mut captured = split_description_html(
             candidate.job.description.clone(),
             candidate.job.description_html.clone(),
         );
+        if preserve_structure && let (Some(text), Some(html)) = &mut captured {
+            let rendered = structured_text(html);
+            if preserves_description(text, &rendered) {
+                *text = rendered;
+            }
+        }
 
         if let Some(existing) = Pipeline::first_where(Pipeline::url.eq(candidate.url.as_str())).await? {
             refresh_duplicate(&existing, source.id, mapping, &candidate.job, &captured).await?;
@@ -377,6 +385,17 @@ async fn insert_candidates(
     }
 
     Ok((inserted, remaining_new))
+}
+
+// The sanitized fragment can omit matches or strip headings. Allow new
+// line breaks only if all original text and line boundaries survive.
+fn preserves_description(original: &str, rendered: &str) -> bool {
+    let mut chars = rendered.chars();
+    original.chars().all(|ch| match ch {
+        '\n' => chars.next() == Some('\n'),
+        c if c.is_whitespace() => true,
+        _ => chars.find(|c| !c.is_whitespace()) == Some(ch),
+    }) && chars.next().is_none()
 }
 
 async fn refresh_duplicate(

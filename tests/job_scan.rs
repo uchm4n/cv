@@ -12,10 +12,12 @@ use app::services::job_scan::ai::{
     AiClient, AiEffort, AiError, ExtractedJob, PageExtraction, score_prompt, truncate_chars,
 };
 use app::services::job_scan::browser::{BrowserWindow, auth_wall_reason, launch_args, public_http_url, text_is_stable};
-use app::services::job_scan::fetch::{FetchError, FetchedPage, fetch_page, fetch_raw_page, html_to_text};
-use app::services::job_scan::fetcher::{AutoFetcher, FetchMode, Fetcher, PageFetcher, should_fallback};
+use app::services::job_scan::fetch::{
+    FetchError, FetchedPage, fetch_page, fetch_raw_page, html_to_text, structured_text,
+};
+use app::services::job_scan::fetcher::{AutoFetcher, FetchMode, Fetcher, HttpFetcher, PageFetcher, should_fallback};
 use app::services::job_scan::prepare_inputs;
-use app::services::job_scan::source::JobSource;
+use app::services::job_scan::source::{JobSource, WebJobSource};
 use app::services::job_scan::url::{is_public_host, normalize_url};
 use app::services::job_scan::{Outcome, ScanOptions, scan_url};
 use laravel::db::Json;
@@ -27,7 +29,7 @@ use url::Url;
 
 mod support;
 
-use support::ai_http::serve_ok;
+use support::ai_http::{CapturedRequest, serve_ok};
 
 fn evaluation() -> Evaluation {
     Evaluation {
@@ -223,6 +225,23 @@ async fn html_to_text_excludes_navigation_without_blocks(_app: Application) {
 
     assert!(!text.contains("Menu"));
     assert!(text.contains("Loading"));
+}
+
+#[test]
+fn knowledge_capture_preserves_scope() {
+    let text = structured_text(
+        "<nav>Java</nav><main><h2>Required</h2><li>C<b>++</b></li><h2>Preferred</h2><p>Node.<i>js</i><br>Go</p></main>",
+    );
+    assert_eq!(text, "Required\n• C++\nPreferred\nNode.js\nGo");
+}
+
+#[test]
+fn knowledge_capture_uses_visible_article_content() {
+    let html = "<body>Outside<article><header>Menu</header><nav>Java</nav><style>css</style><script>js</script>\
+                <p>  Rust   <strong>and</strong>  Python</p><aside>Ad</aside><p>Go</p><footer>Help</footer></article></body>";
+    assert_eq!(structured_text(html), "Rust and Python\nGo");
+    let deep = format!("{}<p>C<b>++</b></p>{}", "<div>".repeat(5_000), "</div>".repeat(5_000));
+    assert_eq!(structured_text(&deep), "C++");
 }
 
 #[laravel::test]
@@ -468,8 +487,7 @@ async fn reasoning_effort_maps_to_request_body(_app: Application) {
     assert_eq!(AiEffort::parse("MAX").unwrap(), AiEffort::Max);
 }
 
-#[laravel::test]
-async fn ai_client_posts_openai_compatible_requests_to_the_configured_endpoint(_app: Application) {
+fn listing_client() -> (AiClient, std::sync::mpsc::Receiver<CapturedRequest>) {
     let content = r#"{"page_type":"listing","reason":null,"jobs":[]}"#;
     let body = json!({
         "id": "chatcmpl-test",
@@ -495,8 +513,13 @@ async fn ai_client_posts_openai_compatible_requests_to_the_configured_endpoint(_
         session_id: None,
     };
 
-    let extraction = AiClient::new(&config)
-        .unwrap()
+    (AiClient::new(&config).unwrap(), request)
+}
+
+#[tokio::test]
+async fn ai_client_posts_openai_compatible_requests_to_the_configured_endpoint() {
+    let (client, request) = listing_client();
+    let extraction = client
         .extract_page("page text", "https://example.com/jobs")
         .await
         .unwrap();
@@ -513,6 +536,40 @@ async fn ai_client_posts_openai_compatible_requests_to_the_configured_endpoint(_
     assert_eq!(request.body["model"], "kimi-k3");
     assert_eq!(request.body["reasoning"]["effort"], "max");
     assert_eq!(request.headers["x-opencode-session"], "ses_cv_rust");
+    assert!(!request.body.to_string().contains("Preserve the visible wording"));
+}
+
+#[laravel::test]
+async fn knowledge_capture_web_extraction(_app: Application) {
+    let (ai, request) = listing_client();
+    let source = WebJobSource::new(ai, Fetcher::Http(HttpFetcher));
+    let url = Url::parse("https://example.com/jobs").unwrap();
+    let body = format!(
+        "<main><h2>Required</h2><li>C<b>++</b></li><p>{}</p></main>",
+        "Rust ".repeat(50)
+    );
+    let http = client::fake().with("example.com/jobs", client::response().body(body.clone()));
+    let page = source.fetch(&url).await.unwrap();
+    http.assert_sent_count(1);
+    assert_eq!(page.raw, body);
+    assert!(request.try_recv().is_err());
+
+    source.extract(&page.text, page.final_url.as_str()).await.unwrap();
+    let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
+    let messages = request.body["messages"].as_array().unwrap();
+    let system = messages.iter().find(|m| m["role"] == "system").unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let instruction = "Preserve the visible wording, headings, paragraphs and list boundaries in description.";
+    if app::testing::postgres_url().is_some() {
+        assert!(page.text.starts_with("Required C ++ Rust"));
+        assert!(!system.contains(instruction));
+    } else {
+        assert!(system.ends_with(instruction));
+        assert!(page.text.starts_with("Required\n• C++\nRust"));
+    }
+    let user = messages.iter().find(|m| m["role"] == "user").unwrap();
+    assert!(user["content"].as_str().unwrap().ends_with(&page.text));
 }
 
 #[laravel::test]

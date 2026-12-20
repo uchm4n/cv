@@ -755,6 +755,64 @@ async fn source_pipelines(source_id: i64) -> laravel::Result<Vec<Pipeline>> {
     Pipeline::query().filter(Pipeline::source_id.eq(source_id)).get().await
 }
 
+async fn mapped_payload(mapping: SourceMapping, body: &str) -> laravel::Result<serde_json::Value> {
+    let source = insert_source(base_url().as_str(), None, Some(mapping), None).await?;
+    let fetcher = FakeSourceFetcher::new(vec![Ok(source_fetch(body, "text/html"))]);
+    execute_fetch_source(&source, &fetcher, false).await?;
+    Ok(source_pipelines(source.id).await?.pop().unwrap().payload.unwrap())
+}
+
+#[laravel::test]
+async fn knowledge_capture_mapped_inline(_app: Application) -> laravel::Result<()> {
+    let body = r#"<div class="job-card"><h2><a href="/1">Dev</a></h2><p class="desc">Rust <strong>and</strong> Python, C<b>++</b></p></div>"#;
+    let mapping = html_mapping();
+    let replayed = replay(&mapping, body, &base_url());
+    assert_eq!(replayed[0].description.as_deref(), Some("Rust and Python, C ++"));
+    let payload = mapped_payload(mapping, body).await?;
+    let text = payload["description"].as_str().unwrap();
+    if app::testing::postgres_url().is_some() {
+        assert_eq!(text, "Rust and Python, C ++");
+    } else {
+        assert_eq!(text, "Rust and Python, C++");
+    }
+    assert_eq!(payload["raw_text"], text);
+    Ok(())
+}
+
+#[laravel::test]
+async fn knowledge_capture_keeps_all_mapped_descriptions(_app: Application) -> laravel::Result<()> {
+    let mut mapping = html_mapping();
+    mapping.fields.get_mut(&MappingField::Description).unwrap().many = true;
+    let body = r#"<div class="job-card"><h2><a href="/1">Dev</a></h2>
+                  <p class="desc">Required: Rust</p><p class="desc">Preferred: Go</p></div>"#;
+    let payload = mapped_payload(mapping, body).await?;
+    assert_eq!(payload["description"], "Required: Rust, Preferred: Go");
+    assert_eq!(payload["description_html"], "Required: Rust");
+    Ok(())
+}
+
+#[laravel::test]
+async fn knowledge_capture_keeps_boundaries_stripped_by_sanitization(_app: Application) -> laravel::Result<()> {
+    let body = r#"<div class="job-card"><h2><a href="/1">Dev</a></h2>
+                  <div class="desc"><h2>Required</h2>Rust<h2>Preferred</h2>Go</div></div>"#;
+    let payload = mapped_payload(html_mapping(), body).await?;
+    assert_eq!(payload["description"], "Required\nRust\nPreferred\nGo");
+    Ok(())
+}
+
+#[laravel::test]
+async fn knowledge_capture_mapped_preformatted_lines(_app: Application) -> laravel::Result<()> {
+    let body = "<div class='job-card'><h2><a href='/1'>Dev</a></h2>\
+                <div class='desc'><h3>Required</h3><pre>C<b>++</b>\nNode.<i>js</i></pre></div></div>";
+    let payload = mapped_payload(html_mapping(), body).await?;
+    if app::testing::postgres_url().is_some() {
+        assert_eq!(payload["description"], "Required\nC ++ Node. js");
+    } else {
+        assert_eq!(payload["description"], "Required\nC++\nNode.js");
+    }
+    Ok(())
+}
+
 #[laravel::test]
 async fn first_run_replays_stored_mapping_and_inserts_rows(_app: Application) -> laravel::Result<()> {
     let queue = queue::fake();

@@ -1,9 +1,10 @@
 use url::Url;
 
 use crate::models::{Cv, Evaluation, JobPayload};
-use crate::services::job_scan::ai::{AiClient, AiError, PageExtraction};
-use crate::services::job_scan::fetch::{FetchError, FetchedPage};
+use crate::services::job_scan::ai::{AiClient, AiError, EXTRACT_PROMPT, PageExtraction};
+use crate::services::job_scan::fetch::{FetchError, FetchedPage, structured_text};
 use crate::services::job_scan::fetcher::Fetcher;
+use crate::services::knowledge;
 
 #[allow(async_fn_in_trait)]
 pub trait JobSource {
@@ -30,11 +31,21 @@ impl WebJobSource {
 
 impl JobSource for WebJobSource {
     async fn fetch(&self, url: &Url) -> Result<FetchedPage, FetchError> {
-        self.fetcher.fetch(url).await
+        let mut page = self.fetcher.fetch(url).await?;
+        if knowledge::enabled().map_err(|error| FetchError::Request(error.to_string()))? {
+            preserve_structure(&mut page);
+        }
+        Ok(page)
     }
 
     async fn extract(&self, text: &str, source_url: &str) -> Result<PageExtraction, AiError> {
-        self.ai.extract_page(text, source_url).await
+        if !knowledge::enabled().map_err(|error| AiError::Request(error.to_string()))? {
+            return self.ai.extract_page(text, source_url).await;
+        }
+        let prompt = format!(
+            "{EXTRACT_PROMPT}\nPreserve the visible wording, headings, paragraphs and list boundaries in description."
+        );
+        self.ai.extract_with_prompt(text, source_url, &prompt).await
     }
 
     async fn score(&self, cv: &Cv, job: &JobPayload) -> Result<Evaluation, AiError> {
@@ -43,5 +54,33 @@ impl JobSource for WebJobSource {
 
     fn model_id(&self) -> &str {
         self.ai.model()
+    }
+}
+
+fn preserve_structure(page: &mut FetchedPage) {
+    if page.raw == page.text {
+        return;
+    }
+
+    // Browser text can include content missing from the captured DOM.
+    let rendered = structured_text(&page.raw);
+    let visible = |ch: &char| !ch.is_whitespace() && *ch != '•';
+    if rendered.chars().filter(visible).eq(page.text.chars().filter(visible)) {
+        page.text = rendered;
+    }
+}
+
+#[test]
+fn knowledge_capture_keeps_stabilized_browser_text() {
+    let text = "Required\nRust  and  C++\nPreferred\nGo";
+    for raw in [text, "<main><h2>Required</h2><p>Rust and C++</p></main>"] {
+        let mut page = FetchedPage {
+            final_url: Url::parse("https://example.com/frame").unwrap(),
+            text: text.into(),
+            raw: raw.into(),
+            content_type: "text/html".into(),
+        };
+        preserve_structure(&mut page);
+        assert_eq!(page.text, text);
     }
 }

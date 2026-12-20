@@ -6,7 +6,7 @@ pub use crate::services::ai::{
     AiClient, AiEffort, AiError, ProbeDetail, ProbeReason, ProbeReport, ProbeStatus, ai_pin_mismatch, current_ai_pin,
 };
 
-const EXTRACT_PROMPT: &str = include_str!("prompts/extract.md");
+pub(super) const EXTRACT_PROMPT: &str = include_str!("prompts/extract.md");
 const SCORE_PROMPT: &str = include_str!("prompts/score.md");
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -36,12 +36,21 @@ pub struct ExtractedJob<M = String> {
 
 impl AiClient {
     pub async fn extract_page(&self, text: &str, source_url: &str) -> Result<PageExtraction, AiError> {
-        let prompt = format!(
+        self.extract_with_prompt(text, source_url, EXTRACT_PROMPT).await
+    }
+
+    pub(super) async fn extract_with_prompt(
+        &self,
+        text: &str,
+        source_url: &str,
+        prompt: &str,
+    ) -> Result<PageExtraction, AiError> {
+        let page = format!(
             "POSTING URL: {source_url}\n\nPAGE TEXT:\n{}",
             truncate_chars(text, 60_000)
         );
 
-        let mut extraction: PageExtraction = self.generate(EXTRACT_PROMPT, prompt).await?;
+        let mut extraction: PageExtraction = self.generate(prompt, page).await?;
         validate_extraction(&mut extraction)?;
 
         Ok(extraction)

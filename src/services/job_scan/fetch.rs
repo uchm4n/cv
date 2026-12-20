@@ -2,9 +2,10 @@ use std::time::Duration;
 
 use ego_tree::NodeRef;
 use laravel::http::client;
-use scraper::{Html, Node, Selector};
+use scraper::{ElementRef, Html, Node, Selector};
 use url::Url;
 
+use crate::services::job_scan::mapping::{TextMode, formatted_text_of};
 use crate::services::job_scan::url::is_public_host;
 
 const MAX_BYTES: usize = 2_000_000;
@@ -148,19 +149,26 @@ pub async fn fetch_page(url: &Url) -> Result<FetchedPage, FetchError> {
 
 pub fn html_to_text(html: &str) -> String {
     let document = Html::parse_document(html);
-    let root = ["main", "article", "body"]
+    let mut text = String::new();
+    collect_text(*content_root(&document), &mut text);
+
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn structured_text(html: &str) -> String {
+    let document = Html::parse_document(html);
+    formatted_text_of(content_root(&document), TextMode::Structured)
+}
+
+fn content_root(document: &Html) -> ElementRef<'_> {
+    ["main", "article", "body"]
         .iter()
         .find_map(|selector| {
             Selector::parse(selector)
                 .ok()
                 .and_then(|selector| document.select(&selector).next())
         })
-        .unwrap_or_else(|| document.root_element());
-
-    let mut text = String::new();
-    collect_text(*root, &mut text);
-
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+        .unwrap_or_else(|| document.root_element())
 }
 
 fn collect_text(node: NodeRef<'_, Node>, text: &mut String) {

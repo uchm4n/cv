@@ -9,6 +9,7 @@ use url::Url;
 
 use crate::models::{FieldMapping, MappingField, MetadataDisplay, SourceKind, SourceMapping};
 use crate::services::job_scan::ai::ExtractedJob;
+use crate::services::job_scan::fetch::SKIPPED;
 use crate::support::rich_text::sanitize_description_html;
 
 const VOID_ELEMENTS: [&str; 14] = [
@@ -457,33 +458,44 @@ const BLOCK_TAGS: [&str; 16] = [
     "header",
 ];
 
-/// Plain text that keeps the paragraph/list structure readable: block
-/// boundaries become line breaks, list items get bullets.
-fn formatted_text_of(element: scraper::ElementRef<'_>) -> String {
+pub(super) enum TextMode {
+    Replay,
+    Structured,
+}
+
+/// Block boundaries become line breaks, list items get bullets. Replay
+/// retains its historical spacing between individual text nodes.
+pub(super) fn formatted_text_of(element: scraper::ElementRef<'_>, mode: TextMode) -> String {
     enum Work<'a> {
         Node(NodeRef<'a, Node>),
         Break,
     }
 
+    let skipped: &[&str] = match mode {
+        TextMode::Replay => &["script", "style", "noscript", "template", "svg"],
+        TextMode::Structured => &SKIPPED,
+    };
     let mut out = String::new();
     let mut stack = vec![Work::Node(*element)];
     while let Some(work) = stack.pop() {
         match work {
             Work::Break => out.push('\n'),
             Work::Node(node) => match node.value() {
+                Node::Text(text) if matches!(mode, TextMode::Structured) => out.push_str(text),
                 Node::Text(text) => {
                     out.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
                     out.push(' ');
                 }
                 Node::Element(el) => {
                     let name = el.name();
-                    if ["script", "style", "noscript", "template", "svg"].contains(&name) {
+                    if skipped.contains(&name) {
                         continue;
                     }
                     if name == "br" {
                         out.push('\n');
                     } else {
-                        let block = BLOCK_TAGS.contains(&name);
+                        let block = BLOCK_TAGS.contains(&name)
+                            || (matches!(mode, TextMode::Structured) && matches!(name, "main" | "td" | "th"));
                         if block {
                             out.push('\n');
                             stack.push(Work::Break);
@@ -499,11 +511,14 @@ fn formatted_text_of(element: scraper::ElementRef<'_>) -> String {
         }
     }
 
-    out.split('\n')
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let lines = out.lines().map(str::trim).filter(|line| !line.is_empty());
+    match mode {
+        TextMode::Replay => lines.collect::<Vec<_>>().join("\n"),
+        TextMode::Structured => lines
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
 }
 
 fn html_element_value(
@@ -514,7 +529,7 @@ fn html_element_value(
     if let Some(attr) = &field_mapping.attr {
         element.attr(attr.strip_prefix('@').unwrap_or(attr)).map(str::to_string)
     } else if field == MappingField::Description {
-        Some(formatted_text_of(element))
+        Some(formatted_text_of(element, TextMode::Replay))
     } else {
         let text: String = element.text().collect();
         Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -962,5 +977,5 @@ fn html_to_formatted_text(html: &str) -> String {
         return String::new();
     };
 
-    formatted_text_of(body)
+    formatted_text_of(body, TextMode::Replay)
 }
