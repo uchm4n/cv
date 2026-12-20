@@ -460,15 +460,7 @@ pub fn classify(catalog: &Catalog, job: &JobPayload, hints: &[Observation]) -> V
             entries.len() - 1
         });
         let passages = &mut entries[entry_index].passages;
-        if !passages.iter().any(|existing| {
-            existing.field == passage.field
-                && existing.span == passage.span
-                && existing.version == passage.version
-                && existing.intent == passage.intent
-                && existing.group == passage.group
-        }) {
-            passages.push(passage);
-        }
+        push_passage(passages, passage);
     }
 
     entries
@@ -1705,7 +1697,21 @@ fn technical_sense(
     }
 }
 
-fn aggregate_intent(passages: &[Passage]) -> Intent {
+pub fn same_passage(left: &Passage, right: &Passage) -> bool {
+    left.field == right.field
+        && left.span == right.span
+        && left.version == right.version
+        && left.intent == right.intent
+        && left.group == right.group
+}
+
+pub fn push_passage(passages: &mut Vec<Passage>, passage: Passage) {
+    if !passages.iter().any(|existing| same_passage(existing, &passage)) {
+        passages.push(passage);
+    }
+}
+
+pub fn aggregate_intent(passages: &[Passage]) -> Intent {
     if passages.is_empty() {
         return Intent::Mention;
     }
@@ -1743,7 +1749,7 @@ fn aggregate_intent(passages: &[Passage]) -> Intent {
     }
 }
 
-fn select_passages(passages: Vec<Passage>, aggregate: Intent) -> Vec<Passage> {
+pub fn select_passages(passages: Vec<Passage>, aggregate: Intent) -> Vec<Passage> {
     if passages.len() <= 5 {
         return passages;
     }

@@ -10,7 +10,7 @@ mod context;
 pub mod extraction;
 pub mod observations;
 mod tokens;
-pub use context::classify;
+pub use context::{aggregate_intent, classify, push_passage, same_passage, select_passages};
 pub use extraction::{EXTRACTION_CONTRACT, Prepared, fingerprint, prepare};
 pub use observations::ground;
 pub use tokens::{Field, Mention};

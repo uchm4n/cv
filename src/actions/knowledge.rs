@@ -8,7 +8,7 @@ use crate::models::{
     Pipeline, PipelineStatus, Scan, TopicEvidence, TopicStatus,
 };
 use crate::services::knowledge::extraction::{self, EXTRACTION_CONTRACT};
-use crate::services::knowledge::{Catalog, classify, key};
+use crate::services::knowledge::{Catalog, aggregate_intent, classify, key, push_passage, select_passages};
 
 struct FindingPlan {
     term: String,
@@ -90,7 +90,7 @@ pub async fn replace(
         let mut links: Vec<LinkPlan> = Vec::new();
         let mut by_topic: HashMap<i64, usize> = HashMap::new();
         for plan in plans {
-            let Some(topic) = resolve_topic(&plan.term, &plan.category).await? else {
+            let Some(topic) = resolve_topic(&plan.term, &plan.category, plan.intent).await? else {
                 continue;
             };
             if topic.status == TopicStatus::Dismissed {
@@ -152,10 +152,13 @@ async fn current_decisions(pipeline_id: i64) -> laravel::Result<HashMap<i64, Str
     Ok(rows.into_iter().collect())
 }
 
-async fn resolve_topic(term: &str, category: &str) -> laravel::Result<Option<KnowledgeTopic>> {
+async fn resolve_topic(term: &str, category: &str, intent: Intent) -> laravel::Result<Option<KnowledgeTopic>> {
     let alias_key = key(term);
     if let Some(alias) = KnowledgeTopicAlias::first_where(KnowledgeTopicAlias::key.eq(&alias_key)).await? {
         return KnowledgeTopic::find(alias.topic_id).await;
+    }
+    if intent == Intent::Mention {
+        return Ok(None);
     }
 
     let name = term.trim();
@@ -199,12 +202,8 @@ fn prepare_findings(findings: Vec<Finding>) -> Vec<FindingPlan> {
                 if passage.intent == Intent::Excluded && finding.intent != Intent::Review {
                     continue;
                 }
-                if passages.iter().any(|existing| same_passage(existing, &passage)) {
-                    continue;
-                }
-                passages.push(passage);
+                push_passage(&mut passages, passage);
             }
-            let passages = select_passages(passages, finding.intent);
             (!passages.is_empty()).then_some(FindingPlan {
                 term: finding.term,
                 category: finding.category,
@@ -215,82 +214,9 @@ fn prepare_findings(findings: Vec<Finding>) -> Vec<FindingPlan> {
         .collect()
 }
 
-fn same_passage(left: &Passage, right: &Passage) -> bool {
-    left.field == right.field
-        && left.span == right.span
-        && left.version == right.version
-        && left.intent == right.intent
-        && left.group == right.group
-}
-
-fn select_passages(passages: Vec<Passage>, intent: Intent) -> Vec<Passage> {
-    if passages.len() <= 5 {
-        return passages;
-    }
-
-    let priority = |passage_intent: Intent| -> u8 {
-        if passage_intent == intent {
-            0
-        } else {
-            match passage_intent {
-                Intent::Required => 1,
-                Intent::Alternative => 2,
-                Intent::Preferred => 3,
-                Intent::Responsibility => 4,
-                Intent::Review => 5,
-                Intent::Excluded => 6,
-                Intent::Mention => 7,
-            }
-        }
-    };
-    let mut order: Vec<usize> = (0..passages.len()).collect();
-    order.sort_by_key(|&index| (priority(passages[index].intent), index));
-    let mut selected: Vec<usize> = Vec::new();
-    let mut seen_intents: Vec<Intent> = Vec::new();
-    for &index in &order {
-        let passage_intent = passages[index].intent;
-        if selected.len() < 5 && !seen_intents.contains(&passage_intent) {
-            seen_intents.push(passage_intent);
-            selected.push(index);
-        }
-    }
-    for index in order {
-        if selected.len() == 5 {
-            break;
-        }
-        if !selected.contains(&index) {
-            selected.push(index);
-        }
-    }
-    selected.sort_unstable();
-    selected.into_iter().map(|index| passages[index].clone()).collect()
-}
-
 fn merge_link(link: &mut LinkPlan, plan: &FindingPlan) {
-    link.intent = merge_intent(link.intent, plan.intent);
     for passage in &plan.passages {
-        if !link.passages.iter().any(|existing| same_passage(existing, passage)) {
-            link.passages.push(passage.clone());
-        }
+        push_passage(&mut link.passages, passage.clone());
     }
-    link.passages = select_passages(std::mem::take(&mut link.passages), link.intent);
-}
-
-fn merge_intent(left: Intent, right: Intent) -> Intent {
-    if left == right {
-        return left;
-    }
-    if left == Intent::Review || right == Intent::Review {
-        return Intent::Review;
-    }
-    let rank = |intent: Intent| match intent {
-        Intent::Required => 0,
-        Intent::Alternative => 1,
-        Intent::Preferred => 2,
-        Intent::Responsibility => 3,
-        Intent::Excluded => 4,
-        Intent::Mention => 5,
-        Intent::Review => 6,
-    };
-    if rank(left) <= rank(right) { left } else { right }
+    link.intent = aggregate_intent(&link.passages);
 }

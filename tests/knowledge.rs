@@ -6,7 +6,9 @@ use app::models::{
 };
 use app::services::job_scan::ai::ScoreMode;
 use app::services::knowledge::extraction::{EXTRACTION_CONTRACT, fingerprint, prepare};
-use app::services::knowledge::{Catalog, Field, Mention, classify, enabled, key};
+use app::services::knowledge::{
+    Catalog, Field, Mention, aggregate_intent, classify, enabled, key, push_passage, select_passages,
+};
 use laravel::db;
 use laravel::model::{create, joined, update};
 use laravel::testing::prelude::*;
@@ -1651,6 +1653,106 @@ async fn knowledge_replace_retains_decisions_only_on_current_links(_app: Applica
     assert!(zero_extraction.complete);
     assert_eq!(zero_extraction.observations, Some(json!([])));
     Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_replace_does_not_suggest_unseen_mentions(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let benefits = knowledge_job(
+        Some("Platform Engineer"),
+        Some("Benefits:\n• Free yoga\n• Kubernetes training budget"),
+    );
+    let (pipeline, scan) = evaluated_job(&benefits, "https://example.org/jobs/mention-benefits").await?;
+    let observations = [Observation {
+        term: "Free yoga".into(),
+        category: "Other".into(),
+        intent: Intent::Mention,
+        evidence: "Free yoga".into(),
+    }];
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &benefits, Some(&observations), true).await?;
+    assert!(
+        KnowledgeTopic::query()
+            .filter(KnowledgeTopic::name.eq("Free yoga"))
+            .first()
+            .await?
+            .is_none()
+    );
+    assert!(
+        KnowledgeTopicAlias::first_where(KnowledgeTopicAlias::key.eq("free yoga"))
+            .await?
+            .is_none()
+    );
+    let kubernetes = catalog.lookup("Kubernetes").unwrap();
+    let kubernetes_link = link(&pipeline, kubernetes.id).await?.unwrap();
+    assert_eq!(kubernetes_link.join.intent, "mention");
+    assert_eq!(pipeline_link_count(pipeline.id).await?, 1);
+
+    let title_only = knowledge_job(Some("OpenTofu Engineer"), Some("Build reliable tools."));
+    let (title_pipeline, title_scan) = evaluated_job(&title_only, "https://example.org/jobs/mention-title").await?;
+    let title_observation = [Observation {
+        term: "OpenTofu".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Mention,
+        evidence: "OpenTofu".into(),
+    }];
+    knowledge_actions::replace(
+        &catalog,
+        &title_pipeline,
+        &title_scan,
+        &title_only,
+        Some(&title_observation),
+        true,
+    )
+    .await?;
+    assert!(
+        KnowledgeTopic::query()
+            .filter(KnowledgeTopic::name.eq("OpenTofu"))
+            .first()
+            .await?
+            .is_none()
+    );
+    assert_eq!(pipeline_link_count(title_pipeline.id).await?, 0);
+    Ok(())
+}
+
+#[test]
+fn knowledge_passage_rules_share_dedupe_selection_and_intent() {
+    let passage = |span: std::ops::Range<usize>, excerpt: &str, intent: Intent| Passage {
+        field: Field::Description,
+        excerpt: excerpt.to_string(),
+        span,
+        intent,
+        heading: None,
+        version: None,
+        group: None,
+    };
+
+    let mut passages = vec![passage(0..4, "Rust required", Intent::Required)];
+    push_passage(&mut passages, passage(0..4, "different excerpt", Intent::Required));
+    assert_eq!(passages.len(), 1);
+    push_passage(&mut passages, passage(5..9, "Preferred Rust", Intent::Preferred));
+    assert_eq!(passages.len(), 2);
+    assert_eq!(aggregate_intent(&passages), Intent::Required);
+
+    let conflicting = [
+        passage(0..5, "Rust", Intent::Required),
+        passage(6..11, "RUST", Intent::Excluded),
+    ];
+    assert_eq!(aggregate_intent(&conflicting), Intent::Review);
+
+    let many = vec![
+        passage(0..1, "preferred", Intent::Preferred),
+        passage(1..2, "required-a", Intent::Required),
+        passage(2..3, "required-b", Intent::Required),
+        passage(3..4, "alternative", Intent::Alternative),
+        passage(4..5, "responsibility", Intent::Responsibility),
+        passage(5..6, "mention", Intent::Mention),
+        passage(6..7, "excluded", Intent::Excluded),
+    ];
+    let selected = select_passages(many, Intent::Required);
+    assert_eq!(selected.len(), 5);
+    assert!(selected.iter().any(|p| p.excerpt == "required-a"));
+    assert!(selected.iter().any(|p| p.excerpt == "preferred"));
 }
 
 #[laravel::test(app = sqlite)]
