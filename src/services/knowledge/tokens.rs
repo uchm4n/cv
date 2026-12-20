@@ -1,0 +1,335 @@
+use std::collections::HashMap;
+use std::ops::Range;
+
+use unicode_normalization::char::is_combining_mark;
+
+use crate::models::{JobPayload, KnowledgeTopic};
+
+use super::{Catalog, key};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Title,
+    Description,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mention {
+    pub topic_id: i64,
+    pub field: Field,
+    pub span: Range<usize>,
+    pub version: Option<String>,
+    pub heading: Option<Range<usize>>,
+    pub clause: Range<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Candidate {
+    tokens: Vec<String>,
+    topic_id: i64,
+    versionable: bool,
+}
+
+pub(super) type Index = HashMap<String, Vec<Candidate>>;
+
+pub(super) fn build_index(aliases: &HashMap<String, i64>, topics: &HashMap<i64, KnowledgeTopic>) -> Index {
+    let mut index: Index = HashMap::new();
+    for (alias, topic_id) in aliases {
+        let tokens: Vec<String> = alias.split_whitespace().map(str::to_string).collect();
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        let versionable = topics.get(topic_id).is_some_and(|topic| {
+            matches!(
+                topic.category.as_str(),
+                "Languages" | "Frameworks and runtimes" | "Databases" | "Infrastructure"
+            )
+        });
+        index.entry(first.clone()).or_default().push(Candidate {
+            tokens,
+            topic_id: *topic_id,
+            versionable,
+        });
+    }
+    for candidates in index.values_mut() {
+        candidates.sort_by(|a, b| {
+            let a_len: usize = a.tokens.iter().map(String::len).sum();
+            let b_len: usize = b.tokens.iter().map(String::len).sum();
+            b.tokens.len().cmp(&a.tokens.len()).then_with(|| b_len.cmp(&a_len))
+        });
+    }
+    index
+}
+
+#[derive(Debug)]
+struct Token {
+    start: usize,
+    end: usize,
+    key: String,
+}
+
+fn is_word(ch: char) -> bool {
+    ch.is_alphanumeric() || is_combining_mark(ch)
+}
+
+fn tokenize(text: &str) -> Vec<Token> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut tokens = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        let (start, ch) = chars[at];
+        let next_is_word = chars.get(at + 1).is_some_and(|(_, next)| is_word(*next));
+        if !is_word(ch) && !(ch == '.' && next_is_word) {
+            at += 1;
+            continue;
+        }
+        at += 1;
+        while at < chars.len() {
+            let current = chars[at].1;
+            let continues = is_word(current)
+                || current == '+'
+                || current == '#'
+                || ((current == '.' || current == '/') && chars.get(at + 1).is_some_and(|(_, next)| is_word(*next)));
+            if !continues {
+                break;
+            }
+            at += 1;
+        }
+        let end = chars.get(at).map_or(text.len(), |(offset, _)| *offset);
+        let raw = &text[start..end];
+        tokens.push(Token {
+            start,
+            end,
+            key: key(raw),
+        });
+    }
+    tokens
+}
+
+fn horizontal_gap(text: &str, left_end: usize, right_start: usize) -> bool {
+    text[left_end..right_start]
+        .chars()
+        .all(|ch| ch.is_whitespace() && ch != '\n' && ch != '\r')
+}
+
+fn is_version(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn split_version_suffix(key: &str) -> Option<(&str, &str)> {
+    let bytes = key.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
+        start -= 1;
+    }
+    if start == bytes.len() {
+        return None;
+    }
+    let suffix = &key[start..];
+    let base = &key[..start];
+    (start > 0 && is_version(suffix)).then_some((base, suffix))
+}
+
+fn candidate_at<'a>(
+    index: &'a Index,
+    tokens: &[Token],
+    text: &str,
+    start: usize,
+    first_key: &str,
+) -> Option<(&'a Candidate, usize)> {
+    let candidates = index.get(first_key)?;
+    for candidate in candidates {
+        let Some(last) = start.checked_add(candidate.tokens.len() - 1) else {
+            continue;
+        };
+        if last >= tokens.len() {
+            continue;
+        }
+        let complete = (1..candidate.tokens.len()).all(|offset| {
+            let previous = &tokens[start + offset - 1];
+            let current = &tokens[start + offset];
+            current.key == candidate.tokens[offset] && horizontal_gap(text, previous.end, current.start)
+        });
+        if complete {
+            return Some((candidate, last));
+        }
+    }
+    None
+}
+
+fn clauses(text: &str, field: Field) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    if field == Field::Title {
+        if let Some(range) = trimmed_range(text, 0, text.len()) {
+            ranges.push(range);
+        }
+        return ranges;
+    }
+    let mut start = 0;
+    for (offset, ch) in text.char_indices() {
+        if matches!(ch, '\n' | '\r' | '•' | ';') {
+            if let Some(range) = trimmed_range(text, start, offset) {
+                ranges.push(range);
+            }
+            start = offset + ch.len_utf8();
+        }
+    }
+    if let Some(range) = trimmed_range(text, start, text.len()) {
+        ranges.push(range);
+    }
+    ranges
+}
+
+fn trimmed_range(text: &str, start: usize, end: usize) -> Option<Range<usize>> {
+    let slice = text.get(start..end)?;
+    let first = slice.char_indices().find(|(_, ch)| !ch.is_whitespace())?.0;
+    let last = slice
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| !ch.is_whitespace())
+        .map(|(offset, ch)| offset + ch.len_utf8())?;
+    Some(start + first..start + last)
+}
+
+struct Line {
+    range: Range<usize>,
+    is_bullet: bool,
+    heading: Option<Range<usize>>,
+}
+
+struct Context {
+    clauses: Vec<Range<usize>>,
+    lines: Vec<Line>,
+}
+
+fn context(text: &str, field: Field) -> Context {
+    let clauses = clauses(text, field);
+    if field == Field::Title {
+        return Context {
+            clauses,
+            lines: Vec::new(),
+        };
+    }
+
+    let mut raw_lines = Vec::new();
+    let mut start = 0;
+    for (offset, ch) in text.char_indices() {
+        if matches!(ch, '\n' | '\r') {
+            raw_lines.push((start, offset));
+            start = offset + ch.len_utf8();
+        }
+    }
+    raw_lines.push((start, text.len()));
+
+    let mut lines: Vec<Line> = raw_lines
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let range = trimmed_range(text, start, end)?;
+            let is_bullet = text[range.clone()].starts_with('•');
+            Some(Line {
+                range,
+                is_bullet,
+                heading: None,
+            })
+        })
+        .collect();
+
+    let mut current_heading = None;
+    for position in 0..lines.len() {
+        let ends_with_colon = text[lines[position].range.clone()].ends_with(':');
+        let followed_by_bullet = lines.get(position + 1).is_some_and(|next| next.is_bullet);
+        if !lines[position].is_bullet && (ends_with_colon || followed_by_bullet) {
+            current_heading = Some(lines[position].range.clone());
+        } else {
+            lines[position].heading = current_heading.clone();
+        }
+    }
+
+    Context { clauses, lines }
+}
+
+impl Context {
+    fn clause(&self, token: &Token) -> Range<usize> {
+        self.clauses
+            .iter()
+            .find(|range| range.start <= token.start && token.end <= range.end)
+            .cloned()
+            .unwrap_or(token.start..token.end)
+    }
+
+    fn heading(&self, token: &Token) -> Option<Range<usize>> {
+        self.lines
+            .iter()
+            .find(|line| line.range.start <= token.start && token.start < line.range.end)
+            .and_then(|line| line.heading.clone())
+    }
+}
+
+fn scan(catalog: &Catalog, field: Field, text: &str, mentions: &mut Vec<Mention>) {
+    let tokens = tokenize(text);
+    if tokens.is_empty() {
+        return;
+    }
+    let context = context(text, field);
+    let mut at = 0;
+    while at < tokens.len() {
+        let token = &tokens[at];
+        let mut found = candidate_at(&catalog.index, &tokens, text, at, &token.key)
+            .map(|(candidate, last)| (candidate, last, None));
+
+        if found.is_none()
+            && let Some((base, suffix)) = split_version_suffix(&token.key)
+            && let Some((candidate, last)) = candidate_at(&catalog.index, &tokens, text, at, base)
+            && candidate.versionable
+            && candidate.tokens.len() == 1
+        {
+            let raw_suffix = &text[token.end - suffix.len()..token.end];
+            found = Some((candidate, last, Some(raw_suffix.to_string())));
+        }
+
+        let Some((candidate, last, attached_version)) = found else {
+            at += 1;
+            continue;
+        };
+
+        let end = attached_version
+            .as_ref()
+            .map_or(tokens[last].end, |version| tokens[last].end - version.len());
+        let span = token.start..end;
+        let mut version = attached_version;
+        let mut consumed = last;
+        if version.is_none()
+            && candidate.versionable
+            && let Some(next) = tokens.get(last + 1)
+            && horizontal_gap(text, tokens[last].end, next.start)
+            && is_version(&next.key)
+        {
+            version = Some(text[next.start..next.end].to_string());
+            consumed = last + 1;
+        }
+
+        mentions.push(Mention {
+            topic_id: candidate.topic_id,
+            field,
+            span,
+            version,
+            heading: context.heading(token),
+            clause: context.clause(token),
+        });
+        at = consumed + 1;
+    }
+}
+
+pub(super) fn mentions(catalog: &Catalog, job: &JobPayload) -> Vec<Mention> {
+    let mut mentions = Vec::new();
+    if let Some(title) = job.title.as_deref() {
+        scan(catalog, Field::Title, title, &mut mentions);
+    }
+    if let Some(description) = job.description.as_deref() {
+        scan(catalog, Field::Description, description, &mut mentions);
+    }
+    mentions
+}

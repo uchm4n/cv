@@ -4,7 +4,10 @@ use std::hash::Hash;
 use laravel::db;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::models::{KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation};
+use crate::models::{JobPayload, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation};
+
+mod tokens;
+pub use tokens::{Field, Mention};
 
 pub fn enabled() -> laravel::Result<bool> {
     Ok(db::default_connection()?.driver() == db::Driver::Sqlite)
@@ -25,6 +28,7 @@ pub fn key(text: &str) -> String {
 pub struct Catalog {
     topics: HashMap<i64, KnowledgeTopic>,
     aliases: HashMap<String, i64>,
+    index: tokens::Index,
 }
 
 impl Catalog {
@@ -44,11 +48,16 @@ impl Catalog {
             .into_iter()
             .map(|alias| (alias.key, alias.topic_id))
             .collect();
-        Ok(Self { topics, aliases })
+        let index = tokens::build_index(&aliases, &topics);
+        Ok(Self { topics, aliases, index })
     }
 
     pub fn lookup(&self, spelling: &str) -> Option<&KnowledgeTopic> {
         self.topics.get(self.aliases.get(&key(spelling))?)
+    }
+
+    pub fn mentions(&self, job: &JobPayload) -> Vec<Mention> {
+        tokens::mentions(self, job)
     }
 }
 
