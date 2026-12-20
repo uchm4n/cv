@@ -6,9 +6,9 @@ use std::time::Duration;
 use aisdk::core::tools::{Tool, ToolContext, ToolExecute};
 use aisdk::core::{LanguageModelStreamChunkType, Message, UserMessage};
 use app::config::services::{Ai, AiProtocol, AiProvider};
-use app::models::{Cv, CvType, Evaluation, Intent, JobPayload, PageType};
+use app::models::{Cv, CvType, Evaluation, Intent, JobPayload, Observation, PageType};
 use app::services::job_scan::ai::{AiClient, AiError, ProbeReason, ProbeStatus, ScoredJob};
-use app::services::knowledge::ground;
+use app::services::knowledge::{Catalog, classify, ground};
 use futures::StreamExt;
 use laravel::testing::prelude::*;
 use serde_json::json;
@@ -905,6 +905,21 @@ async fn knowledge_score_rejects_false_evidence(_app: Application) -> laravel::R
     assert_eq!(obs, Some(vec![]));
     assert!(!complete);
 
+    let category_64 = "c".repeat(64);
+    let (obs, complete) = ground(
+        &job,
+        Some(&json!([{
+            "term": "Rust",
+            "category": category_64,
+            "intent": "required",
+            "evidence": "Rust required."
+        }])),
+    );
+    let obs = obs.unwrap();
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].category, "Other");
+    assert!(complete);
+
     let (obs, complete) = ground(
         &job,
         Some(&json!([{
@@ -987,6 +1002,85 @@ async fn knowledge_score_repeated_quote(_app: Application) -> laravel::Result<()
     assert!(!reply.complete);
     assert_eq!(reply.evaluation.score, 4.2);
     Ok(())
+}
+
+#[test]
+fn knowledge_ground_reconciles_single_occurrence_context() {
+    let job = knowledge_job("Platform Engineer", "No Go required.");
+    let (observations, complete) = ground(
+        &job,
+        Some(&json!([{
+            "term": "Go",
+            "category": "Languages",
+            "intent": "required",
+            "evidence": "No Go required."
+        }])),
+    );
+    let observations = observations.unwrap();
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].intent, Intent::Excluded);
+    assert!(complete);
+
+    let job = knowledge_job("Platform Engineer", "Required:\n• OpenTofu");
+    let (observations, complete) = ground(
+        &job,
+        Some(&json!([{
+            "term": "OpenTofu",
+            "category": "Infrastructure",
+            "intent": "required",
+            "evidence": "OpenTofu"
+        }])),
+    );
+    let observations = observations.unwrap();
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].intent, Intent::Required);
+    assert!(complete);
+
+    let job = knowledge_job("Platform Engineer", "Required:\n• Rust");
+    let (observations, complete) = ground(
+        &job,
+        Some(&json!([{
+            "term": "Rust",
+            "category": "Languages",
+            "intent": "preferred",
+            "evidence": "Rust"
+        }])),
+    );
+    let observations = observations.unwrap();
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].intent, Intent::Review);
+    assert!(complete);
+}
+
+#[test]
+fn knowledge_ground_and_classify_share_exclusion_sections() {
+    for heading in ["No longer used:", "No longer required:", "Obsolete:", "Not used:"] {
+        let description = format!("{heading}\n• Docker");
+        let job = knowledge_job("Platform Engineer", &description);
+        let (observations, complete) = ground(
+            &job,
+            Some(&json!([{
+                "term": "Docker",
+                "category": "Infrastructure",
+                "intent": "required",
+                "evidence": "Docker"
+            }])),
+        );
+        let observations = observations.unwrap();
+        assert_eq!(observations.len(), 1, "{heading}");
+        assert_eq!(observations[0].intent, Intent::Excluded, "{heading}");
+        assert!(complete, "{heading}");
+
+        let hint = Observation {
+            term: "Docker".into(),
+            category: "Infrastructure".into(),
+            intent: Intent::Required,
+            evidence: "Docker".into(),
+        };
+        let findings = classify(&Catalog::default(), &job, &[hint]);
+        let docker = findings.iter().find(|finding| finding.term == "Docker").unwrap();
+        assert_eq!(docker.intent, Intent::Excluded, "{heading}");
+    }
 }
 
 #[laravel::test]

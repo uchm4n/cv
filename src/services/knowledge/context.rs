@@ -549,7 +549,7 @@ fn valid_observation(observation: &Observation) -> Option<(&str, &str, &str)> {
     Some((term, category, evidence))
 }
 
-fn canonical_category(category: &str) -> String {
+pub(super) fn canonical_category(category: &str) -> String {
     let normalized = key(category);
     if normalized.is_empty() {
         return "Other".to_string();
@@ -1235,29 +1235,45 @@ fn contains_sequence(words: &[&str], phrase: &[&str]) -> bool {
     })
 }
 
-fn ends_with(words: &[&str], phrase: &[&str]) -> bool {
-    words.len() >= phrase.len()
-        && words[words.len() - phrase.len()..]
+fn sequence_range(words: &[&Word], phrase: &[&str]) -> Option<Range<usize>> {
+    if phrase.is_empty() || words.len() < phrase.len() {
+        return None;
+    }
+    (0..=words.len() - phrase.len()).find_map(|start| {
+        phrase
             .iter()
-            .zip(phrase)
-            .all(|(word, part)| word == part)
+            .enumerate()
+            .all(|(offset, part)| words[start + offset].text == *part)
+            .then(|| words[start].start..words[start + phrase.len() - 1].end)
+    })
 }
 
-fn starts_with(words: &[&str], phrase: &[&str]) -> bool {
-    words.len() >= phrase.len() && words.iter().zip(phrase).all(|(word, part)| word == part)
+fn prefix_range(words: &[&Word], phrase: &[&str]) -> Option<Range<usize>> {
+    if phrase.is_empty() || words.len() < phrase.len() {
+        return None;
+    }
+    words
+        .iter()
+        .zip(phrase)
+        .all(|(word, part)| word.text == *part)
+        .then(|| words[0].start..words[phrase.len() - 1].end)
 }
 
-fn historical_cue(words: &[Word], unit: &Range<usize>) -> bool {
-    let before: Vec<&str> = words
+fn suffix_range(words: &[&Word], phrase: &[&str]) -> Option<Range<usize>> {
+    if phrase.is_empty() || words.len() < phrase.len() {
+        return None;
+    }
+    let start = words.len() - phrase.len();
+    words[start..]
         .iter()
-        .filter(|word| word.end <= unit.start)
-        .map(|word| word.text.as_str())
-        .collect();
-    let after: Vec<&str> = words
-        .iter()
-        .filter(|word| word.start >= unit.end)
-        .map(|word| word.text.as_str())
-        .collect();
+        .zip(phrase)
+        .all(|(word, part)| word.text == *part)
+        .then(|| words[start].start..words[words.len() - 1].end)
+}
+
+fn historical_cue_range(words: &[Word], unit: &Range<usize>) -> Option<Range<usize>> {
+    let before: Vec<&Word> = words.iter().filter(|word| word.end <= unit.start).collect();
+    let after: Vec<&Word> = words.iter().filter(|word| word.start >= unit.end).collect();
 
     const BEFORE: &[&[&str]] = &[
         &["migrated", "away", "from"],
@@ -1283,12 +1299,14 @@ fn historical_cue(words: &[Word], unit: &Range<usize>) -> bool {
         &["phased", "out"],
         &["phasing", "out"],
     ];
-    if BEFORE.iter().any(|phrase| ends_with(&before, phrase)) {
-        return true;
+    for phrase in BEFORE {
+        if let Some(range) = suffix_range(&before, phrase) {
+            return Some(range);
+        }
     }
     let tail_start = before.len().saturating_sub(5);
-    if contains_sequence(&before[tail_start..], &["no", "longer"]) {
-        return true;
+    if let Some(range) = sequence_range(&before[tail_start..], &["no", "longer"]) {
+        return Some(range);
     }
 
     const AFTER: &[&[&str]] = &[
@@ -1306,20 +1324,16 @@ fn historical_cue(words: &[Word], unit: &Range<usize>) -> bool {
         &["will", "be", "removed"],
         &["to", "be", "deprecated"],
     ];
-    AFTER.iter().any(|phrase| starts_with(&after, phrase))
+    AFTER.iter().find_map(|phrase| prefix_range(&after, phrase))
 }
 
-fn negation_cue(words: &[Word], unit: &Range<usize>) -> bool {
-    let before: Vec<&str> = words
-        .iter()
-        .filter(|word| word.end <= unit.start)
-        .map(|word| word.text.as_str())
-        .collect();
-    let after: Vec<&str> = words
-        .iter()
-        .filter(|word| word.start >= unit.end)
-        .map(|word| word.text.as_str())
-        .collect();
+fn historical_cue(words: &[Word], unit: &Range<usize>) -> bool {
+    historical_cue_range(words, unit).is_some()
+}
+
+fn negation_cue_range(words: &[Word], unit: &Range<usize>) -> Option<Range<usize>> {
+    let before: Vec<&Word> = words.iter().filter(|word| word.end <= unit.start).collect();
+    let after: Vec<&Word> = words.iter().filter(|word| word.start >= unit.end).collect();
     let before_tail = &before[before.len().saturating_sub(6)..];
     let after_head = &after[..after.len().min(7)];
 
@@ -1348,16 +1362,18 @@ fn negation_cue(words: &[Word], unit: &Range<usize>) -> bool {
         &["no", "longer", "required"],
         &["no", "longer", "needed"],
     ];
-    if AFTER.iter().any(|phrase| contains_sequence(after_head, phrase)) {
-        return true;
+    if let Some(range) = AFTER.iter().find_map(|phrase| sequence_range(after_head, phrase)) {
+        return Some(range);
     }
 
-    if contains_sequence(before_tail, &["not", "only"]) || contains_sequence(before_tail, &["no", "doubt"]) {
-        return false;
+    if sequence_range(before_tail, &["not", "only"]).is_some()
+        || sequence_range(before_tail, &["no", "doubt"]).is_some()
+    {
+        return None;
     }
-    before_tail.iter().any(|word| {
+    before_tail.iter().rev().find_map(|word| {
         matches!(
-            *word,
+            word.text.as_str(),
             "no" | "not"
                 | "without"
                 | "never"
@@ -1373,7 +1389,35 @@ fn negation_cue(words: &[Word], unit: &Range<usize>) -> bool {
                 | "doesnt"
                 | "isnt"
         )
+        .then(|| word.start..word.end)
     })
+}
+
+fn negation_cue(words: &[Word], unit: &Range<usize>) -> bool {
+    negation_cue_range(words, unit).is_some()
+}
+
+pub(super) fn exclusion_cue_spans(text: &str, field: Field, term_span: &Range<usize>) -> Vec<Range<usize>> {
+    let context = FieldContext::new(text, field);
+    let sentence = context.sentence_at(term_span);
+    let sentence_text = &text[sentence.clone()];
+    let term_relative = term_span.start - sentence.start..term_span.end - sentence.start;
+    let sentence_words = words(sentence_text);
+    let (segment_start, segment_end) = segment_bounds(sentence_text, &term_relative, &sentence_words);
+    let segment_words = words(&sentence_text[segment_start..segment_end]);
+    let unit = term_relative.start - segment_start..term_relative.end - segment_start;
+    let mut spans = Vec::new();
+    for range in [
+        historical_cue_range(&segment_words, &unit),
+        negation_cue_range(&segment_words, &unit),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let offset = sentence.start + segment_start;
+        spans.push(offset + range.start..offset + range.end);
+    }
+    spans
 }
 
 fn technical_sense(
@@ -1868,9 +1912,17 @@ fn semantic_section(label: &str) -> Option<SectionKind> {
         "legacy stack",
         "old stack",
         "deprecated",
+        "obsolete",
+        "phased out",
         "what we re moving away from",
         "not required",
+        "not used",
+        "not needed",
         "no longer using",
+        "no longer used",
+        "no longer required",
+        "no longer needed",
+        "no longer",
     ];
 
     if has(EXCLUDED) {
@@ -2066,13 +2118,13 @@ fn trimmed_range(text: &str, start: usize, end: usize) -> Option<Range<usize>> {
     Some(start + first..start + last)
 }
 
-struct Atom {
+pub(super) struct Atom {
     key: String,
-    start: usize,
-    end: usize,
+    pub(super) start: usize,
+    pub(super) end: usize,
 }
 
-fn atoms(text: &str) -> Vec<Atom> {
+pub(super) fn atoms(text: &str) -> Vec<Atom> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut result = Vec::new();
     let mut at = 0;
@@ -2122,7 +2174,7 @@ fn is_word(ch: char) -> bool {
     ch.is_alphanumeric() || is_combining_mark(ch)
 }
 
-fn find_atoms(haystack: &[Atom], needle: &[Atom]) -> Vec<usize> {
+pub(super) fn find_atoms(haystack: &[Atom], needle: &[Atom]) -> Vec<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return Vec::new();
     }
