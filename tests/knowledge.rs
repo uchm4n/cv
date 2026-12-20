@@ -3060,6 +3060,96 @@ async fn knowledge_pages_counts(app: Application) -> laravel::Result<()> {
         .await;
     let page = show_response.assert_ok().assert_inertia();
     assert_eq!(page.page().component.as_str(), "admin/Knowledge/Show");
+    let nav = |page: &laravel::inertia::AssertablePage| -> Vec<(String, u64)> {
+        page.page().props["navigation"]["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|category| category["name"] == "Languages")
+            .unwrap()["topics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|topic| Some((topic["name"].as_str()?.to_string(), topic["postings"].as_u64()?)))
+            .collect()
+    };
+    let index_page = app
+        .get("/admin/knowledge-vault")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let show_page = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let filtered_page = app
+        .get("/admin/knowledge-vault?company=ACME&role=backend")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let suggestions_page = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let searched_page = app
+        .get("/admin/knowledge-vault?q=go&category=Infrastructure")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let category_names: Vec<_> = index_page.page().props["navigation"]["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|category| category["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        category_names,
+        [
+            "Languages",
+            "Frameworks and runtimes",
+            "Databases",
+            "Infrastructure",
+            "Engineering practices",
+            "Professional skills"
+        ]
+    );
+    let expected = |rust: u64, go: u64| -> Vec<(String, u64)> {
+        let mut rows = vec![
+            ("Rust", rust),
+            ("Go", go),
+            ("Async programming", 0),
+            ("C", 0),
+            ("C#", 0),
+            ("C++", 0),
+            ("Java", 0),
+            ("JavaScript", 0),
+            ("Lifetimes", 0),
+            ("Ownership", 0),
+            ("Python", 0),
+            ("Python fundamentals", 0),
+            ("R", 0),
+        ];
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        rows.into_iter()
+            .map(|(name, count)| (name.to_string(), count))
+            .collect()
+    };
+    for (page, expected) in [
+        (&index_page, expected(3, 1)),
+        (&show_page, expected(3, 1)),
+        (&filtered_page, expected(1, 0)),
+        (&suggestions_page, expected(3, 1)),
+        (&searched_page, expected(3, 1)),
+    ] {
+        assert_eq!(nav(page), expected);
+    }
     page.equals("topic.name", "Rust")
         .equals("topic.counts.postings", 3)
         .equals("topic.counts.companies", 2)
@@ -3097,6 +3187,7 @@ async fn knowledge_pages_counts(app: Application) -> laravel::Result<()> {
         .equals("evidence.0.company", "Acme")
         .equals("evidence.0.title", "Backend Engineer")
         .equals("evidence.0.intent", "required");
+    assert_eq!(nav(&filtered_show), expected(1, 0));
 
     let missing_company = job_with_company(None, Some("Backend Engineer"), Some("Rust required."));
     indexed_job(

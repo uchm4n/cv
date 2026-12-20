@@ -121,14 +121,14 @@ interface SubjectNavigationProps {
 
 function subjectLinkClass(active: boolean) {
     return cn(
-        'block rounded-r-md border-l-2 py-1 pr-2 pl-3 text-sm leading-5 transition-colors',
+        'flex items-center justify-between gap-2 rounded-r-md border-l-2 py-1 pr-2 pl-3 text-sm leading-5 transition-colors',
         active
             ? 'border-vault-rule bg-vault-callout/70 font-semibold text-vault-link'
             : 'border-transparent text-foreground/80 hover:border-vault-rule/50 hover:text-vault-link',
     );
 }
 
-function SubjectNavigation({
+export function SubjectNavigation({
     navigation,
     filters,
     pending_count,
@@ -249,9 +249,20 @@ function SubjectNavigation({
                                                 includeQ: false,
                                             })}
                                             aria-current={active ? 'page' : undefined}
+                                            aria-label={`${topic.name} (${topic.postings} ${topic.postings === 1 ? 'posting' : 'postings'})`}
                                             className={subjectLinkClass(active)}
                                         >
-                                            {topic.name}
+                                            <span>{topic.name}</span>
+                                            <span
+                                                aria-hidden="true"
+                                                title={`${topic.postings} ${topic.postings === 1 ? 'posting' : 'postings'}`}
+                                                className={cn(
+                                                    'shrink-0 text-xs tabular-nums text-muted-foreground',
+                                                    topic.postings === 0 && 'opacity-60',
+                                                )}
+                                            >
+                                                ({topic.postings})
+                                            </span>
                                         </Link>
                                     </li>
                                 );

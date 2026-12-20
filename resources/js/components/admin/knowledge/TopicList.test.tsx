@@ -1,9 +1,9 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vite-plus/test';
 
-import type { KnowledgeFilters, Pagination, TopicCounts, TopicSummary } from '@/types';
+import type { KnowledgeFilters, Navigation, Pagination, TopicCounts, TopicSummary } from '@/types';
 
-import { KnowledgePagination } from './GuideLayout';
+import { KnowledgePagination, SubjectNavigation } from './GuideLayout';
 import TopicList from './TopicList';
 import { knowledgeHref } from './types';
 
@@ -26,6 +26,45 @@ function topic(overrides: Partial<TopicSummary> = {}): TopicSummary {
         counts,
     };
 }
+
+describe('SubjectNavigation counts', () => {
+    const navigation: Navigation = {
+        categories: [
+            {
+                name: 'Languages',
+                topics: [
+                    { id: 1, name: 'Rust', postings: 3 },
+                    { id: 2, name: 'Go', postings: 0 },
+                ],
+            },
+        ],
+    };
+
+    it('shows right-aligned posting counters and mutes zero-demand subjects', () => {
+        const html = renderToStaticMarkup(
+            <SubjectNavigation
+                navigation={navigation}
+                filters={{ q: '', category: '', company: 'ACME', role: '', scope: 'demand' }}
+                pending_count={0}
+                idPrefix="test"
+                isIndex={false}
+                isSuggestions={false}
+                activeTopicId={null}
+                chapters={[]}
+                activeChapterId={null}
+            />,
+        );
+
+        expect(html).toContain('Languages');
+        expect(html).toContain('(2)');
+        expect(html).toContain('aria-label="Rust (3 postings)"');
+        expect(html).toContain('aria-label="Go (0 postings)"');
+        expect(html).toMatch(/justify-between gap-2[^>]*><span>Rust<\/span><span[^>]*>\(3\)/);
+        expect(html).toMatch(/opacity-60[^>]*>\(0\)/);
+        expect(html).toContain('company=ACME');
+        expect(html).not.toContain('category=Languages');
+    });
+});
 
 describe('TopicList', () => {
     it('renders linked topic rows with demand and classification counts', () => {

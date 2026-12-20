@@ -495,6 +495,7 @@ export interface KnowledgeFilters {
 export interface NavigationTopic {
     id: number;
     name: string;
+    postings: number;
 }
 
 export interface NavigationCategory {

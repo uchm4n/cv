@@ -60,6 +60,7 @@ pub struct NavigationCategory {
 pub struct NavigationTopic {
     pub id: i64,
     pub name: String,
+    pub postings: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -315,6 +316,7 @@ struct NavigationRow {
     id: i64,
     name: String,
     category: String,
+    postings: i64,
 }
 
 #[derive(db::FromRow)]
@@ -384,34 +386,38 @@ fn live_links() -> db::Builder {
         .filter(db::col("knowledge_extractions.contract").eq(EXTRACTION_CONTRACT))
 }
 
-fn eligible_links(filters: &NormalizedFilters, topic_id: Option<i64>) -> db::Builder {
+fn demand_links(filters: &NormalizedFilters) -> db::Builder {
     let mut query = live_links()
-        .select((
-            "knowledge_topic_pipeline.topic_id",
-            "knowledge_topic_pipeline.pipeline_id",
-            "knowledge_topic_pipeline.passages",
-            db::raw!("coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent)")
-                .alias("effective_intent"),
-            "knowledge_extractions.company",
-            "knowledge_extractions.title",
-            "knowledge_extractions.company_key",
-            "scans.evaluated_at",
-            db::raw!("json_extract(pipelines.payload, '$.title')").alias("job_title"),
-            db::raw!("json_extract(pipelines.payload, '$.description')").alias("job_description"),
-        ))
         .filter(db::col("knowledge_topics.status").eq("accepted"))
         .filter(db::raw!(
             "coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) in ('required', 'alternative', 'preferred', 'responsibility')"
         ));
-    query = apply_topic_filters(query, filters);
-    if let Some(topic_id) = topic_id {
-        query = query.filter(db::col("knowledge_topic_pipeline.topic_id").eq(topic_id));
-    }
     if let Some(company_key) = &filters.company_key {
         query = query.filter(db::col("knowledge_extractions.company_key").eq(company_key));
     }
     if let Some(role_key) = &filters.role_key {
         query = query.filter(db::raw!("instr(knowledge_extractions.title_key, {role_key}) > 0"));
+    }
+    query
+}
+
+fn eligible_links(filters: &NormalizedFilters, topic_id: Option<i64>) -> db::Builder {
+    let mut query = demand_links(filters).select((
+        "knowledge_topic_pipeline.topic_id",
+        "knowledge_topic_pipeline.pipeline_id",
+        "knowledge_topic_pipeline.passages",
+        db::raw!("coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent)")
+            .alias("effective_intent"),
+        "knowledge_extractions.company",
+        "knowledge_extractions.title",
+        "knowledge_extractions.company_key",
+        "scans.evaluated_at",
+        db::raw!("json_extract(pipelines.payload, '$.title')").alias("job_title"),
+        db::raw!("json_extract(pipelines.payload, '$.description')").alias("job_description"),
+    ));
+    query = apply_topic_filters(query, filters);
+    if let Some(topic_id) = topic_id {
+        query = query.filter(db::col("knowledge_topic_pipeline.topic_id").eq(topic_id));
     }
     query
 }
@@ -470,30 +476,50 @@ async fn pending_count() -> laravel::Result<u64> {
     Ok(pending + disputes)
 }
 
-async fn navigation() -> laravel::Result<Navigation> {
+async fn navigation(filters: &NormalizedFilters) -> laravel::Result<Navigation> {
+    let eligible = demand_links(filters).select((
+        "knowledge_topic_pipeline.topic_id",
+        "knowledge_topic_pipeline.pipeline_id",
+    ));
     let rows: Vec<NavigationRow> = db::table("knowledge_topics")
-        .select(["id", "name", "category"])
-        .filter(db::col("status").eq("accepted"))
-        .order_by(db::col("id").asc())
+        .left_join(
+            db::sub(eligible, "e"),
+            db::col("e.topic_id").eq(db::col("knowledge_topics.id")),
+        )
+        .select((
+            "knowledge_topics.id",
+            "knowledge_topics.name",
+            "knowledge_topics.category",
+            db::raw!("count(e.pipeline_id)").alias("postings"),
+        ))
+        .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .group_by([
+            "knowledge_topics.id",
+            "knowledge_topics.name",
+            "knowledge_topics.category",
+        ])
+        .order_by(db::raw!("count(e.pipeline_id)").desc())
+        .order_by(db::raw!("lower(knowledge_topics.name)").asc())
+        .order_by(db::col("knowledge_topics.id").asc())
         .get()
         .await?;
     let mut categories: Vec<NavigationCategory> = Vec::new();
     for row in rows {
+        let topic = NavigationTopic {
+            id: row.id,
+            name: row.name,
+            postings: row.postings.max(0) as u64,
+        };
         if let Some(category) = categories.iter_mut().find(|category| category.name == row.category) {
-            category.topics.push(NavigationTopic {
-                id: row.id,
-                name: row.name,
-            });
+            category.topics.push(topic);
         } else {
             categories.push(NavigationCategory {
                 name: row.category,
-                topics: vec![NavigationTopic {
-                    id: row.id,
-                    name: row.name,
-                }],
+                topics: vec![topic],
             });
         }
     }
+    categories.sort_by_key(|category| category.topics.iter().map(|topic| topic.id).min());
     Ok(Navigation { categories })
 }
 
@@ -517,7 +543,7 @@ pub async fn index(query: &KnowledgeQuery) -> laravel::Result<IndexPage> {
     let page = query.page.max(1);
     let remaining = remaining().await?;
     let pending_count = pending_count().await?;
-    let navigation = navigation().await?;
+    let navigation = navigation(&filters).await?;
 
     let eligible = eligible_links(&filters, None);
     let mut index = db::table("knowledge_topics")
@@ -684,7 +710,7 @@ pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Opti
     };
     let remaining = remaining().await?;
     let pending_count = pending_count().await?;
-    let navigation = navigation().await?;
+    let navigation = navigation(&filters).await?;
 
     let rows: Vec<EvidenceLinkRow> = eligible_links(&filters, Some(topic_id))
         .order_by(db::col("scans.evaluated_at").desc())
@@ -890,7 +916,7 @@ fn display_chapter_state(
 }
 
 async fn paths_for(topic_id: i64) -> laravel::Result<Vec<Vec<TopicLink>>> {
-    let topics: Vec<NavigationRow> = db::table("knowledge_topics")
+    let topics: Vec<TopicBasicRow> = db::table("knowledge_topics")
         .select(["id", "name", "category"])
         .filter(db::col("status").eq("accepted"))
         .get()
@@ -961,7 +987,7 @@ pub async fn suggestions(query: &KnowledgeQuery) -> laravel::Result<SuggestionsP
     let page = query.page.max(1);
     let dispute_page = query.dispute_page.max(1);
     let remaining = remaining().await?;
-    let navigation = navigation().await?;
+    let navigation = navigation(&filters).await?;
 
     let pending_rows: Vec<SourceLinkRow> = pending_sources().get().await?;
     let pending_topics: HashMap<i64, (String, String)> = pending_rows
