@@ -3302,6 +3302,17 @@ fn knowledge_workspace_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     let restored_votes = effective_votes(restored);
     assert_eq!(restored_votes, original_votes);
     assert_eq!(logical_links(restored), original_links);
+    let extractions = |path: &Path| -> rusqlite::Result<Vec<String>> {
+        dest_open(path)
+            .prepare(
+                "SELECT json_array(p.url, e.observations, e.complete, e.company, e.title) \
+                 FROM knowledge_extractions e JOIN pipelines p ON p.id = e.pipeline_id \
+                 WHERE p.status = 'evaluated' AND e.contract = 1 ORDER BY p.url",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    };
+    assert_eq!(extractions(restored)?, extractions(&source_db)?);
     assert_eq!(
         scalar_i64(restored, "SELECT COUNT(*) FROM knowledge_topic_pipeline"),
         4,
@@ -3545,6 +3556,19 @@ async fn knowledge_workspace_legacy_and_tampering() -> Result<(), Box<dyn std::e
     let settings_before = sha256_hex(&std::fs::read(tamper.paths.config.join("settings.json"))?);
 
     let mut forged = valid_v2_records();
+    let mut passage = serde_json::to_value(&forged.knowledge.as_ref().unwrap().links[0].passages[0])?;
+    passage["unexpected"] = serde_json::Value::Bool(true);
+    assert!(serde_json::from_value::<Passage>(passage).is_err());
+    for heading in [true, false] {
+        let mut invalid = valid_v2_records();
+        let passage = &mut invalid.knowledge.as_mut().unwrap().links[0].passages[0];
+        if heading {
+            passage.heading = Some(0..0);
+        } else {
+            passage.group = Some(0..0);
+        }
+        assert!(knowledge::validate(&invalid, 2).is_err());
+    }
     forged.knowledge.as_mut().expect("vault").links[0].passages[0].excerpt = "Forged excerpt".into();
     let forged_path = write_archive(dir.path(), "forged-v2.zip", &forged, &ok_files(), |_| {});
     assert!(restore::inspect(&forged_path).is_err());

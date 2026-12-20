@@ -93,6 +93,9 @@ pub async fn replace(
     observations: Option<&[Observation]>,
     complete: bool,
 ) -> laravel::Result<()> {
+    if !crate::services::knowledge::enabled()? {
+        return Ok(());
+    }
     let (observations, complete) = validate_observations(job, observations, complete)?;
     let plans = prepare_findings(classify(catalog, job, observations.as_deref().unwrap_or(&[])));
     let stored_observations = observations.map(serde_json::to_value).transpose()?;

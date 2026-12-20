@@ -1897,6 +1897,9 @@ async fn knowledge_postgres_disabled(_app: Application) -> laravel::Result<()> {
         return Ok(());
     }
     assert!(!enabled()?);
+    let job = knowledge_job(None, Some("Rust required."));
+    let (pipeline, scan) = evaluated_job(&job, "https://example.org/disabled").await?;
+    knowledge_actions::replace(&Catalog::default(), &pipeline, &scan, &job, None, false).await?;
     let vault_table_count: i64 = db::query!(
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() AND starts_with(table_name, 'knowledge_')"
     )
@@ -3748,13 +3751,11 @@ async fn knowledge_pages_independent_dispute_pagination(app: Application) -> lar
     Ok(())
 }
 
-#[cfg(not(feature = "standalone"))]
 struct ChapterDatabase {
     _dir: tempfile::TempDir,
     url: String,
 }
 
-#[cfg(not(feature = "standalone"))]
 impl ChapterDatabase {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -3796,7 +3797,6 @@ impl ChapterDatabase {
     }
 }
 
-#[cfg(not(feature = "standalone"))]
 async fn chapter_setup(ai_base_url: &str) -> laravel::Result<(ChapterDatabase, Application)> {
     let database = ChapterDatabase::new();
     let app = database.app(Some(ai_base_url));
@@ -3827,6 +3827,64 @@ async fn chapter_setup(ai_base_url: &str) -> laravel::Result<(ChapterDatabase, A
     })
     .await?;
     Ok((database, app))
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_replay_description_backfill(_app: Application) -> laravel::Result<()> {
+    use app::models::ScanSource;
+    use app::services::job_scan::sources::{SourceFetch, SourceFetcher, execute_fetch_source};
+    struct Replay;
+    impl SourceFetcher for Replay {
+        async fn fetch_source(
+            &self,
+            url: &url::Url,
+            _: bool,
+        ) -> Result<SourceFetch, app::services::job_scan::fetch::FetchError> {
+            Ok(SourceFetch {
+                final_url: url.clone(),
+                content_type: "text/html".into(),
+                body: "<article><a href='https://example.org/jobs/replay'>Dev</a><p>Rust required.</p></article>"
+                    .into(),
+                used_browser: false,
+            })
+        }
+    }
+    let (_database, app) = chapter_setup("http://127.0.0.1:1").await?;
+    app.scope(async || -> laravel::Result<()> {
+        let mut source = ScanSource::factory().create().await?;
+        let mapping = serde_json::from_value(json!({
+            "kind":"html","list":"article","version":3,
+            "fields":{"url":{"select":"a","attr":"href"},"description":{"select":"p"}}
+        }))?;
+        update!(source {
+            mapping: Some(db::Json(mapping)),
+            favicon_attempted_at: Some(laravel::now())
+        })
+        .await?;
+        let job = knowledge_job(Some("Dev"), None);
+        let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/replay").await?;
+        knowledge_actions::replace(&Catalog::load().await?, &pipeline, &scan, &job, Some(&[]), true).await?;
+        let query = serde_json::from_value(json!({}))?;
+        assert_eq!(app::support::knowledge::index(&query).await?.remaining, 0);
+        execute_fetch_source(&source, &Replay, false).await?;
+        let after = Pipeline::find_or_fail(pipeline.id).await?;
+        assert_eq!(after.payload.unwrap()["description"], "Rust required.");
+        assert!(extraction_for(pipeline.id).await?.is_none());
+        assert_eq!(app::support::knowledge::index(&query).await?.remaining, 1);
+        Ok(())
+    })
+    .await?;
+    #[cfg(feature = "standalone")]
+    {
+        let conn = rusqlite::Connection::open(_database._dir.path().join("knowledge-chapters.sqlite")).unwrap();
+        assert!(
+            app::standalone::knowledge::export(&conn)
+                .unwrap()
+                .extractions
+                .is_empty()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(not(feature = "standalone"))]

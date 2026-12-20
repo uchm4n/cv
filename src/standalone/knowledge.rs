@@ -323,10 +323,10 @@ fn validate_passage(job: &JobPayload, passage: &Passage) -> Result<(), Standalon
     let source = text.get(passage.span.clone()).ok_or(StandaloneError::InvalidArchive)?;
     require(passage.excerpt == source)?;
     if let Some(heading) = &passage.heading {
-        require(text.get(heading.clone()).is_some())?;
+        require(!heading.is_empty() && text.get(heading.clone()).is_some())?;
     }
     if let Some(group) = &passage.group {
-        require(text.get(group.clone()).is_some())?;
+        require(!group.is_empty() && text.get(group.clone()).is_some())?;
     }
     Ok(())
 }

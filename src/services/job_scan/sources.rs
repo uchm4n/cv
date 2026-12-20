@@ -10,6 +10,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::config::services::Scan as ScanConfig;
+use crate::models::KnowledgeExtraction;
 use crate::models::{
     JobPayload, PICKED_MAPPING_VERSION, PageType, Pipeline, PipelineStatus, ScanSource, SourceKind, SourceMapping,
 };
@@ -424,6 +425,12 @@ async fn refresh_duplicate(
             && !payload.contains_key("description_html")
         {
             if payload.get("description").is_none_or(serde_json::Value::is_null) {
+                if description.is_some() && knowledge::enabled()? {
+                    KnowledgeExtraction::query()
+                        .filter(KnowledgeExtraction::pipeline_id.eq(row.id))
+                        .delete()
+                        .await?;
+                }
                 payload.insert("description".into(), serde_json::json!(description));
             }
             payload.insert("description_html".into(), html.clone().into());
