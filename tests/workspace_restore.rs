@@ -1,15 +1,21 @@
 #![cfg(feature = "standalone")]
 
-use std::io::Write as _;
+use std::collections::HashSet;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use app::models::{JobPayload, PageType};
-use app::services::knowledge::fingerprint;
+use app::models::{Intent, JobPayload, Observation, PageType, Passage};
+use app::services::knowledge::handbook::{Content, Example, Lesson, Outline};
+use app::services::knowledge::{Field, fingerprint, key};
 use app::standalone::backup::{self, BackupSummary, Counts, Manifest, MemberDigest, Records};
-use app::standalone::knowledge::{self, KnowledgeCounts};
+use app::standalone::knowledge::{self, KnowledgeAliasRecord, KnowledgeCounts};
 use app::standalone::restore::{self, Limits, PendingPreview};
 use app::standalone::settings::Settings;
 use sha2::{Digest as _, Sha256};
+
+mod support;
 
 type ManifestMutation = Box<dyn Fn(&mut Manifest)>;
 type RecordsMutation = Box<dyn Fn(&mut Records)>;
@@ -220,9 +226,18 @@ fn write_archive(
         .iter()
         .filter(|(entry_name, _)| entry_name.starts_with("files/documents/"))
         .count() as u64;
+    let version = if records.knowledge.is_some() { 2 } else { 1 };
+    let knowledge = records.knowledge.as_ref().map(|vault| KnowledgeCounts {
+        topics: vault.topics.len() as u64,
+        aliases: vault.aliases.len() as u64,
+        relations: vault.relations.len() as u64,
+        extractions: vault.extractions.len() as u64,
+        links: vault.links.len() as u64,
+        chapters: vault.chapters.len() as u64,
+    });
     let mut manifest = Manifest {
         format: backup::FORMAT.to_string(),
-        version: backup::VERSION,
+        version,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         created_at: "2026-12-14T00:00:00Z".to_string(),
         counts: Counts {
@@ -236,7 +251,7 @@ fn write_archive(
             assistant_messages: records.assistant_messages.len() as u64,
             apply_runs: records.apply_runs.len() as u64,
             documents: document_count,
-            knowledge: None,
+            knowledge,
         },
         uncompressed_size: members.iter().map(|member| member.bytes).sum(),
         members,
@@ -280,7 +295,7 @@ fn write_raw_archive(dir: &Path, name: &str, extra: &[(&str, &[u8])]) -> PathBuf
     members.sort_by(|left, right| left.name.cmp(&right.name));
     let manifest = Manifest {
         format: backup::FORMAT.to_string(),
-        version: backup::VERSION,
+        version: 1,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         created_at: "2026-12-14T00:00:00Z".to_string(),
         counts: Counts {
@@ -411,7 +426,7 @@ fn write_colliding_archive(dir: &Path, name: &str, colliding: &[(&str, &[u8])]) 
     members.sort_by(|left, right| left.name.cmp(&right.name));
     let manifest = Manifest {
         format: backup::FORMAT.to_string(),
-        version: backup::VERSION,
+        version: 1,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         created_at: "2026-12-14T00:00:00Z".to_string(),
         counts: Counts {
@@ -557,7 +572,7 @@ fn reject_untrusted_archive_members() -> Result<(), Box<dyn std::error::Error>> 
         let records_bytes = serde_json::to_vec_pretty(&records)?;
         let manifest = Manifest {
             format: backup::FORMAT.to_string(),
-            version: backup::VERSION,
+            version: 1,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             created_at: "2026-12-14T00:00:00Z".to_string(),
             counts: Counts::default(),
@@ -913,7 +928,9 @@ fn knowledge_archive_validation() -> Result<(), Box<dyn std::error::Error>> {
     // Version pairing also holds through the archive inspection path.
     let mut v1_with_vault = valid_records();
     v1_with_vault.knowledge = records.knowledge.clone();
-    let bad_v1 = write_archive(dir.path(), "v1-vault.zip", &v1_with_vault, &ok_files(), |_| {});
+    let bad_v1 = write_archive(dir.path(), "v1-vault.zip", &v1_with_vault, &ok_files(), |manifest| {
+        manifest.version = 1;
+    });
     assert!(
         restore::inspect(&bad_v1).is_err(),
         "v1 archive carrying a Vault block must be rejected"
@@ -2716,5 +2733,959 @@ fn workspace_import_child_inserts_only_into_staging() -> Result<(), Box<dyn std:
     );
     assert_eq!(dest_owner_id(&staging), fixture.owner_id);
     database::verify_snapshot(&staging)?;
+    Ok(())
+}
+
+fn read_archive_parts(path: &Path) -> (Manifest, Records, serde_json::Value, serde_json::Value) {
+    let file = std::fs::File::open(path).expect("archive file");
+    let mut zip = zip::ZipArchive::new(file).expect("zip archive");
+    let mut manifest_bytes = Vec::new();
+    let mut records_bytes = Vec::new();
+    for index in 0..zip.len() {
+        let mut entry = zip.by_index(index).expect("zip entry");
+        let name = entry.name().to_string();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).expect("entry bytes");
+        match name.as_str() {
+            "manifest.json" => manifest_bytes = bytes,
+            "records.json" => records_bytes = bytes,
+            _ => {}
+        }
+    }
+    let manifest_json: serde_json::Value = serde_json::from_slice(&manifest_bytes).expect("manifest json");
+    let records_json: serde_json::Value = serde_json::from_slice(&records_bytes).expect("records json");
+    let manifest: Manifest = serde_json::from_slice(&manifest_bytes).expect("manifest parse");
+    let records: Records = serde_json::from_slice(&records_bytes).expect("records parse");
+    (manifest, records, records_json, manifest_json)
+}
+
+fn foreign_key_errors(db: &Path) -> i64 {
+    let conn = dest_open(db);
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check").expect("fk check");
+    let mut rows = stmt.query([]).expect("fk rows");
+    let mut count = 0;
+    while rows.next().expect("fk row").is_some() {
+        count += 1;
+    }
+    count
+}
+
+fn effective_votes(db: &Path) -> Vec<(String, String, i64)> {
+    let conn = dest_open(db);
+    let mut stmt = conn
+        .prepare(
+            "SELECT t.name, COALESCE(NULLIF(l.decision, ''), l.intent), COUNT(*) \
+             FROM knowledge_topic_pipeline l \
+             JOIN knowledge_topics t ON t.id = l.topic_id \
+             JOIN knowledge_extractions e ON e.id = l.extraction_id \
+             JOIN pipelines p ON p.id = l.pipeline_id \
+             JOIN scans s ON s.id = e.scan_id AND s.pipeline_id = p.id \
+             WHERE p.status = 'evaluated' AND e.contract = 1 \
+             GROUP BY t.name, COALESCE(NULLIF(l.decision, ''), l.intent) \
+             ORDER BY t.name, COALESCE(NULLIF(l.decision, ''), l.intent)",
+        )
+        .expect("votes query");
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .expect("votes rows");
+    rows.collect::<Result<Vec<_>, _>>().expect("votes collect")
+}
+
+type LogicalLink = (String, String, String, Option<String>, Vec<Passage>);
+
+fn logical_links(db: &Path) -> Vec<LogicalLink> {
+    let conn = dest_open(db);
+    let mut stmt = conn
+        .prepare(
+            "SELECT t.name, p.url, l.intent, l.decision, l.passages \
+             FROM knowledge_topic_pipeline l \
+             JOIN knowledge_topics t ON t.id = l.topic_id \
+             JOIN knowledge_extractions e ON e.id = l.extraction_id \
+             JOIN pipelines p ON p.id = l.pipeline_id \
+             JOIN scans s ON s.id = e.scan_id AND s.pipeline_id = p.id \
+             WHERE p.status = 'evaluated' AND e.contract = 1 \
+             ORDER BY t.name, p.url",
+        )
+        .expect("links query");
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .expect("links rows");
+    rows.collect::<Result<Vec<_>, _>>()
+        .expect("links collect")
+        .into_iter()
+        .map(|(topic, url, intent, decision, passages)| {
+            let passages: Vec<Passage> = serde_json::from_str(&passages).expect("passages parse");
+            (topic, url, intent, decision, passages)
+        })
+        .collect()
+}
+
+type ReadyChapter = (
+    String,
+    String,
+    String,
+    String,
+    serde_json::Value,
+    String,
+    String,
+    String,
+    String,
+);
+
+fn ready_chapters(db: &Path) -> Vec<ReadyChapter> {
+    let conn = dest_open(db);
+    let mut stmt = conn
+        .prepare(
+            "SELECT t.name, c.kind, c.objective, c.objective_key, c.content, c.model, c.generated_at, \
+                    c.created_at, c.updated_at \
+             FROM knowledge_chapters c JOIN knowledge_topics t ON t.id = c.topic_id \
+             WHERE c.state = 'ready' ORDER BY t.name, c.kind, c.objective_key",
+        )
+        .expect("chapters query");
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+            ))
+        })
+        .expect("chapters rows");
+    rows.collect::<Result<Vec<_>, _>>()
+        .expect("chapters collect")
+        .into_iter()
+        .map(
+            |(topic, kind, objective, key, content, model, generated, created, updated)| {
+                let content: serde_json::Value =
+                    serde_json::from_str(&content.expect("ready content")).expect("content json");
+                (
+                    topic,
+                    kind,
+                    objective,
+                    key,
+                    content,
+                    model.expect("ready model"),
+                    generated.expect("ready generated"),
+                    created.expect("ready created"),
+                    updated.expect("ready updated"),
+                )
+            },
+        )
+        .collect()
+}
+
+fn fixture_job(title: &str, company: &str, description: &str) -> (JobPayload, serde_json::Value) {
+    let job = JobPayload {
+        title: Some(title.into()),
+        company: Some(company.into()),
+        location: None,
+        description: Some(description.into()),
+        employment_type: None,
+        salary: None,
+        posted_at: None,
+        apply_url: None,
+        page_type: PageType::Job,
+        raw_text: String::new(),
+        extra: Default::default(),
+    };
+    let value = serde_json::to_value(&job).expect("job value");
+    (job, value)
+}
+
+fn description_passage(description: &str, excerpt: &str, intent: Intent) -> Passage {
+    let start = description.find(excerpt).expect("excerpt in description");
+    Passage {
+        field: Field::Description,
+        excerpt: description[start..start + excerpt.len()].to_string(),
+        span: start..start + excerpt.len(),
+        intent,
+        heading: None,
+        version: None,
+        group: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_knowledge_extraction(
+    conn: &rusqlite::Connection,
+    id: i64,
+    pipeline_id: i64,
+    scan_id: i64,
+    job: &JobPayload,
+    contract: i64,
+    observations: Option<&[Observation]>,
+    complete: bool,
+) -> rusqlite::Result<()> {
+    let observations_json = observations.map(|value| serde_json::to_string(value).expect("observations json"));
+    let company = job.company.as_deref();
+    let company_key = company.map(key).filter(|value| !value.is_empty());
+    let title = job.title.as_deref();
+    let title_key = title.map(key).filter(|value| !value.is_empty());
+    conn.execute(
+        "INSERT INTO knowledge_extractions \
+         (id, pipeline_id, scan_id, fingerprint, contract, observations, complete, company, company_key, title, title_key, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '2026-01-07 00:00:00', '2026-01-07 00:00:00')",
+        rusqlite::params![
+            id,
+            pipeline_id,
+            scan_id,
+            fingerprint(job),
+            contract,
+            observations_json,
+            complete,
+            company,
+            company_key,
+            title,
+            title_key
+        ],
+    )
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_knowledge_link(
+    conn: &rusqlite::Connection,
+    topic_id: i64,
+    pipeline_id: i64,
+    extraction_id: i64,
+    intent: &str,
+    passages: &[Passage],
+    decision: Option<&str>,
+) -> rusqlite::Result<()> {
+    let passages_json = serde_json::to_string(passages).expect("passages json");
+    conn.execute(
+        "INSERT INTO knowledge_topic_pipeline \
+         (topic_id, pipeline_id, extraction_id, intent, passages, decision, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, '2026-01-07 00:00:00', '2026-01-07 00:00:00')",
+        rusqlite::params![topic_id, pipeline_id, extraction_id, intent, passages_json, decision],
+    )
+    .map(|_| ())
+}
+
+fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+    let home = dir.join("source-knowledge");
+    let roots = Roots {
+        config: home.join("config"),
+        data: home.join("data"),
+        cache: home.join("cache"),
+        logs: home.join("logs"),
+    };
+    let paths = Paths::resolve(&roots, &Settings::default())?;
+    app::standalone::settings::ensure_installation(&paths.config)?;
+    let child = dest_child(&paths);
+    database::initialize(&paths, &child)?;
+    for folder in [&paths.documents, &paths.media] {
+        std::fs::create_dir_all(folder)?;
+    }
+    let conn = dest_open(&paths.database);
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+
+    conn.execute(
+        "INSERT INTO cvs (id, cv_type, profile_name, base_cv_id, full_name, role, location, linkedin_url, github_url, \
+         summary, work_history, skills, projects, education, certificates, status, pipeline_id, created_at, updated_at) \
+         VALUES (700, 'full_stack_developer', 'Source profile', NULL, 'Real Applicant', 'Developer', 'Tbilisi', '', '', \
+         'Summary text', '[]', '[]', '[]', '[]', '[]', 1, NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [],
+    )?;
+
+    let evaluation = serde_json::json!({
+        "score": 82.0,
+        "decision": "apply",
+        "archetype": "backend",
+        "confidence": "high",
+        "summary": "Strong match",
+        "dimensions": [],
+        "strengths": ["Rust"],
+        "gaps": [],
+        "red_flags": [],
+        "requirements": [],
+        "next_action": "Apply"
+    })
+    .to_string();
+
+    let jobs = [
+        (
+            100_i64,
+            200_i64,
+            "https://jobs.example/100",
+            "Rust Platform Engineer",
+            "Acme",
+            "Rust required.\nKubernetes is a plus.",
+            "evaluated",
+        ),
+        (
+            101,
+            201,
+            "https://jobs.example/101",
+            "Platform Engineer",
+            "Globex",
+            "Go",
+            "evaluated",
+        ),
+        (
+            102,
+            202,
+            "https://jobs.example/102",
+            "Infrastructure Engineer",
+            "Initech",
+            "Experience with OpenTofu is a plus.",
+            "evaluated",
+        ),
+        (
+            103,
+            203,
+            "https://jobs.example/103",
+            "Fetched Engineer",
+            "OldCo",
+            "Docker required.",
+            "fetched",
+        ),
+        (
+            104,
+            204,
+            "https://jobs.example/104",
+            "Legacy Engineer",
+            "OldCo",
+            "Docker required.",
+            "evaluated",
+        ),
+    ];
+    let mut built_jobs = Vec::new();
+    for (pipeline_id, scan_id, url, title, company, description, status) in jobs {
+        let (job, payload) = fixture_job(title, company, description);
+        conn.execute(
+            "INSERT INTO pipelines (id, url, original_url, status, payload, fetched_at, evaluated_at, created_at, updated_at) \
+             VALUES (?1, ?2, ?2, ?3, ?4, '2026-01-05 00:00:00', ?5, '2026-01-05 00:00:00', '2026-01-05 00:00:00')",
+            rusqlite::params![
+                pipeline_id,
+                url,
+                status,
+                payload.to_string(),
+                (status == "evaluated").then_some("2026-01-05 00:00:00")
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO scans (id, pipeline_id, cv_id, score, decision, archetype, confidence, summary, evaluation, model, evaluated_at, created_at, updated_at) \
+             VALUES (?1, ?2, 700, 82.0, 'apply', 'backend', 'high', 'Strong match', ?3, 'fixture-model', '2026-01-06 01:00:00', '2026-01-06 01:00:00', '2026-01-06 01:00:00')",
+            rusqlite::params![scan_id, pipeline_id, evaluation],
+        )?;
+        built_jobs.push((pipeline_id, scan_id, job));
+    }
+
+    let topic_id = |name: &str| -> i64 {
+        conn.query_row("SELECT id FROM knowledge_topics WHERE name = ?1", [name], |row| {
+            row.get(0)
+        })
+        .expect("seeded topic")
+    };
+    let rust = topic_id("Rust");
+    let kubernetes = topic_id("Kubernetes");
+    let go = topic_id("Go");
+    let docker = topic_id("Docker");
+
+    conn.execute(
+        "INSERT INTO knowledge_topics (id, name, category, status, created_at, updated_at) \
+         VALUES (400, 'OpenTofu', 'Infrastructure', 'pending', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+                (401, 'COBOL', 'Languages', 'dismissed', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO knowledge_topic_aliases (id, key, topic_id, spelling, created_at, updated_at) \
+         VALUES (402, 'ferris', ?1, 'Ferris', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+                (403, 'opentofu', 400, 'OpenTofu', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+                (404, 'cobol', 401, 'COBOL', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [rust],
+    )?;
+
+    let obs_rust = [Observation {
+        term: "Rust".into(),
+        category: "Languages".into(),
+        intent: Intent::Required,
+        evidence: "Rust required.".into(),
+    }];
+    let obs_open_tofu = [Observation {
+        term: "OpenTofu".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Preferred,
+        evidence: "Experience with OpenTofu is a plus.".into(),
+    }];
+    let (_, _, job_rust) = &built_jobs[0];
+    let (_, _, job_go) = &built_jobs[1];
+    let (_, _, job_tofu) = &built_jobs[2];
+    let (_, _, job_fetched) = &built_jobs[3];
+    let (_, _, job_legacy) = &built_jobs[4];
+    insert_knowledge_extraction(&conn, 500, 100, 200, job_rust, 1, Some(&obs_rust), true)?;
+    insert_knowledge_extraction(&conn, 501, 101, 201, job_go, 1, None, false)?;
+    insert_knowledge_extraction(&conn, 502, 102, 202, job_tofu, 1, Some(&obs_open_tofu), true)?;
+    insert_knowledge_extraction(&conn, 503, 103, 203, job_fetched, 1, None, false)?;
+    insert_knowledge_extraction(&conn, 504, 104, 204, job_legacy, 0, None, false)?;
+
+    let desc_rust = "Rust required.\nKubernetes is a plus.";
+    insert_knowledge_link(
+        &conn,
+        rust,
+        100,
+        500,
+        "required",
+        &[description_passage(desc_rust, "Rust required.", Intent::Required)],
+        None,
+    )?;
+    insert_knowledge_link(
+        &conn,
+        kubernetes,
+        100,
+        500,
+        "preferred",
+        &[description_passage(
+            desc_rust,
+            "Kubernetes is a plus.",
+            Intent::Preferred,
+        )],
+        None,
+    )?;
+    insert_knowledge_link(
+        &conn,
+        go,
+        101,
+        501,
+        "review",
+        &[description_passage("Go", "Go", Intent::Review)],
+        Some("excluded"),
+    )?;
+    insert_knowledge_link(
+        &conn,
+        400,
+        102,
+        502,
+        "preferred",
+        &[description_passage(
+            "Experience with OpenTofu is a plus.",
+            "Experience with OpenTofu is a plus.",
+            Intent::Preferred,
+        )],
+        None,
+    )?;
+    insert_knowledge_link(
+        &conn,
+        docker,
+        103,
+        503,
+        "required",
+        &[description_passage(
+            "Docker required.",
+            "Docker required.",
+            Intent::Required,
+        )],
+        None,
+    )?;
+    insert_knowledge_link(
+        &conn,
+        docker,
+        104,
+        504,
+        "required",
+        &[description_passage(
+            "Docker required.",
+            "Docker required.",
+            Intent::Required,
+        )],
+        None,
+    )?;
+
+    let outline = Content::Outline(Outline {
+        objectives: vec!["Ownership basics".into(), "Borrow checker".into()],
+    });
+    let lesson = Content::Lesson(Lesson {
+        explanation: "Lifetimes connect borrows to values.".into(),
+        examples: vec![Example {
+            explanation: "A shared reference.".into(),
+            code: Some("let value = 1;".into()),
+        }],
+        exercise: "Write a function that borrows a string.".into(),
+        solution: "fn borrow(value: &str) {}".into(),
+    });
+    let follow_up = "Follow up on lifetimes";
+    conn.execute(
+        "INSERT INTO knowledge_chapters \
+         (id, topic_id, kind, objective, objective_key, state, attempt, started_at, content, model, generated_at, created_at, updated_at) \
+         VALUES \
+         (9001, ?1, 'outline', '', '', 'ready', 1, NULL, ?2, 'fixture-model', '2026-01-08 00:00:00', '2026-01-08 00:00:00', '2026-01-08 00:00:00'), \
+         (9002, ?1, 'lesson', ?3, ?4, 'ready', 1, NULL, ?5, 'fixture-model', '2026-01-09 00:00:00', '2026-01-09 00:00:00', '2026-01-09 00:00:00'), \
+         (9003, ?1, 'lesson', 'Pending claim', ?6, 'pending', 1, '2026-01-10 00:00:00', NULL, NULL, NULL, '2026-01-10 00:00:00', '2026-01-10 00:00:00'), \
+         (9004, ?1, 'lesson', 'Failed claim', ?7, 'failed', 2, '2026-01-11 00:00:00', NULL, NULL, NULL, '2026-01-11 00:00:00', '2026-01-11 00:00:00')",
+        rusqlite::params![
+            rust,
+            serde_json::to_string(&outline)?,
+            follow_up,
+            key(follow_up),
+            serde_json::to_string(&lesson)?,
+            key("Pending claim"),
+            key("Failed claim")
+        ],
+    )?;
+    drop(conn);
+
+    let destination = dir.join("exports").join("cv-workspace-knowledge.zip");
+    std::fs::create_dir_all(destination.parent().expect("export parent"))?;
+    backup::export(&paths, &destination)?;
+    Ok((destination, paths.database))
+}
+
+#[test]
+fn knowledge_workspace_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    let source_dir = tempfile::tempdir()?;
+    let (archive, source_db) = source_knowledge_archive(source_dir.path())?;
+    let fixture = dest_fixture();
+    let original_votes = effective_votes(&source_db);
+    let original_links = logical_links(&source_db);
+    let original_chapters = ready_chapters(&source_db);
+    assert_eq!(
+        scalar_i64(&source_db, "SELECT COUNT(*) FROM knowledge_topic_pipeline"),
+        6
+    );
+    assert_eq!(scalar_i64(&source_db, "SELECT COUNT(*) FROM knowledge_extractions"), 5);
+
+    let (manifest, archive_records, _records_json, manifest_json) = read_archive_parts(&archive);
+    assert_eq!(manifest.version, 2);
+    assert_eq!(manifest.format, "cv.workspace");
+    assert!(
+        manifest_json["counts"].get("knowledge").is_some(),
+        "v2 manifest carries knowledge counts"
+    );
+    let counts = knowledge::validate(&archive_records, 2)?.expect("v2 knowledge counts");
+    assert_eq!(manifest.counts.knowledge, Some(counts.clone()));
+    assert_eq!(counts.extractions, 3);
+    assert_eq!(counts.links, 4);
+    assert_eq!(counts.chapters, 2);
+    let vault = archive_records.knowledge.as_ref().expect("vault block");
+    let archived_extraction_ids: HashSet<i64> = vault.extractions.iter().map(|record| record.id).collect();
+    let archived_chapter_ids: HashSet<i64> = vault.chapters.iter().map(|record| record.id).collect();
+    let archived_pipeline_ids: HashSet<i64> = archive_records.pipelines.iter().map(|record| record.id).collect();
+
+    let live_before = std::fs::read(&fixture.paths.database)?;
+    let resolved = apply_and_commit(&fixture, &archive)?;
+    assert_eq!(
+        std::fs::read(&fixture.paths.database)?,
+        live_before,
+        "restore switches generations without rewriting the live database"
+    );
+    let restored = &resolved.database;
+
+    assert_eq!(dest_owner_id(restored), fixture.owner_id);
+    let restored_password: String = dest_open(restored).query_row(
+        "SELECT password FROM users WHERE id = ?1",
+        [fixture.owner_id as i64],
+        |row| row.get(0),
+    )?;
+    assert_eq!(restored_password, "dest-password-hash");
+
+    let restored_votes = effective_votes(restored);
+    assert_eq!(restored_votes, original_votes);
+    assert_eq!(logical_links(restored), original_links);
+    assert_eq!(
+        scalar_i64(restored, "SELECT COUNT(*) FROM knowledge_topic_pipeline"),
+        4,
+        "stale non-evaluated/old-contract links are excluded"
+    );
+    assert_eq!(
+        scalar_i64(restored, "SELECT COUNT(*) FROM knowledge_extractions"),
+        3,
+        "stale non-evaluated/old-contract extractions are excluded"
+    );
+
+    let restored_chapters = ready_chapters(restored);
+    assert_eq!(restored_chapters, original_chapters);
+    let restored_chapter_ids: HashSet<i64> = dest_open(restored)
+        .prepare("SELECT id FROM knowledge_chapters")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(restored_chapter_ids.len(), 2);
+    assert!(restored_chapter_ids.is_disjoint(&archived_chapter_ids));
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_chapters WHERE state != 'ready'"
+        ),
+        0
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_chapters WHERE state = 'pending'"
+        ),
+        0
+    );
+    assert_eq!(scalar_i64(restored, "SELECT COUNT(*) FROM jobs"), 0);
+    assert_eq!(foreign_key_errors(restored), 0);
+    database::verify_snapshot(restored)?;
+
+    let restored_extraction_ids: HashSet<i64> = dest_open(restored)
+        .prepare("SELECT id FROM knowledge_extractions")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    assert!(restored_extraction_ids.is_disjoint(&archived_extraction_ids));
+    let restored_pipeline_ids: HashSet<i64> = dest_open(restored)
+        .prepare("SELECT id FROM pipelines")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    assert!(restored_pipeline_ids.is_disjoint(&archived_pipeline_ids));
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topic_pipeline l \
+             JOIN knowledge_extractions e ON e.id = l.extraction_id \
+             JOIN scans s ON s.id = e.scan_id \
+             JOIN pipelines p ON p.id = l.pipeline_id \
+             WHERE e.pipeline_id != l.pipeline_id OR s.pipeline_id != l.pipeline_id OR p.status != 'evaluated'"
+        ),
+        0,
+        "every link references remapped live extraction, scan and pipeline rows"
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topics WHERE name = 'OpenTofu' AND status = 'pending'"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topics WHERE name = 'COBOL' AND status = 'dismissed'"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topic_aliases a JOIN knowledge_topics t ON t.id = a.topic_id \
+             WHERE a.key = 'ferris' AND t.name = 'Rust'"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topic_pipeline l JOIN knowledge_topics t ON t.id = l.topic_id \
+             WHERE t.name = 'Go' AND l.intent = 'review' AND l.decision = 'excluded'"
+        ),
+        1
+    );
+    let restored_new_topic_ids: HashSet<i64> = dest_open(restored)
+        .prepare("SELECT id FROM knowledge_topics WHERE name IN ('OpenTofu', 'COBOL')")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    assert!(restored_new_topic_ids.is_disjoint(&HashSet::from([400, 401])));
+    let restored_extra_alias_ids: HashSet<i64> = dest_open(restored)
+        .prepare("SELECT id FROM knowledge_topic_aliases WHERE key = 'ferris'")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    assert!(restored_extra_alias_ids.is_disjoint(&HashSet::from([402])));
+
+    let parent_conn = dest_open(restored);
+    let mut parent_stmt = parent_conn.prepare(
+        "SELECT p.name FROM knowledge_topic_relations r \
+         JOIN knowledge_topics p ON p.id = r.parent_id \
+         JOIN knowledge_topics c ON c.id = r.child_id \
+         WHERE c.name = 'PostgreSQL' ORDER BY p.name",
+    )?;
+    let parents: Vec<String> = parent_stmt.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+    assert_eq!(parents, ["Laravel", "Python", "Rust"]);
+    assert_eq!(
+        scalar_i64(restored, "SELECT COUNT(*) FROM knowledge_topic_relations"),
+        9,
+        "seeded shared foundation edges are reused without duplicates"
+    );
+    assert_eq!(
+        scalar_i64(restored, "SELECT COUNT(*) FROM knowledge_resources"),
+        scalar_i64(&source_db, "SELECT COUNT(*) FROM knowledge_resources"),
+        "trusted seeded resource URLs are preserved"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn knowledge_workspace_legacy_and_tampering() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let fixture = dest_fixture();
+    let mut records = valid_records();
+    let (job, payload) = fixture_job("Backend Engineer", "Acme", "Rust required.");
+    let _ = job;
+    records.pipelines[0].payload = Some(payload);
+    let v1_archive = write_archive(dir.path(), "v1-archive.zip", &records, &ok_files(), |_| {});
+    let (manifest, _records, records_json, manifest_json) = read_archive_parts(&v1_archive);
+    assert_eq!(manifest.version, 1);
+    assert!(manifest.counts.knowledge.is_none());
+    assert!(records_json.get("knowledge").is_none());
+    assert!(manifest_json["counts"].get("knowledge").is_none());
+    assert!(serde_json::to_value(&records)?.get("knowledge").is_none());
+    assert!(
+        serde_json::to_value(Counts {
+            knowledge: None,
+            ..Counts::default()
+        })?
+        .get("knowledge")
+        .is_none()
+    );
+    let preview = restore::inspect(&v1_archive)?;
+    assert_eq!(preview.version, 1);
+    assert_eq!(preview.summary.profiles, 2);
+    assert_eq!(preview.summary.pipelines, 1);
+
+    let provider_calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&provider_calls);
+    let (ai_base, _requests) = support::ai_http::serve_dynamic(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        (500, "application/json", "{}".to_string())
+    });
+    let resolved = apply_and_commit(&fixture, &v1_archive)?;
+    assert_eq!(dest_owner_id(&resolved.database), fixture.owner_id);
+    assert_eq!(scalar_i64(&resolved.database, "SELECT COUNT(*) FROM jobs"), 0);
+    assert_eq!(
+        scalar_i64(&resolved.database, "SELECT COUNT(*) FROM knowledge_extractions"),
+        0,
+        "v1 restores the fresh seeded catalog with zero extractions"
+    );
+    assert_eq!(
+        scalar_i64(&resolved.database, "SELECT COUNT(*) FROM knowledge_chapters"),
+        0
+    );
+    assert!(
+        scalar_i64(&resolved.database, "SELECT COUNT(*) FROM knowledge_topics") > 0
+            && scalar_i64(&resolved.database, "SELECT COUNT(*) FROM knowledge_topic_aliases") > 0
+            && scalar_i64(&resolved.database, "SELECT COUNT(*) FROM knowledge_topic_relations") > 0
+            && scalar_i64(&resolved.database, "SELECT COUNT(*) FROM knowledge_resources") > 0,
+        "fresh seeded catalog is present"
+    );
+
+    let database_url = database::url(&resolved.database, false)?;
+    let app = app::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DATABASE_URL", database_url.as_str()),
+            ("CV_SEED_DIR", ""),
+            ("CV_TYPE", "full_stack_developer"),
+            ("QUEUE_CONNECTION", "sync"),
+            ("SESSION_DRIVER", "memory"),
+            ("CACHE_STORE", "memory"),
+            ("APP_URL", "http://127.0.0.1:49737"),
+        ])
+        .with_env("AI_PROVIDER", "custom")
+        .with_env("AI_API_KEY", "synthetic-key")
+        .with_env("AI_MODEL", "knowledge-test")
+        .with_env("AI_BASE_URL", format!("{ai_base}/v1"))
+        .with_env("AI_REASONING_EFFORT", "")
+        .with_env("AI_SESSION_ID", "")
+        .create();
+    let query = app::http::handlers::admin::requests::knowledge::KnowledgeQuery {
+        q: None,
+        category: None,
+        company: None,
+        role: None,
+        scope: app::http::handlers::admin::requests::knowledge::KnowledgeScope::Demand,
+        page: 1,
+        dispute_page: 1,
+        chapter: None,
+    };
+    let (remaining, indexed, remaining_after) = app
+        .scope(async || {
+            let before = app::support::knowledge::index(&query).await?;
+            let indexed = app::actions::knowledge::index_batch().await?;
+            let after = app::support::knowledge::index(&query).await?;
+            Ok::<_, laravel::Error>((before.remaining, indexed, after.remaining))
+        })
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    assert_eq!(remaining, 1);
+    assert_eq!(indexed, 1);
+    assert_eq!(remaining_after, 0);
+    assert_eq!(
+        provider_calls.load(Ordering::SeqCst),
+        0,
+        "local indexing never calls AI"
+    );
+    assert_eq!(scalar_i64(&resolved.database, "SELECT COUNT(*) FROM jobs"), 0);
+    assert_eq!(
+        scalar_i64(&resolved.database, "SELECT COUNT(*) FROM knowledge_extractions"),
+        1
+    );
+    assert_eq!(
+        scalar_i64(
+            &resolved.database,
+            "SELECT COUNT(*) FROM knowledge_topic_pipeline l JOIN knowledge_topics t ON t.id = l.topic_id \
+             WHERE t.name = 'Rust'"
+        ),
+        1
+    );
+
+    // Tampering: v2 excerpt, count mismatch, unknown version, and failed apply never touch live state.
+    let tamper = dest_fixture();
+    let live_before = sha256_hex(&std::fs::read(&tamper.paths.database)?);
+    let owner_before = dest_owner_id(&tamper.paths.database);
+    let settings_before = sha256_hex(&std::fs::read(tamper.paths.config.join("settings.json"))?);
+
+    let mut forged = valid_v2_records();
+    forged.knowledge.as_mut().expect("vault").links[0].passages[0].excerpt = "Forged excerpt".into();
+    let forged_path = write_archive(dir.path(), "forged-v2.zip", &forged, &ok_files(), |_| {});
+    assert!(restore::inspect(&forged_path).is_err());
+    let count_bad = write_archive(
+        dir.path(),
+        "count-bad.zip",
+        &valid_v2_records(),
+        &ok_files(),
+        |manifest| {
+            manifest.counts.knowledge.as_mut().expect("knowledge counts").links += 1;
+        },
+    );
+    assert!(restore::inspect(&count_bad).is_err());
+    let missing_counts = write_archive(
+        dir.path(),
+        "missing-counts.zip",
+        &valid_v2_records(),
+        &ok_files(),
+        |manifest| manifest.counts.knowledge = None,
+    );
+    assert!(restore::inspect(&missing_counts).is_err());
+    let unknown = write_archive(
+        dir.path(),
+        "unknown-version.zip",
+        &valid_v2_records(),
+        &ok_files(),
+        |manifest| {
+            manifest.version = 3;
+        },
+    );
+    assert!(restore::inspect(&unknown).is_err());
+
+    let revision = Settings::load(&tamper.paths.config)?.revision;
+    let mut pending = PendingPreview::new(
+        forged_path.clone(),
+        sha256_hex(&std::fs::read(&forged_path)?),
+        2,
+        BackupSummary {
+            profiles: 2,
+            pipelines: 1,
+            documents: 0,
+            bytes: std::fs::metadata(&forged_path)?.len(),
+        },
+        "2026-12-14T00:00:00Z".to_string(),
+        Vec::new(),
+        revision,
+        owner_before,
+        0,
+    )?;
+    pending.approved = true;
+    restore::store_pending(&tamper.generation_dir, &pending)?;
+    assert!(restore::apply(&tamper.generation_dir, &tamper.paths, &tamper.child).is_err());
+    assert!(restore::load_pending(&tamper.generation_dir)?.is_none());
+    assert!(!restore::journal_present(&tamper.paths.config));
+    assert_eq!(
+        sha256_hex(&std::fs::read(&tamper.paths.database)?),
+        live_before,
+        "failed inspect/apply leave live database untouched"
+    );
+    assert_eq!(dest_owner_id(&tamper.paths.database), owner_before);
+    assert_eq!(
+        sha256_hex(&std::fs::read(tamper.paths.config.join("settings.json"))?),
+        settings_before
+    );
+
+    // A v2 archive whose shipped topic or alias conflicts with the fresh catalog is rejected.
+    let mut category_conflict = valid_v2_records();
+    category_conflict.knowledge.as_mut().expect("vault").topics[0].category = "Other".into();
+    let category_conflict_path = write_archive(
+        dir.path(),
+        "category-conflict.zip",
+        &category_conflict,
+        &ok_files(),
+        |_| {},
+    );
+    let category_preview = restore::inspect(&category_conflict_path)?;
+    let staging = dir.path().join("conflict-staging").join("database.sqlite");
+    let mut staging_paths = tamper.paths.clone();
+    staging_paths.database = staging.clone();
+    database::bootstrap_fresh_at(&staging_paths, &tamper.child)?;
+    assert!(
+        restore::import_records(
+            &category_conflict_path,
+            &staging,
+            &tamper.paths.database,
+            &category_preview.digest
+        )
+        .is_err(),
+        "conflicting catalog identity must be rejected"
+    );
+
+    let mut alias_conflict = valid_v2_records();
+    alias_conflict
+        .knowledge
+        .as_mut()
+        .expect("vault")
+        .aliases
+        .push(KnowledgeAliasRecord {
+            id: 4,
+            topic_id: 1,
+            key: "k8s".into(),
+            spelling: "K8s".into(),
+        });
+    let alias_conflict_path = write_archive(dir.path(), "alias-conflict.zip", &alias_conflict, &ok_files(), |_| {});
+    let alias_preview = restore::inspect(&alias_conflict_path)?;
+    let staging = dir.path().join("alias-staging").join("database.sqlite");
+    let mut staging_paths = tamper.paths.clone();
+    staging_paths.database = staging.clone();
+    database::bootstrap_fresh_at(&staging_paths, &tamper.child)?;
+    assert!(
+        restore::import_records(
+            &alias_conflict_path,
+            &staging,
+            &tamper.paths.database,
+            &alias_preview.digest
+        )
+        .is_err(),
+        "conflicting catalog alias must be rejected"
+    );
+
+    let mut status_conflict = valid_v2_records();
+    status_conflict.knowledge.as_mut().expect("vault").relations.clear();
+    status_conflict.knowledge.as_mut().expect("vault").topics[1].status = "pending".into();
+    let status_conflict_path = write_archive(dir.path(), "status-conflict.zip", &status_conflict, &ok_files(), |_| {});
+    let status_preview = restore::inspect(&status_conflict_path)?;
+    let staging = dir.path().join("status-staging").join("database.sqlite");
+    let mut staging_paths = tamper.paths.clone();
+    staging_paths.database = staging.clone();
+    database::bootstrap_fresh_at(&staging_paths, &tamper.child)?;
+    assert!(
+        restore::import_records(
+            &status_conflict_path,
+            &staging,
+            &tamper.paths.database,
+            &status_preview.digest
+        )
+        .is_err(),
+        "conflicting catalog status must be rejected"
+    );
+
+    assert_eq!(sha256_hex(&std::fs::read(&tamper.paths.database)?), live_before);
+    assert_eq!(dest_owner_id(&tamper.paths.database), owner_before);
     Ok(())
 }

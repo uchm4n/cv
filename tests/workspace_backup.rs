@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use app::services::cv_import;
 use app::standalone::backup::{self, Manifest, Records};
+use app::standalone::knowledge::KnowledgeCounts;
 use app::standalone::settings::{AiPreferences, InstallationSecrets, Settings};
 use app::standalone::{Paths, Roots, update_install};
 use laravel::testing::prelude::*;
@@ -112,7 +113,14 @@ fn fixture() -> Fixture {
          CREATE TABLE apply_runs (id INTEGER PRIMARY KEY, user_id INTEGER, pipeline_id INTEGER, workflow_run_id TEXT, status TEXT, phase INTEGER, current_url TEXT, target_id TEXT, application_started INTEGER, message TEXT, error TEXT, steps TEXT, finished_at TEXT, created_at TEXT, updated_at TEXT);
          CREATE TABLE jobs (id INTEGER PRIMARY KEY, queue TEXT, payload TEXT);
          CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id INTEGER, ip_address TEXT, user_agent TEXT, payload TEXT, last_activity TEXT);
-         CREATE TABLE cache (key TEXT PRIMARY KEY, value TEXT);",
+         CREATE TABLE cache (key TEXT PRIMARY KEY, value TEXT);
+         CREATE TABLE knowledge_topics (id INTEGER PRIMARY KEY, name TEXT, category TEXT, status TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE knowledge_topic_aliases (id INTEGER PRIMARY KEY, key TEXT, topic_id INTEGER, spelling TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE knowledge_topic_relations (id INTEGER PRIMARY KEY, parent_id INTEGER, child_id INTEGER, position INTEGER, created_at TEXT, updated_at TEXT);
+         CREATE TABLE knowledge_resources (id INTEGER PRIMARY KEY, topic_id INTEGER, kind TEXT, title TEXT, url TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE knowledge_extractions (id INTEGER PRIMARY KEY, pipeline_id INTEGER, scan_id INTEGER, fingerprint TEXT, contract INTEGER, observations TEXT, complete INTEGER, company TEXT, company_key TEXT, title TEXT, title_key TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE knowledge_topic_pipeline (topic_id INTEGER, pipeline_id INTEGER, extraction_id INTEGER, intent TEXT, passages TEXT, decision TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE knowledge_chapters (id INTEGER PRIMARY KEY, topic_id INTEGER, kind TEXT, objective TEXT, objective_key TEXT, state TEXT, attempt INTEGER, started_at TEXT, content TEXT, model TEXT, generated_at TEXT, created_at TEXT, updated_at TEXT);",
     )
     .expect("schema");
 
@@ -284,7 +292,19 @@ fn workspace_archive_is_logical_and_secret_free() {
 
     let (entries, all_bytes, manifest, exported) = read_archive(&fixture.destination);
     assert_eq!(manifest.format, "cv.workspace");
-    assert_eq!(manifest.version, 1);
+    assert_eq!(manifest.version, 2);
+    assert_eq!(manifest.counts.knowledge, Some(KnowledgeCounts::default()));
+    assert_eq!(
+        exported.knowledge.as_ref().map(|vault| (
+            vault.topics.len(),
+            vault.aliases.len(),
+            vault.relations.len(),
+            vault.extractions.len(),
+            vault.links.len(),
+            vault.chapters.len()
+        )),
+        Some((0, 0, 0, 0, 0, 0))
+    );
     assert!(entries.contains(&"records.json".to_string()));
     assert!(!entries.contains(&"database.sqlite".to_string()));
     for canary in &fixture.canaries {

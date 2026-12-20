@@ -11,13 +11,13 @@ use zip::write::SimpleFileOptions;
 use super::Paths;
 use super::StandaloneError;
 use super::database;
-use super::knowledge::{KnowledgeCounts, KnowledgeRecords};
+use super::knowledge::{self, KnowledgeCounts, KnowledgeRecords};
 use super::settings::{InstallationSecrets, Settings};
 use crate::models::{ApplyRunStep, CoverLetterContent, Evaluation, SourceMapping};
 use crate::services::cv_import::ProfileDraft;
 
 pub const FORMAT: &str = "cv.workspace";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Archive size ceilings, enforced on export here and on inspect in
 /// `restore` (declared and actually-read bytes alike).
@@ -300,6 +300,7 @@ fn export_from_snapshot(paths: &Paths, snapshot: &Path, destination: &Path) -> R
     .map_err(|_| StandaloneError::ExportFailed)?;
     let records = read_records(&conn, paths)?;
     drop(conn);
+    knowledge::validate(&records, VERSION).map_err(|_| StandaloneError::ExportFailed)?;
 
     let records_bytes = serde_json::to_vec_pretty(&records).map_err(|_| StandaloneError::ExportFailed)?;
     refuse_secret_leak(paths, &records_bytes)?;
@@ -394,7 +395,7 @@ fn write_archive(
             assistant_messages: records.assistant_messages.len() as u64,
             apply_runs: records.apply_runs.len() as u64,
             documents: documents.len() as u64,
-            knowledge: None,
+            knowledge: knowledge::validate(records, VERSION).map_err(|_| StandaloneError::ExportFailed)?,
         },
         uncompressed_size: members.iter().map(|member| member.bytes).sum(),
         members,
@@ -454,6 +455,32 @@ fn verify_archive(temp: &Path) -> Result<(), StandaloneError> {
         total += bytes;
     }
     if total != manifest.uncompressed_size {
+        return Err(StandaloneError::ExportFailed);
+    }
+    let mut records_entry = zip.by_name("records.json").map_err(|_| StandaloneError::ExportFailed)?;
+    let mut records_bytes = Vec::new();
+    records_entry
+        .read_to_end(&mut records_bytes)
+        .map_err(StandaloneError::Io)?;
+    let records: Records = serde_json::from_slice(&records_bytes).map_err(|_| StandaloneError::ExportFailed)?;
+    let expected = Counts {
+        profiles: records.profiles.len() as u64,
+        cover_letters: records.cover_letters.len() as u64,
+        pipelines: records.pipelines.len() as u64,
+        scans: records.scans.len() as u64,
+        scan_runs: records.scan_runs.len() as u64,
+        sources: records.sources.len() as u64,
+        source_settings: records.source_settings.len() as u64,
+        assistant_messages: records.assistant_messages.len() as u64,
+        apply_runs: records.apply_runs.len() as u64,
+        documents: manifest
+            .members
+            .iter()
+            .filter(|member| member.name.starts_with("files/documents/"))
+            .count() as u64,
+        knowledge: knowledge::validate(&records, VERSION).map_err(|_| StandaloneError::ExportFailed)?,
+    };
+    if expected != manifest.counts {
         return Err(StandaloneError::ExportFailed);
     }
     Ok(())
@@ -785,7 +812,7 @@ fn read_records(conn: &Connection, paths: &Paths) -> Result<Records, StandaloneE
         source_settings,
         assistant_messages,
         apply_runs,
-        knowledge: None,
+        knowledge: Some(knowledge::export(conn)?),
     })
 }
 
@@ -859,7 +886,7 @@ fn interrupted(status: &str, active: &[&str]) -> String {
     }
 }
 
-fn collect<T>(
+pub(crate) fn collect<T>(
     conn: &Connection,
     sql: &str,
     mut map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
@@ -896,7 +923,7 @@ impl<T> Optional<T> for rusqlite::Result<T> {
     }
 }
 
-fn text(value: &rusqlite::types::Value) -> String {
+pub(crate) fn text(value: &rusqlite::types::Value) -> String {
     match value {
         rusqlite::types::Value::Text(text) => text.clone(),
         rusqlite::types::Value::Integer(int) => int.to_string(),
@@ -906,14 +933,14 @@ fn text(value: &rusqlite::types::Value) -> String {
     }
 }
 
-fn opt_text(value: &rusqlite::types::Value) -> Option<String> {
+pub(crate) fn opt_text(value: &rusqlite::types::Value) -> Option<String> {
     match value {
         rusqlite::types::Value::Null => None,
         other => Some(text(other)),
     }
 }
 
-fn int(value: &rusqlite::types::Value) -> i64 {
+pub(crate) fn int(value: &rusqlite::types::Value) -> i64 {
     match value {
         rusqlite::types::Value::Integer(int) => *int,
         rusqlite::types::Value::Real(real) => *real as i64,
@@ -938,7 +965,7 @@ fn float(value: &rusqlite::types::Value) -> f64 {
     }
 }
 
-fn boolean(value: &rusqlite::types::Value) -> bool {
+pub(crate) fn boolean(value: &rusqlite::types::Value) -> bool {
     match value {
         rusqlite::types::Value::Integer(int) => *int != 0,
         rusqlite::types::Value::Text(text) => matches!(text.as_str(), "1" | "true"),

@@ -1,9 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use rusqlite::types::Value;
+use rusqlite::{Connection, Transaction};
 use serde::{Deserialize, Serialize};
 
 use super::StandaloneError;
-use super::backup::{PipelineRecord, Records, ScanRecord};
+use super::backup::{PipelineRecord, Records, ScanRecord, boolean, collect, int, opt_text, text};
 use crate::models::{JobPayload, Observation, PageType, Passage};
 use crate::services::knowledge::handbook::{self, Content};
 use crate::services::knowledge::{
@@ -375,4 +378,597 @@ fn require(condition: bool) -> Result<(), StandaloneError> {
     } else {
         Err(StandaloneError::InvalidArchive)
     }
+}
+
+struct RawExtraction {
+    id: i64,
+    pipeline_id: i64,
+    scan_id: i64,
+    fingerprint: String,
+    contract: i64,
+    observations: Value,
+    complete: bool,
+    company: Option<String>,
+    company_key: Option<String>,
+    title: Option<String>,
+    title_key: Option<String>,
+    payload: Value,
+}
+
+struct RawLink {
+    topic_id: i64,
+    pipeline_id: i64,
+    extraction_id: i64,
+    intent: String,
+    passages: Value,
+    decision: Value,
+}
+
+struct RawChapter {
+    id: i64,
+    topic_id: i64,
+    kind: String,
+    objective: String,
+    objective_key: String,
+    content: Value,
+    model: Value,
+    generated_at: Value,
+    created_at: Value,
+    updated_at: Value,
+}
+
+pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
+    let topics = collect(
+        conn,
+        "SELECT id, name, category, status FROM knowledge_topics ORDER BY id",
+        |row| {
+            Ok(KnowledgeTopicRecord {
+                id: int(&row.get(0)?),
+                name: text(&row.get(1)?),
+                category: text(&row.get(2)?),
+                status: text(&row.get(3)?),
+            })
+        },
+    )?;
+    let topic_ids: HashSet<i64> = topics.iter().map(|topic| topic.id).collect();
+
+    let aliases = collect(
+        conn,
+        "SELECT a.id, a.topic_id, a.key, a.spelling \
+         FROM knowledge_topic_aliases a JOIN knowledge_topics t ON t.id = a.topic_id \
+         ORDER BY a.id",
+        |row| {
+            Ok(KnowledgeAliasRecord {
+                id: int(&row.get(0)?),
+                topic_id: int(&row.get(1)?),
+                key: text(&row.get(2)?),
+                spelling: text(&row.get(3)?),
+            })
+        },
+    )?;
+
+    let relations = collect(
+        conn,
+        "SELECT r.parent_id, r.child_id, r.position \
+         FROM knowledge_topic_relations r \
+         JOIN knowledge_topics p ON p.id = r.parent_id AND p.status = 'accepted' \
+         JOIN knowledge_topics c ON c.id = r.child_id AND c.status = 'accepted' \
+         ORDER BY r.parent_id, r.position, r.id",
+        |row| {
+            Ok(KnowledgeRelationRecord {
+                parent_id: int(&row.get(0)?),
+                child_id: int(&row.get(1)?),
+                position: int(&row.get(2)?),
+            })
+        },
+    )?;
+
+    let raw_extractions: Vec<RawExtraction> = collect(
+        conn,
+        "SELECT e.id, e.pipeline_id, e.scan_id, e.fingerprint, e.contract, e.observations, e.complete, \
+                e.company, e.company_key, e.title, e.title_key, p.payload \
+         FROM knowledge_extractions e \
+         JOIN pipelines p ON p.id = e.pipeline_id \
+         JOIN scans s ON s.id = e.scan_id AND s.pipeline_id = p.id \
+         WHERE p.status = 'evaluated' \
+         ORDER BY e.id",
+        |row| {
+            Ok(RawExtraction {
+                id: int(&row.get(0)?),
+                pipeline_id: int(&row.get(1)?),
+                scan_id: int(&row.get(2)?),
+                fingerprint: text(&row.get(3)?),
+                contract: int(&row.get(4)?),
+                observations: row.get(5)?,
+                complete: boolean(&row.get(6)?),
+                company: opt_text(&row.get(7)?),
+                company_key: opt_text(&row.get(8)?),
+                title: opt_text(&row.get(9)?),
+                title_key: opt_text(&row.get(10)?),
+                payload: row.get(11)?,
+            })
+        },
+    )?;
+    let mut extractions = Vec::new();
+    let mut exported_pipelines: HashMap<i64, JobPayload> = HashMap::new();
+    let mut extraction_pipelines: HashMap<i64, i64> = HashMap::new();
+    for raw in raw_extractions {
+        if raw.id <= 0 || raw.contract != EXTRACTION_CONTRACT {
+            continue;
+        }
+        let payload: Option<serde_json::Value> = match &raw.payload {
+            Value::Null => None,
+            other => match serde_json::from_str(&text(other)) {
+                Ok(value) => Some(value),
+                Err(_) => continue,
+            },
+        };
+        let Ok((job, title, company)) = saved_job(payload.as_ref()) else {
+            continue;
+        };
+        let observations: Option<Vec<Observation>> = match &raw.observations {
+            Value::Null => None,
+            other => match serde_json::from_str::<Option<Vec<Observation>>>(&text(other)) {
+                Ok(value) => value,
+                Err(_) => continue,
+            },
+        };
+        let record = KnowledgeExtractionRecord {
+            id: raw.id,
+            pipeline_id: raw.pipeline_id,
+            scan_id: raw.scan_id,
+            fingerprint: raw.fingerprint,
+            contract: raw.contract,
+            observations,
+            complete: raw.complete,
+            company: raw.company,
+            company_key: raw.company_key,
+            title: raw.title,
+            title_key: raw.title_key,
+        };
+        if record.fingerprint != fingerprint(&job)
+            || record.title != title
+            || record.title_key != normalized_key(title.as_deref())
+            || record.company != company
+            || record.company_key != normalized_key(company.as_deref())
+            || validate_observations(&job, &record).is_err()
+        {
+            continue;
+        }
+        exported_pipelines.insert(record.pipeline_id, job);
+        extraction_pipelines.insert(record.id, record.pipeline_id);
+        extractions.push(record);
+    }
+
+    let raw_links: Vec<RawLink> = collect(
+        conn,
+        "SELECT topic_id, pipeline_id, extraction_id, intent, passages, decision \
+         FROM knowledge_topic_pipeline ORDER BY pipeline_id, topic_id",
+        |row| {
+            Ok(RawLink {
+                topic_id: int(&row.get(0)?),
+                pipeline_id: int(&row.get(1)?),
+                extraction_id: int(&row.get(2)?),
+                intent: text(&row.get(3)?),
+                passages: row.get(4)?,
+                decision: row.get(5)?,
+            })
+        },
+    )?;
+    let mut links = Vec::new();
+    let mut seen_links = HashSet::new();
+    for raw in raw_links {
+        let Some(extraction_pipeline) = extraction_pipelines.get(&raw.extraction_id) else {
+            continue;
+        };
+        if *extraction_pipeline != raw.pipeline_id || !topic_ids.contains(&raw.topic_id) {
+            continue;
+        }
+        let Some(job) = exported_pipelines.get(&raw.pipeline_id) else {
+            continue;
+        };
+        let passages: Vec<Passage> = match &raw.passages {
+            Value::Null => continue,
+            other => match serde_json::from_str(&text(other)) {
+                Ok(value) => value,
+                Err(_) => continue,
+            },
+        };
+        if passages.is_empty()
+            || passages.len() > 5
+            || !INTENTS.contains(&raw.intent.as_str())
+            || raw.intent != aggregate_intent(&passages).as_str()
+        {
+            continue;
+        }
+        let decision = opt_text(&raw.decision).filter(|value| !value.is_empty());
+        if decision
+            .as_ref()
+            .is_some_and(|decision| !DECISIONS.contains(&decision.as_str()))
+        {
+            continue;
+        }
+        let mut valid = true;
+        for (index, passage) in passages.iter().enumerate() {
+            if validate_passage(job, passage).is_err()
+                || passages[..index].iter().any(|earlier| same_passage(earlier, passage))
+            {
+                valid = false;
+                break;
+            }
+        }
+        if !valid || !seen_links.insert((raw.topic_id, raw.pipeline_id)) {
+            continue;
+        }
+        links.push(KnowledgeLinkRecord {
+            topic_id: raw.topic_id,
+            pipeline_id: raw.pipeline_id,
+            extraction_id: raw.extraction_id,
+            intent: raw.intent,
+            passages,
+            decision,
+        });
+    }
+
+    let raw_chapters: Vec<RawChapter> = collect(
+        conn,
+        "SELECT c.id, c.topic_id, c.kind, c.objective, c.objective_key, c.content, c.model, \
+                c.generated_at, c.created_at, c.updated_at \
+         FROM knowledge_chapters c \
+         JOIN knowledge_topics t ON t.id = c.topic_id AND t.status = 'accepted' \
+         WHERE c.state = 'ready' \
+         ORDER BY c.id",
+        |row| {
+            Ok(RawChapter {
+                id: int(&row.get(0)?),
+                topic_id: int(&row.get(1)?),
+                kind: text(&row.get(2)?),
+                objective: text(&row.get(3)?),
+                objective_key: text(&row.get(4)?),
+                content: row.get(5)?,
+                model: row.get(6)?,
+                generated_at: row.get(7)?,
+                created_at: row.get(8)?,
+                updated_at: row.get(9)?,
+            })
+        },
+    )?;
+    let mut chapters = Vec::new();
+    for raw in raw_chapters {
+        if raw.id <= 0 {
+            continue;
+        }
+        let content_raw = match &raw.content {
+            Value::Null => continue,
+            other => text(other),
+        };
+        let Some(content) = handbook::parse_stored(&content_raw, &raw.kind) else {
+            continue;
+        };
+        let valid_objective = match raw.kind.as_str() {
+            "outline" => raw.objective.is_empty() && raw.objective_key.is_empty(),
+            "lesson" => {
+                let objective = raw.objective.trim();
+                raw.objective == objective
+                    && !objective.is_empty()
+                    && objective.chars().count() <= 160
+                    && !raw.objective_key.is_empty()
+                    && key(objective) == raw.objective_key
+            }
+            _ => false,
+        };
+        if !valid_objective {
+            continue;
+        }
+        let Some(model) = opt_text(&raw.model).filter(|value| !value.trim().is_empty()) else {
+            continue;
+        };
+        let Some(generated_at) = opt_text(&raw.generated_at).filter(|value| !value.trim().is_empty()) else {
+            continue;
+        };
+        let Some(created_at) = opt_text(&raw.created_at).filter(|value| !value.trim().is_empty()) else {
+            continue;
+        };
+        let Some(updated_at) = opt_text(&raw.updated_at).filter(|value| !value.trim().is_empty()) else {
+            continue;
+        };
+        chapters.push(KnowledgeChapterRecord {
+            id: raw.id,
+            topic_id: raw.topic_id,
+            kind: raw.kind,
+            objective: raw.objective,
+            objective_key: raw.objective_key,
+            content,
+            model,
+            generated_at,
+            created_at,
+            updated_at,
+        });
+    }
+
+    Ok(KnowledgeRecords {
+        topics,
+        aliases,
+        relations,
+        extractions,
+        links,
+        chapters,
+    })
+}
+
+struct CatalogTopic {
+    id: i64,
+    name: String,
+    category: String,
+    status: String,
+}
+
+pub fn import(
+    tx: &Transaction<'_>,
+    vault: &KnowledgeRecords,
+    pipelines: &HashMap<i64, i64>,
+    scans: &HashMap<i64, i64>,
+) -> Result<(), StandaloneError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default();
+
+    let existing_topics: Vec<CatalogTopic> = {
+        let mut stmt = tx
+            .prepare("SELECT id, name, category, status FROM knowledge_topics ORDER BY id")
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(CatalogTopic {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    category: row.get(2)?,
+                    status: row.get(3)?,
+                })
+            })
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StandaloneError::RestoreFailed)?
+    };
+    let mut topics_by_key: HashMap<String, CatalogTopic> = existing_topics
+        .into_iter()
+        .map(|topic| (key(&topic.name), topic))
+        .collect();
+    let mut topic_status: HashMap<i64, String> = topics_by_key
+        .values()
+        .map(|topic| (topic.id, topic.status.clone()))
+        .collect();
+
+    let existing_aliases: Vec<(i64, String, i64, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, key, topic_id, spelling FROM knowledge_topic_aliases ORDER BY id")
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StandaloneError::RestoreFailed)?
+    };
+    let mut aliases_by_key: HashMap<String, (i64, i64, String)> = existing_aliases
+        .into_iter()
+        .map(|(id, alias_key, topic_id, spelling)| (alias_key, (id, topic_id, spelling)))
+        .collect();
+
+    let existing_relations: Vec<(i64, i64, i64)> = {
+        let mut stmt = tx
+            .prepare("SELECT parent_id, child_id, position FROM knowledge_topic_relations ORDER BY id")
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StandaloneError::RestoreFailed)?
+    };
+    let mut relation_pairs: HashSet<(i64, i64)> = HashSet::new();
+    let mut used_positions: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for (parent_id, child_id, position) in existing_relations {
+        relation_pairs.insert((parent_id, child_id));
+        used_positions.entry(parent_id).or_default().insert(position);
+    }
+
+    let mut topic_map: HashMap<i64, i64> = HashMap::new();
+    for topic in &vault.topics {
+        let canonical = key(&topic.name);
+        if canonical.is_empty() {
+            return Err(StandaloneError::InvalidArchive);
+        }
+        if let Some(seed) = topics_by_key.get(&canonical) {
+            if topic.name != seed.name
+                || topic.category != seed.category
+                || topic.status != "accepted"
+                || seed.status != "accepted"
+            {
+                return Err(StandaloneError::InvalidArchive);
+            }
+            topic_map.insert(topic.id, seed.id);
+        } else {
+            tx.execute(
+                "INSERT INTO knowledge_topics (name, category, status, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?4)",
+                rusqlite::params![topic.name, topic.category, topic.status, now],
+            )
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+            let id = tx.last_insert_rowid();
+            topic_map.insert(topic.id, id);
+            topic_status.insert(id, topic.status.clone());
+            topics_by_key.insert(
+                canonical,
+                CatalogTopic {
+                    id,
+                    name: topic.name.clone(),
+                    category: topic.category.clone(),
+                    status: topic.status.clone(),
+                },
+            );
+        }
+    }
+
+    for alias in &vault.aliases {
+        let topic_id = *topic_map.get(&alias.topic_id).ok_or(StandaloneError::InvalidArchive)?;
+        if alias.key.is_empty() || key(&alias.spelling) != alias.key {
+            return Err(StandaloneError::InvalidArchive);
+        }
+        if let Some((_, existing_topic, _)) = aliases_by_key.get(&alias.key) {
+            if *existing_topic != topic_id {
+                return Err(StandaloneError::InvalidArchive);
+            }
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO knowledge_topic_aliases (key, topic_id, spelling, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            rusqlite::params![alias.key, topic_id, alias.spelling, now],
+        )
+        .map_err(|_| StandaloneError::RestoreFailed)?;
+        let id = tx.last_insert_rowid();
+        aliases_by_key.insert(alias.key.clone(), (id, topic_id, alias.spelling.clone()));
+    }
+
+    for relation in &vault.relations {
+        if relation.position < 0 {
+            return Err(StandaloneError::InvalidArchive);
+        }
+        let parent = *topic_map
+            .get(&relation.parent_id)
+            .ok_or(StandaloneError::InvalidArchive)?;
+        let child = *topic_map
+            .get(&relation.child_id)
+            .ok_or(StandaloneError::InvalidArchive)?;
+        if topic_status.get(&parent).map(String::as_str) != Some("accepted")
+            || topic_status.get(&child).map(String::as_str) != Some("accepted")
+        {
+            return Err(StandaloneError::InvalidArchive);
+        }
+        if relation_pairs.contains(&(parent, child)) {
+            continue;
+        }
+        let positions = used_positions.entry(parent).or_default();
+        let mut position = relation.position;
+        while positions.contains(&position) {
+            position = position.checked_add(1).ok_or(StandaloneError::InvalidArchive)?;
+        }
+        tx.execute(
+            "INSERT INTO knowledge_topic_relations (parent_id, child_id, position, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            rusqlite::params![parent, child, position, now],
+        )
+        .map_err(|_| StandaloneError::RestoreFailed)?;
+        positions.insert(position);
+        relation_pairs.insert((parent, child));
+    }
+
+    let mut extraction_map: HashMap<i64, i64> = HashMap::new();
+    let mut extraction_pipeline: HashMap<i64, i64> = HashMap::new();
+    for extraction in &vault.extractions {
+        let pipeline_id = *pipelines
+            .get(&extraction.pipeline_id)
+            .ok_or(StandaloneError::InvalidArchive)?;
+        let scan_id = *scans.get(&extraction.scan_id).ok_or(StandaloneError::InvalidArchive)?;
+        let scan_pipeline: i64 = tx
+            .query_row("SELECT pipeline_id FROM scans WHERE id = ?1", [scan_id], |row| {
+                row.get(0)
+            })
+            .map_err(|_| StandaloneError::InvalidArchive)?;
+        if scan_pipeline != pipeline_id {
+            return Err(StandaloneError::InvalidArchive);
+        }
+        let observations = extraction
+            .observations
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        tx.execute(
+            "INSERT INTO knowledge_extractions \
+             (pipeline_id, scan_id, fingerprint, contract, observations, complete, company, company_key, title, title_key, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            rusqlite::params![
+                pipeline_id,
+                scan_id,
+                extraction.fingerprint,
+                extraction.contract,
+                observations,
+                extraction.complete,
+                extraction.company,
+                extraction.company_key,
+                extraction.title,
+                extraction.title_key,
+                now
+            ],
+        )
+        .map_err(|_| StandaloneError::RestoreFailed)?;
+        let id = tx.last_insert_rowid();
+        extraction_map.insert(extraction.id, id);
+        extraction_pipeline.insert(extraction.id, pipeline_id);
+    }
+
+    for link in &vault.links {
+        let topic_id = *topic_map.get(&link.topic_id).ok_or(StandaloneError::InvalidArchive)?;
+        let pipeline_id = *pipelines
+            .get(&link.pipeline_id)
+            .ok_or(StandaloneError::InvalidArchive)?;
+        let extraction_id = *extraction_map
+            .get(&link.extraction_id)
+            .ok_or(StandaloneError::InvalidArchive)?;
+        if extraction_pipeline.get(&link.extraction_id).copied() != Some(pipeline_id) {
+            return Err(StandaloneError::InvalidArchive);
+        }
+        let passages = serde_json::to_string(&link.passages).map_err(|_| StandaloneError::RestoreFailed)?;
+        tx.execute(
+            "INSERT INTO knowledge_topic_pipeline \
+             (topic_id, pipeline_id, extraction_id, intent, passages, decision, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            rusqlite::params![
+                topic_id,
+                pipeline_id,
+                extraction_id,
+                link.intent,
+                passages,
+                link.decision,
+                now
+            ],
+        )
+        .map_err(|_| StandaloneError::RestoreFailed)?;
+    }
+
+    for chapter in &vault.chapters {
+        let topic_id = *topic_map
+            .get(&chapter.topic_id)
+            .ok_or(StandaloneError::InvalidArchive)?;
+        if topic_status.get(&topic_id).map(String::as_str) != Some("accepted") {
+            return Err(StandaloneError::InvalidArchive);
+        }
+        let content = serde_json::to_string(&chapter.content).map_err(|_| StandaloneError::RestoreFailed)?;
+        tx.execute(
+            "INSERT INTO knowledge_chapters \
+             (topic_id, kind, objective, objective_key, state, attempt, started_at, content, model, generated_at, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, 'ready', 1, NULL, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![
+                topic_id,
+                chapter.kind,
+                chapter.objective,
+                chapter.objective_key,
+                content,
+                chapter.model,
+                timestamp_value(&chapter.generated_at),
+                timestamp_value(&chapter.created_at),
+                timestamp_value(&chapter.updated_at)
+            ],
+        )
+        .map_err(|_| StandaloneError::RestoreFailed)?;
+    }
+    Ok(())
+}
+
+fn timestamp_value(value: &str) -> Value {
+    value
+        .parse::<i64>()
+        .map(Value::Integer)
+        .unwrap_or_else(|_| Value::Text(value.to_string()))
 }

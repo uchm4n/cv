@@ -11,13 +11,14 @@ use url::Url;
 use super::StandaloneError;
 use super::backup::{
     BackupSummary, Counts, FORMAT, MAX_MANIFEST_BYTES, MAX_MEMBERS, MAX_RECORDS_BYTES, MAX_TOTAL_BYTES, Manifest,
-    Records, VERSION,
+    Records,
 };
 use super::child::{self, ChildConfig};
 use super::settings;
 use super::{Paths, database, knowledge};
 use crate::config::services::AiProvider;
 use crate::models::{CvType, PICKED_MAPPING_VERSION};
+use crate::services::knowledge::key;
 use crate::support::rich_text::sanitize_rich_text;
 
 /// Size ceilings for one archive. Defaults are the brief caps; the
@@ -400,7 +401,7 @@ fn load_archive(source: &Path, limits: &Limits) -> Result<LoadedArchive, Standal
     }
 
     let manifest = read_manifest(&mut zip, limits)?;
-    if manifest.format != FORMAT || manifest.version != VERSION {
+    if manifest.format != FORMAT || !matches!(manifest.version, 1 | 2) {
         return bad();
     }
     let version = u16::try_from(manifest.version).map_err(|_| StandaloneError::InvalidArchive)?;
@@ -1901,6 +1902,72 @@ fn json_text<T: Serialize>(value: &T) -> Result<String, StandaloneError> {
     serde_json::to_string(value).map_err(|_| StandaloneError::RestoreFailed)
 }
 
+struct KnowledgeBaseline {
+    topics: u64,
+    aliases: u64,
+    relations: u64,
+    topic_keys: HashSet<String>,
+    alias_keys: HashSet<String>,
+    relation_keys: HashSet<(String, String)>,
+}
+
+fn knowledge_baseline(tx: &rusqlite::Transaction<'_>) -> Result<KnowledgeBaseline, StandaloneError> {
+    let count = |table: &str| -> Result<u64, StandaloneError> {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        tx.query_row(&sql, [], |row| row.get::<_, i64>(0))
+            .map(|value| value as u64)
+            .map_err(|_| StandaloneError::RestoreFailed)
+    };
+    let topics = count("knowledge_topics")?;
+    let aliases = count("knowledge_topic_aliases")?;
+    let relations = count("knowledge_topic_relations")?;
+
+    let topic_keys: HashSet<String> = {
+        let mut stmt = tx
+            .prepare("SELECT name FROM knowledge_topics")
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        rows.map(|row| row.map(|name| key(&name)))
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(|_| StandaloneError::RestoreFailed)?
+    };
+    let alias_keys: HashSet<String> = {
+        let mut stmt = tx
+            .prepare("SELECT key FROM knowledge_topic_aliases")
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        rows.collect::<Result<HashSet<_>, _>>()
+            .map_err(|_| StandaloneError::RestoreFailed)?
+    };
+    let relation_keys: HashSet<(String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT p.name, c.name FROM knowledge_topic_relations r \
+                 JOIN knowledge_topics p ON p.id = r.parent_id \
+                 JOIN knowledge_topics c ON c.id = r.child_id",
+            )
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        rows.map(|row| row.map(|(parent, child)| (key(&parent), key(&child))))
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(|_| StandaloneError::RestoreFailed)?
+    };
+    Ok(KnowledgeBaseline {
+        topics,
+        aliases,
+        relations,
+        topic_keys,
+        alias_keys,
+        relation_keys,
+    })
+}
+
 /// Insert the validated archive into a freshly migrated staging
 /// database (the `workspace:import` child body). The destination
 /// owner/security snapshot is transferred from the live snapshot
@@ -2090,6 +2157,7 @@ pub fn import_records(
         }
     }
 
+    let mut scan_map: HashMap<i64, i64> = HashMap::new();
     for scan in &records.scans {
         tx.execute(
             "INSERT INTO scans (pipeline_id, cv_id, score, decision, archetype, confidence, summary, evaluation, model, evaluated_at, created_at, updated_at) \
@@ -2110,6 +2178,7 @@ pub fn import_records(
             ],
         )
         .map_err(|_| StandaloneError::RestoreFailed)?;
+        scan_map.insert(scan.id, tx.last_insert_rowid());
     }
     for letter in &records.cover_letters {
         tx.execute(
@@ -2232,6 +2301,53 @@ pub fn import_records(
         }
     }
 
+    let archived_counts = knowledge::validate(records, loaded.manifest.version)?;
+    let baseline = knowledge_baseline(&tx)?;
+    let (expected_topics, expected_aliases, expected_relations) = match &records.knowledge {
+        Some(vault) => {
+            let topic_keys: HashMap<i64, String> =
+                vault.topics.iter().map(|topic| (topic.id, key(&topic.name))).collect();
+            let topics = baseline.topics
+                + vault
+                    .topics
+                    .iter()
+                    .filter(|topic| !baseline.topic_keys.contains(&key(&topic.name)))
+                    .count() as u64;
+            let aliases = baseline.aliases
+                + vault
+                    .aliases
+                    .iter()
+                    .filter(|alias| !baseline.alias_keys.contains(&alias.key))
+                    .count() as u64;
+            let relations = baseline.relations
+                + vault
+                    .relations
+                    .iter()
+                    .filter(|relation| {
+                        let pair = (
+                            topic_keys.get(&relation.parent_id).cloned().unwrap_or_default(),
+                            topic_keys.get(&relation.child_id).cloned().unwrap_or_default(),
+                        );
+                        !baseline.relation_keys.contains(&pair)
+                    })
+                    .count() as u64;
+            (topics, aliases, relations)
+        }
+        None => (baseline.topics, baseline.aliases, baseline.relations),
+    };
+    let expected_extractions = archived_counts
+        .as_ref()
+        .map(|counts| counts.extractions)
+        .unwrap_or_default();
+    let expected_links = archived_counts.as_ref().map(|counts| counts.links).unwrap_or_default();
+    let expected_chapters = archived_counts
+        .as_ref()
+        .map(|counts| counts.chapters)
+        .unwrap_or_default();
+    if let Some(vault) = &records.knowledge {
+        knowledge::import(&tx, vault, &pipeline_map, &scan_map)?;
+    }
+
     tx.commit().map_err(|_| StandaloneError::RestoreFailed)?;
     drop(conn);
 
@@ -2247,7 +2363,7 @@ pub fn import_records(
         assistant_messages: records.assistant_messages.len() as u64,
         apply_runs: records.apply_runs.len() as u64,
         documents: 0,
-        knowledge: None,
+        knowledge: archived_counts,
     };
     let check = rusqlite::Connection::open_with_flags(
         staging_database,
@@ -2261,6 +2377,14 @@ pub fn import_records(
             .map(|value| value as u64)
             .map_err(|_| StandaloneError::InvalidDatabase)
     };
+    let chapter_claims = check
+        .query_row(
+            "SELECT COUNT(*) FROM knowledge_chapters WHERE state != 'ready'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value as u64)
+        .map_err(|_| StandaloneError::InvalidDatabase)?;
     if count("cvs")? != counts.profiles
         || count("cover_letters")? != counts.cover_letters
         || count("pipelines")? != counts.pipelines
@@ -2270,6 +2394,13 @@ pub fn import_records(
         || count("scan_source_settings")? != counts.source_settings
         || count("assistant_messages")? != counts.assistant_messages
         || count("apply_runs")? != counts.apply_runs
+        || count("knowledge_topics")? != expected_topics
+        || count("knowledge_topic_aliases")? != expected_aliases
+        || count("knowledge_topic_relations")? != expected_relations
+        || count("knowledge_extractions")? != expected_extractions
+        || count("knowledge_topic_pipeline")? != expected_links
+        || count("knowledge_chapters")? != expected_chapters
+        || chapter_claims != 0
         || count("jobs")? != 0
         || count("sessions")? != 0
     {
