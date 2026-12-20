@@ -617,6 +617,7 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
         &mut units,
         &unit_rel_spans,
         &unit_segments,
+        sentence_text,
         &sentence_words,
         phrase_ranges(&sentence_words, PREFERRED_PHRASES),
         |unit| unit.cues.preferred = true,
@@ -625,6 +626,7 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
         &mut units,
         &unit_rel_spans,
         &unit_segments,
+        sentence_text,
         &sentence_words,
         phrase_ranges(&sentence_words, REQUIRED_PHRASES),
         |unit| unit.cues.required = true,
@@ -633,6 +635,7 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
         &mut units,
         &unit_rel_spans,
         &unit_segments,
+        sentence_text,
         &sentence_words,
         phrase_ranges(&sentence_words, &[&["will"]]),
         |unit| unit.cues.will = true,
@@ -646,6 +649,7 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
         &mut units,
         &unit_rel_spans,
         &unit_segments,
+        sentence_text,
         &sentence_words,
         actions,
         |unit| unit.cues.action = true,
@@ -677,9 +681,7 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
         let alternative = unit.group.is_some();
         let requirement_context = unit.cues.required || section == Some(SectionKind::Required);
 
-        let (intent, clear) = if section == Some(SectionKind::Mention) {
-            (Intent::Mention, true)
-        } else if section == Some(SectionKind::Excluded) || historical {
+        let (intent, clear) = if historical {
             (Intent::Excluded, true)
         } else if unit.cues.preferred {
             (Intent::Preferred, true)
@@ -689,6 +691,8 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
             (Intent::Alternative, true)
         } else if unit.cues.required {
             (Intent::Required, true)
+        } else if matches!(section, Some(SectionKind::Mention | SectionKind::Excluded)) {
+            (section_intent(section.expect("matched section")), true)
         } else if unit.cues.will {
             (Intent::Responsibility, true)
         } else if let Some(kind) = section {
@@ -765,23 +769,24 @@ fn assign_cues(
     units: &mut [Unit],
     unit_spans: &[Range<usize>],
     segments: &[(usize, usize)],
+    sentence: &str,
     words: &[Word],
     cues: Vec<Range<usize>>,
     mut mark: impl FnMut(&mut Unit),
 ) {
     for cue in cues {
-        let candidates: Vec<usize> = segments
+        let (start, end) = segment_bounds(sentence, &cue, words);
+        if negated_cue(words, start..end, &cue) {
+            continue;
+        }
+        let mut candidates: Vec<usize> = segments
             .iter()
             .enumerate()
             .filter(|(_, (start, end))| *start <= cue.start && cue.end <= *end)
             .map(|(index, _)| index)
             .collect();
-        let Some(&first) = candidates.first() else {
-            continue;
-        };
-        let (start, end) = segments[first];
-        if negated_cue(words, start..end, &cue) {
-            continue;
+        if candidates.is_empty() {
+            candidates.extend(0..units.len());
         }
         let Some(index) = candidates
             .into_iter()
@@ -793,7 +798,6 @@ fn assign_cues(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn negated_cue(words: &[Word], segment: Range<usize>, cue: &Range<usize>) -> bool {
     let preceding: Vec<&str> = words
         .iter()
@@ -1480,11 +1484,15 @@ fn select_passages(passages: Vec<Passage>, aggregate: Intent) -> Vec<Passage> {
 
 fn looks_like_heading_label(label: &str) -> bool {
     let trimmed = label.trim();
+    let trailing_colon = trimmed.ends_with(':');
     let base = trimmed.trim_end_matches(':').trim();
     if base.is_empty() || base.contains(':') {
         return false;
     }
-    if base.chars().any(|ch| matches!(ch, '.' | '!' | '?')) {
+    if trailing_colon {
+        return true;
+    }
+    if base.chars().last().is_some_and(|ch| matches!(ch, '.' | '!' | '?')) {
         return false;
     }
     let count = plain_words(base).split_whitespace().count();
@@ -1497,11 +1505,15 @@ fn semantic_section(label: &str) -> Option<SectionKind> {
         return None;
     }
     let heading_like = looks_like_heading_label(label);
+    let bare = label.trim().trim_end_matches(':').trim();
+    let sentence_punctuation = bare.chars().any(|ch| matches!(ch, '.' | '!' | '?'));
     let padded = format!(" {words} ");
     let has = |phrases: &[&str]| {
-        phrases
-            .iter()
-            .any(|phrase| words.as_str() == *phrase || (heading_like && padded.contains(&format!(" {phrase} "))))
+        phrases.iter().any(|phrase| {
+            words.as_str() == *phrase
+                || ((heading_like || (!sentence_punctuation && words.starts_with(&format!("{phrase} "))))
+                    && padded.contains(&format!(" {phrase} ")))
+        })
     };
 
     const PREFERRED: &[&str] = &[

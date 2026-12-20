@@ -670,6 +670,58 @@ async fn knowledge_context_hint_grounding_technical_boundaries(_app: Application
 }
 
 #[laravel::test(app = sqlite)]
+async fn knowledge_context_local_cues_override_explicit_sections(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let stack = "Our stack:\n• Rust preferred.";
+    let findings = classify(&catalog, &knowledge_job(None, Some(stack)), &[]);
+    let rust = finding(&findings, "Rust").unwrap();
+    assert_eq!(rust.intent, Intent::Preferred);
+    assert_eq!(
+        rust.passages[0].heading.as_ref().map(|range| &stack[range.clone()]),
+        Some("Our stack:")
+    );
+
+    let benefits = "Benefits:\n• Rust required.";
+    let findings = classify(&catalog, &knowledge_job(None, Some(benefits)), &[]);
+    assert_eq!(finding(&findings, "Rust").unwrap().intent, Intent::Required);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_conjunction_continuation_cues(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let text = "Docker is not required but is a plus.";
+    let findings = classify(&catalog, &knowledge_job(None, Some(text)), &[]);
+    let docker = finding(&findings, "Docker").unwrap();
+    assert_eq!(docker.intent, Intent::Preferred);
+    assert_eq!(docker.passages[0].excerpt, text);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_long_and_punctuated_semantic_headings(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    for heading in ["What we're looking for in this role:", "Requirements (Rust, Go, etc.):"] {
+        let text = format!("{heading}\n• Rust");
+        let findings = classify(&catalog, &knowledge_job(None, Some(&text)), &[]);
+        let rust = finding(&findings, "Rust").unwrap();
+        assert_eq!(rust.intent, Intent::Required, "{heading}");
+        let passage = rust
+            .passages
+            .iter()
+            .find(|passage| passage.excerpt == "Rust")
+            .unwrap_or_else(|| panic!("missing bullet passage for {heading}"));
+        assert_eq!(passage.intent, Intent::Required, "{heading}");
+        assert_eq!(
+            passage.heading.as_ref().map(|range| &text[range.clone()]),
+            Some(heading),
+            "{heading}"
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
 async fn knowledge_catalog_rejects_cycle(_app: Application) -> laravel::Result<()> {
     let a = create!(KnowledgeTopic {
         name: "A",
