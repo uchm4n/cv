@@ -94,6 +94,7 @@ const PREFERRED_PHRASES: &[&[&str]] = &[
     &["ideally"],
     &["advantage"],
     &["advantageous"],
+    &["optional"],
     &["helpful"],
     &["extra", "credit"],
     &["would", "be", "great"],
@@ -575,9 +576,9 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
         let mut run_end = run_start;
         let mut run_has_or = false;
         while run_end + 1 < sorted.len() {
-            let left = &occurrences[sorted[run_end]].span;
-            let right = &occurrences[sorted[run_end + 1]].span;
-            match classify_gap(&text[left.end..right.start]) {
+            let left = &occurrences[sorted[run_end]];
+            let right = &occurrences[sorted[run_end + 1]];
+            match classify_gap(gap_after(text, left, right.span.start)) {
                 Gap::Or => {
                     run_has_or = true;
                     run_end += 1;
@@ -602,7 +603,8 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
     }
 
     for index in 0..units.len().saturating_sub(1) {
-        let gap = &text[units[index].span.end..units[index + 1].span.start];
+        let left = &occurrences[*units[index].members.last().expect("non-empty unit")];
+        let gap = gap_after(text, left, units[index + 1].span.start);
         let tokens: Vec<String> = words(gap).into_iter().map(|word| word.text).collect();
         units[index].link_next = tokens.is_empty() || tokens == ["and"];
     }
@@ -749,6 +751,18 @@ enum Gap {
     List,
     And,
     Other,
+}
+
+fn gap_after<'a>(text: &'a str, left: &Occurrence, right_start: usize) -> &'a str {
+    let gap = &text[left.span.end..right_start];
+    let Some(version) = left.version.as_deref() else {
+        return gap;
+    };
+    let Some(rest) = gap.trim_start().strip_prefix(version) else {
+        return gap;
+    };
+    let boundary = rest.chars().next().is_none_or(|ch| !ch.is_ascii_digit() && ch != '.');
+    if boundary { rest } else { gap }
 }
 
 fn classify_gap(gap: &str) -> Gap {

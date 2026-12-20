@@ -7,7 +7,10 @@ use app::services::knowledge::{Catalog, Field, Mention, classify, enabled, key};
 use laravel::db;
 use laravel::model::{create, joined};
 use laravel::testing::prelude::*;
+use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashSet;
+use std::time::Instant;
 
 fn sqlite() -> Application {
     app::testing::configure()
@@ -850,6 +853,237 @@ async fn knowledge_context_article_ellipsis_continuation(_app: Application) -> l
         let findings = classify(&catalog, &knowledge_job(None, Some(text)), &[]);
         assert_eq!(finding(&findings, "Rust").unwrap().intent, Intent::Required, "{text}");
     }
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_versioned_terms_in_groups(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let text = "Requirements:\n• C++17 or C# required\n• .NET 8 and Node.js preferred";
+    let findings = classify(&catalog, &knowledge_job(None, Some(text)), &[]);
+    let labels: Vec<_> = findings
+        .iter()
+        .map(|finding| (finding.term.as_str(), finding.intent.as_str()))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            ("C++", "alternative"),
+            ("C#", "alternative"),
+            (".NET", "preferred"),
+            ("Node.js", "preferred")
+        ]
+    );
+    let cpp = first_passage(&findings, "C++");
+    let csharp = first_passage(&findings, "C#");
+    assert_eq!(cpp.group, csharp.group);
+    assert_eq!(&text[cpp.group.clone().unwrap()], "C++17 or C#");
+    assert_eq!(cpp.version.as_deref(), Some("17"));
+    assert_eq!(first_passage(&findings, ".NET").version.as_deref(), Some("8"));
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_optional_is_preferred(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let text = "Requirements:\n• Docker (optional)";
+    let findings = classify(&catalog, &knowledge_job(None, Some(text)), &[]);
+    let docker = finding(&findings, "Docker").unwrap();
+    assert_eq!(docker.intent, Intent::Preferred);
+    assert_eq!(docker.passages[0].excerpt, "Docker (optional)");
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct QualityCorpus {
+    cases: Vec<QualityCase>,
+}
+
+#[derive(Deserialize)]
+struct QualityCase {
+    id: String,
+    title: String,
+    description: String,
+    #[serde(default)]
+    hints: Vec<Observation>,
+    expected: Vec<ExpectedFinding>,
+}
+
+#[derive(Deserialize)]
+struct ExpectedFinding {
+    name: String,
+    intent: Intent,
+    quote: String,
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_quality_corpus(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let corpus: QualityCorpus =
+        serde_json::from_str(include_str!("fixtures/knowledge/jobs.json")).expect("valid quality corpus");
+    let mut true_positives = 0usize;
+    let mut false_positives = 0usize;
+    let mut false_negatives = 0usize;
+    let mut wrong_intent_pairs = 0usize;
+    let mut duplicate_links = 0usize;
+    let mut unsupported_quotes = 0usize;
+
+    for case in &corpus.cases {
+        let job = knowledge_job(Some(&case.title), Some(&case.description));
+        let findings = classify(&catalog, &job, &case.hints);
+
+        let mut terms = HashSet::new();
+        for finding in &findings {
+            if !terms.insert(finding.term.as_str()) {
+                duplicate_links += 1;
+                println!("duplicate link case={} topic={}", case.id, finding.term);
+            }
+            for passage in &finding.passages {
+                let text = match passage.field {
+                    Field::Title => case.title.as_str(),
+                    Field::Description => case.description.as_str(),
+                };
+                if text.get(passage.span.clone()) != Some(passage.excerpt.as_str()) {
+                    unsupported_quotes += 1;
+                    println!(
+                        "unsupported returned passage case={} topic={} excerpt={:?} span={:?}",
+                        case.id, finding.term, passage.excerpt, passage.span
+                    );
+                }
+            }
+        }
+
+        let mut expected_names = HashSet::new();
+        for expected in &case.expected {
+            assert!(
+                expected_names.insert(expected.name.as_str()),
+                "duplicate expected topic {} in {}",
+                expected.name,
+                case.id
+            );
+            let matched = findings
+                .iter()
+                .any(|finding| finding.term == expected.name && finding.intent == expected.intent);
+            if matched {
+                true_positives += 1;
+            } else {
+                false_negatives += 1;
+                let actual: Vec<_> = findings
+                    .iter()
+                    .filter(|finding| finding.term == expected.name)
+                    .map(|finding| finding.intent.as_str())
+                    .collect();
+                println!(
+                    "false negative case={} expected=({}, {}) quote={:?} actual_intents={:?}",
+                    case.id,
+                    expected.name,
+                    expected.intent.as_str(),
+                    expected.quote,
+                    actual
+                );
+            }
+            if let Some(wrong) = findings
+                .iter()
+                .find(|finding| finding.term == expected.name && finding.intent != expected.intent)
+            {
+                wrong_intent_pairs += 1;
+                println!(
+                    "wrong intent case={} topic={} expected={} actual={}",
+                    case.id,
+                    expected.name,
+                    expected.intent.as_str(),
+                    wrong.intent.as_str()
+                );
+            }
+            let literal_in_source = case.title.contains(&expected.quote) || case.description.contains(&expected.quote);
+            let supported_by_passage = findings.iter().any(|finding| {
+                finding.term == expected.name
+                    && finding
+                        .passages
+                        .iter()
+                        .any(|passage| passage.excerpt.contains(&expected.quote))
+            });
+            if !literal_in_source || !supported_by_passage {
+                unsupported_quotes += 1;
+                println!(
+                    "unsupported expected quote case={} topic={} quote={:?} in_source={} in_passage={}",
+                    case.id, expected.name, expected.quote, literal_in_source, supported_by_passage
+                );
+            }
+        }
+
+        for finding in &findings {
+            let expected_match = case
+                .expected
+                .iter()
+                .any(|expected| expected.name == finding.term && expected.intent == finding.intent);
+            if !expected_match {
+                false_positives += 1;
+                println!(
+                    "false positive case={} topic={} intent={}",
+                    case.id,
+                    finding.term,
+                    finding.intent.as_str()
+                );
+            }
+        }
+    }
+
+    let total_cases = corpus.cases.len();
+    let negative_cases = corpus.cases.iter().filter(|case| case.expected.is_empty()).count();
+    let positive_cases = total_cases - negative_cases;
+    let expected_tuples = true_positives + false_negatives;
+    let predicted_tuples = true_positives + false_positives;
+    let precision = true_positives as f64 / predicted_tuples as f64;
+    let recall = true_positives as f64 / expected_tuples as f64;
+    println!(
+        "knowledge_quality corpus: {total_cases} hand-labelled cases ({positive_cases} positive, {negative_cases} negative-only)"
+    );
+    println!("knowledge_quality expected positive (job, topic, intent) tuples: {expected_tuples}");
+    println!("knowledge_quality precision: {true_positives}/{predicted_tuples} = {precision:.4} (TP/(TP+FP))");
+    println!("knowledge_quality recall: {true_positives}/{expected_tuples} = {recall:.4} (TP/(TP+FN))");
+    println!("knowledge_quality wrong-intent pairs: {wrong_intent_pairs}");
+    println!("knowledge_quality duplicate links: {duplicate_links}");
+    println!("knowledge_quality unsupported quotes: {unsupported_quotes}");
+
+    assert!(total_cases >= 30, "corpus must contain at least 30 cases");
+    assert!(negative_cases > 0, "corpus must contain negative-only cases");
+    assert_eq!(
+        (false_positives, false_negatives, duplicate_links, unsupported_quotes),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(wrong_intent_pairs, 0);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_quality_full_description(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let prose = "We build thoughtful tools for teams. ";
+    let unrelated: String = prose.repeat(1000).chars().take(35_000).collect();
+    assert_eq!(unrelated.chars().count(), 35_000);
+    let mut description = unrelated;
+    for _ in 0..100 {
+        description.push_str("K8s / Kubernetes required. ");
+    }
+    description.push_str("Rust required.");
+
+    let started = Instant::now();
+    let findings = classify(
+        &catalog,
+        &knowledge_job(Some("Platform Engineer"), Some(&description)),
+        &[],
+    );
+    let elapsed = started.elapsed();
+    let counted_names: Vec<&str> = findings.iter().map(|finding| finding.term.as_str()).collect();
+    println!(
+        "knowledge_quality full description: {} chars, {} findings, elapsed {:?}",
+        description.chars().count(),
+        findings.len(),
+        elapsed
+    );
+    assert_eq!(counted_names, ["Kubernetes", "Rust"]);
+    assert!(findings.iter().all(|finding| finding.intent == Intent::Required));
     Ok(())
 }
 
