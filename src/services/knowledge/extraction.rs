@@ -95,7 +95,7 @@ async fn cached(job: &JobPayload) -> laravel::Result<Option<Vec<Observation>>> {
         let Some(value) = candidate.observations.as_ref() else {
             continue;
         };
-        let Ok(observations) = serde_json::from_value::<Vec<Observation>>(value.clone()) else {
+        let (Some(observations), true) = super::ground(job, Some(value)) else {
             continue;
         };
 

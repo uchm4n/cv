@@ -9,7 +9,7 @@ use crate::models::{
 };
 use crate::services::knowledge::extraction::{self, EXTRACTION_CONTRACT};
 use crate::services::knowledge::{
-    Catalog, aggregate_intent, classify, classify_anchors, key, push_passage, select_passages,
+    Catalog, aggregate_intent, classify, classify_anchors, ground, key, push_passage, select_passages,
 };
 
 const INDEX_BATCH_LIMIT: u64 = 100;
@@ -36,9 +36,23 @@ pub async fn replace(
     observations: Option<&[Observation]>,
     complete: bool,
 ) -> laravel::Result<()> {
-    let plans = prepare_findings(classify(catalog, job, observations.unwrap_or(&[])));
+    let (observations, complete) = validate_observations(job, observations, complete)?;
+    let plans = prepare_findings(classify(catalog, job, observations.as_deref().unwrap_or(&[])));
     let stored_observations = observations.map(serde_json::to_value).transpose()?;
     write_replacement(pipeline, scan, job, plans, stored_observations, complete).await
+}
+
+fn validate_observations(
+    job: &JobPayload,
+    observations: Option<&[Observation]>,
+    complete: bool,
+) -> laravel::Result<(Option<Vec<Observation>>, bool)> {
+    let Some(observations) = observations else {
+        return Ok((None, false));
+    };
+    let value = serde_json::to_value(observations)?;
+    let (validated, valid_complete) = ground(job, Some(&value));
+    Ok((validated, complete && valid_complete))
 }
 
 async fn replace_local(
@@ -134,15 +148,17 @@ async fn index_saved_job(catalog: &Catalog, pipeline_id: i64) -> laravel::Result
             return Ok(false);
         }
         let job = saved_job(&pipeline)?;
-        let observations = match &existing {
+        let (observations, complete) = match &existing {
             Some(extraction) => match &extraction.observations {
-                Some(value) => Some(serde_json::from_value::<Vec<Observation>>(value.clone())?),
-                None => None,
+                Some(value) => {
+                    let (validated, valid_complete) = ground(&job, Some(value));
+                    (validated, extraction.complete && valid_complete)
+                }
+                None => (None, false),
             },
-            None => None,
+            None => (None, false),
         };
         if let Some(observations) = &observations {
-            let complete = existing.as_ref().is_some_and(|extraction| extraction.complete);
             replace(catalog, &pipeline, &scan, &job, Some(observations), complete).await?;
         } else {
             let anchors = local_anchors(&scan, &job);
@@ -166,21 +182,25 @@ async fn index_saved_job(catalog: &Catalog, pipeline_id: i64) -> laravel::Result
     }
 }
 
+fn empty_job() -> JobPayload {
+    JobPayload {
+        title: None,
+        company: None,
+        location: None,
+        description: None,
+        employment_type: None,
+        salary: None,
+        posted_at: None,
+        apply_url: None,
+        page_type: PageType::Job,
+        raw_text: String::new(),
+        extra: Default::default(),
+    }
+}
+
 fn saved_job(pipeline: &Pipeline) -> laravel::Result<JobPayload> {
     match &pipeline.payload {
-        None | Some(serde_json::Value::Null) => Ok(JobPayload {
-            title: None,
-            company: None,
-            location: None,
-            description: None,
-            employment_type: None,
-            salary: None,
-            posted_at: None,
-            apply_url: None,
-            page_type: PageType::Job,
-            raw_text: String::new(),
-            extra: Default::default(),
-        }),
+        None | Some(serde_json::Value::Null) => Ok(empty_job()),
         Some(value) => serde_json::from_value(value.clone()).map_err(|_| index_retry_error()),
     }
 }
@@ -251,12 +271,11 @@ async fn write_replacement(
         if current.scan.as_ref().map(|current| current.id) != Some(scan_id) {
             return Err(invalid_state("scan is not current for pipeline"));
         }
-        let payload = current
-            .payload
-            .as_ref()
-            .ok_or_else(|| invalid_state("pipeline has no saved payload"))?;
-        let saved = serde_json::from_value::<JobPayload>(payload.clone())
-            .map_err(|_| invalid_state("pipeline payload is unreadable"))?;
+        let saved = match &current.payload {
+            None | Some(serde_json::Value::Null) => empty_job(),
+            Some(value) => serde_json::from_value::<JobPayload>(value.clone())
+                .map_err(|_| invalid_state("pipeline payload is unreadable"))?,
+        };
         if saved.title != job_title || saved.description != job_description {
             return Err(invalid_state("saved job does not match the supplied inputs"));
         }

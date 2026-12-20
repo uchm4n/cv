@@ -182,7 +182,12 @@ pub enum EvalDispatch {
 pub async fn dispatch_evaluation(pipeline: &Pipeline) -> laravel::Result<EvalDispatch> {
     let pipeline_id = pipeline.id;
 
-    let outcome: Option<EvalDispatch> = db::transaction(async move |_| {
+    enum Claim {
+        Job(EvaluatePipeline),
+        Refused(EvalDispatch),
+    }
+
+    let claim: Claim = db::transaction(async move |_| {
         let _locked: Option<i64> = db::table("pipelines")
             .filter(db::col("id").eq(pipeline_id))
             .lock_for_update()
@@ -192,7 +197,7 @@ pub async fn dispatch_evaluation(pipeline: &Pipeline) -> laravel::Result<EvalDis
         let mut locked = Pipeline::find_or_fail(pipeline_id).await?;
 
         if locked.evaluated_at.is_some() {
-            return Ok(Some(EvalDispatch::AlreadyEvaluated));
+            return Ok(Claim::Refused(EvalDispatch::AlreadyEvaluated));
         }
 
         let now = laravel::now();
@@ -201,35 +206,44 @@ pub async fn dispatch_evaluation(pipeline: &Pipeline) -> laravel::Result<EvalDis
             .evaluation_started_at
             .is_some_and(|started| started > stale_cutoff)
         {
-            return Ok(Some(EvalDispatch::AlreadyEvaluating));
+            return Ok(Claim::Refused(EvalDispatch::AlreadyEvaluating));
         }
 
-        let evaluation_started_at = Some(now.timestamp());
+        let started_at = now.timestamp();
+        let evaluation_started_at = Some(started_at);
         let error: Option<String> = None;
+        let attempt_payload = locked.payload.clone();
         update!(locked {
             evaluation_started_at,
             error
         })
         .await?;
 
-        Ok(None)
+        Ok(Claim::Job(EvaluatePipeline {
+            pipeline_id,
+            ai_revision: crate::services::job_scan::ai::current_ai_pin(),
+            attempt_started_at: Some(started_at),
+            attempt_payload,
+        }))
     })
     .await?;
 
-    if let Some(outcome) = outcome {
-        return Ok(outcome);
-    }
+    let job = match claim {
+        Claim::Refused(outcome) => return Ok(outcome),
+        Claim::Job(job) => job,
+    };
+    let attempt_started_at = job.attempt_started_at;
+    let attempt_payload = job.attempt_payload.clone();
 
-    match (EvaluatePipeline {
-        pipeline_id,
-        ai_revision: crate::services::job_scan::ai::current_ai_pin(),
-    })
-    .dispatch()
-    .await
-    {
+    match job.dispatch().await {
         Ok(_) => Ok(EvalDispatch::Dispatched),
         Err(error) => {
-            if let Ok(Some(mut row)) = Pipeline::find(pipeline_id).await {
+            if let Ok(Some(mut row)) = Pipeline::find(pipeline_id).await
+                && row.status == PipelineStatus::Fetched
+                && row.evaluated_at.is_none()
+                && row.evaluation_started_at == attempt_started_at
+                && row.payload == attempt_payload
+            {
                 let evaluation_started_at: Option<Timestamp> = None;
                 let error = Some(error.to_string());
                 let _ = update!(row {

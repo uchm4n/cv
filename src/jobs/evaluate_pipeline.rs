@@ -2,7 +2,7 @@ use laravel::config;
 use laravel::db;
 use laravel::model::update;
 use laravel::queue::{IntoMiddleware, Queueable, job};
-use laravel::time::Timestamp;
+use laravel::time::{Dates, Timestamp, ToSpan};
 use url::Url;
 
 use crate::actions::knowledge as knowledge_actions;
@@ -23,6 +23,10 @@ pub struct EvaluatePipeline {
     pub pipeline_id: i64,
     #[serde(default)]
     pub ai_revision: Option<u64>,
+    #[serde(default)]
+    pub attempt_started_at: Option<Timestamp>,
+    #[serde(default)]
+    pub attempt_payload: Option<serde_json::Value>,
 }
 
 #[job(queue = "scans", timeout = 10.minutes())]
@@ -38,9 +42,14 @@ impl EvaluatePipeline {
         if pipeline.evaluated_at.is_some() || pipeline.status != PipelineStatus::Fetched {
             return Ok(());
         }
+        let job_attempt = EvaluationAttempt {
+            pipeline_id: self.pipeline_id,
+            started_at: self.attempt_started_at,
+            payload: self.attempt_payload,
+        };
 
         if let Some(message) = ai_pin_mismatch(self.ai_revision) {
-            let _ = record_evaluation_failure(self.pipeline_id, &message).await;
+            let _ = record_attempt_failure(&job_attempt, &message).await;
             return Ok(());
         }
 
@@ -48,14 +57,14 @@ impl EvaluatePipeline {
         let ai = match AiClient::new(app_config.section::<AiConfig>()) {
             Ok(ai) => ai,
             Err(error) => {
-                let _ = record_evaluation_failure(self.pipeline_id, &error.to_string()).await;
+                let _ = record_attempt_failure(&job_attempt, &error.to_string()).await;
                 return Ok(());
             }
         };
         let fetcher = match Fetcher::from_config(app_config.section::<ScanConfig>(), &app_config.app.base_path) {
             Ok(fetcher) => fetcher,
             Err(error) => {
-                let _ = record_evaluation_failure(self.pipeline_id, &error).await;
+                let _ = record_attempt_failure(&job_attempt, &error).await;
                 return Ok(());
             }
         };
@@ -63,12 +72,20 @@ impl EvaluatePipeline {
 
         let result = execute_evaluate_pipeline(&pipeline, &source).await;
         source.close().await;
-
-        result
+        if let Err(error) = result {
+            let _ = record_attempt_failure(&job_attempt, &error.to_string()).await;
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn failed(self, error: &laravel::Error) -> laravel::Result<()> {
-        let _ = record_evaluation_failure(self.pipeline_id, &error.to_string()).await;
+        let attempt = EvaluationAttempt {
+            pipeline_id: self.pipeline_id,
+            started_at: self.attempt_started_at,
+            payload: self.attempt_payload,
+        };
+        let _ = record_attempt_failure(&attempt, &error.to_string()).await;
 
         Ok(())
     }
@@ -83,7 +100,12 @@ pub async fn execute_evaluate_pipeline<S: JobSource>(pipeline: &Pipeline, source
         return Ok(());
     }
 
-    let evaluation_started_at = Some(now_ts());
+    let now = laravel::now();
+    let started_at = match row.evaluation_started_at {
+        Some(started) if started > now.minus(15.minutes()).timestamp() => started,
+        _ => now.timestamp(),
+    };
+    let evaluation_started_at = Some(started_at);
     update!(row { evaluation_started_at }).await?;
     let Some(row) = Pipeline::find(pipeline.id).await? else {
         return Ok(());
@@ -94,6 +116,17 @@ pub async fn execute_evaluate_pipeline<S: JobSource>(pipeline: &Pipeline, source
         payload: row.payload.clone(),
     };
 
+    let retained = attempt.clone();
+    match Box::pin(execute_attempt(attempt, row, source)).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = record_attempt_failure(&retained, &error.to_string()).await;
+            Err(error)
+        }
+    }
+}
+
+async fn execute_attempt<S: JobSource>(attempt: EvaluationAttempt, row: Pipeline, source: &S) -> laravel::Result<()> {
     let Some(cv) = scan_profile().await? else {
         return record_attempt_failure(
             &attempt,
@@ -315,27 +348,6 @@ async fn record_attempt_failure(attempt: &EvaluationAttempt, message: &str) -> l
         Ok(())
     })
     .await
-}
-
-async fn record_evaluation_failure(pipeline_id: i64, message: &str) -> laravel::Result<()> {
-    let Some(mut row) = Pipeline::find(pipeline_id).await? else {
-        return Ok(());
-    };
-
-    if row.status != PipelineStatus::Fetched || row.evaluated_at.is_some() {
-        return Ok(());
-    }
-
-    let error = Some(message.to_string());
-    let evaluation_started_at: Option<Timestamp> = None;
-
-    update!(row {
-        error,
-        evaluation_started_at
-    })
-    .await?;
-
-    Ok(())
 }
 
 fn now_ts() -> Timestamp {

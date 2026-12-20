@@ -5715,3 +5715,112 @@ async fn knowledge_scan_postgres_staged_standard_only(_app: Application) -> lara
     assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_some());
     Ok(())
 }
+
+#[derive(laravel::queue::Queueable)]
+struct InvokeEvaluateFailure {
+    pipeline_id: i64,
+    message: String,
+    started_at: Option<Timestamp>,
+    payload: Option<serde_json::Value>,
+}
+
+#[laravel::queue::job]
+impl InvokeEvaluateFailure {
+    async fn handle(self, attempt: &laravel::queue::Attempt) -> laravel::Result<()> {
+        let error = laravel::Error::new(500, std::io::Error::other(self.message));
+        let job = EvaluatePipeline {
+            pipeline_id: self.pipeline_id,
+            ai_revision: None,
+            attempt_started_at: self.started_at,
+            attempt_payload: self.payload,
+        };
+        <EvaluatePipeline as laravel::queue::Job>::failed(job, &error, attempt).await
+    }
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_scan_queue_failure_preserves_newer_attempt(_app: Application) -> laravel::Result<()> {
+    let snapshot_time: Timestamp = "2026-12-20T10:00:00Z".parse().unwrap();
+    let newer_time: Timestamp = "2026-12-20T11:00:00Z".parse().unwrap();
+    let first = staged_payload(Some("Rust required.".into()));
+    let newer = staged_payload(Some("Python required.".into()));
+    let snapshot_payload = Some(serde_json::to_value(&first)?);
+
+    for (url, expected_payload, expected_time) in [
+        (
+            "https://example.com/jobs/queue-stale-payload",
+            newer.clone(),
+            snapshot_time,
+        ),
+        ("https://example.com/jobs/queue-stale-time", first.clone(), newer_time),
+    ] {
+        let pipeline = insert_fetched_pipeline(
+            url,
+            PipelineStatus::Fetched,
+            Some(expected_payload.clone()),
+            Some(expected_time),
+            None,
+        )
+        .await?;
+        InvokeEvaluateFailure {
+            pipeline_id: pipeline.id,
+            message: "J1 failed after newer result".into(),
+            started_at: Some(snapshot_time),
+            payload: snapshot_payload.clone(),
+        }
+        .dispatch_sync()
+        .await?;
+        let reloaded = Pipeline::find_or_fail(pipeline.id).await?;
+        assert_eq!(
+            reloaded.payload,
+            Some(serde_json::to_value(&expected_payload)?),
+            "{url}"
+        );
+        assert_eq!(reloaded.evaluation_started_at, Some(expected_time), "{url}");
+        assert!(reloaded.error.is_none(), "{url}: {:?}", reloaded.error);
+    }
+
+    let current = insert_fetched_pipeline(
+        "https://example.com/jobs/queue-current",
+        PipelineStatus::Fetched,
+        Some(first.clone()),
+        Some(snapshot_time),
+        None,
+    )
+    .await?;
+    InvokeEvaluateFailure {
+        pipeline_id: current.id,
+        message: "current queue failure".into(),
+        started_at: Some(snapshot_time),
+        payload: Some(serde_json::to_value(&first)?),
+    }
+    .dispatch_sync()
+    .await?;
+    let reloaded = Pipeline::find_or_fail(current.id).await?;
+    assert_eq!(reloaded.status, PipelineStatus::Fetched);
+    assert!(reloaded.evaluation_started_at.is_none());
+    assert_eq!(reloaded.error.as_deref(), Some("current queue failure"));
+    assert_eq!(reloaded.payload, Some(serde_json::to_value(&first)?));
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_scan_execute_failure_records_current_attempt(_app: Application) -> laravel::Result<()> {
+    let pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/execute-error",
+        PipelineStatus::Fetched,
+        Some(staged_payload(Some(staged_description("Rust required.")))),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    db::query!("DROP TABLE cvs").statement().await?;
+    let source = FakeEvalSource::new(eval_job_extraction());
+    assert!(execute_evaluate_pipeline(&pipeline, &source).await.is_err());
+    let reloaded = Pipeline::find_or_fail(pipeline.id).await?;
+    assert_eq!(reloaded.status, PipelineStatus::Fetched);
+    assert!(reloaded.error.is_some());
+    assert!(reloaded.evaluation_started_at.is_none());
+    assert_eq!(source.score_calls(), 0);
+    Ok(())
+}

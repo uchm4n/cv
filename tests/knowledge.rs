@@ -2070,3 +2070,104 @@ async fn knowledge_scan_history_unreadable_fails_safely(_app: Application) -> la
     assert!(extraction_for(pipeline.id).await?.is_none());
     Ok(())
 }
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_scan_history_validates_reused_observations(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let invalid_job = knowledge_job(Some("Platform Engineer"), Some("We build reliable tools."));
+    let (invalid_pipeline, invalid_scan) =
+        evaluated_job(&invalid_job, "https://example.org/jobs/reuse-invalid").await?;
+    let invalid_observation = Observation {
+        term: "Docker".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Preferred,
+        evidence: "Docker preferred.".into(),
+    };
+    create!(KnowledgeExtraction {
+        pipeline_id: invalid_pipeline.id,
+        scan_id: invalid_scan.id,
+        fingerprint: "old-invalid",
+        contract: EXTRACTION_CONTRACT - 1,
+        observations: Some(serde_json::to_value(vec![invalid_observation])?),
+        complete: true,
+    })
+    .await?;
+
+    let mixed_job = knowledge_job(
+        Some("Backend Engineer"),
+        Some("Rust required. We build reliable tools."),
+    );
+    let (mixed_pipeline, mixed_scan) = evaluated_job(&mixed_job, "https://example.org/jobs/reuse-mixed").await?;
+    let valid_observation = Observation {
+        term: "Rust".into(),
+        category: "Languages".into(),
+        intent: Intent::Required,
+        evidence: "Rust required.".into(),
+    };
+    let mixed_invalid = Observation {
+        term: "Docker".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Preferred,
+        evidence: "Docker preferred.".into(),
+    };
+    create!(KnowledgeExtraction {
+        pipeline_id: mixed_pipeline.id,
+        scan_id: mixed_scan.id,
+        fingerprint: "old-mixed",
+        contract: EXTRACTION_CONTRACT - 1,
+        observations: Some(serde_json::to_value(vec![valid_observation.clone(), mixed_invalid])?),
+        complete: true,
+    })
+    .await?;
+
+    assert_eq!(knowledge_actions::index_batch().await?, 2);
+    assert_eq!(knowledge_actions::index_batch().await?, 0);
+
+    let invalid = extraction_for(invalid_pipeline.id).await?.unwrap();
+    assert!(!invalid.complete);
+    let stored: Vec<Observation> = serde_json::from_value(invalid.observations.clone().unwrap())?;
+    assert!(stored.is_empty());
+    let docker = catalog.lookup("Docker").unwrap();
+    assert!(invalid_pipeline.topics().joined().find(docker.id).await?.is_none());
+    assert!(prepare(&invalid_job).await?.cached.is_none());
+
+    let mixed = extraction_for(mixed_pipeline.id).await?.unwrap();
+    assert!(!mixed.complete);
+    let stored: Vec<Observation> = serde_json::from_value(mixed.observations.clone().unwrap())?;
+    assert_eq!(stored, vec![valid_observation]);
+    let rust = catalog.lookup("Rust").unwrap();
+    let rust_link = mixed_pipeline.topics().joined().find(rust.id).await?.unwrap();
+    assert_eq!(rust_link.join.intent, "required");
+    assert!(mixed_pipeline.topics().joined().find(docker.id).await?.is_none());
+    assert!(prepare(&mixed_job).await?.cached.is_none());
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_scan_history_indexes_null_payloads_once(_app: Application) -> laravel::Result<()> {
+    let job = knowledge_job(None, None);
+    let (null_pipeline, _) = evaluated_job(&job, "https://example.org/jobs/null-payload").await?;
+    let null_id = null_pipeline.id;
+    db::query!("UPDATE pipelines SET payload = NULL WHERE id = {null_id}")
+        .update()
+        .await?;
+
+    let (json_null_pipeline, _) = evaluated_job(&job, "https://example.org/jobs/json-null-payload").await?;
+    let json_null_id = json_null_pipeline.id;
+    db::query!("UPDATE pipelines SET payload = 'null' WHERE id = {json_null_id}")
+        .update()
+        .await?;
+
+    assert_eq!(knowledge_actions::index_batch().await?, 2);
+    assert_eq!(knowledge_actions::index_batch().await?, 0);
+
+    for pipeline in [null_pipeline, json_null_pipeline] {
+        let extraction = extraction_for(pipeline.id).await?.expect("empty posting indexed once");
+        assert_eq!(extraction.contract, EXTRACTION_CONTRACT);
+        assert!(!extraction.complete);
+        assert!(extraction.observations.is_none());
+        assert_eq!(extraction.fingerprint, fingerprint(&job));
+        assert_eq!(pipeline_link_count(pipeline.id).await?, 0);
+    }
+    Ok(())
+}
