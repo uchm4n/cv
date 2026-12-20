@@ -2,7 +2,7 @@ use app::actions::knowledge as knowledge_actions;
 use app::models::{
     Confidence, Cv, Decision, Evaluation, Finding, Importance, Intent, JobPayload, KnowledgeExtraction,
     KnowledgeResource, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation, Match, Observation, PageType,
-    Passage, Pipeline, PipelineStatus, RequirementMatch, Scan, TopicEvidence, TopicStatus,
+    Passage, Pipeline, PipelineStatus, RequirementMatch, Scan, TopicEvidence, TopicStatus, User,
 };
 use app::services::job_scan::ai::ScoreMode;
 use app::services::knowledge::extraction::{EXTRACTION_CONTRACT, fingerprint, prepare};
@@ -2169,5 +2169,613 @@ async fn knowledge_scan_history_indexes_null_payloads_once(_app: Application) ->
         assert_eq!(extraction.fingerprint, fingerprint(&job));
         assert_eq!(pipeline_link_count(pipeline.id).await?, 0);
     }
+    Ok(())
+}
+
+async fn pending_topic_count() -> laravel::Result<usize> {
+    Ok(KnowledgeTopic::query()
+        .filter(KnowledgeTopic::status.eq(TopicStatus::Pending))
+        .count()
+        .await? as usize)
+}
+
+async fn positive_votes(topic_id: i64) -> laravel::Result<usize> {
+    let rows: Vec<(Option<String>, String)> = db::table("knowledge_topic_pipeline")
+        .select(["decision", "intent"])
+        .filter(db::col("topic_id").eq(topic_id))
+        .get()
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(decision, intent)| {
+            let effective = decision.as_deref().unwrap_or(intent.as_str());
+            matches!(effective, "required" | "alternative" | "preferred" | "responsibility")
+        })
+        .count())
+}
+
+#[cfg(not(feature = "standalone"))]
+struct FileDatabase {
+    dir: tempfile::TempDir,
+    url: String,
+}
+
+#[cfg(not(feature = "standalone"))]
+impl FileDatabase {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("knowledge-review.sqlite");
+        let url = format!(
+            "sqlite://{}?mode=rwc&journal_mode=wal&busy_timeout=5000&foreign_keys=on",
+            path.display()
+        );
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_cv-rust"))
+            .args(["migrate", "--force"])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("APP_ENV", "testing")
+            .env("APP_KEY", "01234567890123456789012345678901")
+            .env("CV_TYPE", "full_stack_developer")
+            .env("CV_SEED_DIR", "")
+            .env("DATABASE_URL", &url)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "migrate failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Self { dir, url }
+    }
+
+    fn app(&self) -> Application {
+        app::configure()
+            .for_testing(self.dir.path())
+            .with_envs([
+                ("DATABASE_URL", self.url.as_str()),
+                ("CV_SEED_DIR", ""),
+                ("CV_TYPE", "full_stack_developer"),
+                ("QUEUE_CONNECTION", "sync"),
+                ("SESSION_DRIVER", "memory"),
+                ("CACHE_STORE", "memory"),
+            ])
+            .create()
+    }
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn review_concurrent_accept_merge() -> laravel::Result<()> {
+    let database = FileDatabase::new();
+    let first_app = database.app();
+    let second_app = database.app();
+
+    let (admin, kube_id, kubernetes_id) = first_app
+        .scope(async || {
+            let admin = User::factory().admin().create().await?;
+            let catalog = Catalog::load().await?;
+            let kubernetes_id = catalog.lookup("Kubernetes").unwrap().id;
+            let kube = create!(KnowledgeTopic {
+                name: "Kube",
+                category: "Infrastructure",
+                status: TopicStatus::Pending,
+            })
+            .await?;
+            create!(KnowledgeTopicAlias {
+                key: "kube",
+                topic_id: kube.id,
+                spelling: "Kube",
+            })
+            .await?;
+            Ok::<_, laravel::Error>((admin, kube.id, kubernetes_id))
+        })
+        .await?;
+
+    let url = format!("/admin/knowledge-vault/suggestions/{kube_id}");
+    let accept = first_app
+        .patch(&url)
+        .acting_as(&admin)
+        .json(json!({ "action": "accept" }));
+    let merge = second_app.patch(&url).acting_as(&admin).json(json!({
+        "action": "merge",
+        "target_id": kubernetes_id,
+    }));
+    let (accept_response, merge_response) = tokio::join!(accept, merge);
+    for response in [&accept_response, &merge_response] {
+        let status = response.status().as_u16();
+        assert!(status == 422 || response.status().is_redirection(), "status: {status}");
+    }
+
+    first_app
+        .scope(async || {
+            let aliases = KnowledgeTopicAlias::query()
+                .filter(KnowledgeTopicAlias::key.eq("kube"))
+                .get()
+                .await?;
+            assert_eq!(aliases.len(), 1);
+            let alias = &aliases[0];
+            match KnowledgeTopic::find(kube_id).await? {
+                Some(source) => {
+                    assert_eq!(source.status, TopicStatus::Accepted);
+                    assert_eq!(alias.topic_id, source.id);
+                }
+                None => {
+                    assert_eq!(alias.topic_id, kubernetes_id);
+                }
+            }
+            let pending = KnowledgeTopic::query()
+                .filter(KnowledgeTopic::status.eq(TopicStatus::Pending))
+                .count()
+                .await?;
+            assert_eq!(pending, 0);
+            assert_eq!(
+                KnowledgeTopic::find_or_fail(kubernetes_id).await?.status,
+                TopicStatus::Accepted
+            );
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+
+    Ok(())
+}
+
+#[cfg(feature = "standalone")]
+async fn review_concurrent_accept_merge() -> laravel::Result<()> {
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_review_merges_once(app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let kubernetes_id = catalog.lookup("Kubernetes").unwrap().id;
+    let job_one = knowledge_job(Some("Platform Engineer"), Some("Kube required."));
+    let observation_one = [Observation {
+        term: "Kube".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Required,
+        evidence: "Kube required.".into(),
+    }];
+    let (first, first_scan) = evaluated_job(&job_one, "https://example.org/jobs/merge-1").await?;
+    knowledge_actions::replace(&catalog, &first, &first_scan, &job_one, Some(&observation_one), true).await?;
+
+    let job_two = knowledge_job(Some("Backend Engineer"), Some("Kube required. Kubernetes preferred."));
+    let observation_two = [Observation {
+        term: "Kube".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Required,
+        evidence: "Kube required.".into(),
+    }];
+    let (second, second_scan) = evaluated_job(&job_two, "https://example.org/jobs/merge-2").await?;
+    knowledge_actions::replace(&catalog, &second, &second_scan, &job_two, Some(&observation_two), true).await?;
+
+    let kube = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Kube"))
+        .await?
+        .expect("pending Kube suggestion");
+    assert_eq!(kube.status, TopicStatus::Pending);
+    assert_ne!(kube.id, kubernetes_id);
+    assert_eq!(topic_link_count(kube.id).await?, 2);
+
+    knowledge_actions::review(kube.id, knowledge_actions::Review::Merge(kubernetes_id)).await?;
+    let repeated = knowledge_actions::review(kube.id, knowledge_actions::Review::Merge(kubernetes_id)).await;
+    assert!(repeated.is_err());
+
+    let admin = User::factory().admin().create().await?;
+    let target = kubernetes_id.to_string();
+    app.patch(format!("/admin/knowledge-vault/suggestions/{}", kube.id))
+        .acting_as(&admin)
+        .from("/admin/knowledge-vault/suggestions")
+        .form([("action", "merge"), ("target_id", target.as_str())])
+        .await
+        .assert_redirect_back_with_errors(&["action"]);
+
+    let job_count = db::table("knowledge_topic_pipeline")
+        .filter(db::col("topic_id").eq(kubernetes_id))
+        .count()
+        .await?;
+    assert_eq!(job_count, 2);
+    let overlap = link(&second, kubernetes_id)
+        .await?
+        .expect("overlapping Kubernetes link");
+    let overlap_passages: Vec<Passage> = overlap
+        .join
+        .passages
+        .iter()
+        .cloned()
+        .map(serde_json::from_value)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(overlap_passages.len(), 2);
+    assert!(KnowledgeTopic::find(kube.id).await?.is_none());
+    let alias = KnowledgeTopicAlias::first_where(KnowledgeTopicAlias::key.eq("kube"))
+        .await?
+        .expect("moved Kube alias");
+    assert_eq!(alias.topic_id, kubernetes_id);
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("Kube").unwrap().id, kubernetes_id);
+
+    review_concurrent_accept_merge().await?;
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_review_decisions_persist(app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let go_id = catalog.lookup("Go").unwrap().id;
+    let rust_id = catalog.lookup("Rust").unwrap().id;
+
+    let job_a = knowledge_job(
+        Some("Platform Engineer"),
+        Some("Experience with OpenTofu is a plus. Go"),
+    );
+    let observation_a = [Observation {
+        term: "OpenTofu".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Preferred,
+        evidence: "Experience with OpenTofu is a plus.".into(),
+    }];
+    let (pipeline_a, scan_a) = evaluated_job(&job_a, "https://example.org/jobs/review-a").await?;
+    knowledge_actions::replace(&catalog, &pipeline_a, &scan_a, &job_a, Some(&observation_a), true).await?;
+
+    let job_b = knowledge_job(Some("Operations Engineer"), Some("Ansible is a plus."));
+    let observation_b = [Observation {
+        term: "Ansible".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Preferred,
+        evidence: "Ansible is a plus.".into(),
+    }];
+    let (pipeline_b, scan_b) = evaluated_job(&job_b, "https://example.org/jobs/review-b").await?;
+    knowledge_actions::replace(&catalog, &pipeline_b, &scan_b, &job_b, Some(&observation_b), true).await?;
+
+    let job_c = knowledge_job(Some("Backend Engineer"), Some("Go"));
+    let (pipeline_c, scan_c) = evaluated_job(&job_c, "https://example.org/jobs/review-c").await?;
+    knowledge_actions::replace(&catalog, &pipeline_c, &scan_c, &job_c, Some(&[]), true).await?;
+
+    let open_tofu = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("OpenTofu"))
+        .await?
+        .expect("OpenTofu suggestion");
+    let ansible = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Ansible"))
+        .await?
+        .expect("Ansible suggestion");
+    assert_eq!(open_tofu.status, TopicStatus::Pending);
+    assert_eq!(ansible.status, TopicStatus::Pending);
+    assert_eq!(pending_topic_count().await?, 2);
+
+    assert!(
+        knowledge_actions::review(open_tofu.id, knowledge_actions::Review::Merge(open_tofu.id))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(open_tofu.id).await?.status,
+        TopicStatus::Pending
+    );
+    assert!(
+        knowledge_actions::review(open_tofu.id, knowledge_actions::Review::Merge(ansible.id))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(open_tofu.id).await?.status,
+        TopicStatus::Pending
+    );
+
+    let open_extraction = extraction_for(pipeline_a.id).await?.expect("pipeline A extraction");
+    knowledge_actions::review(open_tofu.id, knowledge_actions::Review::Accept).await?;
+    let accepted = KnowledgeTopic::find_or_fail(open_tofu.id).await?;
+    assert_eq!(accepted.status, TopicStatus::Accepted);
+    let open_link = link(&pipeline_a, open_tofu.id).await?.expect("accepted OpenTofu link");
+    assert_eq!(open_link.join.extraction_id, open_extraction.id);
+    assert!(
+        KnowledgeTopicAlias::first_where(KnowledgeTopicAlias::key.eq("opentofu"))
+            .await?
+            .is_some()
+    );
+    assert!(
+        knowledge_actions::review(open_tofu.id, knowledge_actions::Review::Dismiss)
+            .await
+            .is_err()
+    );
+
+    knowledge_actions::review(ansible.id, knowledge_actions::Review::Dismiss).await?;
+    let dismissed = KnowledgeTopic::find_or_fail(ansible.id).await?;
+    assert_eq!(dismissed.status, TopicStatus::Dismissed);
+    assert_eq!(dismissed.name, "Ansible");
+    assert!(
+        KnowledgeTopicAlias::first_where(KnowledgeTopicAlias::key.eq("ansible"))
+            .await?
+            .is_some()
+    );
+    assert_eq!(topic_link_count(ansible.id).await?, 0);
+    assert!(
+        knowledge_actions::review(ansible.id, knowledge_actions::Review::Accept)
+            .await
+            .is_err()
+    );
+
+    let extraction_a = extraction_for(pipeline_a.id).await?.expect("pipeline A extraction");
+    let extraction_b = extraction_for(pipeline_b.id).await?.expect("pipeline B extraction");
+    let extraction_c_old = extraction_for(pipeline_c.id).await?.expect("pipeline C extraction").id;
+    assert_eq!(link(&pipeline_a, go_id).await?.unwrap().join.intent, "review");
+    let go_link_before = link(&pipeline_a, go_id).await?.unwrap();
+    assert_eq!(go_link_before.join.decision, None);
+
+    knowledge_actions::resolve(
+        go_id,
+        pipeline_a.id,
+        extraction_a.id,
+        knowledge_actions::Decision::Excluded,
+    )
+    .await?;
+    let go_link = link(&pipeline_a, go_id).await?.unwrap();
+    assert_eq!(go_link.join.decision.as_deref(), Some("excluded"));
+    assert_eq!(go_link.join.intent, "review");
+    assert_eq!(link(&pipeline_a, open_tofu.id).await?.unwrap().join.decision, None);
+    assert_eq!(link(&pipeline_c, go_id).await?.unwrap().join.decision, None);
+
+    assert!(
+        knowledge_actions::resolve(
+            open_tofu.id,
+            pipeline_a.id,
+            extraction_a.id,
+            knowledge_actions::Decision::Required
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        knowledge_actions::resolve(
+            rust_id,
+            pipeline_a.id,
+            extraction_a.id,
+            knowledge_actions::Decision::Required
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        knowledge_actions::resolve(
+            go_id,
+            pipeline_b.id,
+            extraction_b.id,
+            knowledge_actions::Decision::Required
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        link(&pipeline_a, go_id).await?.unwrap().join.decision.as_deref(),
+        Some("excluded")
+    );
+    assert_eq!(link(&pipeline_a, open_tofu.id).await?.unwrap().join.decision, None);
+    assert!(link(&pipeline_b, go_id).await?.is_none());
+
+    let catalog = Catalog::load().await?;
+    knowledge_actions::replace(&catalog, &pipeline_a, &scan_a, &job_a, Some(&observation_a), true).await?;
+    knowledge_actions::replace(&catalog, &pipeline_b, &scan_b, &job_b, Some(&observation_b), true).await?;
+    knowledge_actions::replace(&catalog, &pipeline_c, &scan_c, &job_c, Some(&[]), true).await?;
+
+    let pending_count = pending_topic_count().await?;
+    let opentofu_votes = positive_votes(open_tofu.id).await?;
+    let go_votes = positive_votes(go_id).await?;
+    assert_eq!((pending_count, opentofu_votes, go_votes), (0, 1, 0));
+    assert_eq!(
+        link(&pipeline_a, go_id).await?.unwrap().join.decision.as_deref(),
+        Some("excluded")
+    );
+    assert_eq!(
+        KnowledgeTopic::query()
+            .filter(KnowledgeTopic::name.eq("Ansible"))
+            .count()
+            .await?,
+        1
+    );
+
+    let extraction_c = extraction_for(pipeline_c.id).await?.unwrap();
+    assert_ne!(extraction_c.id, extraction_c_old);
+    assert!(
+        knowledge_actions::resolve(
+            go_id,
+            pipeline_c.id,
+            extraction_c_old,
+            knowledge_actions::Decision::Required
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(link(&pipeline_c, go_id).await?.unwrap().join.decision, None);
+
+    let admin = User::factory().admin().create().await?;
+    let stale_extraction = extraction_c_old.to_string();
+    app.patch(format!(
+        "/admin/knowledge-vault/topics/{go_id}/matches/{}",
+        pipeline_c.id
+    ))
+    .acting_as(&admin)
+    .from("/admin/knowledge-vault/suggestions")
+    .form([("extraction_id", stale_extraction.as_str()), ("decision", "required")])
+    .await
+    .assert_redirect_back_with_errors(&["decision"]);
+    assert_eq!(link(&pipeline_c, go_id).await?.unwrap().join.decision, None);
+
+    let changed_job_a = knowledge_job(Some("Platform Engineer"), Some("Go required."));
+    let mut row = Pipeline::find_or_fail(pipeline_a.id).await?;
+    let payload = Some(serde_json::to_value(&changed_job_a)?);
+    update!(row { payload }).await?;
+    knowledge_actions::replace(&catalog, &pipeline_a, &scan_a, &changed_job_a, Some(&[]), true).await?;
+    let changed_extraction = extraction_for(pipeline_a.id).await?.unwrap();
+    assert_ne!(changed_extraction.id, extraction_a.id);
+    let refreshed_go = link(&pipeline_a, go_id).await?.unwrap();
+    assert_eq!(refreshed_go.join.intent, "required");
+    assert_eq!(refreshed_go.join.decision, None);
+    assert!(
+        knowledge_actions::resolve(
+            go_id,
+            pipeline_a.id,
+            extraction_a.id,
+            knowledge_actions::Decision::Preferred
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        knowledge_actions::resolve(
+            go_id,
+            pipeline_a.id,
+            extraction_c.id,
+            knowledge_actions::Decision::Preferred
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(link(&pipeline_a, go_id).await?.unwrap().join.decision, None);
+    Ok(())
+}
+
+fn disabled_knowledge_app() -> Application {
+    app::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DATABASE_URL", "postgres://postgres@127.0.0.1:1/disabled_test"),
+            ("DB_CONNECTION", "postgres"),
+            ("CV_TYPE", "full_stack_developer"),
+            ("CV_SEED_DIR", ""),
+            ("SESSION_DRIVER", "memory"),
+            ("CACHE_STORE", "memory"),
+            ("QUEUE_CONNECTION", "sync"),
+            ("BROADCAST_CONNECTION", "discard"),
+            ("MAIL_MAILER", "log"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
+    let http = client::fake();
+    let admin = User::factory().admin().create().await?;
+    let member = User::factory().create().await?;
+    let catalog = Catalog::load().await?;
+    let go_id = catalog.lookup("Go").unwrap().id;
+
+    let kube = create!(KnowledgeTopic {
+        name: "Kube",
+        category: "Infrastructure",
+        status: TopicStatus::Pending,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "kube",
+        topic_id: kube.id,
+        spelling: "Kube",
+    })
+    .await?;
+
+    let go_job = knowledge_job(Some("Backend Engineer"), Some("Go"));
+    let (go_pipeline, go_scan) = evaluated_job(&go_job, "https://example.org/jobs/access-go").await?;
+    knowledge_actions::replace(&catalog, &go_pipeline, &go_scan, &go_job, Some(&[]), true).await?;
+    let go_extraction = extraction_for(go_pipeline.id).await?.unwrap();
+
+    let suggestion_url = format!("/admin/knowledge-vault/suggestions/{}", kube.id);
+    let match_url = format!("/admin/knowledge-vault/topics/{go_id}/matches/{}", go_pipeline.id);
+    let extraction_id = go_extraction.id.to_string();
+
+    app.patch(&suggestion_url)
+        .form([("action", "accept")])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.patch(&match_url)
+        .form([("extraction_id", extraction_id.as_str()), ("decision", "excluded")])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.post("/admin/knowledge-vault/indexes")
+        .form(std::collections::HashMap::<String, String>::new())
+        .await
+        .assert_redirect_to("/admin/login");
+
+    app.patch(&suggestion_url)
+        .acting_as(&member)
+        .form([("action", "accept")])
+        .await
+        .assert_status(404);
+    app.patch(&match_url)
+        .acting_as(&member)
+        .form([("extraction_id", extraction_id.as_str()), ("decision", "excluded")])
+        .await
+        .assert_status(404);
+    app.post("/admin/knowledge-vault/indexes")
+        .acting_as(&member)
+        .form(std::collections::HashMap::<String, String>::new())
+        .await
+        .assert_status(404);
+
+    let disabled = disabled_knowledge_app();
+    disabled
+        .patch(&suggestion_url)
+        .acting_as(&admin)
+        .form([("action", "accept")])
+        .await
+        .assert_status(404);
+    disabled
+        .patch(&match_url)
+        .acting_as(&admin)
+        .form([("extraction_id", extraction_id.as_str()), ("decision", "excluded")])
+        .await
+        .assert_status(404);
+    disabled
+        .post("/admin/knowledge-vault/indexes")
+        .acting_as(&admin)
+        .form(std::collections::HashMap::<String, String>::new())
+        .await
+        .assert_status(404);
+
+    app.patch(&suggestion_url)
+        .acting_as(&admin)
+        .json(json!({ "action": "bogus" }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["action"]);
+    app.patch(&suggestion_url)
+        .acting_as(&admin)
+        .json(json!({ "action": "merge" }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["target_id"]);
+    app.patch(&match_url)
+        .acting_as(&admin)
+        .json(json!({ "extraction_id": go_extraction.id, "decision": "bogus" }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["decision"]);
+    app.post("/admin/knowledge-vault/indexes")
+        .acting_as(&admin)
+        .json(json!({ "unexpected": true }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["unexpected"]);
+
+    app.patch(&suggestion_url)
+        .acting_as(&admin)
+        .form([("action", "accept")])
+        .await
+        .assert_redirect();
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(kube.id).await?.status,
+        TopicStatus::Accepted
+    );
+    app.patch(&match_url)
+        .acting_as(&admin)
+        .form([("extraction_id", extraction_id.as_str()), ("decision", "excluded")])
+        .await
+        .assert_redirect();
+    assert_eq!(
+        link(&go_pipeline, go_id).await?.unwrap().join.decision.as_deref(),
+        Some("excluded")
+    );
+    app.post("/admin/knowledge-vault/indexes")
+        .acting_as(&admin)
+        .form(std::collections::HashMap::<String, String>::new())
+        .await
+        .assert_redirect()
+        .assert_session_has("status", "Indexed 0 saved jobs.");
+
+    let provider_calls = http.sent().len();
+    assert_eq!(provider_calls, 0);
     Ok(())
 }

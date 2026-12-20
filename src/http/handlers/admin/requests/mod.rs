@@ -3,6 +3,7 @@ pub mod ai_tests;
 pub mod assistant;
 pub mod cv_imports;
 pub mod dashboard;
+pub mod knowledge;
 #[cfg(feature = "standalone")]
 pub mod local_password;
 #[cfg(feature = "standalone")]

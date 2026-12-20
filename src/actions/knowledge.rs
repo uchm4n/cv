@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
+use laravel::Enum;
 use laravel::db::{self, values};
 use laravel::model::{create, joined};
+use serde::{Deserialize, Serialize};
 
 use crate::models::{
     Finding, Intent, JobPayload, KnowledgeExtraction, KnowledgeTopic, KnowledgeTopicAlias, Observation, PageType,
@@ -13,6 +15,61 @@ use crate::services::knowledge::{
 };
 
 const INDEX_BATCH_LIMIT: u64 = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Review {
+    Accept,
+    Merge(i64),
+    Dismiss,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Required,
+    Alternative,
+    Preferred,
+    Responsibility,
+    Excluded,
+}
+
+impl Decision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Alternative => "alternative",
+            Self::Preferred => "preferred",
+            Self::Responsibility => "responsibility",
+            Self::Excluded => "excluded",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct StaleReview;
+
+impl std::fmt::Display for StaleReview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This review no longer matches the current state.")
+    }
+}
+
+impl std::error::Error for StaleReview {}
+
+pub fn is_stale_review(error: &laravel::Error) -> bool {
+    error.downcast_ref::<StaleReview>().is_some()
+}
+
+fn stale_review() -> laravel::Error {
+    laravel::Error::new(422, StaleReview)
+}
+
+#[derive(db::FromRow)]
+struct PipelineLink {
+    pipeline_id: i64,
+    passages: db::Json<Vec<serde_json::Value>>,
+    decision: Option<String>,
+}
 
 struct FindingPlan {
     term: String,
@@ -109,6 +166,232 @@ pub async fn index_batch() -> laravel::Result<usize> {
         }
     }
     Ok(indexed)
+}
+
+pub async fn review(topic_id: i64, decision: Review) -> laravel::Result<()> {
+    db::transaction_with_attempts(3, async move |_| match decision {
+        Review::Accept => accept_topic(topic_id).await,
+        Review::Dismiss => dismiss_topic(topic_id).await,
+        Review::Merge(target_id) => merge_topic(topic_id, target_id).await,
+    })
+    .await
+}
+
+async fn accept_topic(topic_id: i64) -> laravel::Result<()> {
+    let Some(topic) = KnowledgeTopic::find(topic_id).await? else {
+        return Err(stale_review());
+    };
+    match topic.status {
+        TopicStatus::Accepted => Ok(()),
+        TopicStatus::Dismissed => Err(stale_review()),
+        TopicStatus::Pending => {
+            let updated = db::table("knowledge_topics")
+                .filter(db::col("id").eq(topic_id))
+                .filter(db::col("status").eq("pending"))
+                .update(values! {
+                    status: "accepted",
+                    updated_at: laravel::now(),
+                })
+                .await?;
+            if updated == 1 {
+                return Ok(());
+            }
+            match KnowledgeTopic::find(topic_id).await? {
+                Some(current) if current.status == TopicStatus::Accepted => Ok(()),
+                _ => Err(stale_review()),
+            }
+        }
+    }
+}
+
+async fn dismiss_topic(topic_id: i64) -> laravel::Result<()> {
+    let Some(topic) = KnowledgeTopic::find(topic_id).await? else {
+        return Err(stale_review());
+    };
+    match topic.status {
+        TopicStatus::Accepted => Err(stale_review()),
+        TopicStatus::Dismissed => {
+            db::table("knowledge_topic_pipeline")
+                .filter(db::col("topic_id").eq(topic_id))
+                .delete()
+                .await?;
+            Ok(())
+        }
+        TopicStatus::Pending => {
+            let updated = db::table("knowledge_topics")
+                .filter(db::col("id").eq(topic_id))
+                .filter(db::col("status").eq("pending"))
+                .update(values! {
+                    status: "dismissed",
+                    updated_at: laravel::now(),
+                })
+                .await?;
+            if updated == 1 {
+                db::table("knowledge_topic_pipeline")
+                    .filter(db::col("topic_id").eq(topic_id))
+                    .delete()
+                    .await?;
+                return Ok(());
+            }
+            match KnowledgeTopic::find(topic_id).await? {
+                Some(current) if current.status == TopicStatus::Dismissed => {
+                    db::table("knowledge_topic_pipeline")
+                        .filter(db::col("topic_id").eq(topic_id))
+                        .delete()
+                        .await?;
+                    Ok(())
+                }
+                _ => Err(stale_review()),
+            }
+        }
+    }
+}
+
+async fn merge_topic(topic_id: i64, target_id: i64) -> laravel::Result<()> {
+    if topic_id == target_id {
+        return Err(stale_review());
+    }
+    let Some(source) = KnowledgeTopic::find(topic_id).await? else {
+        return Err(stale_review());
+    };
+    if source.status != TopicStatus::Pending {
+        return Err(stale_review());
+    }
+    let Some(target) = KnowledgeTopic::find(target_id).await? else {
+        return Err(stale_review());
+    };
+    if target.status != TopicStatus::Accepted {
+        return Err(stale_review());
+    }
+
+    let claimed = db::table("knowledge_topics")
+        .filter(db::col("id").eq(topic_id))
+        .filter(db::col("status").eq("pending"))
+        .update(values! {
+            status: "accepted",
+            updated_at: laravel::now(),
+        })
+        .await?;
+    if claimed != 1 {
+        return Err(stale_review());
+    }
+
+    let now = laravel::now();
+    db::table("knowledge_topic_aliases")
+        .filter(db::col("topic_id").eq(topic_id))
+        .update(values! {
+            topic_id: target_id,
+            updated_at: now.clone(),
+        })
+        .await?;
+
+    let source_links = load_links(topic_id).await?;
+    let target_links = load_links(target_id).await?;
+    let target_by_pipeline: HashMap<i64, PipelineLink> =
+        target_links.into_iter().map(|link| (link.pipeline_id, link)).collect();
+
+    for source_link in source_links {
+        if let Some(target_link) = target_by_pipeline.get(&source_link.pipeline_id) {
+            let mut passages: Vec<Passage> = target_link
+                .passages
+                .0
+                .iter()
+                .cloned()
+                .map(serde_json::from_value)
+                .collect::<Result<_, _>>()?;
+            let source_passages: Vec<Passage> = source_link
+                .passages
+                .0
+                .iter()
+                .cloned()
+                .map(serde_json::from_value)
+                .collect::<Result<_, _>>()?;
+            for passage in source_passages {
+                push_passage(&mut passages, passage);
+            }
+            let intent = aggregate_intent(&passages);
+            let passages = select_passages(passages, intent);
+            let stored: Vec<serde_json::Value> = passages
+                .into_iter()
+                .map(serde_json::to_value)
+                .collect::<Result<_, _>>()?;
+            let decision = target_link.decision.clone().or_else(|| source_link.decision.clone());
+            db::table("knowledge_topic_pipeline")
+                .filter(db::col("topic_id").eq(target_id))
+                .filter(db::col("pipeline_id").eq(source_link.pipeline_id))
+                .update(values! {
+                    intent: intent.as_str(),
+                    passages: db::Json(stored),
+                    decision: decision,
+                    updated_at: now.clone(),
+                })
+                .await?;
+            db::table("knowledge_topic_pipeline")
+                .filter(db::col("topic_id").eq(topic_id))
+                .filter(db::col("pipeline_id").eq(source_link.pipeline_id))
+                .delete()
+                .await?;
+        } else {
+            db::table("knowledge_topic_pipeline")
+                .filter(db::col("topic_id").eq(topic_id))
+                .filter(db::col("pipeline_id").eq(source_link.pipeline_id))
+                .update(values! {
+                    topic_id: target_id,
+                    updated_at: now.clone(),
+                })
+                .await?;
+        }
+    }
+
+    db::table("knowledge_topics")
+        .filter(db::col("id").eq(topic_id))
+        .delete()
+        .await?;
+    Ok(())
+}
+
+async fn load_links(topic_id: i64) -> laravel::Result<Vec<PipelineLink>> {
+    db::table("knowledge_topic_pipeline")
+        .select(["pipeline_id", "passages", "decision"])
+        .filter(db::col("topic_id").eq(topic_id))
+        .order_by(db::col("pipeline_id").asc())
+        .get()
+        .await
+}
+
+pub async fn resolve(topic_id: i64, pipeline_id: i64, extraction_id: i64, decision: Decision) -> laravel::Result<()> {
+    db::transaction_with_attempts(3, async move |_| {
+        let Some(extraction) =
+            KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(pipeline_id)).await?
+        else {
+            return Err(stale_review());
+        };
+        if extraction.id != extraction_id {
+            return Err(stale_review());
+        }
+        let Some(topic) = KnowledgeTopic::find(topic_id).await? else {
+            return Err(stale_review());
+        };
+        if topic.status != TopicStatus::Accepted {
+            return Err(stale_review());
+        }
+        let updated = db::table("knowledge_topic_pipeline")
+            .filter(db::col("topic_id").eq(topic_id))
+            .filter(db::col("pipeline_id").eq(pipeline_id))
+            .filter(db::col("extraction_id").eq(extraction_id))
+            .filter(db::col("decision").is_null())
+            .filter(db::col("intent").eq("review"))
+            .update(values! {
+                decision: decision.as_str(),
+                updated_at: laravel::now(),
+            })
+            .await?;
+        if updated != 1 {
+            return Err(stale_review());
+        }
+        Ok(())
+    })
+    .await
 }
 
 async fn eligible_for_indexing(limit: u64) -> laravel::Result<Vec<i64>> {
@@ -280,8 +563,12 @@ async fn write_replacement(
             return Err(invalid_state("saved job does not match the supplied inputs"));
         }
 
-        let decisions = current_decisions(pipeline_id).await?;
-        if let Some(old) = KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(pipeline_id)).await? {
+        let old = KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(pipeline_id)).await?;
+        let decisions = match &old {
+            Some(old) if old.fingerprint == fingerprint => current_decisions(pipeline_id).await?,
+            _ => HashMap::new(),
+        };
+        if let Some(old) = old {
             old.delete().await?;
         }
 

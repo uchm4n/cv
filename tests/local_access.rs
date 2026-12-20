@@ -2,9 +2,10 @@
 
 use std::path::PathBuf;
 
-use app::models::User;
+use app::models::{KnowledgeTopic, TopicStatus, User};
 use app::standalone::handoff::{Destination, issue_at};
 use laravel::db;
+use laravel::model::create;
 use laravel::testing::prelude::*;
 
 const AUTHORITY: &str = "127.0.0.1:7000";
@@ -814,5 +815,39 @@ async fn logout_revokes_all_tabs_and_tickets(app: Application) -> laravel::Resul
         .assert_ok()
         .assert_authenticated_as(&owner);
 
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
+async fn knowledge_review_locked_workspace(app: Application) -> laravel::Result<()> {
+    let _owner = owner(false).await?;
+    let suggestion = create!(KnowledgeTopic {
+        name: "Kube",
+        category: "Infrastructure",
+        status: TopicStatus::Pending,
+    })
+    .await?;
+    let before_status = suggestion.status;
+
+    let entered = redeem(&app, &ticket_for(Destination::Dashboard)).await;
+    entered.assert_ok();
+
+    let epoch = current_epoch().await + 1;
+    db::query!("UPDATE local_workspaces SET session_epoch = {epoch} WHERE id = 1")
+        .update()
+        .await?;
+
+    app.patch(format!("/admin/knowledge-vault/suggestions/{}", suggestion.id))
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .from("/admin/knowledge-vault/suggestions")
+        .form([("action", "dismiss")])
+        .await
+        .assert_redirect_to("/admin/login");
+
+    let after = KnowledgeTopic::find_or_fail(suggestion.id).await?;
+    let after_status = after.status;
+    assert_eq!(after_status, before_status);
+    assert_eq!(after_status, TopicStatus::Pending);
     Ok(())
 }

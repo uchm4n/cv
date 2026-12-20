@@ -1,3 +1,5 @@
+use crate::models::User;
+
 #[cfg(feature = "standalone")]
 pub mod ai_tests;
 pub mod apply_runs;
@@ -8,6 +10,9 @@ pub mod cv;
 pub mod cv_exports;
 pub mod cv_imports;
 pub mod dashboard;
+pub mod knowledge_indexes;
+pub mod knowledge_matches;
+pub mod knowledge_suggestions;
 #[cfg(feature = "standalone")]
 pub mod local_password;
 #[cfg(feature = "standalone")]
@@ -35,4 +40,11 @@ pub mod updates;
 pub(crate) fn ai_configured() -> bool {
     let ai = laravel::config().section::<crate::config::services::Ai>().clone();
     crate::services::ai::AiClient::new(&ai).is_ok()
+}
+
+pub fn ensure_knowledge_access(user: &User) -> laravel::Result<()> {
+    if !crate::services::knowledge::enabled()? || !user.is_admin() {
+        return Err(laravel::abort(404));
+    }
+    Ok(())
 }
