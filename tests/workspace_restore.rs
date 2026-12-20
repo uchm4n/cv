@@ -982,6 +982,18 @@ fn knowledge_archive_rejects_bad_graph() {
             }),
         ),
         (
+            "pending relation endpoint",
+            Box::new(|value| {
+                value["knowledge"]["topics"][1]["status"] = serde_json::json!("pending");
+            }),
+        ),
+        (
+            "dismissed relation endpoint",
+            Box::new(|value| {
+                value["knowledge"]["topics"][1]["status"] = serde_json::json!("dismissed");
+            }),
+        ),
+        (
             "unknown topic category",
             Box::new(|value| {
                 value["knowledge"]["topics"][0]["category"] = serde_json::json!("Magic");
@@ -1015,6 +1027,12 @@ fn knowledge_archive_rejects_bad_graph() {
             "invalid extraction contract",
             Box::new(|value| {
                 value["knowledge"]["extractions"][0]["contract"] = serde_json::json!(0);
+            }),
+        ),
+        (
+            "unsupported extraction contract version",
+            Box::new(|value| {
+                value["knowledge"]["extractions"][0]["contract"] = serde_json::json!(2);
             }),
         ),
         (
@@ -1087,6 +1105,12 @@ fn knowledge_archive_rejects_bad_graph() {
             "unknown review decision",
             Box::new(|value| {
                 value["knowledge"]["links"][0]["decision"] = serde_json::json!("maybe");
+            }),
+        ),
+        (
+            "link intent disagrees with passage intents",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["intent"] = serde_json::json!("alternative");
             }),
         ),
         (

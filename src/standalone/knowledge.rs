@@ -6,7 +6,9 @@ use super::StandaloneError;
 use super::backup::{PipelineRecord, Records, ScanRecord};
 use crate::models::{JobPayload, Observation, PageType, Passage};
 use crate::services::knowledge::handbook::{self, Content};
-use crate::services::knowledge::{Field, fingerprint, ground, key, same_passage, validate_paths};
+use crate::services::knowledge::{
+    EXTRACTION_CONTRACT, Field, aggregate_intent, fingerprint, ground, key, same_passage, validate_paths,
+};
 
 const CATEGORIES: &[&str] = &[
     "Languages",
@@ -176,7 +178,13 @@ fn validate_vault(records: &Records, vault: &KnowledgeRecords) -> Result<Knowled
     let mut relation_pairs = HashSet::new();
     let mut relation_positions: HashMap<i64, HashSet<i64>> = HashMap::new();
     for relation in &vault.relations {
-        require(topics.contains_key(&relation.parent_id) && topics.contains_key(&relation.child_id))?;
+        let Some(parent) = topics.get(&relation.parent_id) else {
+            return Err(StandaloneError::InvalidArchive);
+        };
+        let Some(child) = topics.get(&relation.child_id) else {
+            return Err(StandaloneError::InvalidArchive);
+        };
+        require(parent.status == "accepted" && child.status == "accepted")?;
         require(relation.parent_id != relation.child_id)?;
         require(relation.position >= 0)?;
         require(relation_pairs.insert((relation.parent_id, relation.child_id)))?;
@@ -212,7 +220,7 @@ fn validate_vault(records: &Records, vault: &KnowledgeRecords) -> Result<Knowled
             return Err(StandaloneError::InvalidArchive);
         };
         require(scan.pipeline_id == extraction.pipeline_id)?;
-        require(extraction.contract > 0)?;
+        require(extraction.contract == EXTRACTION_CONTRACT)?;
         let (job, title, company) = saved_job(pipeline.payload.as_ref())?;
         require(extraction.fingerprint == fingerprint(&job))?;
         require(extraction.title == title && extraction.title_key == normalized_key(title.as_deref()))?;
@@ -233,6 +241,7 @@ fn validate_vault(records: &Records, vault: &KnowledgeRecords) -> Result<Knowled
         require(extraction.pipeline_id == link.pipeline_id)?;
         require(link_pairs.insert((link.topic_id, link.pipeline_id)))?;
         require(INTENTS.contains(&link.intent.as_str()))?;
+        require(link.intent == aggregate_intent(&link.passages).as_str())?;
         if let Some(decision) = &link.decision {
             require(DECISIONS.contains(&decision.as_str()))?;
         }
