@@ -10,9 +10,13 @@ use crate::support::knowledge as knowledge_pages;
 
 pub async fn index(
     Authenticated(user): Authenticated<User>,
-    Query(query): Query<KnowledgeQuery>,
+    Query(mut query): Query<KnowledgeQuery>,
 ) -> laravel::Result<Page> {
     ensure_knowledge_access(&user)?;
+    query.category = None;
+    query.company = None;
+    query.role = None;
+    query.scope = Default::default();
     let page = knowledge_pages::suggestions(&query).await?;
 
     Ok(inertia::render(

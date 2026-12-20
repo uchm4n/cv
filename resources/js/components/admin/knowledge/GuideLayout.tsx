@@ -172,7 +172,7 @@ function SubjectNavigation({
     }
 
     const allSubjectsHref = knowledgeHref('/admin/knowledge-vault', { ...filters, scope: 'all' });
-    const suggestionsHref = knowledgeHref('/admin/knowledge-vault/suggestions', filters, { includeQ: false });
+    const suggestionsHref = knowledgeHref('/admin/knowledge-vault/suggestions', { q: filters.q });
 
     return (
         <div className="space-y-4 text-sm leading-5">

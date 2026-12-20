@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vite-plus/test';
 import type { ChapterSummaryView, ChapterView, KnowledgeFilters, LessonContent, OutlineView } from '@/types';
 
 import Handbook, { busyReloadOptions, FollowUpForm, validateFollowUpObjective } from './Handbook';
-import type { HandbookProps } from './types';
+import { filterSummary, type HandbookProps } from './types';
 
 const filters: KnowledgeFilters = {
     q: '',
@@ -74,6 +74,15 @@ function renderHandbook(overrides: Partial<HandbookProps> = {}): string {
 }
 
 describe('Handbook', () => {
+    it('omits index scope from evidence filters', () => {
+        expect(filterSummary({ ...filters, scope: 'all' })).toEqual([]);
+    });
+
+    it.each([0, -1, 1.5])('rejects unusable chapter id %s', (chapter_id) => {
+        const outline = { ...readyOutline, objectives: [{ objective: 'Broken', chapter_id }] };
+        expect(renderHandbook({ outline })).not.toContain('Open chapter');
+    });
+
     it('renders a lesson with escaped paragraphs, labelled long code, exercise, solution and attribution', () => {
         const longCode = `const longValue = ${'a'.repeat(400)};`;
         const html = renderHandbook({
@@ -163,6 +172,8 @@ describe('Handbook', () => {
         });
 
         expect(html).toContain('Generate chapter');
+        expect(html).toContain('aria-label="Generate chapter: First objective"');
+        expect(html).toContain('aria-label="Generate chapter: Third objective"');
         expect(html).toContain('Open chapter');
         expect(html).not.toContain('href="javascript:');
         expect(html).toContain('href="/admin/knowledge-vault/topics/1?chapter=20#handbook"');
@@ -243,6 +254,8 @@ describe('Handbook', () => {
         });
 
         expect(html).toContain('Retry');
+        expect(html).toContain('aria-label="Retry chapter: Expired chapter"');
+        expect(html).toContain('aria-label="Retry outline"');
         expect(html).toContain('Expired chapter');
         expect(html).toContain('The previous attempt expired');
         expect(html).toContain('The outline could not be generated');

@@ -129,7 +129,6 @@ export function filterSummary(filters: KnowledgeFilters): string[] {
     if (filters.category) parts.push(`Category: ${filters.category}`);
     if (filters.company) parts.push(`Company: ${filters.company}`);
     if (filters.role) parts.push(`Role: ${filters.role}`);
-    if (filters.scope === 'all') parts.push('All subjects');
     return parts;
 }
 

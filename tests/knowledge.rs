@@ -3501,12 +3501,16 @@ async fn knowledge_pages_suggestions(app: Application) -> laravel::Result<()> {
         .has_count("merge_targets", 1)
         .equals("merge_targets.0.name", "Kubernetes");
     let alias_search = app
-        .get("/admin/knowledge-vault/suggestions?q=k8s")
+        .get("/admin/knowledge-vault/suggestions?q=k8s&category=Other&role=Dev&company=Acme&scope=all")
         .acting_as(&admin)
         .await
         .assert_ok()
         .assert_inertia();
     alias_search
+        .equals("filters.category", "")
+        .equals("filters.role", "")
+        .equals("filters.company", "")
+        .equals("filters.scope", "demand")
         .has_count("merge_targets", 1)
         .equals("merge_targets.0.name", "Kubernetes");
 
@@ -3885,6 +3889,35 @@ async fn knowledge_replay_description_backfill(_app: Application) -> laravel::Re
         );
     }
     Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_chapter_title_lookup_error_releases_claim(_app: Application) -> laravel::Result<()> {
+    let (_database, app) = chapter_setup("http://127.0.0.1:1").await?;
+    app.scope(async || -> laravel::Result<()> {
+        let id = Catalog::load().await?.lookup("Rust").unwrap().id;
+        // Invalid UTF-8 makes the ready title query fail after claiming a different lesson.
+        db::query!(
+            "INSERT INTO knowledge_chapters \
+             (topic_id, kind, objective, objective_key, state, attempt, content, created_at, updated_at) \
+             VALUES ({id}, 'lesson', 'Prior', 'prior', 'ready', 1, X'FF', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        )
+        .insert()
+        .await?;
+        assert!(
+            app::actions::knowledge_chapters::request(id, Some("Next"))
+                .await
+                .is_err()
+        );
+        let state: String = db::query!("SELECT state FROM knowledge_chapters WHERE objective_key = 'next'")
+            .scalar()
+            .await?
+            .unwrap();
+        assert_eq!(state, "failed");
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(not(feature = "standalone"))]

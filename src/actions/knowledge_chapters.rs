@@ -72,7 +72,13 @@ pub async fn request(topic_id: i64, objective: Option<&str>) -> laravel::Result<
         }
     };
 
-    let titles = saved_titles(topic_id).await?;
+    let titles = match saved_titles(topic_id).await {
+        Ok(titles) => titles,
+        Err(error) => {
+            finish_failed(id, attempt).await?;
+            return Err(error);
+        }
+    };
     match handbook::generate(&client, &topic_name, objective.as_deref(), &titles).await {
         Ok(content) => {
             if handbook::validate(&content).is_err() {

@@ -252,7 +252,7 @@ export default function KnowledgeIndex({
     });
     const demandHref = knowledgeHref('/admin/knowledge-vault', { ...filters, scope: 'demand' });
     const allSubjectsHref = knowledgeHref('/admin/knowledge-vault', { ...filters, scope: 'all' });
-    const suggestionsHref = knowledgeHref('/admin/knowledge-vault/suggestions', filters, { includeQ: false });
+    const suggestionsHref = knowledgeHref('/admin/knowledge-vault/suggestions', { q: filters.q });
 
     function submitFilters(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();

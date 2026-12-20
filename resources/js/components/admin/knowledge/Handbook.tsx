@@ -74,6 +74,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isChapterId(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
 function parseOutline(outline: HandbookProps['outline']): ParsedOutline {
     if (outline === null || outline === undefined) {
         return { kind: 'none' };
@@ -110,11 +114,7 @@ function parseOutline(outline: HandbookProps['outline']): ParsedOutline {
             return { kind: 'malformed' };
         }
         const chapterId = entry.chapter_id;
-        if (
-            chapterId !== null &&
-            chapterId !== undefined &&
-            (typeof chapterId !== 'number' || !Number.isFinite(chapterId))
-        ) {
+        if (chapterId !== null && chapterId !== undefined && !isChapterId(chapterId)) {
             return { kind: 'malformed' };
         }
         objectives.push({
@@ -140,7 +140,7 @@ function parseChapter(chapter: HandbookProps['chapter']): ParsedChapter {
         return { kind: 'malformed' };
     }
     if (
-        typeof chapter.id !== 'number' ||
+        !isChapterId(chapter.id) ||
         chapter.kind !== 'lesson' ||
         typeof chapter.objective !== 'string' ||
         typeof chapter.model !== 'string' ||
@@ -196,7 +196,7 @@ function safeChapters(chapters: HandbookProps['chapters']): ChapterSummaryView[]
     }
 
     return chapters.filter((chapter): chapter is ChapterSummaryView => {
-        if (!isRecord(chapter) || typeof chapter.id !== 'number') {
+        if (!isRecord(chapter) || !isChapterId(chapter.id)) {
             return false;
         }
         const kind = chapter.kind;
@@ -241,7 +241,7 @@ function objectiveAnchorId(index: number): string {
 }
 
 function normalizeObjective(value: string): string {
-    return value.normalize('NFC').trim().replace(/\s+/g, ' ').toLocaleLowerCase();
+    return value.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
 function Paragraphs({ text, idPrefix }: { text: string; idPrefix: string }) {
@@ -341,6 +341,7 @@ export function FollowUpForm({
                     type="submit"
                     variant="outline"
                     disabled={disabled}
+                    aria-label="Generate chapter for follow-up objective"
                     aria-describedby={error ? 'handbook-follow-up-error' : undefined}
                 >
                     {loading ? <Loader2 className="animate-spin" aria-hidden="true" /> : null}
@@ -416,7 +417,7 @@ export default function Handbook({
             const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
 
             if (response.ok) {
-                if (payload && typeof payload.id === 'number' && Number.isFinite(payload.id)) {
+                if (payload && isChapterId(payload.id)) {
                     return { type: 'ok', id: payload.id };
                 }
                 return { type: 'failed', message: 'The chapter could not be generated. Try again.' };
@@ -581,14 +582,6 @@ export default function Handbook({
             >
                 {status}
             </p>
-            {actionError && (
-                <p
-                    role="alert"
-                    className="mt-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm leading-5 text-destructive"
-                >
-                    {actionError.message}
-                </p>
-            )}
 
             {standaloneChapters.length > 0 && (
                 <section aria-labelledby="handbook-saved-chapters-heading" className="mt-6">
@@ -634,6 +627,7 @@ export default function Handbook({
                                                 variant="outline"
                                                 size="sm"
                                                 disabled={controlsDisabled || !item.objective}
+                                                aria-label={`Retry chapter: ${item.objective ?? 'Untitled'}`}
                                                 aria-describedby={itemError ? errorId : undefined}
                                                 onClick={() => void generate('lesson', targetKey, item.objective ?? '')}
                                             >
@@ -699,6 +693,7 @@ export default function Handbook({
                                 type="button"
                                 variant="outline"
                                 disabled={controlsDisabled}
+                                aria-label="Retry outline"
                                 aria-describedby={outlineError ? 'handbook-outline-error' : undefined}
                                 onClick={() => void generate('outline', 'outline')}
                             >
@@ -746,6 +741,7 @@ export default function Handbook({
                                             {objective.chapter_id !== null ? (
                                                 <Link
                                                     href={chapterHref(objective.chapter_id)}
+                                                    aria-label={`Open chapter: ${objective.objective}`}
                                                     aria-current={
                                                         chapterIsOk && currentChapter?.id === objective.chapter_id
                                                             ? 'page'
@@ -762,6 +758,7 @@ export default function Handbook({
                                                         variant="outline"
                                                         size="sm"
                                                         disabled={controlsDisabled}
+                                                        aria-label={`Generate chapter: ${objective.objective}`}
                                                         aria-describedby={rowError ? errorId : undefined}
                                                         onClick={() =>
                                                             void generate('lesson', targetKey, objective.objective)
