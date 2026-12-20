@@ -760,6 +760,65 @@ async fn knowledge_context_long_and_punctuated_semantic_headings(_app: Applicati
 }
 
 #[laravel::test(app = sqlite)]
+async fn knowledge_context_duty_lines_are_not_benefit_receipts(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    for (text, term) in [
+        ("You will build services that access PostgreSQL.", "PostgreSQL"),
+        ("You will build services that have access to PostgreSQL.", "PostgreSQL"),
+        ("You will build services that get PostgreSQL running.", "PostgreSQL"),
+        ("You will get PostgreSQL running.", "PostgreSQL"),
+        ("You will offer mentoring to junior engineers.", "Mentoring"),
+        (
+            "You will mentor junior engineers provided by partner teams.",
+            "Mentoring",
+        ),
+        ("You will mentor junior engineers on a funded team.", "Mentoring"),
+    ] {
+        let findings = classify(&catalog, &knowledge_job(None, Some(text)), &[]);
+        let finding = finding(&findings, term).unwrap_or_else(|| panic!("missing {term} for {text}"));
+        assert_eq!(finding.intent, Intent::Responsibility, "{text}");
+    }
+    for text in [
+        "Benefits:\n• You will receive mentoring from senior engineers.",
+        "Benefits:\n• Mentoring is provided by senior engineers.",
+        "Benefits:\n• You will have access to mentoring from senior engineers.",
+        "Benefits:\n• You will get mentoring from senior engineers.",
+    ] {
+        let findings = classify(&catalog, &knowledge_job(None, Some(text)), &[]);
+        assert_eq!(
+            finding(&findings, "Mentoring").unwrap().intent,
+            Intent::Mention,
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_article_ellipsis_continuation(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    for text in [
+        "Docker is not required but a plus.",
+        "Docker is not required, but a bonus.",
+        "Docker is not required but is a plus.",
+    ] {
+        let findings = classify(&catalog, &knowledge_job(None, Some(text)), &[]);
+        let docker = finding(&findings, "Docker").unwrap();
+        assert_eq!(docker.intent, Intent::Preferred, "{text}");
+        assert_eq!(docker.passages[0].excerpt, text);
+    }
+    for text in [
+        "Rust is required, and a degree is a plus.",
+        "Rust is required, but a degree is a plus.",
+        "Rust is required, and a bonus is offered.",
+    ] {
+        let findings = classify(&catalog, &knowledge_job(None, Some(text)), &[]);
+        assert_eq!(finding(&findings, "Rust").unwrap().intent, Intent::Required, "{text}");
+    }
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
 async fn knowledge_catalog_rejects_cycle(_app: Application) -> laravel::Result<()> {
     let a = create!(KnowledgeTopic {
         name: "A",

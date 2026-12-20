@@ -678,7 +678,7 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
         let unit_segment = (unit_rel.start - segment_start)..(unit_rel.end - segment_start);
         let historical = historical_cue(&segment_words, &unit_segment);
         let exclusion = negation_cue(&segment_words, &unit_segment);
-        let benefit_receipt = receives_benefit(&segment_words);
+        let benefit_receipt = section == Some(SectionKind::Mention) && receives_benefit(&segment_words);
         let will = unit.cues.will && !benefit_receipt;
         let action = unit.cues.action && !benefit_receipt;
         let alternative = unit.group.is_some();
@@ -832,11 +832,16 @@ fn negated_cue(words: &[Word], segment: Range<usize>, cue: &Range<usize>) -> boo
 }
 
 fn orphan_cue_can_attach(words: &[Word], start: usize, end: usize) -> bool {
-    let Some(first) = words.iter().find(|word| word.start >= start && word.end <= end) else {
+    let clause: Vec<&str> = words
+        .iter()
+        .filter(|word| word.start >= start && word.end <= end)
+        .map(|word| word.text.as_str())
+        .collect();
+    let Some(&first) = clause.first() else {
         return false;
     };
-    !matches!(
-        first.text.as_str(),
+    if !matches!(
+        first,
         "a" | "an"
             | "the"
             | "this"
@@ -865,37 +870,195 @@ fn orphan_cue_can_attach(words: &[Word], start: usize, end: usize) -> bool {
             | "team"
             | "degree"
             | "benefits"
-    )
+    ) {
+        return true;
+    }
+    // "but a plus"/"but is a plus" continues the previous subject, while
+    // "and a degree is a plus" introduces a new one.
+    is_preference_ellipsis(&clause)
+}
+
+fn is_preference_ellipsis(clause: &[&str]) -> bool {
+    let mut has_cue = false;
+    for &word in clause {
+        let filler = matches!(
+            word,
+            "a" | "an"
+                | "the"
+                | "is"
+                | "are"
+                | "be"
+                | "being"
+                | "been"
+                | "was"
+                | "were"
+                | "would"
+                | "will"
+                | "can"
+                | "could"
+                | "should"
+                | "may"
+                | "might"
+                | "also"
+                | "just"
+                | "only"
+                | "still"
+                | "too"
+                | "very"
+                | "really"
+                | "definitely"
+                | "certainly"
+                | "truly"
+                | "always"
+                | "usually"
+                | "often"
+                | "big"
+                | "huge"
+                | "real"
+                | "strong"
+                | "definite"
+                | "genuine"
+                | "valuable"
+                | "major"
+                | "to"
+                | "have"
+        );
+        let cue = PREFERRED_PHRASES.iter().any(|phrase| phrase.contains(&word));
+        if cue && !matches!(word, "a" | "an" | "to" | "have" | "would" | "be") {
+            has_cue = true;
+        }
+        if !filler && !cue {
+            return false;
+        }
+    }
+    has_cue
 }
 
 fn receives_benefit(words: &[Word]) -> bool {
-    words.iter().any(|word| {
-        matches!(
-            word.text.as_str(),
-            "receive"
-                | "receives"
-                | "received"
-                | "receiving"
-                | "get"
-                | "gets"
-                | "getting"
-                | "enjoy"
-                | "enjoys"
-                | "gain"
-                | "gains"
-                | "access"
-                | "provided"
-                | "offer"
-                | "offers"
-                | "offered"
-                | "funded"
-                | "funding"
-                | "reimbursed"
-                | "reimbursement"
-                | "allowance"
-                | "stipend"
-        )
+    let texts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+    texts.iter().enumerate().any(|(index, &word)| match word {
+        "receive" | "receives" | "received" | "receiving" | "enjoy" | "enjoys" | "enjoyed" | "enjoying" | "gain"
+        | "gains" | "gained" | "gaining" => recipient_governed(&texts, index),
+        "get" | "gets" | "getting" => recipient_governed(&texts, index) && texts.get(index + 1) != Some(&"to"),
+        "access" => texts.get(index + 1) == Some(&"to") && recipient_governed(&texts, index),
+        "offer" | "offers" | "offering" | "offered" | "provide" | "provides" | "providing" | "provided" | "fund"
+        | "funds" | "funded" | "funding" | "reimburse" | "reimburses" | "reimbursed" => {
+            passive_or_provider(&texts, index)
+        }
+        "allowance" | "allowances" | "stipend" | "stipends" | "reimbursement" | "reimbursements" => {
+            receipt_noun(&texts, index)
+        }
+        _ => false,
     })
+}
+
+fn recipient_governed(texts: &[&str], index: usize) -> bool {
+    let mut at = index;
+    let mut looked = 0;
+    while at > 0 && looked < 5 {
+        at -= 1;
+        looked += 1;
+        let word = texts[at];
+        if matches!(
+            word,
+            "will"
+                | "would"
+                | "can"
+                | "could"
+                | "may"
+                | "might"
+                | "should"
+                | "have"
+                | "has"
+                | "had"
+                | "is"
+                | "are"
+                | "be"
+                | "being"
+                | "been"
+                | "was"
+                | "were"
+                | "also"
+                | "still"
+                | "just"
+                | "only"
+                | "not"
+                | "never"
+        ) || word.ends_with("ly")
+        {
+            continue;
+        }
+        return matches!(
+            word,
+            "you"
+                | "we"
+                | "they"
+                | "employees"
+                | "staff"
+                | "everyone"
+                | "engineers"
+                | "developers"
+                | "people"
+                | "team"
+                | "teams"
+                | "company"
+                | "employer"
+                | "organization"
+                | "organizations"
+        );
+    }
+    false
+}
+
+fn passive_or_provider(texts: &[&str], index: usize) -> bool {
+    let mut at = index;
+    let mut looked = 0;
+    while at > 0 && looked < 4 {
+        at -= 1;
+        looked += 1;
+        let word = texts[at];
+        if matches!(
+            word,
+            "will"
+                | "would"
+                | "can"
+                | "could"
+                | "may"
+                | "might"
+                | "should"
+                | "also"
+                | "still"
+                | "just"
+                | "only"
+                | "not"
+                | "never"
+        ) || word.ends_with("ly")
+        {
+            continue;
+        }
+        if matches!(word, "is" | "are" | "be" | "being" | "been" | "was" | "were") {
+            return at == 0 || !matches!(texts[at - 1], "that" | "which" | "who" | "where" | "when");
+        }
+        return matches!(word, "we" | "company" | "employer" | "organization" | "organizations");
+    }
+    false
+}
+
+fn receipt_noun(texts: &[&str], index: usize) -> bool {
+    let mut at = index;
+    let mut looked = 0;
+    while at > 0 && looked < 3 {
+        at -= 1;
+        looked += 1;
+        match texts[at] {
+            "a" | "an" | "the" | "your" | "our" => continue,
+            "receive" | "receives" | "received" | "receiving" | "get" | "gets" | "getting" | "offer" | "offers"
+            | "offered" | "provide" | "provides" | "provided" | "include" | "includes" | "including" | "eligible"
+            | "for" => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn cue_distance(unit: &Range<usize>, cue: &Range<usize>) -> usize {
