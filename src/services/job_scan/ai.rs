@@ -1,13 +1,15 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{Cv, Evaluation, JobPayload, PageType};
+use crate::models::{Cv, Evaluation, JobPayload, Observation, PageType};
 pub use crate::services::ai::{
     AiClient, AiEffort, AiError, ProbeDetail, ProbeReason, ProbeReport, ProbeStatus, ai_pin_mismatch, current_ai_pin,
 };
+use crate::services::knowledge;
 
 pub(super) const EXTRACT_PROMPT: &str = include_str!("prompts/extract.md");
 const SCORE_PROMPT: &str = include_str!("prompts/score.md");
+const KNOWLEDGE_PROMPT: &str = include_str!("prompts/knowledge.md");
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PageExtraction {
@@ -34,6 +36,50 @@ pub struct ExtractedJob<M = String> {
     pub description_html: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScoreMode {
+    Standard,
+    Discover(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScoredJob {
+    pub evaluation: Evaluation,
+    pub observations: Option<Vec<Observation>>,
+    pub complete: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ScoredEvaluationWire {
+    #[serde(flatten)]
+    evaluation: Evaluation,
+    #[serde(default)]
+    #[schemars(with = "Option<Vec<KnowledgeObservationSchema>>")]
+    knowledge: Option<serde_json::Value>,
+}
+
+#[derive(Debug, JsonSchema)]
+#[allow(dead_code)]
+struct KnowledgeObservationSchema {
+    term: String,
+    category: String,
+    intent: KnowledgeIntentSchema,
+    evidence: String,
+}
+
+#[derive(Debug, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+enum KnowledgeIntentSchema {
+    Required,
+    Alternative,
+    Preferred,
+    Responsibility,
+    Review,
+    Mention,
+    Excluded,
+}
+
 impl AiClient {
     pub async fn extract_page(&self, text: &str, source_url: &str) -> Result<PageExtraction, AiError> {
         self.extract_with_prompt(text, source_url, EXTRACT_PROMPT).await
@@ -58,33 +104,54 @@ impl AiClient {
 
     pub async fn score_job(&self, cv: &Cv, job: &JobPayload) -> Result<Evaluation, AiError> {
         let evaluation: Evaluation = self.generate(SCORE_PROMPT, score_prompt(cv, job)).await?;
-
-        if !evaluation.score.is_finite() || !(1.0..=5.0).contains(&evaluation.score) {
-            return Err(AiError::InvalidResponse("AI evaluation score is out of range".into()));
-        }
-
-        if evaluation.dimensions.iter().any(|dimension| {
-            dimension
-                .score
-                .is_some_and(|s| !s.is_finite() || !(1.0..=5.0).contains(&s))
-        }) {
-            return Err(AiError::InvalidResponse("AI evaluation score is out of range".into()));
-        }
-
-        const MAX_LIST: usize = 100;
-        if evaluation.dimensions.len() > MAX_LIST
-            || evaluation.strengths.len() > MAX_LIST
-            || evaluation.gaps.len() > MAX_LIST
-            || evaluation.red_flags.len() > MAX_LIST
-            || evaluation.requirements.len() > MAX_LIST
-        {
-            return Err(AiError::InvalidResponse(
-                "AI evaluation exceeded the maximum list size".into(),
-            ));
-        }
-
+        validate_evaluation(&evaluation)?;
         Ok(evaluation)
     }
+
+    pub async fn score_with_knowledge(
+        &self,
+        cv: &Cv,
+        job: &JobPayload,
+        known: &[String],
+    ) -> Result<ScoredJob, AiError> {
+        let system = format!("{SCORE_PROMPT}\n\n{KNOWLEDGE_PROMPT}");
+        let reply: ScoredEvaluationWire = self.generate(&system, knowledge_score_prompt(cv, job, known)).await?;
+        validate_evaluation(&reply.evaluation)?;
+        let (observations, complete) = knowledge::ground(job, reply.knowledge.as_ref());
+        Ok(ScoredJob {
+            evaluation: reply.evaluation,
+            observations,
+            complete,
+        })
+    }
+}
+
+fn validate_evaluation(evaluation: &Evaluation) -> Result<(), AiError> {
+    if !evaluation.score.is_finite() || !(1.0..=5.0).contains(&evaluation.score) {
+        return Err(AiError::InvalidResponse("AI evaluation score is out of range".into()));
+    }
+
+    if evaluation.dimensions.iter().any(|dimension| {
+        dimension
+            .score
+            .is_some_and(|s| !s.is_finite() || !(1.0..=5.0).contains(&s))
+    }) {
+        return Err(AiError::InvalidResponse("AI evaluation score is out of range".into()));
+    }
+
+    const MAX_LIST: usize = 100;
+    if evaluation.dimensions.len() > MAX_LIST
+        || evaluation.strengths.len() > MAX_LIST
+        || evaluation.gaps.len() > MAX_LIST
+        || evaluation.red_flags.len() > MAX_LIST
+        || evaluation.requirements.len() > MAX_LIST
+    {
+        return Err(AiError::InvalidResponse(
+            "AI evaluation exceeded the maximum list size".into(),
+        ));
+    }
+
+    Ok(())
 }
 
 fn validate_extraction(extraction: &mut PageExtraction) -> Result<(), AiError> {
@@ -138,6 +205,15 @@ fn allowed_url(value: &str) -> bool {
 
 pub fn truncate_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
+}
+
+fn knowledge_score_prompt(cv: &Cv, job: &JobPayload, known: &[String]) -> String {
+    let known: Vec<&str> = known.iter().map(String::as_str).take(32).collect();
+    let known = serde_json::to_string(&known).unwrap_or_else(|_| "[]".into());
+    format!(
+        "{}\n\nLOCALLY MATCHED SPELLINGS FOR THIS POSTING (JSON):\n{known}",
+        score_prompt(cv, job)
+    )
 }
 
 pub fn score_prompt(cv: &Cv, job: &JobPayload) -> String {

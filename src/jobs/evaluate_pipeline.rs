@@ -6,7 +6,7 @@ use url::Url;
 
 use crate::config::services::{Ai as AiConfig, Scan as ScanConfig};
 use crate::models::{JobPayload, PageType, Pipeline, PipelineStatus};
-use crate::services::job_scan::ai::{AiClient, ai_pin_mismatch, truncate_chars};
+use crate::services::job_scan::ai::{AiClient, ScoreMode, ai_pin_mismatch, truncate_chars};
 use crate::services::job_scan::browser::auth_wall_reason;
 use crate::services::job_scan::fetcher::Fetcher;
 use crate::services::job_scan::save_scan;
@@ -162,8 +162,8 @@ pub async fn execute_evaluate_pipeline<S: JobSource>(pipeline: &Pipeline, source
         (merged, persisted)
     };
 
-    let evaluation = match source.score(&cv, &scored_payload).await {
-        Ok(evaluation) => evaluation,
+    let evaluation = match source.score(&cv, &scored_payload, &ScoreMode::Standard).await {
+        Ok(scored) => scored.evaluation,
         Err(error) => return record_evaluation_failure(row.id, &error.to_string()).await,
     };
 

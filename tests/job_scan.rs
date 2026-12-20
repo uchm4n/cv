@@ -9,7 +9,7 @@ use app::models::{
     PageType, Pipeline, PipelineStatus, Scan,
 };
 use app::services::job_scan::ai::{
-    AiClient, AiEffort, AiError, ExtractedJob, PageExtraction, score_prompt, truncate_chars,
+    AiClient, AiEffort, AiError, ExtractedJob, PageExtraction, ScoreMode, ScoredJob, score_prompt, truncate_chars,
 };
 use app::services::job_scan::browser::{BrowserWindow, auth_wall_reason, launch_args, public_http_url, text_is_stable};
 use app::services::job_scan::fetch::{
@@ -793,8 +793,12 @@ impl JobSource for FakeSource {
             .ok_or_else(|| AiError::InvalidResponse("missing fixture".into()))
     }
 
-    async fn score(&self, _cv: &Cv, _job: &JobPayload) -> Result<Evaluation, AiError> {
-        Ok(evaluation())
+    async fn score(&self, _cv: &Cv, _job: &JobPayload, _mode: &ScoreMode) -> Result<ScoredJob, AiError> {
+        Ok(ScoredJob {
+            evaluation: evaluation(),
+            observations: None,
+            complete: false,
+        })
     }
 
     fn model_id(&self) -> &str {

@@ -5,7 +5,7 @@ use laravel::db;
 use laravel::model::{create, update};
 
 use crate::models::{Cv, Decision, Evaluation, JobPayload, PageType, Pipeline, PipelineStatus, Scan};
-use crate::services::job_scan::ai::{ExtractedJob, truncate_chars};
+use crate::services::job_scan::ai::{ExtractedJob, ScoreMode, truncate_chars};
 use crate::services::job_scan::browser::auth_wall_reason;
 use crate::services::job_scan::fetch::FetchError;
 use crate::services::job_scan::source::JobSource;
@@ -500,8 +500,9 @@ async fn save_job<S: JobSource>(
     )
     .await?;
 
-    match source.score(cv, &payload).await {
-        Ok(evaluation) => {
+    match source.score(cv, &payload, &ScoreMode::Standard).await {
+        Ok(scored) => {
+            let evaluation = scored.evaluation;
             let scan = save_scan(&pipeline, cv, source.model_id(), &evaluation).await?;
             let mut evaluated = save_pipeline(
                 url,

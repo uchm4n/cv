@@ -1,6 +1,6 @@
 use app::models::{Confidence, Evaluation, JobPayload, PageType};
 use app::models::{Cv, Decision};
-use app::services::job_scan::ai::{AiError, ExtractedJob, PageExtraction};
+use app::services::job_scan::ai::{AiError, ExtractedJob, PageExtraction, ScoreMode, ScoredJob};
 use app::services::job_scan::fetch::{FetchError, FetchedPage};
 use app::services::job_scan::source::JobSource;
 use std::collections::HashMap;
@@ -26,19 +26,23 @@ impl JobSource for FakeSource {
             .ok_or_else(|| AiError::InvalidResponse("missing".into()))
     }
 
-    async fn score(&self, _cv: &Cv, _job: &JobPayload) -> Result<Evaluation, AiError> {
-        Ok(Evaluation {
-            score: 4.2,
-            decision: Decision::Apply,
-            archetype: "full_stack".into(),
-            confidence: Confidence::High,
-            summary: "Strong fit".into(),
-            dimensions: vec![],
-            strengths: vec![],
-            gaps: vec![],
-            red_flags: vec![],
-            requirements: vec![],
-            next_action: "Apply".into(),
+    async fn score(&self, _cv: &Cv, _job: &JobPayload, _mode: &ScoreMode) -> Result<ScoredJob, AiError> {
+        Ok(ScoredJob {
+            evaluation: Evaluation {
+                score: 4.2,
+                decision: Decision::Apply,
+                archetype: "full_stack".into(),
+                confidence: Confidence::High,
+                summary: "Strong fit".into(),
+                dimensions: vec![],
+                strengths: vec![],
+                gaps: vec![],
+                red_flags: vec![],
+                requirements: vec![],
+                next_action: "Apply".into(),
+            },
+            observations: None,
+            complete: false,
         })
     }
 

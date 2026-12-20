@@ -1,7 +1,7 @@
 use url::Url;
 
-use crate::models::{Cv, Evaluation, JobPayload};
-use crate::services::job_scan::ai::{AiClient, AiError, EXTRACT_PROMPT, PageExtraction};
+use crate::models::{Cv, JobPayload};
+use crate::services::job_scan::ai::{AiClient, AiError, EXTRACT_PROMPT, PageExtraction, ScoreMode, ScoredJob};
 use crate::services::job_scan::fetch::{FetchError, FetchedPage, preserves_text, structured_text};
 use crate::services::job_scan::fetcher::Fetcher;
 use crate::services::knowledge;
@@ -10,7 +10,7 @@ use crate::services::knowledge;
 pub trait JobSource {
     async fn fetch(&self, url: &Url) -> Result<FetchedPage, FetchError>;
     async fn extract(&self, text: &str, source_url: &str) -> Result<PageExtraction, AiError>;
-    async fn score(&self, cv: &Cv, job: &JobPayload) -> Result<Evaluation, AiError>;
+    async fn score(&self, cv: &Cv, job: &JobPayload, mode: &ScoreMode) -> Result<ScoredJob, AiError>;
     fn model_id(&self) -> &str;
 }
 
@@ -48,8 +48,19 @@ impl JobSource for WebJobSource {
         self.ai.extract_with_prompt(text, source_url, &prompt).await
     }
 
-    async fn score(&self, cv: &Cv, job: &JobPayload) -> Result<Evaluation, AiError> {
-        self.ai.score_job(cv, job).await
+    async fn score(&self, cv: &Cv, job: &JobPayload, mode: &ScoreMode) -> Result<ScoredJob, AiError> {
+        match mode {
+            ScoreMode::Discover(known)
+                if knowledge::enabled().map_err(|error| AiError::Request(error.to_string()))? =>
+            {
+                self.ai.score_with_knowledge(cv, job, known).await
+            }
+            _ => Ok(ScoredJob {
+                evaluation: self.ai.score_job(cv, job).await?,
+                observations: None,
+                complete: false,
+            }),
+        }
     }
 
     fn model_id(&self) -> &str {

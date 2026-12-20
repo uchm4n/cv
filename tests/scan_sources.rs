@@ -14,7 +14,7 @@ use app::models::{
     MetadataDisplay, PICKED_MAPPING_VERSION, PageType, Pipeline, PipelineStatus, Scan, ScanSource, ScanSourceSettings,
     SourceKind, SourceMapping, User,
 };
-use app::services::job_scan::ai::{AiError, ExtractedJob, PageExtraction};
+use app::services::job_scan::ai::{AiError, ExtractedJob, PageExtraction, ScoreMode, ScoredJob};
 use app::services::job_scan::fetch::{FetchError, FetchedPage};
 use app::services::job_scan::mapping::{body_hash, detect_kind, replay};
 use app::services::job_scan::source::JobSource;
@@ -1643,13 +1643,17 @@ impl JobSource for FakeEvalSource {
         Ok(self.extraction.lock().unwrap().clone())
     }
 
-    async fn score(&self, _cv: &Cv, job: &JobPayload) -> Result<Evaluation, AiError> {
+    async fn score(&self, _cv: &Cv, job: &JobPayload, _mode: &ScoreMode) -> Result<ScoredJob, AiError> {
         self.score_calls.fetch_add(1, Ordering::SeqCst);
         self.scored_jobs.lock().unwrap().push(job.clone());
 
         match self.score_error.lock().unwrap().as_deref() {
             Some(message) => Err(AiError::Request(message.into())),
-            None => Ok(fake_evaluation()),
+            None => Ok(ScoredJob {
+                evaluation: fake_evaluation(),
+                observations: None,
+                complete: false,
+            }),
         }
     }
 
