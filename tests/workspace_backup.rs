@@ -3,7 +3,10 @@
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use app::models::{Intent, JobPayload, PageType, Passage};
 use app::services::cv_import;
+use app::services::knowledge::handbook::{Content, Example, Lesson};
+use app::services::knowledge::{Field, fingerprint, key};
 use app::standalone::backup::{self, Manifest, Records};
 use app::standalone::knowledge::KnowledgeCounts;
 use app::standalone::settings::{AiPreferences, InstallationSecrets, Settings};
@@ -268,6 +271,218 @@ fn read_archive(destination: &Path) -> (Vec<String>, Vec<u8>, Manifest, Records)
     let manifest: Manifest = serde_json::from_slice(&manifest_bytes).expect("manifest parses");
     let records: Records = serde_json::from_slice(&records_bytes).expect("records parse");
     (names, all, manifest, records)
+}
+
+fn seed_valid_vault(fixture: &Fixture) {
+    let job = JobPayload {
+        title: Some("Backend Engineer".into()),
+        company: Some("Acme".into()),
+        location: None,
+        description: Some("Posting text".into()),
+        employment_type: None,
+        salary: None,
+        posted_at: None,
+        apply_url: None,
+        page_type: PageType::Job,
+        raw_text: String::new(),
+        extra: Default::default(),
+    };
+    let passage = Passage {
+        field: Field::Description,
+        excerpt: "Posting text".into(),
+        span: 0..12,
+        intent: Intent::Required,
+        heading: None,
+        version: None,
+        group: None,
+    };
+    let lesson = Content::Lesson(Lesson {
+        explanation: "Explain Rust.".into(),
+        examples: vec![Example {
+            explanation: "Example.".into(),
+            code: None,
+        }],
+        exercise: "Try it.".into(),
+        solution: "Answer.".into(),
+    });
+    let conn = rusqlite::Connection::open(&fixture.paths.database).expect("open vault fixture");
+    conn.execute(
+        "UPDATE pipelines SET status = 'evaluated', payload = ?1 WHERE id = 10",
+        [serde_json::to_string(&job).expect("job payload")],
+    )
+    .expect("evaluated pipeline");
+    conn.execute(
+        "INSERT INTO knowledge_topics VALUES (1, 'Rust', 'Languages', 'accepted', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [],
+    )
+    .expect("topic");
+    conn.execute(
+        "INSERT INTO knowledge_topic_aliases VALUES (1, 'rust', 1, 'Rust', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [],
+    )
+    .expect("alias");
+    conn.execute(
+        "INSERT INTO knowledge_extractions \
+         (id, pipeline_id, scan_id, fingerprint, contract, observations, complete, company, company_key, title, title_key, created_at, updated_at) \
+         VALUES (1, 10, 20, ?1, 1, NULL, 0, 'Acme', 'acme', 'Backend Engineer', 'backend engineer', '2026-01-07 00:00:00', '2026-01-07 00:00:00')",
+        [fingerprint(&job)],
+    )
+    .expect("extraction");
+    conn.execute(
+        "INSERT INTO knowledge_topic_pipeline \
+         (topic_id, pipeline_id, extraction_id, intent, passages, decision, created_at, updated_at) \
+         VALUES (1, 10, 1, 'required', ?1, NULL, '2026-01-07 00:00:00', '2026-01-07 00:00:00')",
+        [serde_json::to_string(&vec![passage]).expect("passages")],
+    )
+    .expect("link");
+    conn.execute(
+        "INSERT INTO knowledge_chapters \
+         (id, topic_id, kind, objective, objective_key, state, attempt, started_at, content, model, generated_at, created_at, updated_at) \
+         VALUES (1, 1, 'lesson', 'Learn Rust', ?1, 'ready', 1, NULL, ?2, 'fixture-model', '2026-01-08 00:00:00', '2026-01-08 00:00:00', '2026-01-08 00:00:00')",
+        rusqlite::params![key("Learn Rust"), serde_json::to_string(&lesson).expect("lesson")],
+    )
+    .expect("chapter");
+}
+
+fn assert_export_fails_without_artifacts(fixture: &Fixture) {
+    let result = backup::export(&fixture.paths, &fixture.destination);
+    assert!(result.is_err(), "corrupt current Vault row must fail export");
+    assert!(!fixture.destination.exists(), "no partial archive left behind");
+    let parent = fixture.destination.parent().expect("destination parent");
+    let exports: Vec<_> = std::fs::read_dir(parent)
+        .expect("export dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(exports.is_empty(), "no temp archive left behind: {exports:?}");
+    let backups: Vec<_> = std::fs::read_dir(&fixture.paths.backups)
+        .expect("backups dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(backups.is_empty(), "no snapshot left behind: {backups:?}");
+}
+
+#[test]
+fn knowledge_export_rejects_corrupt_current_rows() {
+    {
+        let fixture = fixture();
+        seed_valid_vault(&fixture);
+        let conn = rusqlite::Connection::open(&fixture.paths.database).expect("open");
+        conn.execute("UPDATE knowledge_chapters SET model = '' WHERE id = 1", [])
+            .expect("corrupt model");
+        drop(conn);
+        assert_export_fails_without_artifacts(&fixture);
+    }
+    {
+        let fixture = fixture();
+        seed_valid_vault(&fixture);
+        let conn = rusqlite::Connection::open(&fixture.paths.database).expect("open");
+        let passages = serde_json::json!([{
+            "field": "description",
+            "excerpt": "Forged excerpt",
+            "span": { "start": 0, "end": 12 },
+            "intent": "required",
+            "heading": null,
+            "version": null,
+            "group": null
+        }])
+        .to_string();
+        conn.execute(
+            "UPDATE knowledge_topic_pipeline SET passages = ?1 WHERE pipeline_id = 10",
+            [passages],
+        )
+        .expect("corrupt passage");
+        drop(conn);
+        assert_export_fails_without_artifacts(&fixture);
+    }
+    {
+        let fixture = fixture();
+        seed_valid_vault(&fixture);
+        let conn = rusqlite::Connection::open(&fixture.paths.database).expect("open");
+        conn.execute(
+            "UPDATE knowledge_topic_pipeline SET passages = 'not json' WHERE pipeline_id = 10",
+            [],
+        )
+        .expect("malformed passage");
+        drop(conn);
+        assert_export_fails_without_artifacts(&fixture);
+    }
+    {
+        let fixture = fixture();
+        seed_valid_vault(&fixture);
+        let conn = rusqlite::Connection::open(&fixture.paths.database).expect("open");
+        let observations = serde_json::json!([{
+            "term": "Posting",
+            "category": "Other",
+            "intent": "required",
+            "evidence": "Invented evidence"
+        }])
+        .to_string();
+        conn.execute(
+            "UPDATE knowledge_extractions SET observations = ?1, complete = 1 WHERE id = 1",
+            [observations],
+        )
+        .expect("invalid observations");
+        drop(conn);
+        assert_export_fails_without_artifacts(&fixture);
+    }
+    {
+        let fixture = fixture();
+        seed_valid_vault(&fixture);
+        let conn = rusqlite::Connection::open(&fixture.paths.database).expect("open");
+        conn.execute(
+            "UPDATE knowledge_extractions SET fingerprint = ?1 WHERE id = 1",
+            ["0".repeat(64)],
+        )
+        .expect("invalid fingerprint");
+        drop(conn);
+        assert_export_fails_without_artifacts(&fixture);
+    }
+}
+
+#[test]
+fn knowledge_export_excludes_stale_and_pending_rows() {
+    let fixture = fixture();
+    seed_valid_vault(&fixture);
+    let conn = rusqlite::Connection::open(&fixture.paths.database).expect("open");
+    conn.execute(
+        "INSERT INTO knowledge_extractions \
+         (id, pipeline_id, scan_id, fingerprint, contract, observations, complete, company, company_key, title, title_key, created_at, updated_at) \
+         VALUES (2, 10, 20, 'old-contract', 0, NULL, 0, 'Acme', 'acme', 'Backend Engineer', 'backend engineer', '2026-01-07 00:00:00', '2026-01-07 00:00:00')",
+        [],
+    )
+    .expect("old contract extraction");
+    conn.execute(
+        "INSERT INTO knowledge_topic_pipeline \
+         (topic_id, pipeline_id, extraction_id, intent, passages, decision, created_at, updated_at) \
+         VALUES (1, 10, 2, 'required', '[]', NULL, '2026-01-07 00:00:00', '2026-01-07 00:00:00')",
+        [],
+    )
+    .expect("old contract link");
+    conn.execute(
+        "INSERT INTO knowledge_chapters \
+         (id, topic_id, kind, objective, objective_key, state, attempt, started_at, content, model, generated_at, created_at, updated_at) \
+         VALUES \
+         (2, 1, 'lesson', 'Pending row', 'pending row', 'pending', 1, '2026-01-09 00:00:00', NULL, NULL, NULL, '2026-01-09 00:00:00', '2026-01-09 00:00:00'), \
+         (3, 1, 'lesson', 'Failed row', 'failed row', 'failed', 2, '2026-01-10 00:00:00', NULL, NULL, NULL, '2026-01-10 00:00:00', '2026-01-10 00:00:00')",
+        [],
+    )
+    .expect("pending and failed claims");
+    drop(conn);
+
+    backup::export(&fixture.paths, &fixture.destination).expect("stale rows export cleanly");
+    let (_entries, _all, manifest, exported) = read_archive(&fixture.destination);
+    assert_eq!(manifest.version, 2);
+    let vault = exported.knowledge.expect("vault block");
+    assert_eq!(vault.topics.len(), 1);
+    assert_eq!(vault.aliases.len(), 1);
+    assert_eq!(vault.extractions.len(), 1);
+    assert_eq!(vault.extractions[0].id, 1);
+    assert_eq!(vault.links.len(), 1);
+    assert_eq!(vault.links[0].extraction_id, 1);
+    assert_eq!(vault.chapters.len(), 1);
+    assert_eq!(vault.chapters[0].objective, "Learn Rust");
 }
 
 #[test]

@@ -10,7 +10,7 @@ use app::models::{Intent, JobPayload, Observation, PageType, Passage};
 use app::services::knowledge::handbook::{Content, Example, Lesson, Outline};
 use app::services::knowledge::{Field, fingerprint, key};
 use app::standalone::backup::{self, BackupSummary, Counts, Manifest, MemberDigest, Records};
-use app::standalone::knowledge::{self, KnowledgeAliasRecord, KnowledgeCounts};
+use app::standalone::knowledge::{self, KnowledgeAliasRecord, KnowledgeCounts, KnowledgeRelationRecord};
 use app::standalone::restore::{self, Limits, PendingPreview};
 use app::standalone::settings::Settings;
 use sha2::{Digest as _, Sha256};
@@ -3683,6 +3683,35 @@ async fn knowledge_workspace_legacy_and_tampering() -> Result<(), Box<dyn std::e
         )
         .is_err(),
         "conflicting catalog status must be rejected"
+    );
+
+    // Reversed seeded edge is acyclic in the archive alone, but closes a cycle with seed Rust→Ownership.
+    let mut cycle = valid_v2_records();
+    cycle.knowledge.as_mut().expect("vault").relations = vec![KnowledgeRelationRecord {
+        parent_id: 2,
+        child_id: 1,
+        position: 0,
+    }];
+    let cycle_path = write_archive(dir.path(), "cycle.zip", &cycle, &ok_files(), |_| {});
+    let cycle_preview = restore::inspect(&cycle_path)?;
+    let staging = dir.path().join("cycle-staging").join("database.sqlite");
+    let mut staging_paths = tamper.paths.clone();
+    staging_paths.database = staging.clone();
+    database::bootstrap_fresh_at(&staging_paths, &tamper.child)?;
+    let staging_owner_before = dest_owner_id(&staging);
+    assert!(
+        restore::import_records(&cycle_path, &staging, &tamper.paths.database, &cycle_preview.digest).is_err(),
+        "archive creating a cycle against seeded relations must be rejected"
+    );
+    assert_eq!(
+        dest_owner_id(&staging),
+        staging_owner_before,
+        "failed import rolls back staging owner"
+    );
+    assert_eq!(
+        scalar_i64(&staging, "SELECT COUNT(*) FROM pipelines"),
+        0,
+        "failed import rolls back staging data"
     );
 
     assert_eq!(sha256_hex(&std::fs::read(&tamper.paths.database)?), live_before);

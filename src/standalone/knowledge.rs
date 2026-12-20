@@ -493,25 +493,21 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
     let mut exported_pipelines: HashMap<i64, JobPayload> = HashMap::new();
     let mut extraction_pipelines: HashMap<i64, i64> = HashMap::new();
     for raw in raw_extractions {
-        if raw.id <= 0 || raw.contract != EXTRACTION_CONTRACT {
+        if raw.contract != EXTRACTION_CONTRACT {
             continue;
+        }
+        if raw.id <= 0 {
+            return Err(StandaloneError::ExportFailed);
         }
         let payload: Option<serde_json::Value> = match &raw.payload {
             Value::Null => None,
-            other => match serde_json::from_str(&text(other)) {
-                Ok(value) => Some(value),
-                Err(_) => continue,
-            },
+            other => Some(serde_json::from_str(&text(other)).map_err(|_| StandaloneError::ExportFailed)?),
         };
-        let Ok((job, title, company)) = saved_job(payload.as_ref()) else {
-            continue;
-        };
+        let (job, title, company) = saved_job(payload.as_ref()).map_err(|_| StandaloneError::ExportFailed)?;
         let observations: Option<Vec<Observation>> = match &raw.observations {
             Value::Null => None,
-            other => match serde_json::from_str::<Option<Vec<Observation>>>(&text(other)) {
-                Ok(value) => value,
-                Err(_) => continue,
-            },
+            other => serde_json::from_str::<Option<Vec<Observation>>>(&text(other))
+                .map_err(|_| StandaloneError::ExportFailed)?,
         };
         let record = KnowledgeExtractionRecord {
             id: raw.id,
@@ -533,7 +529,7 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
             || record.company_key != normalized_key(company.as_deref())
             || validate_observations(&job, &record).is_err()
         {
-            continue;
+            return Err(StandaloneError::ExportFailed);
         }
         exported_pipelines.insert(record.pipeline_id, job);
         extraction_pipelines.insert(record.id, record.pipeline_id);
@@ -561,44 +557,42 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
         let Some(extraction_pipeline) = extraction_pipelines.get(&raw.extraction_id) else {
             continue;
         };
-        if *extraction_pipeline != raw.pipeline_id || !topic_ids.contains(&raw.topic_id) {
+        if !topic_ids.contains(&raw.topic_id) {
             continue;
         }
-        let Some(job) = exported_pipelines.get(&raw.pipeline_id) else {
-            continue;
-        };
+        if *extraction_pipeline != raw.pipeline_id {
+            return Err(StandaloneError::ExportFailed);
+        }
+        let job = exported_pipelines
+            .get(&raw.pipeline_id)
+            .ok_or(StandaloneError::ExportFailed)?;
         let passages: Vec<Passage> = match &raw.passages {
-            Value::Null => continue,
-            other => match serde_json::from_str(&text(other)) {
-                Ok(value) => value,
-                Err(_) => continue,
-            },
+            Value::Null => return Err(StandaloneError::ExportFailed),
+            other => serde_json::from_str(&text(other)).map_err(|_| StandaloneError::ExportFailed)?,
         };
         if passages.is_empty()
             || passages.len() > 5
             || !INTENTS.contains(&raw.intent.as_str())
             || raw.intent != aggregate_intent(&passages).as_str()
         {
-            continue;
+            return Err(StandaloneError::ExportFailed);
         }
         let decision = opt_text(&raw.decision).filter(|value| !value.is_empty());
         if decision
             .as_ref()
             .is_some_and(|decision| !DECISIONS.contains(&decision.as_str()))
         {
-            continue;
+            return Err(StandaloneError::ExportFailed);
         }
-        let mut valid = true;
         for (index, passage) in passages.iter().enumerate() {
             if validate_passage(job, passage).is_err()
                 || passages[..index].iter().any(|earlier| same_passage(earlier, passage))
             {
-                valid = false;
-                break;
+                return Err(StandaloneError::ExportFailed);
             }
         }
-        if !valid || !seen_links.insert((raw.topic_id, raw.pipeline_id)) {
-            continue;
+        if !seen_links.insert((raw.topic_id, raw.pipeline_id)) {
+            return Err(StandaloneError::ExportFailed);
         }
         links.push(KnowledgeLinkRecord {
             topic_id: raw.topic_id,
@@ -636,15 +630,13 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
     let mut chapters = Vec::new();
     for raw in raw_chapters {
         if raw.id <= 0 {
-            continue;
+            return Err(StandaloneError::ExportFailed);
         }
         let content_raw = match &raw.content {
-            Value::Null => continue,
+            Value::Null => return Err(StandaloneError::ExportFailed),
             other => text(other),
         };
-        let Some(content) = handbook::parse_stored(&content_raw, &raw.kind) else {
-            continue;
-        };
+        let content = handbook::parse_stored(&content_raw, &raw.kind).ok_or(StandaloneError::ExportFailed)?;
         let valid_objective = match raw.kind.as_str() {
             "outline" => raw.objective.is_empty() && raw.objective_key.is_empty(),
             "lesson" => {
@@ -658,20 +650,20 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
             _ => false,
         };
         if !valid_objective {
-            continue;
+            return Err(StandaloneError::ExportFailed);
         }
-        let Some(model) = opt_text(&raw.model).filter(|value| !value.trim().is_empty()) else {
-            continue;
-        };
-        let Some(generated_at) = opt_text(&raw.generated_at).filter(|value| !value.trim().is_empty()) else {
-            continue;
-        };
-        let Some(created_at) = opt_text(&raw.created_at).filter(|value| !value.trim().is_empty()) else {
-            continue;
-        };
-        let Some(updated_at) = opt_text(&raw.updated_at).filter(|value| !value.trim().is_empty()) else {
-            continue;
-        };
+        let model = opt_text(&raw.model)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(StandaloneError::ExportFailed)?;
+        let generated_at = opt_text(&raw.generated_at)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(StandaloneError::ExportFailed)?;
+        let created_at = opt_text(&raw.created_at)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(StandaloneError::ExportFailed)?;
+        let updated_at = opt_text(&raw.updated_at)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(StandaloneError::ExportFailed)?;
         chapters.push(KnowledgeChapterRecord {
             id: raw.id,
             topic_id: raw.topic_id,
@@ -862,6 +854,28 @@ pub fn import(
         positions.insert(position);
         relation_pairs.insert((parent, child));
     }
+    let final_topics: Vec<i64> = {
+        let mut stmt = tx
+            .prepare("SELECT id FROM knowledge_topics ORDER BY id")
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StandaloneError::RestoreFailed)?
+    };
+    let final_relations: Vec<(i64, i64)> = {
+        let mut stmt = tx
+            .prepare("SELECT parent_id, child_id FROM knowledge_topic_relations ORDER BY id")
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StandaloneError::RestoreFailed)?
+    };
+    validate_paths(final_topics.into_iter(), final_relations.into_iter())
+        .map_err(|_| StandaloneError::InvalidArchive)?;
 
     let mut extraction_map: HashMap<i64, i64> = HashMap::new();
     let mut extraction_pipeline: HashMap<i64, i64> = HashMap::new();
