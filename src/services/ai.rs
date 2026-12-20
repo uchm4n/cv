@@ -811,18 +811,40 @@ impl AiClient {
     where
         T: JsonSchema + DeserializeOwned,
     {
+        self.generate_with_retries(system, prompt, 2).await
+    }
+
+    pub async fn generate_once<T>(&self, system: &str, prompt: String) -> Result<T, AiError>
+    where
+        T: JsonSchema + DeserializeOwned,
+    {
+        self.generate_with_retries(system, prompt, 0).await
+    }
+
+    async fn generate_with_retries<T>(&self, system: &str, prompt: String, retries: u32) -> Result<T, AiError>
+    where
+        T: JsonSchema + DeserializeOwned,
+    {
         match self.provider.protocol() {
             AiProtocol::Compatible => {
                 let model = self.compatible()?;
-                generate_with(model, system, prompt, is_legacy_provider(self.provider), 2, AI_TIMEOUT).await
+                generate_with(
+                    model,
+                    system,
+                    prompt,
+                    is_legacy_provider(self.provider),
+                    retries,
+                    AI_TIMEOUT,
+                )
+                .await
             }
             AiProtocol::Messages => {
                 let model = self.anthropic()?;
-                generate_with(model, system, prompt, false, 2, AI_TIMEOUT).await
+                generate_with(model, system, prompt, false, retries, AI_TIMEOUT).await
             }
             AiProtocol::Gemini => {
                 let model = self.google()?;
-                generate_with(model, system, prompt, false, 2, AI_TIMEOUT).await
+                generate_with(model, system, prompt, false, retries, AI_TIMEOUT).await
             }
         }
     }

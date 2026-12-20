@@ -8,6 +8,7 @@ use crate::models::{JobPayload, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTo
 
 mod context;
 pub mod extraction;
+pub mod handbook;
 pub mod observations;
 mod tokens;
 pub use context::{aggregate_intent, classify, classify_anchors, push_passage, same_passage, select_passages};

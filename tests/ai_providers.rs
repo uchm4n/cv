@@ -8,6 +8,7 @@ use aisdk::core::{LanguageModelStreamChunkType, Message, UserMessage};
 use app::config::services::{Ai, AiProtocol, AiProvider};
 use app::models::{Cv, CvType, Evaluation, Intent, JobPayload, Observation, PageType};
 use app::services::job_scan::ai::{AiClient, AiError, ProbeReason, ProbeStatus, ScoredJob};
+use app::services::knowledge::handbook::{self, Content, Example, Lesson, Outline, validate};
 use app::services::knowledge::{Catalog, classify, ground};
 use futures::StreamExt;
 use laravel::testing::prelude::*;
@@ -549,6 +550,34 @@ fn response_system(body: &serde_json::Value) -> String {
     body["messages"][0]["content"].as_str().unwrap_or_default().to_string()
 }
 
+fn handbook_prompt(body: &serde_json::Value, provider: AiProvider) -> String {
+    let text = match provider {
+        AiProvider::Anthropic => body["messages"][0]["content"].as_str(),
+        AiProvider::Gemini => body["contents"]
+            .as_array()
+            .and_then(|contents| contents.last())
+            .and_then(|content| content["parts"][0]["text"].as_str()),
+        _ => body["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .and_then(|message| message["content"].as_str()),
+    };
+    text.unwrap_or_default().to_string()
+}
+
+fn handbook_lesson_json() -> String {
+    json!({
+        "explanation": "Shared ownership lets multiple handles read data safely.",
+        "examples": [{
+            "explanation": "Wrap a vector in Arc and share clones.",
+            "code": "let data = std::sync::Arc::new(vec![1]);"
+        }],
+        "exercise": "Share read-only data between two threads.",
+        "solution": "Clone the Arc before moving it into each thread."
+    })
+    .to_string()
+}
+
 #[laravel::test]
 async fn claude_messages_extracts_listing(_app: Application) {
     let (base_url, request) = serve_ok(anthropic_body(&listing_content("https://example.com/apply")));
@@ -966,6 +995,258 @@ async fn knowledge_score_rejects_false_evidence(_app: Application) -> laravel::R
     assert_eq!(obs[0].evidence, evidence_320);
     assert!(complete);
 
+    Ok(())
+}
+
+#[laravel::test]
+async fn knowledge_handbook_prompt_is_private(_app: Application) -> laravel::Result<()> {
+    let cv = full_stack_cv().await;
+    let cv_canary = "I build accessible tools for community libraries";
+    assert!(cv.summary.contains(cv_canary));
+    let canaries = [
+        cv_canary,
+        "Paper Lantern",
+        "Rust or Go required. K8s is a plus.",
+        "EARLIER LESSON BODY CANARY",
+    ];
+    let lesson = handbook_lesson_json();
+    let titles: Vec<String> = (0..15).map(|index| format!("Title-{index:02}")).collect();
+
+    for (provider, suffix, model) in [
+        (AiProvider::Custom, "/v1", "knowledge-test"),
+        (AiProvider::Anthropic, "/v1", "claude-test"),
+        (AiProvider::Gemini, "", "gemini-test"),
+    ] {
+        let (base_url, requests) = match provider {
+            AiProvider::Custom => {
+                let (base, requests) = serve_ok(chat_completion_body(&lesson));
+                (format!("{base}{suffix}"), requests)
+            }
+            AiProvider::Anthropic => {
+                let (base, requests) = serve_ok(anthropic_body(&lesson));
+                (format!("{base}{suffix}"), requests)
+            }
+            AiProvider::Gemini => serve_ok(gemini_body(&lesson)),
+            _ => unreachable!(),
+        };
+        let config = wire_config(provider, base_url, model);
+
+        let content = handbook::generate(
+            &AiClient::new(&config).unwrap(),
+            "Rust",
+            Some("Borrow shared data"),
+            &titles,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(content, Content::Lesson(_)), "{provider:?}");
+        let requests = drain_requests(&requests);
+        assert_eq!(requests.len(), 1, "{provider:?}");
+        let prompt = handbook_prompt(&requests[0].body, provider);
+        assert!(prompt.contains("Borrow shared data"), "{provider:?}: {prompt}");
+        for canary in canaries {
+            assert!(!prompt.contains(canary), "{provider:?} leaked {canary}: {prompt}");
+            assert!(
+                !requests[0].body.to_string().contains(canary),
+                "{provider:?} leaked {canary} on the wire"
+            );
+        }
+        for index in 0..12 {
+            assert!(
+                prompt.contains(&format!("Title-{index:02}")),
+                "{provider:?} dropped relevant title {index}: {prompt}"
+            );
+        }
+        assert!(!prompt.contains("Title-12"), "{provider:?}: {prompt}");
+        let data: serde_json::Value = serde_json::from_str(&prompt).expect("prompt is JSON data");
+        assert_eq!(data["topic"], "Rust", "{provider:?}");
+        assert_eq!(data["objective"], "Borrow shared data", "{provider:?}");
+        assert_eq!(data["titles"].as_array().unwrap().len(), 12, "{provider:?}");
+        assert_eq!(data.as_object().unwrap().len(), 3, "{provider:?}");
+    }
+
+    let outline = json!({
+        "objectives": ["Explain shared ownership", "Choose between Arc and Rc"]
+    })
+    .to_string();
+    let (base_url, requests) = serve_ok(chat_completion_body(&outline));
+    let config = wire_config(AiProvider::Custom, format!("{base_url}/v1"), "knowledge-test");
+    let content = handbook::generate(&AiClient::new(&config).unwrap(), "Rust", None, &[])
+        .await
+        .unwrap();
+    match content {
+        Content::Outline(outline) => assert_eq!(outline.objectives.len(), 2),
+        _ => panic!("expected an outline"),
+    }
+    let requests = drain_requests(&requests);
+    assert_eq!(requests.len(), 1);
+    let prompt = handbook_prompt(&requests[0].body, AiProvider::Custom);
+    let data: serde_json::Value = serde_json::from_str(&prompt).expect("prompt is JSON data");
+    assert_eq!(data["topic"], "Rust");
+    assert!(data.get("objective").is_none());
+    assert_eq!(data["titles"].as_array().unwrap().len(), 0);
+    assert_eq!(data.as_object().unwrap().len(), 2);
+    let system = response_system(&requests[0].body);
+    assert!(system.contains("\"objectives\""), "{system}");
+    assert!(!system.contains("\"explanation\""), "{system}");
+    Ok(())
+}
+
+#[laravel::test]
+async fn knowledge_handbook_validates_content(_app: Application) -> laravel::Result<()> {
+    let duplicate = Content::Outline(Outline {
+        objectives: vec!["Ownership".into(), " ownership ".into()],
+    });
+    assert!(validate(&duplicate).is_err());
+
+    let outline = |objectives: Vec<String>| Content::Outline(Outline { objectives });
+    assert!(validate(&outline(vec![])).is_err());
+    assert!(validate(&outline(vec!["  ".into()])).is_err());
+    assert!(validate(&outline(vec!["x".repeat(161)])).is_err());
+    assert!(validate(&outline(vec!["é".repeat(160)])).is_ok());
+    assert!(validate(&outline(vec!["Derive traits".into(), "Lifetimes".into()])).is_ok());
+    let too_many = Content::Outline(Outline {
+        objectives: (0..13).map(|index| format!("Objective {index}")).collect(),
+    });
+    assert!(validate(&too_many).is_err());
+
+    let valid_lesson = Lesson {
+        explanation: "A lesson explanation.".into(),
+        examples: vec![Example {
+            explanation: "An example.".into(),
+            code: Some("let value = 1;".into()),
+        }],
+        exercise: "Try it.".into(),
+        solution: "Do it.".into(),
+    };
+    assert!(validate(&Content::Lesson(valid_lesson.clone())).is_ok());
+    assert_eq!(serde_json::to_value(&duplicate)?["kind"], "outline");
+    assert_eq!(
+        serde_json::to_value(Content::Lesson(valid_lesson.clone()))?["kind"],
+        "lesson"
+    );
+
+    let empty_exercise = Lesson {
+        exercise: "   ".into(),
+        ..valid_lesson.clone()
+    };
+    assert!(validate(&Content::Lesson(empty_exercise)).is_err());
+    for lesson in [
+        Lesson {
+            explanation: "  ".into(),
+            ..valid_lesson.clone()
+        },
+        Lesson {
+            solution: "\n".into(),
+            ..valid_lesson.clone()
+        },
+        Lesson {
+            examples: vec![],
+            ..valid_lesson.clone()
+        },
+    ] {
+        assert!(validate(&Content::Lesson(lesson)).is_err());
+    }
+    let too_many_examples = Lesson {
+        examples: (0..4)
+            .map(|index| Example {
+                explanation: format!("Example {index}"),
+                code: None,
+            })
+            .collect(),
+        ..valid_lesson.clone()
+    };
+    assert!(validate(&Content::Lesson(too_many_examples)).is_err());
+    let oversized_prose = Lesson {
+        solution: "é".repeat(8_001),
+        ..valid_lesson.clone()
+    };
+    assert!(validate(&Content::Lesson(oversized_prose)).is_err());
+    let prose_at_limit = Lesson {
+        explanation: "é".repeat(8_000),
+        ..valid_lesson.clone()
+    };
+    assert!(validate(&Content::Lesson(prose_at_limit)).is_ok());
+    let oversized_code = Lesson {
+        examples: vec![Example {
+            explanation: "An example.".into(),
+            code: Some("x".repeat(8_001)),
+        }],
+        ..valid_lesson.clone()
+    };
+    assert!(validate(&Content::Lesson(oversized_code)).is_err());
+    let code_at_limit = Lesson {
+        examples: vec![Example {
+            explanation: "An example.".into(),
+            code: Some("é".repeat(8_000)),
+        }],
+        ..valid_lesson.clone()
+    };
+    assert!(validate(&Content::Lesson(code_at_limit)).is_ok());
+
+    let mentoring = Content::Lesson(Lesson {
+        explanation: "Mentoring helps juniors grow.".into(),
+        examples: vec![Example {
+            explanation: "A constructive feedback conversation with a junior engineer.".into(),
+            code: None,
+        }],
+        exercise: "Draft feedback for a code review.".into(),
+        solution: "Name the behavior, its impact and one concrete next step.".into(),
+    });
+    assert!(validate(&mentoring).is_ok());
+    let mentoring_json = json!({
+        "kind": "lesson",
+        "explanation": "Mentoring helps juniors grow.",
+        "examples": [{"explanation": "A constructive feedback conversation."}],
+        "exercise": "Draft feedback for a code review.",
+        "solution": "Name the behavior, its impact and one concrete next step."
+    });
+    assert!(validate(&serde_json::from_value::<Content>(mentoring_json)?).is_ok());
+
+    for unknown in [
+        json!({
+            "kind": "lesson",
+            "explanation": "A lesson explanation.",
+            "examples": [{"explanation": "An example.", "code": null}],
+            "exercise": "Try it.",
+            "solution": "Do it.",
+            "url": "https://example.com/"
+        }),
+        json!({
+            "kind": "lesson",
+            "explanation": "A lesson explanation.",
+            "examples": [{"explanation": "An example.", "links": ["https://example.com/"]}],
+            "exercise": "Try it.",
+            "solution": "Do it."
+        }),
+        json!({
+            "kind": "outline",
+            "objectives": ["Ownership"],
+            "related": []
+        }),
+    ] {
+        assert!(serde_json::from_value::<Content>(unknown).is_err());
+    }
+    assert!(serde_json::from_str::<Content>("{").is_err());
+    assert!(serde_json::from_str::<Content>(r#"{"kind":"outline","objectives":"not a list"}"#).is_err());
+
+    let (base_url, requests) = serve_responses(vec![(
+        503,
+        "application/json",
+        json!({ "error": { "message": "service unavailable" } }).to_string(),
+    )]);
+    let config = wire_config(AiProvider::Custom, format!("{base_url}/v1"), "knowledge-test");
+    let error = handbook::generate(
+        &AiClient::new(&config).unwrap(),
+        "Rust",
+        Some("Borrow shared data"),
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, AiError::ProviderHttp { status: 503, .. }));
+    assert_eq!(drain_requests(&requests).len(), 1);
     Ok(())
 }
 
