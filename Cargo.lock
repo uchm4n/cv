@@ -1871,7 +1871,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "cv"
+name = "cv-rust"
 version = "0.1.11"
 dependencies = [
  "aisdk",
