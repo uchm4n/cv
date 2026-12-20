@@ -785,7 +785,7 @@ fn chapter_views(requested: Option<i64>, rows: Vec<ChapterReadRow>) -> laravel::
         .map(|row| {
             row.content
                 .as_deref()
-                .and_then(|content| parse_stored_content(row, content))
+                .and_then(|content| handbook::parse_stored(content, &row.kind))
         })
         .collect();
 
@@ -868,15 +868,6 @@ fn chapter_views(requested: Option<i64>, rows: Vec<ChapterReadRow>) -> laravel::
         chapters,
         chapter: selected,
     }))
-}
-
-fn parse_stored_content(row: &ChapterReadRow, raw: &str) -> Option<Content> {
-    let content: Content = serde_json::from_str(raw).ok()?;
-    let matches_kind = matches!(
-        (row.kind.as_str(), &content),
-        ("outline", Content::Outline(_)) | ("lesson", Content::Lesson(_))
-    );
-    (matches_kind && handbook::validate(&content).is_ok()).then_some(content)
 }
 
 fn display_chapter_state(

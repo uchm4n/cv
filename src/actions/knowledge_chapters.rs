@@ -111,6 +111,7 @@ struct ClaimRow {
     state: String,
     attempt: i64,
     started_at: Option<Timestamp>,
+    content: Option<String>,
 }
 
 #[derive(db::FromRow)]
@@ -143,7 +144,7 @@ async fn claim(
             let now_ts = now.timestamp();
             let cutoff = now.minus(CLAIM_EXPIRY_SECONDS.seconds()).timestamp();
             if let Some(row) = db::table("knowledge_chapters")
-                .select(["id", "state", "attempt", "started_at"])
+                .select(["id", "state", "attempt", "started_at", "content"])
                 .filter(db::col("topic_id").eq(topic_id))
                 .filter(db::col("kind").eq(kind_value))
                 .filter(db::col("objective_key").eq(key_value))
@@ -151,14 +152,22 @@ async fn claim(
                 .await?
             {
                 match ChapterState::parse(&row.state) {
-                    Some(ChapterState::Ready) => return Ok(ClaimOutcome::Ready(row.id)),
+                    Some(ChapterState::Ready) => {
+                        if row
+                            .content
+                            .as_deref()
+                            .and_then(|raw| handbook::parse_stored(raw, kind_value))
+                            .is_some()
+                        {
+                            return Ok(ClaimOutcome::Ready(row.id));
+                        }
+                    }
                     Some(ChapterState::Pending) => {
                         if row.started_at.is_some_and(|started| started > cutoff) {
                             return Ok(ClaimOutcome::Busy);
                         }
                     }
-                    Some(ChapterState::Failed) => {}
-                    None => return Ok(ClaimOutcome::Busy),
+                    Some(ChapterState::Failed) | None => {}
                 }
                 return reclaim(row, &topic.name, now_ts, cutoff).await;
             }
@@ -310,7 +319,11 @@ async fn saved_titles(topic_id: i64) -> laravel::Result<Vec<String>> {
     };
 
     for row in rows.iter().filter(|row| row.kind == "outline") {
-        let Some(Content::Outline(outline)) = parsed_stored_content(row) else {
+        let Some(Content::Outline(outline)) = row
+            .content
+            .as_deref()
+            .and_then(|raw| handbook::parse_stored(raw, "outline"))
+        else {
             continue;
         };
         for objective in outline.objectives {
@@ -318,18 +331,14 @@ async fn saved_titles(topic_id: i64) -> laravel::Result<Vec<String>> {
         }
     }
     for row in rows.iter().filter(|row| row.kind == "lesson") {
-        if matches!(parsed_stored_content(row), Some(Content::Lesson(_))) {
+        if row
+            .content
+            .as_deref()
+            .and_then(|raw| handbook::parse_stored(raw, "lesson"))
+            .is_some()
+        {
             push(&row.objective);
         }
     }
     Ok(titles)
-}
-
-fn parsed_stored_content(row: &TitleRow) -> Option<Content> {
-    let content: Content = serde_json::from_str(row.content.as_deref()?).ok()?;
-    let matches_kind = matches!(
-        (row.kind.as_str(), &content),
-        ("outline", Content::Outline(_)) | ("lesson", Content::Lesson(_))
-    );
-    (matches_kind && handbook::validate(&content).is_ok()).then_some(content)
 }

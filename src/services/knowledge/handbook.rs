@@ -21,6 +21,23 @@ pub enum Content {
     Lesson(Lesson),
 }
 
+impl Content {
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Outline(_) => "outline",
+            Self::Lesson(_) => "lesson",
+        }
+    }
+}
+
+pub fn checked(content: Content, kind: &str) -> Option<Content> {
+    (content.kind() == kind && validate(&content).is_ok()).then_some(content)
+}
+
+pub fn parse_stored(raw: &str, kind: &str) -> Option<Content> {
+    checked(serde_json::from_str(raw).ok()?, kind)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Outline {

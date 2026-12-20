@@ -135,12 +135,7 @@ impl ChapterState {
 
 impl KnowledgeChapter {
     pub fn parsed_content(&self) -> Option<Content> {
-        let content = self.content.as_ref()?.0.clone();
-        let matches_kind = matches!(
-            (&self.kind, &content),
-            (ChapterKind::Outline, Content::Outline(_)) | (ChapterKind::Lesson, Content::Lesson(_))
-        );
-        (matches_kind && handbook::validate(&content).is_ok()).then_some(content)
+        handbook::checked(self.content.as_ref()?.0.clone(), self.kind.as_str())
     }
 }
 

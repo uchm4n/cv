@@ -4636,3 +4636,151 @@ async fn knowledge_chapter_access(_app: Application) -> laravel::Result<()> {
     assert_eq!(captured.len(), 3);
     Ok(())
 }
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_chapter_corrupt_ready_retry(_app: Application) -> laravel::Result<()> {
+    let (base, _requests, calls) = counted_chapter_server(|call, _body| {
+        let solution = match call {
+            0 => "Original",
+            1 => "Recovered malformed",
+            2 => "Recovered wrong kind",
+            3 => "Recovered validation",
+            4 => "Recovered unknown state",
+            _ => "Unexpected attempt",
+        };
+        (
+            200,
+            "application/json",
+            chapter_chat_body(&chapter_lesson_json(solution)),
+        )
+    });
+    let (database, app) = chapter_setup(&base).await?;
+    let _second_app = database.app(Some(&base));
+    let (admin, topic_id) = app
+        .scope(async || -> laravel::Result<(User, i64)> {
+            let admin = User::factory().admin().create().await?;
+            let catalog = Catalog::load().await?;
+            Ok((admin, catalog.lookup("PostgreSQL").unwrap().id))
+        })
+        .await?;
+    let url = format!("/admin/knowledge-vault/topics/{topic_id}/chapters");
+    let show_url = format!("/admin/knowledge-vault/topics/{topic_id}");
+    let objective_key = key("Write a JOIN");
+
+    let first = app
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Write a JOIN" }))
+        .await;
+    assert_eq!(first.status().as_u16(), 200, "{}", first.text());
+    let chapter_id = first.json()["id"].as_i64().expect("chapter id");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let saved = chapter_row(&app, topic_id, &objective_key).await?;
+    assert_eq!(saved.state, "ready");
+    assert_eq!(saved.attempt, 1);
+
+    let corruptions: [(&str, &str, i64); 3] = [
+        ("not json", "Recovered malformed", 2),
+        (
+            r#"{"kind":"outline","objectives":["Write a JOIN"]}"#,
+            "Recovered wrong kind",
+            3,
+        ),
+        (
+            r#"{"kind":"lesson","explanation":"x","examples":[],"exercise":"y","solution":"z"}"#,
+            "Recovered validation",
+            4,
+        ),
+    ];
+    for (corrupt, expected_solution, expected_attempt) in corruptions {
+        app.scope(async || -> laravel::Result<()> {
+            let corrupt = corrupt.to_string();
+            db::query!("UPDATE knowledge_chapters SET content = {corrupt} WHERE id = {chapter_id}")
+                .update()
+                .await?;
+            Ok(())
+        })
+        .await?;
+
+        let page = app.get(&show_url).acting_as(&admin).await.assert_ok().assert_inertia();
+        page.equals("chapters.0.state", "failed");
+        app.get(format!("{show_url}?chapter={chapter_id}"))
+            .acting_as(&admin)
+            .await
+            .assert_status(404);
+
+        let retried = app
+            .post(&url)
+            .acting_as(&admin)
+            .json(json!({ "kind": "lesson", "objective": "Write a JOIN" }))
+            .await;
+        assert_eq!(retried.status().as_u16(), 200, "{}", retried.text());
+        assert_eq!(retried.json()["id"].as_i64(), Some(chapter_id));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            expected_attempt as usize,
+            "explicit retry must generate once for corrupt content {corrupt}"
+        );
+        let row = chapter_row(&app, topic_id, &objective_key).await?;
+        assert_eq!(row.state, "ready");
+        assert_eq!(row.attempt, expected_attempt);
+        let content: serde_json::Value = serde_json::from_str(row.content.as_deref().unwrap())?;
+        assert_eq!(content["solution"], expected_solution);
+    }
+
+    app.scope(async || -> laravel::Result<()> {
+        db::query!("PRAGMA ignore_check_constraints = ON").statement().await?;
+        db::query!("UPDATE knowledge_chapters SET state = 'mystery' WHERE id = {chapter_id}")
+            .update()
+            .await?;
+        db::query!("PRAGMA ignore_check_constraints = OFF").statement().await?;
+        Ok(())
+    })
+    .await?;
+
+    let page = app.get(&show_url).acting_as(&admin).await.assert_ok().assert_inertia();
+    page.equals("chapters.0.state", "failed");
+    let retried = app
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Write a JOIN" }))
+        .await;
+    assert_eq!(retried.status().as_u16(), 200, "{}", retried.text());
+    assert_eq!(retried.json()["id"].as_i64(), Some(chapter_id));
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    let row = chapter_row(&app, topic_id, &objective_key).await?;
+    assert_eq!(row.state, "ready");
+    assert_eq!(row.attempt, 5);
+    let content: serde_json::Value = serde_json::from_str(row.content.as_deref().unwrap())?;
+    assert_eq!(content["solution"], "Recovered unknown state");
+    Ok(())
+}
+
+#[test]
+fn knowledge_chapter_content_parser_shared() {
+    use app::services::knowledge::handbook::{self, Content};
+    let lesson = json!({
+        "kind": "lesson",
+        "explanation": "A lesson explanation.",
+        "examples": [{ "explanation": "A worked example.", "code": "SELECT 1;" }],
+        "exercise": "Try the query.",
+        "solution": "Solution"
+    })
+    .to_string();
+    let parsed = handbook::parse_stored(&lesson, "lesson").expect("valid lesson");
+    assert_eq!(parsed.kind(), "lesson");
+    assert!(matches!(parsed, Content::Lesson(_)));
+    assert!(handbook::parse_stored(&lesson, "outline").is_none());
+    assert!(handbook::parse_stored("not json", "lesson").is_none());
+    assert!(handbook::parse_stored(r#"{"kind":"outline","objectives":[]}"#, "outline").is_none());
+    assert!(
+        handbook::parse_stored(
+            r#"{"kind":"lesson","explanation":"x","examples":[],"exercise":"y","solution":"z"}"#,
+            "lesson"
+        )
+        .is_none()
+    );
+    let value: Content = serde_json::from_str(&lesson).unwrap();
+    assert!(handbook::checked(value.clone(), "lesson").is_some());
+    assert!(handbook::checked(value, "outline").is_none());
+}
