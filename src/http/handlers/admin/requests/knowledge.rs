@@ -22,6 +22,9 @@ pub struct KnowledgeQuery {
     #[default = 1]
     #[validate(min_value(1))]
     pub page: u32,
+    #[default = 1]
+    #[validate(min_value(1))]
+    pub dispute_page: u32,
 }
 
 #[laravel::input]

@@ -762,6 +762,7 @@ fn collect_paths(
 pub async fn suggestions(query: &KnowledgeQuery) -> laravel::Result<SuggestionsPage> {
     let filters = NormalizedFilters::from_query(query);
     let page = query.page.max(1);
+    let dispute_page = query.dispute_page.max(1);
     let remaining = remaining().await?;
     let navigation = navigation().await?;
 
@@ -843,7 +844,7 @@ pub async fn suggestions(query: &KnowledgeQuery) -> laravel::Result<SuggestionsP
         });
     }
     let disputes_total = disputes.len() as u64;
-    let disputes = page_slice(disputes, page);
+    let disputes = page_slice(disputes, dispute_page);
 
     let pending_count = suggestions_total + disputes_total;
 
@@ -873,6 +874,6 @@ pub async fn suggestions(query: &KnowledgeQuery) -> laravel::Result<SuggestionsP
         disputes,
         merge_targets,
         pagination: pagination(page, suggestions_total),
-        dispute_pagination: pagination(page, disputes_total),
+        dispute_pagination: pagination(dispute_page, disputes_total),
     })
 }

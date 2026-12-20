@@ -3572,3 +3572,85 @@ async fn knowledge_pages_stale_extraction_state(app: Application) -> laravel::Re
 
     Ok(())
 }
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_pages_independent_dispute_pagination(app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let admin = User::factory().admin().create().await?;
+
+    for index in 0..26 {
+        let description = format!("Tool {index:02} required.");
+        let job = job_with_company(Some("Acme"), Some("Platform Engineer"), Some(&description));
+        let observations = [Observation {
+            term: format!("Tool {index:02}"),
+            category: "Other".into(),
+            intent: Intent::Required,
+            evidence: description.clone(),
+        }];
+        let url = format!("https://example.org/jobs/pages-pending-page-{index}");
+        let (pipeline, scan) = evaluated_job(&job, &url).await?;
+        knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&observations), true).await?;
+    }
+    for index in 0..26 {
+        let job = job_with_company(Some("Acme"), Some("Backend Engineer"), Some("Go"));
+        let url = format!("https://example.org/jobs/pages-dispute-page-{index}");
+        indexed_job(&catalog, &job, &url).await?;
+    }
+
+    let suggestions_page_two = app
+        .get("/admin/knowledge-vault/suggestions?page=2")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    suggestions_page_two
+        .equals("pending_count", 52)
+        .has_count("suggestions", 1)
+        .equals("pagination.page", 2)
+        .equals("pagination.total", 26)
+        .equals("pagination.last_page", 2)
+        .has_count("disputes", 25)
+        .equals("dispute_pagination.page", 1)
+        .equals("dispute_pagination.total", 26)
+        .equals("dispute_pagination.last_page", 2);
+
+    let disputes_page_two = app
+        .get("/admin/knowledge-vault/suggestions?dispute_page=2")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    disputes_page_two
+        .equals("pending_count", 52)
+        .has_count("suggestions", 25)
+        .equals("pagination.page", 1)
+        .equals("pagination.total", 26)
+        .has_count("disputes", 1)
+        .equals("dispute_pagination.page", 2)
+        .equals("dispute_pagination.total", 26);
+
+    let both_page_two = app
+        .get("/admin/knowledge-vault/suggestions?page=2&dispute_page=2")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    both_page_two
+        .equals("pending_count", 52)
+        .has_count("suggestions", 1)
+        .equals("pagination.page", 2)
+        .has_count("disputes", 1)
+        .equals("dispute_pagination.page", 2);
+
+    let zero_dispute_page = app
+        .get("/admin/knowledge-vault/suggestions?dispute_page=0")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    zero_dispute_page
+        .has_count("disputes", 25)
+        .equals("dispute_pagination.page", 1);
+
+    Ok(())
+}
