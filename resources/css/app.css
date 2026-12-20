@@ -186,18 +186,26 @@
         @apply bg-background text-foreground;
     }
 
-    .knowledge-vault :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    .knowledge-vault :where(a, button, input, select, textarea, summary, pre, [tabindex]):focus-visible {
         outline: 2px solid var(--vault-rule);
         outline-offset: 2px;
     }
 
+    .knowledge-vault pre,
+    .knowledge-vault pre code {
+        overflow-wrap: normal;
+        word-break: normal;
+    }
+
     .knowledge-vault pre {
+        max-width: 100%;
         overflow-x: auto;
         border-radius: var(--radius-md);
         background: var(--muted);
         padding: 0.75rem 1rem;
         font-size: 13px;
         line-height: 20px;
+        overscroll-behavior-x: contain;
     }
 
     .knowledge-vault :not(pre) > code {
@@ -206,5 +214,96 @@
         padding: 0.1rem 0.3rem;
         font-size: 13px;
         line-height: 20px;
+    }
+
+    .knowledge-vault .handbook {
+        min-width: 0;
+        max-width: 100%;
+    }
+
+    .knowledge-vault .handbook-callout {
+        border-color: color-mix(in oklab, var(--vault-rule) 50%, transparent);
+        background: var(--vault-callout);
+        color: var(--vault-callout-foreground);
+    }
+
+    .knowledge-vault .handbook-prose {
+        min-width: 0;
+        max-width: 100%;
+    }
+
+    .knowledge-vault .handbook-prose a {
+        overflow-wrap: anywhere;
+    }
+
+    .knowledge-vault .handbook-prose pre {
+        max-width: 100%;
+        overflow-x: auto;
+    }
+
+    .knowledge-vault .handbook-code {
+        min-width: 0;
+        max-width: 100%;
+    }
+
+    .knowledge-vault .handbook-code pre {
+        max-width: 100%;
+        overflow-x: auto;
+    }
+
+    .knowledge-vault .handbook-code code {
+        display: block;
+        white-space: pre;
+    }
+
+    .knowledge-vault .handbook-solution {
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        background: var(--card);
+        padding: 0.75rem 1rem;
+    }
+
+    .knowledge-vault .handbook-solution > summary {
+        cursor: pointer;
+        border-radius: 0.25rem;
+        font-size: 14px;
+        line-height: 20px;
+        font-weight: 600;
+        color: var(--vault-link);
+    }
+
+    .knowledge-vault .handbook-solution > summary:hover {
+        color: var(--vault-link-hover);
+    }
+
+    .knowledge-vault .handbook-solution[open] > summary {
+        margin-bottom: 0.75rem;
+        color: var(--vault-callout-foreground);
+    }
+
+    .knowledge-vault .handbook [id] {
+        scroll-margin-top: 1.5rem;
+    }
+
+    @media (max-width: 640px) {
+        .knowledge-vault .handbook {
+            width: 100%;
+        }
+
+        .knowledge-vault .handbook-prose pre {
+            padding: 0.625rem 0.75rem;
+        }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+        .knowledge-vault,
+        .knowledge-vault *,
+        .knowledge-vault *::before,
+        .knowledge-vault *::after {
+            animation-duration: 0.01ms !important;
+            animation-iteration-count: 1 !important;
+            scroll-behavior: auto !important;
+            transition-duration: 0.01ms !important;
+        }
     }
 }

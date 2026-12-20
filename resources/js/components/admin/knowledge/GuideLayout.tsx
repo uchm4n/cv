@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import AdminLayout from '@/layouts/AdminLayout';
 import { cn } from '@/lib/utils';
-import type { KnowledgeFilters, Navigation, Pagination, SharedData } from '@/types';
+import type { ChapterSummaryView, KnowledgeFilters, Navigation, Pagination, SharedData } from '@/types';
 
 import { knowledgeHref, type GuideLayoutProps } from './types';
 
@@ -115,6 +115,8 @@ interface SubjectNavigationProps {
     isIndex: boolean;
     isSuggestions: boolean;
     activeTopicId: number | null;
+    chapters: ChapterSummaryView[];
+    activeChapterId: number | null;
 }
 
 function subjectLinkClass(active: boolean) {
@@ -134,12 +136,21 @@ function SubjectNavigation({
     isIndex,
     isSuggestions,
     activeTopicId,
+    chapters,
+    activeChapterId,
 }: SubjectNavigationProps) {
     const [search, setSearch] = useState(filters.q);
     const [openCategories, setOpenCategories] = useState<Record<string, boolean>>({});
     const activeCategory =
         navigation.categories.find((category) => category.topics.some((topic) => topic.id === activeTopicId))?.name ??
         null;
+    const readyChapters = (Array.isArray(chapters) ? chapters : []).filter(
+        (chapter) =>
+            chapter.kind === 'lesson' &&
+            chapter.state === 'ready' &&
+            typeof chapter.objective === 'string' &&
+            chapter.objective.trim() !== '',
+    );
 
     useEffect(() => {
         setSearch(filters.q);
@@ -249,11 +260,46 @@ function SubjectNavigation({
                     </details>
                 ))}
             </nav>
+
+            {activeTopicId !== null && readyChapters.length > 0 && (
+                <nav aria-label="Topic chapters" className="space-y-1 border-t border-border/60 pt-2">
+                    <p className="px-3 text-xs leading-5 font-semibold tracking-wide text-muted-foreground uppercase">
+                        Chapters
+                    </p>
+                    <ul className="space-y-0.5">
+                        {readyChapters.map((chapter) => {
+                            const active = chapter.id === activeChapterId;
+                            return (
+                                <li key={chapter.id}>
+                                    <Link
+                                        href={`${knowledgeHref(
+                                            `/admin/knowledge-vault/topics/${activeTopicId}`,
+                                            filters,
+                                            { chapter: chapter.id },
+                                        )}#handbook`}
+                                        aria-current={active ? 'page' : undefined}
+                                        className={subjectLinkClass(active)}
+                                    >
+                                        {chapter.objective}
+                                    </Link>
+                                </li>
+                            );
+                        })}
+                    </ul>
+                </nav>
+            )}
         </div>
     );
 }
 
-export default function GuideLayout({ navigation, filters, pending_count, children }: GuideLayoutProps) {
+export default function GuideLayout({
+    navigation,
+    filters,
+    pending_count,
+    chapters = [],
+    activeChapterId = null,
+    children,
+}: GuideLayoutProps) {
     const { url } = usePage<SharedData>();
     const path = (url ?? '').split('?')[0];
     const topicMatch = path.match(/^\/admin\/knowledge-vault\/topics\/(\d+)\/?$/);
@@ -276,6 +322,8 @@ export default function GuideLayout({ navigation, filters, pending_count, childr
                                 isIndex={isIndex}
                                 isSuggestions={isSuggestions}
                                 activeTopicId={activeTopicId}
+                                chapters={chapters}
+                                activeChapterId={activeChapterId}
                             />
                         </div>
                     </aside>
@@ -294,6 +342,8 @@ export default function GuideLayout({ navigation, filters, pending_count, childr
                                     isIndex={isIndex}
                                     isSuggestions={isSuggestions}
                                     activeTopicId={activeTopicId}
+                                    chapters={chapters}
+                                    activeChapterId={activeChapterId}
                                 />
                             </div>
                         </details>

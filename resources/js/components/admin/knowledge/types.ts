@@ -1,18 +1,41 @@
 import type { ReactNode } from 'react';
 
-import type { KnowledgeFilters, Navigation, TopicCounts } from '@/types';
+import type {
+    ChapterSummaryView,
+    ChapterView,
+    KnowledgeFilters,
+    Navigation,
+    OutlineView,
+    ResourceView,
+    TopicCounts,
+} from '@/types';
 
 export interface GuideLayoutProps {
     navigation: Navigation;
     filters: KnowledgeFilters;
     pending_count: number;
+    chapters?: ChapterSummaryView[];
+    activeChapterId?: number | null;
     children: ReactNode;
+}
+
+export interface HandbookProps {
+    topicId: number;
+    outline: OutlineView | null;
+    chapters: ChapterSummaryView[];
+    chapter: ChapterView | null;
+    aiConfigured: boolean;
+    filters?: KnowledgeFilters;
+    resources?: ResourceView[];
+    topicPath?: string;
+    topicName?: string;
 }
 
 interface HrefOptions {
     includeQ?: boolean;
     page?: number;
     dispute_page?: number;
+    chapter?: number | null;
 }
 
 export function knowledgeHref(path: string, filters: Partial<KnowledgeFilters>, options: HrefOptions = {}): string {
@@ -39,6 +62,9 @@ export function knowledgeHref(path: string, filters: Partial<KnowledgeFilters>, 
     }
     if (options.dispute_page && options.dispute_page > 1) {
         params.set('dispute_page', String(options.dispute_page));
+    }
+    if (options.chapter && options.chapter > 0) {
+        params.set('chapter', String(options.chapter));
     }
 
     const query = params.toString();

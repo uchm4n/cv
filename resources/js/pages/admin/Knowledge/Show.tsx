@@ -3,6 +3,7 @@ import type { MouseEvent } from 'react';
 import { useEffect, useRef, useState } from 'react';
 
 import GuideLayout, { KnowledgePagination, SavedPassage } from '@/components/admin/knowledge/GuideLayout';
+import Handbook from '@/components/admin/knowledge/Handbook';
 import {
     companiesLabel,
     filterSummary,
@@ -43,6 +44,10 @@ export default function KnowledgeShow({
     paths,
     resources,
     pagination,
+    ai_configured,
+    outline,
+    chapters,
+    chapter,
 }: ShowPage) {
     const { auth } = usePage<SharedData>().props;
     const userId = auth.user?.id ?? 0;
@@ -92,7 +97,13 @@ export default function KnowledgeShow({
     const topicPath = `/admin/knowledge-vault/topics/${topic.id}`;
 
     return (
-        <GuideLayout navigation={navigation} filters={filters} pending_count={pending_count}>
+        <GuideLayout
+            navigation={navigation}
+            filters={filters}
+            pending_count={pending_count}
+            chapters={chapters}
+            activeChapterId={chapter?.id ?? null}
+        >
             <Head title={`${topic.name} · Knowledge Vault`} />
 
             <nav aria-label="Breadcrumb" className="text-sm leading-5 text-muted-foreground">
@@ -174,6 +185,11 @@ export default function KnowledgeShow({
                     <li>
                         <a href="#learning-paths" className={inlineLinkClass}>
                             Learning paths
+                        </a>
+                    </li>
+                    <li>
+                        <a href="#handbook" className={inlineLinkClass}>
+                            Handbook
                         </a>
                     </li>
                     <li>
@@ -331,6 +347,31 @@ export default function KnowledgeShow({
                         No foundational learning path is defined for this subject yet.
                     </p>
                 )}
+            </section>
+
+            <section
+                id="handbook"
+                aria-labelledby="handbook-heading"
+                className="mt-10 scroll-mt-6 border-t border-border/70 pt-6"
+            >
+                <h2 id="handbook-heading" className={sectionHeadingClass}>
+                    Handbook
+                </h2>
+                <p className="mt-2 text-base leading-7 text-muted-foreground">
+                    On-request outlines and saved lessons for {topic.name}. AI-generated material is marked with its
+                    model and date, and saved chapters remain readable without an AI key.
+                </p>
+                <Handbook
+                    topicId={topic.id}
+                    outline={outline}
+                    chapters={chapters}
+                    chapter={chapter}
+                    aiConfigured={ai_configured}
+                    filters={filters}
+                    resources={resources}
+                    topicPath={topicPath}
+                    topicName={topic.name}
+                />
             </section>
 
             <section

@@ -1,0 +1,342 @@
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vite-plus/test';
+
+import type { ChapterSummaryView, ChapterView, KnowledgeFilters, LessonContent, OutlineView } from '@/types';
+
+import Handbook from './Handbook';
+import type { HandbookProps } from './types';
+
+const filters: KnowledgeFilters = {
+    q: '',
+    category: '',
+    company: '',
+    role: '',
+    scope: 'demand',
+};
+
+const readyOutline: OutlineView = {
+    id: 12,
+    state: 'ready',
+    model: 'outline-model',
+    generated_at: '2026-12-19T12:00:00Z',
+    objectives: [
+        { objective: 'Borrow shared data', chapter_id: 21 },
+        { objective: 'Ownership', chapter_id: null },
+    ],
+};
+
+function lessonContent(overrides: Partial<LessonContent> = {}): LessonContent {
+    return {
+        kind: 'lesson',
+        explanation: 'Explain the idea clearly.',
+        examples: [{ explanation: 'Show a small worked example.', code: 'let handle = value;' }],
+        exercise: 'Try it yourself.',
+        solution: 'Compare your answer with this solution.',
+        ...overrides,
+    };
+}
+
+function lesson(overrides: Partial<ChapterView> = {}): ChapterView {
+    return {
+        id: 21,
+        kind: 'lesson',
+        objective: 'Borrow shared data',
+        content: lessonContent(),
+        model: 'knowledge-test',
+        generated_at: '2026-12-20T12:00:00Z',
+        ...overrides,
+    };
+}
+
+function chapterSummary(overrides: Partial<ChapterSummaryView> = {}): ChapterSummaryView {
+    return {
+        id: 21,
+        kind: 'lesson',
+        objective: 'Borrow shared data',
+        state: 'ready',
+        ...overrides,
+    };
+}
+
+function renderHandbook(overrides: Partial<HandbookProps> = {}): string {
+    return renderToStaticMarkup(
+        <Handbook
+            topicId={1}
+            outline={null}
+            chapters={[]}
+            chapter={null}
+            aiConfigured={true}
+            filters={filters}
+            resources={[]}
+            {...overrides}
+        />,
+    );
+}
+
+describe('Handbook', () => {
+    it('renders a lesson with escaped paragraphs, labelled long code, exercise, solution and attribution', () => {
+        const longCode = `const longValue = ${'a'.repeat(400)};`;
+        const html = renderHandbook({
+            outline: {
+                ...readyOutline,
+                objectives: [{ objective: 'Escape <script>alert(1)</script>', chapter_id: 21 }],
+            },
+            chapters: [chapterSummary({ objective: 'Escape <script>alert(1)</script>' })],
+            chapter: lesson({
+                objective: 'Escape <script>alert(1)</script>',
+                content: lessonContent({
+                    explanation:
+                        'First paragraph with <script>alert(1)</script> and javascript:alert(1).\n\nSecond <b>paragraph</b> with <img src=x onerror=alert(1)>.',
+                    examples: [
+                        {
+                            explanation: 'Try a long example.',
+                            code: longCode,
+                        },
+                        {
+                            explanation: 'A plain mentoring example without code.',
+                        },
+                    ],
+                    exercise: 'Practice <svg onload=alert(1)> here.',
+                    solution: 'Solution with [link](javascript:alert(1)) and https://evil.example/path.',
+                }),
+            }),
+        });
+
+        expect(html).toContain('<details');
+        expect(html).toContain('Show solution');
+        expect(html).toContain('&lt;script&gt;');
+        expect(html).not.toContain('<script>');
+        expect(html).not.toContain('href="javascript:');
+        expect(html).not.toContain('href="https://evil.example');
+        expect(html).toContain('First paragraph with');
+        expect(html).toContain('Second &lt;b&gt;paragraph&lt;/b&gt;');
+        expect(html).toContain('id="handbook-explanation-1"');
+        expect(html).toContain('id="handbook-explanation-2"');
+        expect(html).toContain('href="#handbook-explanation-heading"');
+        expect(html).toContain('<pre');
+        expect(html).toContain('<code>');
+        expect(html).toContain('aria-label="Example 1 code"');
+        expect(html).toContain(longCode);
+        expect(html).toContain('Show solution');
+        expect(html).toContain('AI-generated lesson');
+        expect(html).toContain('knowledge-test');
+        expect(html).toContain('Dec 20, 2026');
+        expect(html).toContain('No curated resources for this subject yet.');
+    });
+
+    it('renders a plain mentoring example without an empty code block and leaves link-like text inert', () => {
+        const html = renderHandbook({
+            chapter: lesson({
+                content: lessonContent({
+                    explanation:
+                        'Mentor a junior by asking questions. Do not open javascript:alert(1) or https://evil.example.',
+                    examples: [
+                        {
+                            explanation: 'Pair with a junior on a code review and ask what they would change next.',
+                        },
+                    ],
+                }),
+            }),
+        });
+
+        expect(html).toContain('Mentor a junior by asking questions.');
+        expect(html).toContain('Pair with a junior on a code review');
+        expect(html).not.toContain('<pre');
+        expect(html).not.toContain('href="javascript:');
+        expect(html).not.toContain('href="https://evil.example');
+        expect(html).toContain('No curated resources for this subject yet.');
+    });
+
+    it('shows Generate chapter and Open chapter for a three-item outline with only the middle lesson written', () => {
+        const outline: OutlineView = {
+            ...readyOutline,
+            objectives: [
+                { objective: 'First objective', chapter_id: null },
+                { objective: 'Middle objective', chapter_id: 20 },
+                { objective: 'Third objective', chapter_id: null },
+            ],
+        };
+        const html = renderHandbook({
+            outline,
+            chapters: [chapterSummary({ id: 20, objective: 'Middle objective' })],
+            chapter: lesson({ id: 20, objective: 'Middle objective' }),
+        });
+
+        expect(html).toContain('Generate chapter');
+        expect(html).toContain('Open chapter');
+        expect(html).not.toContain('href="javascript:');
+        expect(html).toContain('href="/admin/knowledge-vault/topics/1?chapter=20#handbook"');
+        expect(html).toContain('id="handbook-objective-1"');
+        expect(html).toContain('id="handbook-objective-2"');
+        expect(html).toContain('id="handbook-objective-3"');
+        expect(html).toContain('href="#handbook-objective-1"');
+        expect(html).toContain('href="#handbook-objective-3"');
+    });
+
+    it('links saved previous and next chapters without generating them', () => {
+        const outline: OutlineView = {
+            ...readyOutline,
+            objectives: [
+                { objective: 'Previous chapter', chapter_id: 11 },
+                { objective: 'Current chapter', chapter_id: 20 },
+                { objective: 'Next chapter', chapter_id: 13 },
+            ],
+        };
+        const html = renderHandbook({
+            outline,
+            chapters: [
+                chapterSummary({ id: 11, objective: 'Previous chapter' }),
+                chapterSummary({ id: 20, objective: 'Current chapter' }),
+                chapterSummary({ id: 13, objective: 'Next chapter' }),
+            ],
+            chapter: lesson({ id: 20, objective: 'Current chapter' }),
+        });
+
+        expect(html).toContain('href="/admin/knowledge-vault/topics/1?chapter=11#handbook"');
+        expect(html).toContain('href="/admin/knowledge-vault/topics/1?chapter=13#handbook"');
+        expect(html).not.toContain('href="#handbook-objective-');
+    });
+
+    it('keeps saved follow-up chapters reachable without an outline and preserves filters', () => {
+        const html = renderHandbook({
+            topicId: 7,
+            outline: null,
+            chapters: [chapterSummary({ id: 31, objective: 'Mentoring follow-up' })],
+            chapter: lesson({ id: 31, objective: 'Mentoring follow-up' }),
+            filters: { ...filters, company: 'Acme', scope: 'all' },
+        });
+
+        expect(html).toContain('Mentoring follow-up');
+        expect(html).toContain('Generate outline');
+        expect(html).toContain('Generate chapter');
+        const hrefs = [...html.matchAll(/href="([^"]+)"/g)].map((match) => match[1].replaceAll('&amp;', '&'));
+        expect(hrefs).toContain('/admin/knowledge-vault/topics/7?company=Acme&scope=all&chapter=31#handbook');
+    });
+
+    it('shows an unavailable message while keeping saved lessons readable without an AI provider', () => {
+        const html = renderHandbook({
+            aiConfigured: false,
+            outline: readyOutline,
+            chapters: [chapterSummary()],
+            chapter: lesson(),
+        });
+
+        expect(html).toContain('AI generation is unavailable');
+        expect(html).toContain('Saved outlines and chapters remain readable');
+        expect(html).toContain('AI-generated lesson');
+        expect(html).toContain('knowledge-test');
+        expect(html).toMatch(/<button[^>]*disabled[^>]*>Generate outline<\/button>/);
+        expect(html).toMatch(/<button[^>]*disabled[^>]*>Generate chapter<\/button>/);
+    });
+
+    it('renders Retry for failed and retryable chapters and outlines', () => {
+        const html = renderHandbook({
+            outline: {
+                id: 12,
+                state: 'failed',
+                objectives: [],
+                model: null,
+                generated_at: null,
+            },
+            chapters: [chapterSummary({ id: 40, objective: 'Expired chapter', state: 'retryable' })],
+            chapter: null,
+        });
+
+        expect(html).toContain('Retry');
+        expect(html).toContain('Expired chapter');
+        expect(html).toContain('The previous attempt expired');
+        expect(html).toContain('The outline could not be generated');
+    });
+
+    it('renders pending states without offering Retry', () => {
+        const html = renderHandbook({
+            outline: {
+                id: 12,
+                state: 'pending',
+                objectives: [],
+                model: null,
+                generated_at: null,
+            },
+            chapters: [chapterSummary({ id: 41, objective: 'Pending chapter', state: 'pending' })],
+            chapter: null,
+        });
+
+        expect(html).toContain('An outline is being generated');
+        expect(html).toContain('Pending chapter');
+        expect(html).toContain('Generating chapter');
+        expect(html).not.toContain('>Retry<');
+    });
+
+    it('renders a minimal unavailable state for malformed chapter and outline content', () => {
+        const malformedChapter = {
+            id: 22,
+            kind: 'lesson',
+            objective: 'Broken chapter',
+            content: { kind: 'lesson', explanation: 42, examples: null },
+            model: 'knowledge-test',
+            generated_at: '2026-12-20T12:00:00Z',
+        } as unknown as ChapterView;
+        const html = renderHandbook({
+            outline: {
+                id: 12,
+                state: 'ready',
+                objectives: 'not-an-array',
+                model: 'outline-model',
+                generated_at: '2026-12-19T12:00:00Z',
+            } as unknown as OutlineView,
+            chapters: [chapterSummary({ id: 22, objective: 'Broken chapter' })],
+            chapter: malformedChapter,
+        });
+
+        expect(html).toContain('This saved outline is unavailable.');
+        expect(html).toContain('This saved chapter is unavailable.');
+        expect(html).not.toContain('<script>');
+        expect(html).not.toContain('explanation');
+    });
+
+    it('links only curated HTTPS resources and outline objectives, never model-supplied URLs', () => {
+        const html = renderHandbook({
+            outline: {
+                ...readyOutline,
+                objectives: [
+                    { objective: 'Related saved objective', chapter_id: 33 },
+                    { objective: 'Related missing objective', chapter_id: null },
+                ],
+            },
+            chapters: [chapterSummary({ id: 33, objective: 'Related saved objective' })],
+            chapter: lesson({
+                id: 31,
+                objective: 'Current lesson',
+                content: lessonContent({
+                    explanation: 'Read https://model.example/page and javascript:alert(9) for more.',
+                }),
+            }),
+            resources: [
+                { id: 1, kind: 'Documentation', title: 'Official docs', url: 'https://example.com/docs' },
+                { id: 2, kind: 'Unsafe', title: 'Unsafe resource', url: 'javascript:alert(1)' },
+            ],
+        });
+
+        expect(html).toContain('href="https://example.com/docs"');
+        expect(html).not.toContain('href="https://model.example');
+        expect(html).not.toContain('href="javascript:');
+        expect(html).toContain('Official docs');
+        expect(html).toContain('Unsafe resource');
+        expect(html).toContain('Related saved objective');
+        expect(html).toContain('?chapter=33#handbook');
+        expect(html).toContain('href="#handbook-objective-2"');
+    });
+
+    it('does not initiate network generation during static rendering', () => {
+        const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+        renderHandbook({
+            outline: readyOutline,
+            chapters: [chapterSummary()],
+            chapter: lesson(),
+        });
+
+        expect(fetchSpy).not.toHaveBeenCalled();
+        fetchSpy.mockRestore();
+    });
+});

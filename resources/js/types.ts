@@ -550,6 +550,52 @@ export interface ResourceView {
     url: string;
 }
 
+export type ChapterKind = 'outline' | 'lesson';
+
+export type ChapterDisplayState = 'ready' | 'pending' | 'failed' | 'retryable';
+
+export interface OutlineObjectiveView {
+    objective: string;
+    chapter_id: number | null;
+}
+
+export interface OutlineView {
+    id: number;
+    state: ChapterDisplayState;
+    objectives: OutlineObjectiveView[];
+    model: string | null;
+    generated_at: string | null;
+}
+
+export interface ChapterSummaryView {
+    id: number;
+    kind: ChapterKind;
+    objective: string | null;
+    state: ChapterDisplayState;
+}
+
+export interface LessonExample {
+    explanation: string;
+    code?: string | null;
+}
+
+export interface LessonContent {
+    kind: 'lesson';
+    explanation: string;
+    examples: LessonExample[];
+    exercise: string;
+    solution: string;
+}
+
+export interface ChapterView {
+    id: number;
+    kind: 'lesson';
+    objective: string;
+    content: LessonContent;
+    model: string;
+    generated_at: string;
+}
+
 export interface ShowPage {
     filters: KnowledgeFilters;
     remaining: number;
@@ -560,6 +606,10 @@ export interface ShowPage {
     paths: TopicLink[][];
     resources: ResourceView[];
     pagination: Pagination;
+    ai_configured: boolean;
+    outline: OutlineView | null;
+    chapters: ChapterSummaryView[];
+    chapter: ChapterView | null;
 }
 
 export interface KnowledgeExcerpt {
