@@ -1,4 +1,5 @@
 use laravel::Enum;
+use laravel::validation::Sometimes;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::knowledge::Decision;
@@ -25,6 +26,15 @@ pub struct KnowledgeQuery {
     #[default = 1]
     #[validate(min_value(1))]
     pub dispute_page: u32,
+    pub chapter: Option<i64>,
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+pub struct StoreKnowledgeChapter {
+    #[validate(required, one_of(["outline", "lesson"]))]
+    pub kind: String,
+    pub objective: Sometimes<Option<String>>,
 }
 
 #[laravel::input]

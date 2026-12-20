@@ -1,11 +1,13 @@
 use app::actions::knowledge as knowledge_actions;
 use app::models::{
-    Confidence, Cv, Decision, Evaluation, Finding, Importance, Intent, JobPayload, KnowledgeExtraction,
-    KnowledgeResource, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation, Match, Observation, PageType,
-    Passage, Pipeline, PipelineStatus, RequirementMatch, Scan, TopicEvidence, TopicStatus, User,
+    ChapterKind, ChapterState, Confidence, Cv, Decision, Evaluation, Finding, Importance, Intent, JobPayload,
+    KnowledgeChapter, KnowledgeExtraction, KnowledgeResource, KnowledgeTopic, KnowledgeTopicAlias,
+    KnowledgeTopicRelation, Match, Observation, PageType, Passage, Pipeline, PipelineStatus, RequirementMatch, Scan,
+    TopicEvidence, TopicStatus, User,
 };
 use app::services::job_scan::ai::ScoreMode;
 use app::services::knowledge::extraction::{EXTRACTION_CONTRACT, fingerprint, prepare};
+use app::services::knowledge::handbook::Content;
 use app::services::knowledge::{
     Catalog, Field, Mention, aggregate_intent, classify, enabled, key, push_passage, select_passages,
 };
@@ -16,7 +18,13 @@ use laravel::testing::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
-use std::time::Instant;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+mod support;
+
+use support::ai_http::{CapturedRequest, serve_dynamic};
 
 fn sqlite() -> Application {
     app::testing::configure()
@@ -3652,5 +3660,979 @@ async fn knowledge_pages_independent_dispute_pagination(app: Application) -> lar
         .has_count("disputes", 25)
         .equals("dispute_pagination.page", 1);
 
+    Ok(())
+}
+
+struct ChapterDatabase {
+    _dir: tempfile::TempDir,
+    url: String,
+}
+
+impl ChapterDatabase {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("knowledge-chapters.sqlite");
+        let url = format!(
+            "sqlite://{}?mode=rwc&journal_mode=wal&busy_timeout=5000&foreign_keys=on",
+            path.display()
+        );
+        Self { _dir: dir, url }
+    }
+
+    fn app(&self, ai_base_url: Option<&str>) -> Application {
+        let mut builder = app::configure().for_testing(env!("CARGO_MANIFEST_DIR")).with_envs([
+            ("DATABASE_URL", self.url.as_str()),
+            ("CV_SEED_DIR", ""),
+            ("CV_TYPE", "full_stack_developer"),
+            ("QUEUE_CONNECTION", "sync"),
+            ("SESSION_DRIVER", "memory"),
+            ("CACHE_STORE", "memory"),
+            ("APP_URL", "http://127.0.0.1:49737"),
+        ]);
+        builder = match ai_base_url {
+            Some(base) => builder
+                .with_env("AI_PROVIDER", "custom")
+                .with_env("AI_API_KEY", "synthetic-key")
+                .with_env("AI_MODEL", "knowledge-test")
+                .with_env("AI_BASE_URL", format!("{base}/v1"))
+                .with_env("AI_REASONING_EFFORT", "")
+                .with_env("AI_SESSION_ID", ""),
+            None => builder
+                .with_env("AI_PROVIDER", "custom")
+                .with_env("AI_API_KEY", "")
+                .with_env("AI_MODEL", "test-model")
+                .with_env("AI_BASE_URL", "")
+                .with_env("AI_REASONING_EFFORT", "")
+                .with_env("AI_SESSION_ID", ""),
+        };
+        builder.create()
+    }
+}
+
+async fn chapter_setup(ai_base_url: &str) -> laravel::Result<(ChapterDatabase, Application)> {
+    let database = ChapterDatabase::new();
+    let app = database.app(Some(ai_base_url));
+    let _ = app.scope(laravel::db::migrate).await?;
+    app.scope(async || -> laravel::Result<()> {
+        if Cv::query().first().await?.is_none() {
+            create!(Cv {
+                cv_type: app::models::CvType::Custom,
+                profile_name: "Chapter test profile",
+                base_cv_id: None::<u64>,
+                full_name: "Alex Example",
+                role: "Engineer",
+                location: String::new(),
+                linkedin_url: String::new(),
+                github_url: String::new(),
+                summary: "Chapter fixture summary",
+                work_history: db::Json(vec![]),
+                skills: db::Json(vec![]),
+                projects: db::Json(vec![]),
+                education: db::Json(vec![]),
+                certificates: db::Json(vec![]),
+                status: Cv::ACTIVE,
+                pipeline_id: None::<i64>,
+            })
+            .await?;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok((database, app))
+}
+
+fn chapter_chat_body(content: &str) -> String {
+    json!({
+        "id": "chatcmpl-chapter",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "knowledge-test",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": content },
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+    })
+    .to_string()
+}
+
+fn chapter_lesson_json(solution: &str) -> String {
+    json!({
+        "explanation": "A lesson explanation.",
+        "examples": [{ "explanation": "A worked example.", "code": "SELECT 1;" }],
+        "exercise": "Try the query.",
+        "solution": solution
+    })
+    .to_string()
+}
+
+fn chapter_outline_json(objectives: &[&str]) -> String {
+    json!({ "objectives": objectives }).to_string()
+}
+
+fn chapter_prompt_data(body: &serde_json::Value) -> serde_json::Value {
+    body["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .and_then(|message| message["content"].as_str())
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+fn chapter_is_outline(body: &serde_json::Value) -> bool {
+    body["messages"][0]["content"]
+        .as_str()
+        .is_some_and(|system| system.contains("learning outline"))
+}
+
+fn counted_chapter_server<F>(handler: F) -> (String, std::sync::mpsc::Receiver<CapturedRequest>, Arc<AtomicUsize>)
+where
+    F: Fn(usize, &serde_json::Value) -> (u16, &'static str, String) + Send + 'static,
+{
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let (base, requests) = serve_dynamic(move |body| {
+        let call = counter.fetch_add(1, Ordering::SeqCst);
+        handler(call, body)
+    });
+    (base, requests, calls)
+}
+
+#[derive(db::FromRow)]
+struct ChapterRow {
+    id: i64,
+    kind: String,
+    objective: String,
+    objective_key: String,
+    state: String,
+    attempt: i64,
+    started_at: Option<laravel::time::Timestamp>,
+    content: Option<String>,
+    model: Option<String>,
+    generated_at: Option<laravel::time::Timestamp>,
+}
+
+async fn chapter_rows(app: &Application, topic_id: i64) -> laravel::Result<Vec<ChapterRow>> {
+    app.scope(async || {
+        db::table("knowledge_chapters")
+            .select([
+                "id",
+                "kind",
+                "objective",
+                "objective_key",
+                "state",
+                "attempt",
+                "started_at",
+                "content",
+                "model",
+                "generated_at",
+            ])
+            .filter(db::col("topic_id").eq(topic_id))
+            .order_by(db::col("id").asc())
+            .get::<ChapterRow>()
+            .await
+    })
+    .await
+}
+
+async fn chapter_row(app: &Application, topic_id: i64, objective_key: &str) -> laravel::Result<ChapterRow> {
+    app.scope(async || {
+        db::table("knowledge_chapters")
+            .select([
+                "id",
+                "kind",
+                "objective",
+                "objective_key",
+                "state",
+                "attempt",
+                "started_at",
+                "content",
+                "model",
+                "generated_at",
+            ])
+            .filter(db::col("topic_id").eq(topic_id))
+            .filter(db::col("kind").eq("lesson"))
+            .filter(db::col("objective_key").eq(objective_key))
+            .first::<ChapterRow>()
+            .await
+            .map(|row| row.expect("chapter row"))
+    })
+    .await
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_chapter_idempotent(_app: Application) -> laravel::Result<()> {
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let arrived_tx = std::sync::Mutex::new(Some(arrived_tx));
+    let release_rx = std::sync::Mutex::new(Some(release_rx));
+
+    let (base, requests, calls) = counted_chapter_server(move |call, body| {
+        if chapter_is_outline(body) {
+            return (
+                200,
+                "application/json",
+                chapter_chat_body(&chapter_outline_json(&["Write a JOIN", "Index tuning", "Transactions"])),
+            );
+        }
+        if call == 0 {
+            arrived_tx.lock().unwrap().take().unwrap().send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }
+        let data = chapter_prompt_data(body);
+        let objective = data["objective"].as_str().unwrap_or_default();
+        let solution = if objective.contains("Index") {
+            "SECOND_LESSON_BODY_CANARY"
+        } else if objective.contains("Isolation") {
+            "FOLLOW_UP_BODY_CANARY"
+        } else {
+            "EARLIER_LESSON_BODY_CANARY"
+        };
+        (
+            200,
+            "application/json",
+            chapter_chat_body(&chapter_lesson_json(solution)),
+        )
+    });
+
+    let (database, app) = chapter_setup(&base).await?;
+    let second_app = database.app(Some(&base));
+
+    let (admin, topic_id, rust_id, python_id, links_before) = app
+        .scope(async || -> laravel::Result<(User, i64, i64, i64, u64)> {
+            let admin = User::factory().admin().create().await?;
+            let catalog = Catalog::load().await?;
+            let postgres = catalog.lookup("PostgreSQL").unwrap();
+            let rust = catalog.lookup("Rust").unwrap();
+            let python = catalog.lookup("Python").unwrap();
+            let parent_ids: Vec<i64> = db::table("knowledge_topic_relations")
+                .select(["parent_id"])
+                .filter(db::col("child_id").eq(postgres.id))
+                .pluck(db::col("parent_id"))
+                .await?;
+            assert!(parent_ids.contains(&rust.id));
+            assert!(parent_ids.contains(&python.id));
+
+            let job = knowledge_job(Some("Data Engineer"), Some("PostgreSQL required."));
+            let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/chapter-idempotent").await?;
+            knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&[]), true).await?;
+            let links = db::table("knowledge_topic_pipeline").count().await?;
+            assert!(links >= 1);
+            Ok((admin, postgres.id, rust.id, python.id, links))
+        })
+        .await?;
+    assert!(rust_id > 0 && python_id > 0);
+
+    let url = format!("/admin/knowledge-vault/topics/{topic_id}/chapters");
+    let first_request = second_app
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "  Write a JOIN " }));
+    let first_task = tokio::spawn(async move { first_request.await });
+
+    tokio::task::spawn_blocking(move || arrived_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("first provider request reached the server");
+
+    let busy = app
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "write a join" }))
+        .await;
+    assert_eq!(busy.status().as_u16(), 409);
+    assert!(!busy.json()["message"].as_str().unwrap_or_default().is_empty());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "live claim must not call the provider twice"
+    );
+
+    release_tx.send(()).unwrap();
+    let first_response = first_task.await.unwrap();
+    assert_eq!(first_response.status().as_u16(), 200, "{}", first_response.text());
+    let first_body = first_response.json();
+    let first_id = first_body["id"].as_i64().expect("chapter id");
+    assert_eq!(first_body.as_object().unwrap().len(), 1);
+
+    let calls_after_first = calls.load(Ordering::SeqCst);
+    let saved: u64 = app
+        .scope(async || {
+            db::table("knowledge_chapters")
+                .filter(db::col("topic_id").eq(topic_id))
+                .filter(db::col("kind").eq("lesson"))
+                .filter(db::col("objective_key").eq(key("write a join")))
+                .count()
+                .await
+        })
+        .await?;
+    assert_eq!((calls_after_first, saved), (1, 1));
+
+    let reopened = app
+        .get(format!("/admin/knowledge-vault/topics/{topic_id}?chapter={first_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    reopened
+        .equals("chapter.id", first_id)
+        .equals("chapter.kind", "lesson")
+        .equals("chapter.objective", "Write a JOIN")
+        .equals("chapter.content.solution", "EARLIER_LESSON_BODY_CANARY")
+        .equals("chapter.model", "knowledge-test");
+    assert!(reopened.page().props["chapter"]["generated_at"].is_string());
+    let reopened_id = reopened.page().props["chapter"]["id"].as_i64().unwrap();
+    assert_eq!(reopened_id, first_id);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "reopening must not call the provider");
+
+    let outline_response = app
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "outline" }))
+        .await;
+    assert_eq!(outline_response.status().as_u16(), 200, "{}", outline_response.text());
+    let outline_id = outline_response.json()["id"].as_i64().expect("outline id");
+    assert_ne!(outline_id, first_id);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let repeated_outline = app
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "outline" }))
+        .await;
+    assert_eq!(repeated_outline.status().as_u16(), 200);
+    assert_eq!(repeated_outline.json()["id"].as_i64(), Some(outline_id));
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "saved outline is reused");
+
+    let rows = chapter_rows(&app, topic_id).await?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.kind.as_str(), row.objective_key.as_str(), row.state.as_str()))
+            .collect::<Vec<_>>(),
+        [("lesson", "write a join", "ready"), ("outline", "", "ready")]
+    );
+    let stored_chapter = app
+        .scope(async || KnowledgeChapter::find(first_id).await)
+        .await?
+        .expect("model chapter");
+    assert_eq!(stored_chapter.kind, ChapterKind::Lesson);
+    assert_eq!(stored_chapter.state, ChapterState::Ready);
+    assert!(matches!(stored_chapter.parsed_content(), Some(Content::Lesson(_))));
+
+    let other = app
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Index tuning" }))
+        .await;
+    assert_eq!(other.status().as_u16(), 200, "{}", other.text());
+    let other_id = other.json()["id"].as_i64().expect("second lesson id");
+    assert_ne!(other_id, first_id);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    let follow_up = app
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Isolation levels" }))
+        .await;
+    assert_eq!(follow_up.status().as_u16(), 200, "{}", follow_up.text());
+    let follow_up_id = follow_up.json()["id"].as_i64().expect("follow-up id");
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    let r = chapter_row(&app, topic_id, "isolation levels").await?;
+    assert_eq!(r.objective, "Isolation levels");
+
+    let captured: Vec<CapturedRequest> = requests.try_iter().collect();
+    assert_eq!(captured.len(), 4);
+    let last_data = chapter_prompt_data(&captured[3].body);
+    assert_eq!(last_data["topic"], "PostgreSQL");
+    assert_eq!(last_data["objective"], "Isolation levels");
+    assert_eq!(last_data.as_object().unwrap().len(), 3);
+    let titles: Vec<&str> = last_data["titles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(titles.contains(&"Write a JOIN"));
+    assert!(titles.contains(&"Transactions"));
+    assert!(titles.len() <= 12);
+    let unique_titles: HashSet<String> = titles.iter().map(|title| key(title)).collect();
+    assert_eq!(unique_titles.len(), titles.len(), "titles must be unique: {titles:?}");
+    assert!(!captured[3].body.to_string().contains("SECOND_LESSON_BODY_CANARY"));
+
+    let page = app
+        .get(format!("/admin/knowledge-vault/topics/{topic_id}?chapter={first_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let props = page.page().props.clone();
+    assert_eq!(props["outline"]["id"], outline_id);
+    assert_eq!(props["outline"]["state"], "ready");
+    assert_eq!(props["outline"]["model"], "knowledge-test");
+    assert!(props["outline"]["generated_at"].is_string());
+    let objectives = props["outline"]["objectives"].as_array().unwrap();
+    assert_eq!(
+        objectives
+            .iter()
+            .map(|entry| entry["objective"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["Write a JOIN", "Index tuning", "Transactions"]
+    );
+    assert_eq!(objectives[0]["chapter_id"], first_id);
+    assert_eq!(objectives[1]["chapter_id"], other_id);
+    assert_eq!(objectives[2]["chapter_id"], serde_json::Value::Null);
+    let chapters = props["chapters"].as_array().unwrap();
+    assert_eq!(chapters.len(), 4);
+    for chapter in chapters {
+        let keys: HashSet<&str> = chapter.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, HashSet::from(["id", "kind", "objective", "state"]));
+    }
+    let follow_meta = chapters
+        .iter()
+        .find(|chapter| chapter["id"] == follow_up_id)
+        .expect("follow-up metadata");
+    assert_eq!(follow_meta["kind"], "lesson");
+    assert_eq!(follow_meta["objective"], "Isolation levels");
+    assert_eq!(follow_meta["state"], "ready");
+    assert!(
+        objectives.iter().all(|entry| entry["objective"] != "Isolation levels"),
+        "follow-ups stay outside the outline"
+    );
+
+    let serialized = serde_json::to_string(&props)?;
+    assert!(serialized.contains("EARLIER_LESSON_BODY_CANARY"));
+    assert!(!serialized.contains("SECOND_LESSON_BODY_CANARY"));
+    assert!(!serialized.contains("FOLLOW_UP_BODY_CANARY"));
+    for forbidden in ["\"attempt\"", "\"started_at\"", "\"objective_key\""] {
+        assert!(!serialized.contains(forbidden), "{forbidden}");
+    }
+
+    let unselected = app
+        .get(format!("/admin/knowledge-vault/topics/{topic_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert!(unselected.page().props["chapter"].is_null());
+    let unselected_serialized = serde_json::to_string(&unselected.page().props)?;
+    assert!(!unselected_serialized.contains("EARLIER_LESSON_BODY_CANARY"));
+    assert!(!unselected_serialized.contains("SECOND_LESSON_BODY_CANARY"));
+    assert!(!unselected_serialized.contains("FOLLOW_UP_BODY_CANARY"));
+    assert!(!unselected_serialized.contains("\"attempt\""));
+    assert!(!unselected_serialized.contains("\"started_at\""));
+
+    let links_after: u64 = app
+        .scope(async || db::table("knowledge_topic_pipeline").count().await)
+        .await?;
+    assert_eq!(links_after, links_before, "reading or claiming never creates job links");
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_chapter_lease(_app: Application) -> laravel::Result<()> {
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let arrived_tx = std::sync::Mutex::new(Some(arrived_tx));
+    let release_rx = std::sync::Mutex::new(Some(release_rx));
+
+    let (base, _requests, calls) = counted_chapter_server(move |call, _body| match call {
+        0 => (
+            500,
+            "application/json",
+            json!({ "error": { "message": "UPSTREAM_SECRET_CANARY" } }).to_string(),
+        ),
+        1 => (
+            200,
+            "application/json",
+            chapter_chat_body(&chapter_lesson_json("First attempt")),
+        ),
+        2 => {
+            arrived_tx.lock().unwrap().take().unwrap().send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            (
+                200,
+                "application/json",
+                chapter_chat_body(&chapter_lesson_json("Late attempt")),
+            )
+        }
+        _ => (500, "application/json", "{}".to_string()),
+    });
+    let (second_base, _second_requests, second_calls) = counted_chapter_server(|_call, _body| {
+        (
+            200,
+            "application/json",
+            chapter_chat_body(&chapter_lesson_json("Second attempt")),
+        )
+    });
+
+    let (database, app) = chapter_setup(&base).await?;
+    let retry_app = database.app(Some(&base));
+    let second_retry_app = database.app(Some(&second_base));
+
+    let (admin, topic_id) = app
+        .scope(async || -> laravel::Result<(User, i64)> {
+            let admin = User::factory().admin().create().await?;
+            let catalog = Catalog::load().await?;
+            Ok((admin, catalog.lookup("Rust").unwrap().id))
+        })
+        .await?;
+    let url = format!("/admin/knowledge-vault/topics/{topic_id}/chapters");
+    let objective_key = key("Borrow shared data");
+
+    let failed = app
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Borrow shared data" }))
+        .await;
+    assert_eq!(failed.status().as_u16(), 502);
+    let failed_message = failed.json()["message"].as_str().unwrap_or_default().to_string();
+    assert!(!failed_message.is_empty());
+    assert!(!failed_message.contains("UPSTREAM_SECRET_CANARY"));
+    assert!(!failed.text().contains("UPSTREAM_SECRET_CANARY"));
+    let row = chapter_row(&app, topic_id, &objective_key).await?;
+    assert_eq!(row.state, "failed");
+    assert_eq!(row.attempt, 1);
+    assert!(row.content.is_none());
+    assert!(row.model.is_none());
+    assert!(row.generated_at.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let retried = retry_app
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Borrow shared data" }))
+        .await;
+    assert_eq!(retried.status().as_u16(), 200, "{}", retried.text());
+    let chapter_id = retried.json()["id"].as_i64().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let row = chapter_row(&app, topic_id, &objective_key).await?;
+    assert_eq!(row.id, chapter_id);
+    assert_eq!(row.state, "ready");
+    assert_eq!(row.attempt, 2);
+    assert!(row.started_at.is_some());
+    let first_content: serde_json::Value = serde_json::from_str(row.content.as_deref().unwrap())?;
+    assert_eq!(first_content["solution"], "First attempt");
+
+    let expired_started_at = laravel::now().minus(300.seconds()).timestamp();
+    let chapter_id_text = chapter_id;
+    app.scope(async || -> laravel::Result<()> {
+        db::query!(
+            "UPDATE knowledge_chapters SET state = 'pending', attempt = 5, started_at = {expired_started_at}, content = NULL, model = NULL, generated_at = NULL, updated_at = {expired_started_at} WHERE id = {chapter_id_text}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await?;
+
+    let expired_page = app
+        .get(format!("/admin/knowledge-vault/topics/{topic_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    expired_page
+        .has_count("chapters", 1)
+        .equals("chapters.0.state", "retryable");
+    let direct = app
+        .get(format!("/admin/knowledge-vault/topics/{topic_id}?chapter={chapter_id}"))
+        .acting_as(&admin)
+        .await;
+    assert_eq!(direct.status().as_u16(), 404);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "GET never calls the provider");
+    let row = chapter_row(&app, topic_id, &objective_key).await?;
+    assert_eq!(row.state, "pending");
+    assert_eq!(row.attempt, 5, "GET never recovers or starts a claim");
+
+    let late_request = retry_app
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Borrow shared data" }));
+    let late_task = tokio::spawn(async move { late_request.await });
+    tokio::task::spawn_blocking(move || arrived_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("late provider request reached the server");
+    let row = chapter_row(&app, topic_id, &objective_key).await?;
+    assert_eq!(row.state, "pending");
+    assert_eq!(row.attempt, 6, "explicit retry reclaims the expired attempt");
+
+    app.scope(async || -> laravel::Result<()> {
+        db::query!("UPDATE knowledge_chapters SET started_at = {expired_started_at} WHERE id = {chapter_id_text}")
+            .update()
+            .await?;
+        Ok(())
+    })
+    .await?;
+
+    let second = second_retry_app
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Borrow shared data" }))
+        .await;
+    assert_eq!(second.status().as_u16(), 200, "{}", second.text());
+    assert_eq!(calls.load(Ordering::SeqCst) + second_calls.load(Ordering::SeqCst), 4);
+    let before_late = chapter_row(&app, topic_id, &objective_key).await?;
+    assert_eq!(before_late.state, "ready");
+    assert_eq!(before_late.attempt, 7);
+    let before_content: serde_json::Value = serde_json::from_str(before_late.content.as_deref().unwrap())?;
+    assert_eq!(before_content["solution"], "Second attempt");
+    let before_snapshot = (
+        before_late.state.clone(),
+        before_late.attempt,
+        before_late.content.clone(),
+        before_late.model.clone(),
+        before_late.generated_at,
+    );
+
+    release_tx.send(()).unwrap();
+    let late_response = late_task.await.unwrap();
+    assert_eq!(late_response.status().as_u16(), 502, "late success lost the lease");
+    let after_late = chapter_row(&app, topic_id, &objective_key).await?;
+    let after_snapshot = (
+        after_late.state.clone(),
+        after_late.attempt,
+        after_late.content.clone(),
+        after_late.model.clone(),
+        after_late.generated_at,
+    );
+    let late_rows_updated = if before_snapshot == after_snapshot { 0 } else { 1 };
+    assert_eq!(late_rows_updated, 0);
+    let saved_content: serde_json::Value = serde_json::from_str(after_late.content.as_deref().unwrap())?;
+    let saved_solution = saved_content["solution"].as_str().unwrap_or_default();
+    assert_eq!(saved_solution, "Second attempt");
+    assert_eq!(after_late.attempt, 7);
+    assert_eq!(calls.load(Ordering::SeqCst) + second_calls.load(Ordering::SeqCst), 4);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_chapter_access(_app: Application) -> laravel::Result<()> {
+    let (base, requests, calls) = counted_chapter_server(move |_call, body| {
+        if chapter_is_outline(body) {
+            return (
+                200,
+                "application/json",
+                chapter_chat_body(&chapter_outline_json(&["Write a JOIN", "Index tuning", "Transactions"])),
+            );
+        }
+        let data = chapter_prompt_data(body);
+        let objective = data["objective"].as_str().unwrap_or_default();
+        let solution = if objective == "Isolation levels" {
+            "ACCESS_FOLLOWUP_BODY_CANARY"
+        } else {
+            "ACCESS_SELECTED_BODY_CANARY"
+        };
+        (
+            200,
+            "application/json",
+            chapter_chat_body(&chapter_lesson_json(solution)),
+        )
+    });
+
+    let (database, app) = chapter_setup(&base).await?;
+
+    let (admin, member, postgres_id, rust_id, pending_id, dismissed_id, pipeline_id) = app
+        .scope(async || -> laravel::Result<(User, User, i64, i64, i64, i64, i64)> {
+            let admin = User::factory().admin().create().await?;
+            let member = User::factory().create().await?;
+            let catalog = Catalog::load().await?;
+            let postgres = catalog.lookup("PostgreSQL").unwrap();
+            let rust = catalog.lookup("Rust").unwrap();
+            let pending = create!(KnowledgeTopic {
+                name: "Pending Chapter Topic",
+                category: "Other",
+                status: TopicStatus::Pending,
+            })
+            .await?;
+            let dismissed = create!(KnowledgeTopic {
+                name: "Dismissed Chapter Topic",
+                category: "Other",
+                status: TopicStatus::Dismissed,
+            })
+            .await?;
+            let job = knowledge_job(Some("Data Engineer"), Some("PostgreSQL required."));
+            let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/chapter-access").await?;
+            knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&[]), true).await?;
+            Ok((
+                admin,
+                member,
+                postgres.id,
+                rust.id,
+                pending.id,
+                dismissed.id,
+                pipeline.id,
+            ))
+        })
+        .await?;
+
+    let url = format!("/admin/knowledge-vault/topics/{postgres_id}/chapters");
+    let pending_url = format!("/admin/knowledge-vault/topics/{pending_id}/chapters");
+    let dismissed_url = format!("/admin/knowledge-vault/topics/{dismissed_id}/chapters");
+
+    app.post(&url)
+        .form([("kind", "lesson"), ("objective", "Write a JOIN")])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.post(&url)
+        .acting_as(&member)
+        .json(json!({ "kind": "lesson", "objective": "Write a JOIN" }))
+        .await
+        .assert_status(404);
+    let disabled = disabled_knowledge_app();
+    disabled
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Write a JOIN" }))
+        .await
+        .assert_status(404);
+    app.post(&pending_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "outline" }))
+        .await
+        .assert_status(404);
+    app.post(&dismissed_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "outline" }))
+        .await
+        .assert_status(404);
+    app.get(format!("/admin/knowledge-vault/topics/{pending_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_status(404);
+
+    app.post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "bogus", "objective": "Write a JOIN" }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["kind"]);
+    app.post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson" }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    app.post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "   " }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    app.post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "x".repeat(161) }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    app.post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "outline", "objective": "Write a JOIN" }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    app.post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "outline", "objective": "   " }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    use app::actions::knowledge_chapters::normalize_objective;
+    assert!(normalize_objective(Some(&"é".repeat(160))).unwrap().is_some());
+    assert!(normalize_objective(Some(&"é".repeat(161))).is_err());
+    assert!(normalize_objective(Some("   ")).is_err());
+    assert_eq!(normalize_objective(None).unwrap(), None);
+
+    let first = app
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "  Write a JOIN " }))
+        .await;
+    assert_eq!(first.status().as_u16(), 200, "{}", first.text());
+    let first_body = first.json();
+    let first_id = first_body["id"].as_i64().expect("first chapter id");
+    assert_eq!(first_body.as_object().unwrap().len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let outline = app
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "outline" }))
+        .await;
+    assert_eq!(outline.status().as_u16(), 200, "{}", outline.text());
+    let outline_id = outline.json()["id"].as_i64().expect("outline id");
+    assert_ne!(outline_id, first_id);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let follow_up = app
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Isolation levels" }))
+        .await;
+    assert_eq!(follow_up.status().as_u16(), 200, "{}", follow_up.text());
+    let follow_up_id = follow_up.json()["id"].as_i64().expect("follow-up id");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    app.get(format!("/admin/knowledge-vault/topics/{rust_id}?chapter={first_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_status(404);
+    app.get(format!("/admin/knowledge-vault/topics/{rust_id}?chapter={first_id}"))
+        .acting_as(&member)
+        .await
+        .assert_status(404);
+
+    app.scope(async || -> laravel::Result<()> {
+        Pipeline::find_or_fail(pipeline_id).await?.delete().await?;
+        Ok(())
+    })
+    .await?;
+    app.scope(async || -> laravel::Result<()> {
+        assert_eq!(db::table("pipelines").count().await?, 0);
+        assert_eq!(db::table("scans").count().await?, 0);
+        assert_eq!(db::table("knowledge_extractions").count().await?, 0);
+        assert_eq!(db::table("knowledge_topic_pipeline").count().await?, 0);
+        assert_eq!(db::table("knowledge_chapters").count().await?, 3);
+        Ok(())
+    })
+    .await?;
+
+    let no_ai = database.app(None);
+    let calls_before_no_ai = calls.load(Ordering::SeqCst);
+    let page = no_ai
+        .get(format!(
+            "/admin/knowledge-vault/topics/{postgres_id}?chapter={first_id}"
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    page.equals("chapter.id", first_id)
+        .equals("chapter.kind", "lesson")
+        .equals("chapter.objective", "Write a JOIN")
+        .equals("chapter.content.kind", "lesson")
+        .equals("chapter.content.solution", "ACCESS_SELECTED_BODY_CANARY")
+        .equals("chapter.model", "knowledge-test")
+        .equals("ai_configured", false)
+        .equals("outline.state", "ready")
+        .equals("outline.model", "knowledge-test")
+        .equals("outline.objectives.0.objective", "Write a JOIN")
+        .equals("outline.objectives.0.chapter_id", first_id)
+        .equals("outline.objectives.1.objective", "Index tuning")
+        .equals("outline.objectives.1.chapter_id", serde_json::Value::Null)
+        .equals("outline.objectives.2.objective", "Transactions")
+        .equals("outline.objectives.2.chapter_id", serde_json::Value::Null)
+        .equals("chapters.0.id", first_id)
+        .equals("chapters.0.kind", "lesson")
+        .equals("chapters.0.objective", "Write a JOIN")
+        .equals("chapters.0.state", "ready")
+        .equals("chapters.1.id", outline_id)
+        .equals("chapters.1.kind", "outline")
+        .equals("chapters.1.objective", serde_json::Value::Null)
+        .equals("chapters.1.state", "ready");
+    let props = page.page().props.clone();
+    assert!(props["chapter"]["generated_at"].is_string());
+    assert!(props["outline"]["generated_at"].is_string());
+    let chapters = props["chapters"].as_array().unwrap();
+    assert_eq!(chapters.len(), 3);
+    assert!(
+        chapters
+            .iter()
+            .any(|chapter| chapter["id"] == follow_up_id && chapter["objective"] == "Isolation levels")
+    );
+    let serialized = serde_json::to_string(&props)?;
+    assert!(serialized.contains("ACCESS_SELECTED_BODY_CANARY"));
+    assert!(!serialized.contains("ACCESS_FOLLOWUP_BODY_CANARY"));
+    for forbidden in ["\"attempt\"", "\"started_at\"", "\"objective_key\""] {
+        assert!(!serialized.contains(forbidden), "{forbidden}");
+    }
+
+    let no_chapter = no_ai
+        .get(format!("/admin/knowledge-vault/topics/{postgres_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert!(no_chapter.page().props["chapter"].is_null());
+    let no_chapter_serialized = serde_json::to_string(&no_chapter.page().props)?;
+    assert!(!no_chapter_serialized.contains("ACCESS_SELECTED_BODY_CANARY"));
+    assert!(!no_chapter_serialized.contains("ACCESS_FOLLOWUP_BODY_CANARY"));
+
+    let cached = no_ai
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "write a join" }))
+        .await;
+    assert_eq!(
+        cached.status().as_u16(),
+        200,
+        "ready rows return before provider config"
+    );
+    assert_eq!(cached.json()["id"].as_i64(), Some(first_id));
+    let cached_outline = no_ai
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "outline" }))
+        .await;
+    assert_eq!(cached_outline.status().as_u16(), 200);
+    assert_eq!(cached_outline.json()["id"].as_i64(), Some(outline_id));
+
+    no_ai
+        .scope(async || -> laravel::Result<()> {
+            let corrupt = "not json ACCESS_CORRUPT_CANARY".to_string();
+            db::query!("UPDATE knowledge_chapters SET content = {corrupt} WHERE id = {follow_up_id}")
+                .update()
+                .await?;
+            Ok(())
+        })
+        .await?;
+    let corrupt_direct = no_ai
+        .get(format!(
+            "/admin/knowledge-vault/topics/{postgres_id}?chapter={follow_up_id}"
+        ))
+        .acting_as(&admin)
+        .await;
+    assert_eq!(corrupt_direct.status().as_u16(), 404);
+    assert!(!corrupt_direct.text().contains("ACCESS_CORRUPT_CANARY"));
+    let corrupt_page = no_ai
+        .get(format!("/admin/knowledge-vault/topics/{postgres_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert!(!serde_json::to_string(&corrupt_page.page().props)?.contains("ACCESS_CORRUPT_CANARY"));
+
+    let unavailable = no_ai
+        .post(&url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Missing key objective" }))
+        .await;
+    assert_eq!(unavailable.status().as_u16(), 503);
+    let unavailable_message = unavailable.json()["message"].as_str().unwrap_or_default().to_string();
+    assert!(!unavailable_message.is_empty());
+    assert!(!unavailable_message.contains("AI_API_KEY"));
+    let failed_row = chapter_row(&no_ai, postgres_id, &key("Missing key objective")).await?;
+    assert_eq!(failed_row.state, "failed");
+    assert_eq!(failed_row.attempt, 1);
+    assert!(failed_row.content.is_none());
+
+    let additional_calls = calls.load(Ordering::SeqCst) - calls_before_no_ai;
+    assert_eq!(additional_calls, 0);
+    let captured: Vec<CapturedRequest> = requests.try_iter().collect();
+    assert_eq!(captured.len(), 3);
     Ok(())
 }

@@ -74,6 +74,12 @@ pub fn routes(route: &mut Router) {
             route.post("/scans", admin::scans::store);
             route.get("/knowledge-vault", admin::knowledge::index);
             route.get("/knowledge-vault/topics/{topic}", admin::knowledge::show);
+            route
+                .post(
+                    "/knowledge-vault/topics/{topic}/chapters",
+                    admin::knowledge_chapters::store,
+                )
+                .middleware(Timeout::after(3.minutes()));
             route.get("/knowledge-vault/suggestions", admin::knowledge_suggestions::index);
             route.patch(
                 "/knowledge-vault/suggestions/{topic}",

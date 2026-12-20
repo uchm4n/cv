@@ -48,6 +48,10 @@ pub async fn show(
             paths => page.paths,
             resources => page.resources,
             pagination => page.pagination,
+            ai_configured => page.ai_configured,
+            outline => page.outline,
+            chapters => page.chapters,
+            chapter => page.chapter,
         },
     ))
 }

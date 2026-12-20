@@ -2,11 +2,15 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use laravel::db;
-use laravel::time::Timestamp;
+use laravel::time::{Dates, Timestamp, ToSpan};
 use serde::Serialize;
 
+use crate::actions::knowledge_chapters::CLAIM_EXPIRY_SECONDS;
+use crate::config::services::Ai;
 use crate::http::handlers::admin::requests::knowledge::{KnowledgeQuery, KnowledgeScope};
-use crate::models::Passage;
+use crate::models::{ChapterKind, Passage};
+use crate::services::ai::AiClient;
+use crate::services::knowledge::handbook::{self, Content};
 use crate::services::knowledge::{EXTRACTION_CONTRACT, Field, key};
 
 pub const PAGE_SIZE: usize = 25;
@@ -109,6 +113,39 @@ pub struct ResourceView {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct OutlineObjectiveView {
+    pub objective: String,
+    pub chapter_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct OutlineView {
+    pub id: i64,
+    pub state: String,
+    pub objectives: Vec<OutlineObjectiveView>,
+    pub model: Option<String>,
+    pub generated_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ChapterSummaryView {
+    pub id: i64,
+    pub kind: String,
+    pub objective: Option<String>,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ChapterView {
+    pub id: i64,
+    pub kind: String,
+    pub objective: String,
+    pub content: Content,
+    pub model: String,
+    pub generated_at: Timestamp,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ShowPage {
     pub filters: KnowledgeFilters,
     pub remaining: u64,
@@ -119,6 +156,10 @@ pub struct ShowPage {
     pub paths: Vec<Vec<TopicLink>>,
     pub resources: Vec<ResourceView>,
     pub pagination: Pagination,
+    pub ai_configured: bool,
+    pub outline: Option<OutlineView>,
+    pub chapters: Vec<ChapterSummaryView>,
+    pub chapter: Option<ChapterView>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -288,6 +329,19 @@ struct ResourceRow {
     kind: String,
     title: String,
     url: String,
+}
+
+#[derive(db::FromRow)]
+struct ChapterReadRow {
+    id: i64,
+    kind: String,
+    objective: String,
+    objective_key: String,
+    state: String,
+    started_at: Option<Timestamp>,
+    content: Option<String>,
+    model: Option<String>,
+    generated_at: Option<Timestamp>,
 }
 
 fn apply_topic_filters(mut query: db::Builder, filters: &NormalizedFilters) -> db::Builder {
@@ -674,6 +728,28 @@ pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Opti
         })
         .collect();
 
+    let rows: Vec<ChapterReadRow> = db::table("knowledge_chapters")
+        .select([
+            "id",
+            "kind",
+            "objective",
+            "objective_key",
+            "state",
+            "started_at",
+            "content",
+            "model",
+            "generated_at",
+        ])
+        .filter(db::col("topic_id").eq(topic_id))
+        .order_by(db::col("id").asc())
+        .get()
+        .await?;
+    let Some(views) = chapter_views(query.chapter, rows)? else {
+        return Ok(None);
+    };
+    let ai = laravel::config().section::<Ai>().clone();
+    let ai_configured = AiClient::new(&ai).is_ok();
+
     Ok(Some(ShowPage {
         filters: filters.display,
         remaining,
@@ -689,7 +765,137 @@ pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Opti
         paths,
         resources,
         pagination: pagination(page, total),
+        ai_configured,
+        outline: views.outline,
+        chapters: views.chapters,
+        chapter: views.chapter,
     }))
+}
+
+struct ChapterViews {
+    outline: Option<OutlineView>,
+    chapters: Vec<ChapterSummaryView>,
+    chapter: Option<ChapterView>,
+}
+
+fn chapter_views(requested: Option<i64>, rows: Vec<ChapterReadRow>) -> laravel::Result<Option<ChapterViews>> {
+    let cutoff = laravel::now().minus(CLAIM_EXPIRY_SECONDS.seconds()).timestamp();
+    let parsed: Vec<Option<Content>> = rows
+        .iter()
+        .map(|row| {
+            row.content
+                .as_deref()
+                .and_then(|content| parse_stored_content(row, content))
+        })
+        .collect();
+
+    let mut ready_lessons: HashMap<String, i64> = HashMap::new();
+    for (row, content) in rows.iter().zip(&parsed) {
+        if row.kind == ChapterKind::Lesson.as_str()
+            && row.state == "ready"
+            && matches!(content, Some(Content::Lesson(_)))
+        {
+            ready_lessons.insert(row.objective_key.clone(), row.id);
+        }
+    }
+
+    let mut chapters = Vec::new();
+    let mut outline: Option<OutlineView> = None;
+    let mut selected: Option<ChapterView> = None;
+    for (index, row) in rows.iter().enumerate() {
+        let kind = ChapterKind::parse(&row.kind);
+        let valid = parsed[index].is_some();
+        let state = display_chapter_state(row, valid, cutoff, kind);
+        if let Some(kind) = kind {
+            chapters.push(ChapterSummaryView {
+                id: row.id,
+                kind: kind.as_str().to_string(),
+                objective: (kind == ChapterKind::Lesson).then(|| row.objective.clone()),
+                state: state.to_string(),
+            });
+        }
+
+        if kind == Some(ChapterKind::Outline) && outline.is_none() {
+            let (objectives, model, generated_at) = match (&parsed[index], row.state.as_str()) {
+                (Some(Content::Outline(content)), "ready") if valid => {
+                    let objectives = content
+                        .objectives
+                        .iter()
+                        .map(|objective| OutlineObjectiveView {
+                            objective: objective.clone(),
+                            chapter_id: ready_lessons.get(&key(objective)).copied(),
+                        })
+                        .collect();
+                    (objectives, row.model.clone(), row.generated_at)
+                }
+                _ => (Vec::new(), None, None),
+            };
+            outline = Some(OutlineView {
+                id: row.id,
+                state: state.to_string(),
+                objectives,
+                model,
+                generated_at,
+            });
+        }
+
+        if Some(row.id) == requested {
+            if kind != Some(ChapterKind::Lesson) || row.state != "ready" || !valid {
+                return Ok(None);
+            }
+            let Some(content @ Content::Lesson(_)) = parsed[index].clone() else {
+                return Ok(None);
+            };
+            let (Some(model), Some(generated_at)) = (row.model.clone(), row.generated_at) else {
+                return Ok(None);
+            };
+            selected = Some(ChapterView {
+                id: row.id,
+                kind: ChapterKind::Lesson.as_str().to_string(),
+                objective: row.objective.clone(),
+                content,
+                model,
+                generated_at,
+            });
+        }
+    }
+
+    if requested.is_some() && selected.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(ChapterViews {
+        outline,
+        chapters,
+        chapter: selected,
+    }))
+}
+
+fn parse_stored_content(row: &ChapterReadRow, raw: &str) -> Option<Content> {
+    let content: Content = serde_json::from_str(raw).ok()?;
+    let matches_kind = matches!(
+        (row.kind.as_str(), &content),
+        ("outline", Content::Outline(_)) | ("lesson", Content::Lesson(_))
+    );
+    (matches_kind && handbook::validate(&content).is_ok()).then_some(content)
+}
+
+fn display_chapter_state(
+    row: &ChapterReadRow,
+    valid: bool,
+    cutoff: Timestamp,
+    kind: Option<ChapterKind>,
+) -> &'static str {
+    if kind.is_none() {
+        return "failed";
+    }
+    match row.state.as_str() {
+        "ready" if valid => "ready",
+        "ready" => "failed",
+        "failed" => "failed",
+        "pending" if row.started_at.is_none_or(|started| started <= cutoff) => "retryable",
+        "pending" => "pending",
+        _ => "failed",
+    }
 }
 
 async fn paths_for(topic_id: i64) -> laravel::Result<Vec<Vec<TopicLink>>> {

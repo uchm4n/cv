@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{Pipeline, Scan};
 use crate::services::knowledge::Field;
+use crate::services::knowledge::handbook::{self, Content};
 
 #[model]
 pub struct KnowledgeTopic {
@@ -59,6 +60,88 @@ pub struct KnowledgeResource {
     pub url: String,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+#[model]
+pub struct KnowledgeChapter {
+    pub id: i64,
+    pub topic_id: i64,
+    pub kind: ChapterKind,
+    pub objective: String,
+    pub objective_key: String,
+    pub state: ChapterState,
+    pub attempt: i64,
+    pub started_at: Option<Timestamp>,
+    pub content: Option<db::Json<Content>>,
+    pub model: Option<String>,
+    pub generated_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+
+    #[belongs_to]
+    pub topic: BelongsTo<KnowledgeTopic>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum ChapterKind {
+    Outline,
+    Lesson,
+}
+
+impl ChapterKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Outline => "outline",
+            Self::Lesson => "lesson",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "outline" => Some(Self::Outline),
+            "lesson" => Some(Self::Lesson),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum ChapterState {
+    Pending,
+    Ready,
+    Failed,
+}
+
+impl ChapterState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Ready => "ready",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(Self::Pending),
+            "ready" => Some(Self::Ready),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+impl KnowledgeChapter {
+    pub fn parsed_content(&self) -> Option<Content> {
+        let content = self.content.as_ref()?.0.clone();
+        let matches_kind = matches!(
+            (&self.kind, &content),
+            (ChapterKind::Outline, Content::Outline(_)) | (ChapterKind::Lesson, Content::Lesson(_))
+        );
+        (matches_kind && handbook::validate(&content).is_ok()).then_some(content)
+    }
 }
 
 #[model]
