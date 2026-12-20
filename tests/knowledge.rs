@@ -1,8 +1,9 @@
 use app::models::{
-    Confidence, Cv, Decision, JobPayload, KnowledgeExtraction, KnowledgeResource, KnowledgeTopic, KnowledgeTopicAlias,
-    KnowledgeTopicRelation, PageType, Pipeline, PipelineStatus, Scan, TopicEvidence, TopicStatus,
+    Confidence, Cv, Decision, Finding, Intent, JobPayload, KnowledgeExtraction, KnowledgeResource, KnowledgeTopic,
+    KnowledgeTopicAlias, KnowledgeTopicRelation, Observation, PageType, Passage, Pipeline, PipelineStatus, Scan,
+    TopicEvidence, TopicStatus,
 };
-use app::services::knowledge::{Catalog, Field, Mention, enabled, key};
+use app::services::knowledge::{Catalog, Field, Mention, classify, enabled, key};
 use laravel::db;
 use laravel::model::{create, joined};
 use laravel::testing::prelude::*;
@@ -259,6 +260,274 @@ async fn knowledge_tokens_keep_original_clause_and_heading_ranges(_app: Applicat
             Some("Preferred:"),
         ]
     );
+    Ok(())
+}
+
+fn finding<'a>(findings: &'a [Finding], term: &str) -> Option<&'a Finding> {
+    findings.iter().find(|finding| finding.term == term)
+}
+
+fn first_passage<'a>(findings: &'a [Finding], term: &str) -> &'a Passage {
+    &finding(findings, term)
+        .unwrap_or_else(|| panic!("missing finding for {term}"))
+        .passages[0]
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_scope(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let text = "Required:\n• Rust or Go\n• PostgreSQL\nPreferred:\n• K8s";
+    let job = knowledge_job(None, Some(text));
+    let findings = classify(&catalog, &job, &[]);
+    let labels: Vec<_> = findings
+        .iter()
+        .map(|finding| (finding.term.as_str(), finding.intent.as_str()))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            ("Rust", "alternative"),
+            ("Go", "alternative"),
+            ("PostgreSQL", "required"),
+            ("Kubernetes", "preferred")
+        ]
+    );
+
+    let rust = first_passage(&findings, "Rust");
+    let go = first_passage(&findings, "Go");
+    assert_eq!(rust.group, go.group);
+    assert!(rust.group.is_some());
+    assert_eq!(&text[rust.span.clone()], "Rust or Go");
+    assert_eq!(rust.excerpt, "Rust or Go");
+    assert_eq!(&text[rust.group.clone().unwrap()], "Rust or Go");
+
+    let postgres = &finding(&findings, "PostgreSQL").unwrap().passages[0];
+    assert_eq!(postgres.excerpt, "PostgreSQL");
+    assert_eq!(
+        postgres.heading.as_ref().map(|range| &text[range.clone()]),
+        Some("Required:")
+    );
+    let kubernetes = &finding(&findings, "Kubernetes").unwrap().passages[0];
+    assert_eq!(
+        kubernetes.heading.as_ref().map(|range| &text[range.clone()]),
+        Some("Preferred:")
+    );
+    assert_eq!(kubernetes.excerpt, "K8s");
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_headings(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let text = "Requirements\n• Rust\n• PostgreSQL\nNice to have\n• K8s\nResponsibilities\n• Mentor junior engineers";
+    let job = knowledge_job(None, Some(text));
+    let findings = classify(&catalog, &job, &[]);
+    let labels: Vec<_> = findings
+        .iter()
+        .map(|finding| (finding.term.as_str(), finding.intent.as_str()))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            ("Rust", "required"),
+            ("PostgreSQL", "required"),
+            ("Kubernetes", "preferred"),
+            ("Mentoring", "responsibility")
+        ]
+    );
+    for (term, heading) in [
+        ("Rust", "Requirements"),
+        ("PostgreSQL", "Requirements"),
+        ("Kubernetes", "Nice to have"),
+        ("Mentoring", "Responsibilities"),
+    ] {
+        let passage = &finding(&findings, term).unwrap().passages[0];
+        assert_eq!(
+            passage.heading.as_ref().map(|range| &text[range.clone()]),
+            Some(heading),
+            "{term}"
+        );
+    }
+
+    let override_text = "Requirements:\n• Rust\n• K8s is a plus";
+    let findings = classify(&catalog, &knowledge_job(None, Some(override_text)), &[]);
+    assert_eq!(first_passage(&findings, "Rust").intent, Intent::Required);
+    assert_eq!(first_passage(&findings, "Kubernetes").intent, Intent::Preferred);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_negation(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let job = knowledge_job(
+        None,
+        Some("No Docker experience required; Docker familiarity is a plus."),
+    );
+    let findings = classify(&catalog, &job, &[]);
+    let docker = finding(&findings, "Docker").unwrap();
+    assert_eq!(docker.intent, Intent::Preferred);
+    assert!(docker.passages.iter().any(|passage| passage.intent == Intent::Excluded));
+    assert!(
+        docker
+            .passages
+            .iter()
+            .any(|passage| passage.intent == Intent::Preferred)
+    );
+
+    for (description, term) in [("go the extra mile", "Go"), ("remove rust from metal", "Rust")] {
+        let findings = classify(&catalog, &knowledge_job(None, Some(description)), &[]);
+        assert!(finding(&findings, term).is_none(), "{description}");
+    }
+
+    let go_hints = [Observation {
+        term: "Go".into(),
+        category: "Languages".into(),
+        intent: Intent::Required,
+        evidence: "go the extra mile".into(),
+    }];
+    let findings = classify(&catalog, &knowledge_job(None, Some("go the extra mile")), &go_hints);
+    assert!(finding(&findings, "Go").is_none());
+
+    let angular_job = knowledge_job(None, Some("We migrated away from Angular."));
+    let hints = [Observation {
+        term: "Angular".into(),
+        category: "Frameworks and runtimes".into(),
+        intent: Intent::Required,
+        evidence: "We migrated away from Angular.".into(),
+    }];
+    let findings = classify(&catalog, &angular_job, &hints);
+    let angular = finding(&findings, "Angular").expect("verified hint supplies the surface phrase");
+    assert_eq!(angular.intent, Intent::Excluded);
+    assert_eq!(angular.category, "Frameworks and runtimes");
+    assert_eq!(angular.passages[0].excerpt, "We migrated away from Angular.");
+
+    let findings = classify(&catalog, &knowledge_job(Some("Rust engineer"), None), &[]);
+    let rust = finding(&findings, "Rust").expect("title identifies the subject");
+    assert_eq!(rust.intent, Intent::Mention);
+    assert_eq!(rust.passages[0].field, Field::Title);
+    assert_eq!(rust.passages[0].excerpt, "Rust engineer");
+
+    let findings = classify(&catalog, &knowledge_job(None, Some("Mentor junior engineers")), &[]);
+    let mentoring = finding(&findings, "Mentoring").expect("mentoring responsibility");
+    assert_eq!(mentoring.intent, Intent::Responsibility);
+    assert_eq!(mentoring.passages[0].excerpt, "Mentor junior engineers");
+
+    let cues = knowledge_job(
+        None,
+        Some("Must know Rust. You will mentor junior engineers. No prior Go experience necessary."),
+    );
+    let findings = classify(&catalog, &cues, &[]);
+    assert_eq!(first_passage(&findings, "Rust").intent, Intent::Required);
+    assert_eq!(first_passage(&findings, "Mentoring").intent, Intent::Responsibility);
+    assert_eq!(first_passage(&findings, "Go").intent, Intent::Excluded);
+
+    let contradiction = knowledge_job(None, Some("Rust required.\nRust is not required."));
+    let findings = classify(&catalog, &contradiction, &[]);
+    let rust = finding(&findings, "Rust").unwrap();
+    assert_eq!(rust.intent, Intent::Review);
+    assert!(rust.passages.iter().any(|passage| passage.intent == Intent::Required));
+    assert!(rust.passages.iter().any(|passage| passage.intent == Intent::Excluded));
+
+    let no_docker_hint = [Observation {
+        term: "Docker".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Required,
+        evidence: "No Docker experience required".into(),
+    }];
+    let findings = classify(
+        &catalog,
+        &knowledge_job(None, Some("No Docker experience required.")),
+        &no_docker_hint,
+    );
+    assert_eq!(finding(&findings, "Docker").unwrap().intent, Intent::Excluded);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_hints_and_consolidation(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let text = "Experience with OpenTofu is a plus. opentofu is a plus. K8s required. Kubernetes preferred.";
+    let hints = [
+        Observation {
+            term: "OpenTofu".into(),
+            category: "Infrastructure".into(),
+            intent: Intent::Preferred,
+            evidence: "Experience with OpenTofu is a plus.".into(),
+        },
+        Observation {
+            term: "opentofu".into(),
+            category: "Infrastructure".into(),
+            intent: Intent::Preferred,
+            evidence: "opentofu is a plus.".into(),
+        },
+    ];
+    let job = knowledge_job(None, Some(text));
+    let findings = classify(&catalog, &job, &hints);
+    let open_tofu = finding(&findings, "OpenTofu").unwrap();
+    assert_eq!(open_tofu.category, "Infrastructure");
+    assert_eq!(open_tofu.intent, Intent::Preferred);
+    assert_eq!(findings.iter().filter(|finding| finding.term == "OpenTofu").count(), 1);
+    assert_eq!(open_tofu.passages.len(), 2);
+    assert_eq!(open_tofu.passages[0].excerpt, "Experience with OpenTofu is a plus.");
+    assert_eq!(open_tofu.passages[1].excerpt, "opentofu is a plus.");
+    assert_eq!(open_tofu.passages[0].field, Field::Description);
+    assert_eq!(&text[open_tofu.passages[0].span.clone()], open_tofu.passages[0].excerpt);
+
+    let kubernetes = finding(&findings, "Kubernetes").unwrap();
+    assert_eq!(kubernetes.intent, Intent::Required);
+    assert_eq!(kubernetes.passages.len(), 2);
+    assert_eq!(
+        kubernetes
+            .passages
+            .iter()
+            .map(|passage| passage.excerpt.as_str())
+            .collect::<Vec<_>>(),
+        ["K8s required.", "Kubernetes preferred."]
+    );
+
+    let unknown = knowledge_job(None, Some("Experience with OpenTofu is a plus."));
+    let hint = [Observation {
+        term: "OpenTofu".into(),
+        category: "Cloud tools".into(),
+        intent: Intent::Preferred,
+        evidence: "Experience with OpenTofu is a plus.".into(),
+    }];
+    let findings = classify(&catalog, &unknown, &hint);
+    assert_eq!(finding(&findings, "OpenTofu").unwrap().category, "Other");
+
+    let findings = classify(&catalog, &unknown, &[]);
+    assert!(finding(&findings, "OpenTofu").is_none());
+
+    let supplied_job = knowledge_job(None, Some("We use OpenTofu daily."));
+    let supplied_hint = [Observation {
+        term: "OpenTofu".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Required,
+        evidence: "We use OpenTofu daily.".into(),
+    }];
+    let findings = classify(&catalog, &supplied_job, &supplied_hint);
+    assert_eq!(finding(&findings, "OpenTofu").unwrap().intent, Intent::Required);
+
+    let conflicting_job = knowledge_job(None, Some("Experience with OpenTofu is a plus."));
+    let conflicting_hint = [Observation {
+        term: "OpenTofu".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Required,
+        evidence: "Experience with OpenTofu is a plus.".into(),
+    }];
+    let findings = classify(&catalog, &conflicting_job, &conflicting_hint);
+    assert_eq!(finding(&findings, "OpenTofu").unwrap().intent, Intent::Review);
+
+    let alias_text =
+        "K8s required. Kubernetes required. K8s required. Kubernetes required. K8s required. Kubernetes required.";
+    let findings = classify(&catalog, &knowledge_job(None, Some(alias_text)), &[]);
+    let kubernetes = finding(&findings, "Kubernetes").unwrap();
+    assert_eq!(
+        findings.iter().filter(|finding| finding.term == "Kubernetes").count(),
+        1
+    );
+    assert!(kubernetes.passages.len() <= 5);
+    assert_eq!(kubernetes.intent, Intent::Required);
     Ok(())
 }
 

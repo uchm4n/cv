@@ -6,7 +6,9 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::models::{JobPayload, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation};
 
+mod context;
 mod tokens;
+pub use context::classify;
 pub use tokens::{Field, Mention};
 
 pub fn enabled() -> laravel::Result<bool> {

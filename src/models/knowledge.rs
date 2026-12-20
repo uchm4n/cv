@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use laravel::Enum;
 use laravel::db;
 use laravel::model::{BelongsTo, BelongsToMany, join_row, model};
@@ -5,6 +7,7 @@ use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{Pipeline, Scan};
+use crate::services::knowledge::Field;
 
 #[model]
 pub struct KnowledgeTopic {
@@ -88,4 +91,57 @@ pub struct TopicEvidence {
     pub decision: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum Intent {
+    Required,
+    Alternative,
+    Preferred,
+    Responsibility,
+    Review,
+    Mention,
+    Excluded,
+}
+
+impl Intent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Alternative => "alternative",
+            Self::Preferred => "preferred",
+            Self::Responsibility => "responsibility",
+            Self::Review => "review",
+            Self::Mention => "mention",
+            Self::Excluded => "excluded",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observation {
+    pub term: String,
+    pub category: String,
+    pub intent: Intent,
+    pub evidence: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passage {
+    pub field: Field,
+    pub excerpt: String,
+    pub span: Range<usize>,
+    pub intent: Intent,
+    pub heading: Option<Range<usize>>,
+    pub version: Option<String>,
+    pub group: Option<Range<usize>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    pub term: String,
+    pub category: String,
+    pub intent: Intent,
+    pub passages: Vec<Passage>,
 }
