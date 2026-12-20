@@ -160,6 +160,18 @@ pub fn structured_text(html: &str) -> String {
     formatted_text_of(content_root(&document), TextMode::Structured)
 }
 
+// Rendering may add breaks, but must retain the existing text and line boundaries.
+pub(super) fn preserves_text(
+    mut original: impl Iterator<Item = char>,
+    mut rendered: impl Iterator<Item = char>,
+) -> bool {
+    original.all(|ch| match ch {
+        '\n' => rendered.next() == Some('\n'),
+        c if c.is_whitespace() => true,
+        _ => rendered.find(|c| !c.is_whitespace()) == Some(ch),
+    }) && rendered.next().is_none()
+}
+
 fn content_root(document: &Html) -> ElementRef<'_> {
     ["main", "article", "body"]
         .iter()

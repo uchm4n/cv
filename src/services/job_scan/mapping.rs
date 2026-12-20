@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use ego_tree::NodeRef;
 use quick_xml::events::Event;
@@ -468,20 +469,43 @@ pub(super) enum TextMode {
 pub(super) fn formatted_text_of(element: scraper::ElementRef<'_>, mode: TextMode) -> String {
     enum Work<'a> {
         Node(NodeRef<'a, Node>),
-        Break,
+        Break(&'a str),
     }
 
     let skipped: &[&str] = match mode {
         TextMode::Replay => &["script", "style", "noscript", "template", "svg"],
         TextMode::Structured => &SKIPPED,
     };
+    let structured = matches!(mode, TextMode::Structured);
+    let mut pending_bullet = false;
+    let mut pre_depth = 0;
     let mut out = String::new();
+    let mut pre_ranges: Vec<Range<usize>> = Vec::new();
     let mut stack = vec![Work::Node(*element)];
     while let Some(work) = stack.pop() {
         match work {
-            Work::Break => out.push('\n'),
+            Work::Break(name) => {
+                if name == "li" {
+                    pending_bullet = false;
+                } else if name == "pre" {
+                    pre_depth -= 1;
+                }
+                out.push('\n');
+            }
             Work::Node(node) => match node.value() {
-                Node::Text(text) if matches!(mode, TextMode::Structured) => out.push_str(text),
+                Node::Text(text) if structured => {
+                    if pending_bullet && !text.trim().is_empty() {
+                        out.push_str("• ");
+                        pending_bullet = false;
+                    }
+                    if pre_depth > 0 {
+                        let start = out.len();
+                        out.push_str(text);
+                        pre_ranges.push(start..out.len());
+                    } else {
+                        out.extend(text.chars().map(|ch| if ch == '\n' { ' ' } else { ch }));
+                    }
+                }
                 Node::Text(text) => {
                     out.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
                     out.push(' ');
@@ -494,13 +518,16 @@ pub(super) fn formatted_text_of(element: scraper::ElementRef<'_>, mode: TextMode
                     if name == "br" {
                         out.push('\n');
                     } else {
-                        let block = BLOCK_TAGS.contains(&name)
-                            || (matches!(mode, TextMode::Structured) && matches!(name, "main" | "td" | "th"));
+                        let block = BLOCK_TAGS.contains(&name) || (structured && matches!(name, "main" | "td" | "th"));
                         if block {
                             out.push('\n');
-                            stack.push(Work::Break);
+                            stack.push(Work::Break(name));
                         }
-                        if name == "li" {
+                        if name == "pre" {
+                            pre_depth += 1;
+                        } else if name == "li" && structured {
+                            pending_bullet = true;
+                        } else if name == "li" {
                             out.push_str("\n• ");
                         }
                         stack.extend(node.children().rev().map(Work::Node));
@@ -511,13 +538,67 @@ pub(super) fn formatted_text_of(element: scraper::ElementRef<'_>, mode: TextMode
         }
     }
 
-    let lines = out.lines().map(str::trim).filter(|line| !line.is_empty());
     match mode {
-        TextMode::Replay => lines.collect::<Vec<_>>().join("\n"),
-        TextMode::Structured => lines
-            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        TextMode::Replay => out
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
             .collect::<Vec<_>>()
             .join("\n"),
+        TextMode::Structured => structured_lines(&out, &pre_ranges).join("\n"),
+    }
+}
+
+fn structured_lines(out: &str, pre_ranges: &[Range<usize>]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (index, ch) in out.char_indices() {
+        if ch == '\n' {
+            push_structured_line(&mut lines, &out[start..index], start, pre_ranges);
+            start = index + 1;
+        }
+    }
+    push_structured_line(&mut lines, &out[start..], start, pre_ranges);
+    lines
+}
+
+fn push_structured_line(lines: &mut Vec<String>, raw: &str, offset: usize, pre_ranges: &[Range<usize>]) {
+    let has_pre = pre_ranges
+        .iter()
+        .any(|range| range.start < offset + raw.len() && range.end > offset);
+    if !has_pre {
+        let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        return;
+    }
+
+    let mut line = String::new();
+    let mut pending_space = false;
+    for (index, ch) in raw.char_indices() {
+        let absolute = offset + index;
+        let preformatted = pre_ranges.iter().any(|range| range.contains(&absolute));
+        if preformatted {
+            if pending_space && !line.is_empty() {
+                line.push(' ');
+            }
+            pending_space = false;
+            line.push(ch);
+        } else if ch.is_whitespace() {
+            if !line.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                line.push(' ');
+                pending_space = false;
+            }
+            line.push(ch);
+        }
+    }
+    if !line.trim().is_empty() {
+        lines.push(line);
     }
 }
 

@@ -2,7 +2,7 @@ use url::Url;
 
 use crate::models::{Cv, Evaluation, JobPayload};
 use crate::services::job_scan::ai::{AiClient, AiError, EXTRACT_PROMPT, PageExtraction};
-use crate::services::job_scan::fetch::{FetchError, FetchedPage, structured_text};
+use crate::services::job_scan::fetch::{FetchError, FetchedPage, preserves_text, structured_text};
 use crate::services::job_scan::fetcher::Fetcher;
 use crate::services::knowledge;
 
@@ -62,10 +62,12 @@ fn preserve_structure(page: &mut FetchedPage) {
         return;
     }
 
-    // Browser text can include content missing from the captured DOM.
     let rendered = structured_text(&page.raw);
-    let visible = |ch: &char| !ch.is_whitespace() && *ch != '•';
-    if rendered.chars().filter(visible).eq(page.text.chars().filter(visible)) {
+    let omit_bullets = |ch: &char| *ch != '•';
+    if preserves_text(
+        page.text.chars().filter(omit_bullets),
+        rendered.chars().filter(omit_bullets),
+    ) {
         page.text = rendered;
     }
 }
@@ -83,4 +85,17 @@ fn knowledge_capture_keeps_stabilized_browser_text() {
         preserve_structure(&mut page);
         assert_eq!(page.text, text);
     }
+}
+
+#[test]
+fn knowledge_capture_keeps_stabilized_line_boundaries() {
+    let text = "Required\nRust\nPreferred\nGo";
+    let mut page = FetchedPage {
+        final_url: Url::parse("https://example.com/frame").unwrap(),
+        text: text.into(),
+        raw: "<main>Required Rust Preferred Go</main>".into(),
+        content_type: "text/html".into(),
+    };
+    preserve_structure(&mut page);
+    assert_eq!(page.text, text);
 }

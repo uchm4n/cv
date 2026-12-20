@@ -780,6 +780,25 @@ async fn knowledge_capture_mapped_inline(_app: Application) -> laravel::Result<(
 }
 
 #[laravel::test]
+async fn knowledge_capture_mapped_block_list_keeps_replay_unchanged(_app: Application) -> laravel::Result<()> {
+    let body = "<div class='job-card'><h2><a href='/1'>Dev</a></h2>\
+                <div class='desc'><h3>Required</h3><ul><li>\n  <p>C<b>++</b></p></li></ul></div></div>";
+    let mapping = html_mapping();
+    let replayed = replay(&mapping, body, &base_url());
+    let legacy = "Required\n•\nC ++";
+    assert_eq!(replayed[0].description.as_deref(), Some(legacy));
+
+    let payload = mapped_payload(mapping, body).await?;
+    let expected = if app::testing::postgres_url().is_some() {
+        legacy
+    } else {
+        "Required\n• C++"
+    };
+    assert_eq!(payload["description"], expected);
+    Ok(())
+}
+
+#[laravel::test]
 async fn knowledge_capture_keeps_all_mapped_descriptions(_app: Application) -> laravel::Result<()> {
     let mut mapping = html_mapping();
     mapping.fields.get_mut(&MappingField::Description).unwrap().many = true;

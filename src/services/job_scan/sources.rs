@@ -15,7 +15,7 @@ use crate::models::{
 };
 use crate::services::job_scan::ai::truncate_chars;
 use crate::services::job_scan::browser::{BrowserFetcher, BrowserSettings, auth_wall_reason};
-use crate::services::job_scan::fetch::{FetchError, fetch_raw_page, html_to_text, structured_text};
+use crate::services::job_scan::fetch::{FetchError, fetch_raw_page, html_to_text, preserves_text, structured_text};
 use crate::services::job_scan::fetcher::{FetchMode, PageFetcher};
 use crate::services::job_scan::mapping::{
     MappedJob, body_hash, detect_kind, ground_description, is_reserved_metadata_key, replay, split_description_html,
@@ -316,7 +316,12 @@ async fn insert_candidates(
         );
         if preserve_structure && let (Some(text), Some(html)) = &mut captured {
             let rendered = structured_text(html);
-            if preserves_description(text, &rendered) {
+            // Replay puts the bullet on its own line when an item starts with a block.
+            let original = text.split_inclusive('\n').flat_map(|line| match line {
+                "•\n" => "•".chars(),
+                _ => line.chars(),
+            });
+            if preserves_text(original, rendered.chars()) {
                 *text = rendered;
             }
         }
@@ -385,17 +390,6 @@ async fn insert_candidates(
     }
 
     Ok((inserted, remaining_new))
-}
-
-// The sanitized fragment can omit matches or strip headings. Allow new
-// line breaks only if all original text and line boundaries survive.
-fn preserves_description(original: &str, rendered: &str) -> bool {
-    let mut chars = rendered.chars();
-    original.chars().all(|ch| match ch {
-        '\n' => chars.next() == Some('\n'),
-        c if c.is_whitespace() => true,
-        _ => chars.find(|c| !c.is_whitespace()) == Some(ch),
-    }) && chars.next().is_none()
 }
 
 async fn refresh_duplicate(

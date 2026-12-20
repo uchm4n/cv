@@ -236,6 +236,33 @@ fn knowledge_capture_preserves_scope() {
 }
 
 #[test]
+fn knowledge_capture_attaches_bullets_to_visible_item_text() {
+    let html = "<ul><li>\n  <p>C<b>++</b></p></li>\
+                <li><script>hidden</script><div><p>Node.<i>js</i></p><p>Go</p></div></li>\
+                <li>  </li></ul><p>Preferred</p>";
+    assert_eq!(structured_text(html), "• C++\n• Node.js\nGo\nPreferred");
+}
+
+#[test]
+fn knowledge_capture_collapses_indentation_outside_preformatted_text() {
+    let html = "<p>Knowledge of\n   <b>Rust</b>\n  and Python<br>Go</p>\
+                <pre><code>C++\nNode.js</code></pre><p>Nice\n  to have</p>";
+    assert_eq!(
+        structured_text(html),
+        "Knowledge of Rust and Python\nGo\nC++\nNode.js\nNice to have"
+    );
+}
+
+#[test]
+fn knowledge_capture_keeps_preformatted_spacing() {
+    let html = "<p>Required</p><pre>  let x = 1;\n\tlet y = 2;</pre><p>Nice\n  to have</p>";
+    assert_eq!(
+        structured_text(html),
+        "Required\n  let x = 1;\n\tlet y = 2;\nNice to have"
+    );
+}
+
+#[test]
 fn knowledge_capture_uses_visible_article_content() {
     let html = "<body>Outside<article><header>Menu</header><nav>Java</nav><style>css</style><script>js</script>\
                 <p>  Rust   <strong>and</strong>  Python</p><aside>Ad</aside><p>Go</p><footer>Help</footer></article></body>";
