@@ -678,7 +678,7 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
         let unit_segment = (unit_rel.start - segment_start)..(unit_rel.end - segment_start);
         let historical = historical_cue(&segment_words, &unit_segment);
         let exclusion = negation_cue(&segment_words, &unit_segment);
-        let benefit_receipt = section == Some(SectionKind::Mention) && receives_benefit(&segment_words);
+        let benefit_receipt = section == Some(SectionKind::Mention) && receives_benefit(&segment_words, &unit_segment);
         let will = unit.cues.will && !benefit_receipt;
         let action = unit.cues.action && !benefit_receipt;
         let alternative = unit.group.is_some();
@@ -934,22 +934,31 @@ fn is_preference_ellipsis(clause: &[&str]) -> bool {
     has_cue
 }
 
-fn receives_benefit(words: &[Word]) -> bool {
+fn receives_benefit(words: &[Word], unit: &Range<usize>) -> bool {
     let texts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
     texts.iter().enumerate().any(|(index, &word)| match word {
         "receive" | "receives" | "received" | "receiving" | "enjoy" | "enjoys" | "enjoyed" | "enjoying" | "gain"
-        | "gains" | "gained" | "gaining" => recipient_governed(&texts, index),
-        "get" | "gets" | "getting" => recipient_governed(&texts, index) && texts.get(index + 1) != Some(&"to"),
-        "access" => texts.get(index + 1) == Some(&"to") && recipient_governed(&texts, index),
+        | "gains" | "gained" | "gaining" => recipient_governed(&texts, index) || index == 0,
+        "get" | "gets" | "getting" => {
+            (recipient_governed(&texts, index) || index == 0) && texts.get(index + 1) != Some(&"to")
+        }
+        "access" => texts.get(index + 1) == Some(&"to") && (recipient_governed(&texts, index) || index == 0),
         "offer" | "offers" | "offering" | "offered" | "provide" | "provides" | "providing" | "provided" | "fund"
         | "funds" | "funded" | "funding" | "reimburse" | "reimburses" | "reimbursed" => {
-            passive_or_provider(&texts, index)
+            passive_or_provider(&texts, index) || preceded_by_unit(words, index, unit)
         }
         "allowance" | "allowances" | "stipend" | "stipends" | "reimbursement" | "reimbursements" => {
             receipt_noun(&texts, index)
         }
         _ => false,
     })
+}
+
+fn preceded_by_unit(words: &[Word], index: usize, unit: &Range<usize>) -> bool {
+    index > 0 && {
+        let previous = &words[index - 1];
+        previous.start >= unit.start && previous.end <= unit.end
+    }
 }
 
 fn recipient_governed(texts: &[&str], index: usize) -> bool {

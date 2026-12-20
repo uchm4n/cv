@@ -795,6 +795,41 @@ async fn knowledge_context_duty_lines_are_not_benefit_receipts(_app: Application
 }
 
 #[laravel::test(app = sqlite)]
+async fn knowledge_context_elided_benefit_receipts(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    for text in [
+        "Benefits:\n• Access to mentoring from senior engineers.",
+        "Benefits:\n• Receive mentoring from senior engineers.",
+        "Benefits:\n• Mentoring provided by senior engineers.",
+        "Benefits:\n• Mentoring offered by senior engineers.",
+        "Benefits:\n• Mentoring funded by the company.",
+    ] {
+        let findings = classify(&catalog, &knowledge_job(None, Some(text)), &[]);
+        assert_eq!(
+            finding(&findings, "Mentoring").unwrap().intent,
+            Intent::Mention,
+            "{text}"
+        );
+    }
+    for (text, term) in [
+        ("Benefits:\n• Mentoring from senior engineers.", "Mentoring"),
+        (
+            "Benefits:\n• You will mentor junior engineers provided by partner teams.",
+            "Mentoring",
+        ),
+        (
+            "Benefits:\n• You will build services that access PostgreSQL.",
+            "PostgreSQL",
+        ),
+    ] {
+        let findings = classify(&catalog, &knowledge_job(None, Some(text)), &[]);
+        let finding = finding(&findings, term).unwrap_or_else(|| panic!("missing {term} for {text}"));
+        assert_eq!(finding.intent, Intent::Responsibility, "{text}");
+    }
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
 async fn knowledge_context_article_ellipsis_continuation(_app: Application) -> laravel::Result<()> {
     let catalog = Catalog::load().await?;
     for text in [
