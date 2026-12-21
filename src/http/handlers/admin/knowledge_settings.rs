@@ -11,7 +11,9 @@ pub async fn index(
     Query(query): Query<SettingsQuery>,
 ) -> laravel::Result<Page> {
     ensure_knowledge_access(&user)?;
-    let page = knowledge_settings::index(&query).await?;
+    let Some(page) = knowledge_settings::index(&query).await? else {
+        return Err(laravel::abort(404));
+    };
 
     Ok(inertia::render(
         "admin/Knowledge/Settings",
@@ -27,6 +29,10 @@ pub async fn index(
             subject_pagination => page.subject_pagination,
             selected_subject => page.selected_subject,
             subject_targets => page.subject_targets,
+            chapters => page.chapters,
+            chapter_pagination => page.chapter_pagination,
+            selected_chapter => page.selected_chapter,
+            chapter_objective => page.chapter_objective,
             archive => page.archive,
             archive_pagination => page.archive_pagination,
             reindex => page.reindex,

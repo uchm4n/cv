@@ -568,6 +568,8 @@ export type ChapterKind = 'outline' | 'lesson';
 
 export type ChapterDisplayState = 'ready' | 'pending' | 'failed' | 'retryable';
 
+export type ChapterAuthorship = 'manual' | 'generated' | 'edited_generated';
+
 export interface OutlineObjectiveView {
     objective: string;
     chapter_id: number | null;
@@ -586,6 +588,8 @@ export interface ChapterSummaryView {
     kind: ChapterKind;
     objective: string | null;
     state: ChapterDisplayState;
+    title: string | null;
+    revision: number;
 }
 
 export interface LessonExample {
@@ -605,9 +609,13 @@ export interface ChapterView {
     id: number;
     kind: 'lesson';
     objective: string;
+    title: string;
     content: LessonContent;
-    model: string;
-    generated_at: string;
+    authorship: ChapterAuthorship;
+    model: string | null;
+    generated_at: string | null;
+    edited_at: string | null;
+    revision: number;
 }
 
 export interface EvidenceScroll {
@@ -733,6 +741,17 @@ export interface SettingsArchiveRow {
     impact: ArchiveImpact;
 }
 
+export interface SettingsChapterRow {
+    id: number;
+    topic_id: number;
+    subject: string;
+    title: string;
+    objective: string;
+    source: ChapterAuthorship;
+    state: ChapterDisplayState | 'archived';
+    revision: number;
+}
+
 export interface SettingsReindex {
     run_id: number;
     after_id: number;
@@ -753,6 +772,10 @@ export interface SettingsPage {
     subject_pagination: Pagination;
     selected_subject: SettingsSubjectRow | null;
     subject_targets: SettingsSubjectTarget[];
+    chapters: SettingsChapterRow[];
+    chapter_pagination: Pagination;
+    selected_chapter: ChapterView | null;
+    chapter_objective: string | null;
     archive: SettingsArchiveRow[];
     archive_pagination: Pagination;
     reindex: SettingsReindex;

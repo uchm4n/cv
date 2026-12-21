@@ -10225,7 +10225,10 @@ async fn knowledge_chapter_idempotent(_app: Application) -> laravel::Result<()> 
     assert_eq!(chapters.len(), 4);
     for chapter in chapters {
         let keys: HashSet<&str> = chapter.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, HashSet::from(["id", "kind", "objective", "state"]));
+        assert_eq!(
+            keys,
+            HashSet::from(["id", "kind", "objective", "state", "title", "revision"])
+        );
     }
     let follow_meta = chapters
         .iter()
@@ -12376,6 +12379,476 @@ async fn knowledge_management_lesson_move(_app: Application) -> laravel::Result<
     assert_eq!(forced_source.id, forced_source_before.id);
     assert_eq!(forced_dest.id, forced_dest_before.id);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_lesson_views(_app: Application) -> laravel::Result<()> {
+    let (base, _requests, calls) = counted_chapter_server(|_call, body| {
+        if chapter_is_outline(body) {
+            (
+                200,
+                "application/json",
+                chapter_chat_body(&chapter_outline_json(&["Generated objective"])),
+            )
+        } else {
+            (
+                200,
+                "application/json",
+                chapter_chat_body(&chapter_lesson_json("GENERATED_SELECTED_BODY")),
+            )
+        }
+    });
+    let (database, setup_app) = chapter_setup(&base).await?;
+    let app = database.app(Some(&base));
+    let no_ai = database.app(None);
+    let (admin, rust_id, postgres_id) = setup_app
+        .scope(async || -> laravel::Result<(User, i64, i64)> {
+            let admin = User::factory().admin().create().await?;
+            let catalog = Catalog::load().await?;
+            Ok((
+                admin,
+                catalog.lookup("Rust").unwrap().id,
+                catalog.lookup("PostgreSQL").unwrap().id,
+            ))
+        })
+        .await?;
+
+    let outline = setup_app
+        .scope(async || -> laravel::Result<KnowledgeChapter> {
+            create!(KnowledgeChapter {
+                topic_id: rust_id,
+                kind: ChapterKind::Outline,
+                objective: "",
+                objective_key: "",
+                state: ChapterState::Ready,
+                attempt: 1,
+                started_at: None,
+                content: Some(db::Json(archive_outline_content(&[
+                    "Vector embeddings",
+                    "Generated objective",
+                ]))),
+                model: Some("outline-test".to_string()),
+                generated_at: Some(laravel::now()),
+                title: None::<String>,
+                edited_at: None,
+                archived_at: None,
+            })
+            .await
+        })
+        .await?;
+
+    let lessons_url = "/admin/knowledge-vault/lessons";
+    let manual_content = lesson_content_json(
+        "Explain vector embeddings.",
+        vec![lesson_example("Embed a vector.", Some("    return x\n"))],
+        "Try embedding a word.",
+        "MANUAL_SELECTED_BODY",
+    );
+    no_ai
+        .post(lessons_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            rust_id,
+            "Vector embeddings",
+            None,
+            None,
+            manual_content.clone(),
+        ))
+        .await
+        .assert_redirect();
+    let manual_created = chapter_row(&setup_app, rust_id, &key("Vector embeddings")).await?;
+    no_ai
+        .patch(format!("/admin/knowledge-vault/lessons/{}", manual_created.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            rust_id,
+            "Vector spaces",
+            Some("Vector embeddings"),
+            Some(manual_created.revision),
+            manual_content,
+        ))
+        .await
+        .assert_redirect();
+    let manual = chapter_row(&setup_app, rust_id, &key("Vector embeddings")).await?;
+    assert_eq!(manual.title.as_deref(), Some("Vector spaces"));
+    assert_eq!(manual.authorship, "manual");
+
+    no_ai
+        .post(lessons_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            rust_id,
+            "Unselected lesson",
+            Some("Unselected objective"),
+            None,
+            lesson_content_json(
+                "Unselected explanation.",
+                vec![lesson_example("Unselected example.", None)],
+                "Unselected exercise.",
+                "UNSELECTED_BODY_CANARY",
+            ),
+        ))
+        .await
+        .assert_redirect();
+    let unselected = chapter_row(&setup_app, rust_id, &key("Unselected objective")).await?;
+
+    let generated_response = app
+        .post(format!("/admin/knowledge-vault/topics/{rust_id}/chapters"))
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Generated objective" }))
+        .await;
+    assert_eq!(generated_response.status().as_u16(), 200);
+    let generated = chapter_row(&setup_app, rust_id, &key("Generated objective")).await?;
+    assert_eq!(generated.authorship, "generated");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let generated_page = no_ai
+        .get(format!(
+            "/admin/knowledge-vault/topics/{rust_id}?chapter={}",
+            generated.id
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    generated_page
+        .equals("chapter.title", "Generated objective")
+        .equals("chapter.objective", "Generated objective")
+        .equals("chapter.authorship", "generated")
+        .equals("chapter.model", "knowledge-test")
+        .equals("chapter.edited_at", serde_json::Value::Null)
+        .equals("chapter.revision", generated.revision);
+    assert!(generated_page.page().props["chapter"]["generated_at"].is_string());
+    let generated_serialized = serde_json::to_string(&generated_page.page().props)?;
+    assert!(!generated_serialized.contains("UNSELECTED_BODY"));
+
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", generated.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            rust_id,
+            "Generated renamed",
+            Some("Generated objective"),
+            Some(generated.revision),
+            lesson_content_json(
+                "Edited explanation.",
+                vec![lesson_example("Edited example.", None)],
+                "Edited exercise.",
+                "EDITED_GENERATED_BODY",
+            ),
+        ))
+        .await
+        .assert_redirect();
+    let edited = chapter_row(&setup_app, rust_id, &key("Generated objective")).await?;
+    assert_eq!(edited.authorship, "edited_generated");
+    assert_eq!(edited.model, generated.model);
+    assert_eq!(edited.generated_at, generated.generated_at);
+    assert!(edited.edited_at.is_some());
+
+    let edited_page = no_ai
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}?chapter={}", edited.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    edited_page
+        .equals("chapter.title", "Generated renamed")
+        .equals("chapter.objective", "Generated objective")
+        .equals("chapter.authorship", "edited_generated")
+        .equals("chapter.model", "knowledge-test")
+        .equals("chapter.revision", edited.revision);
+    let edited_props = edited_page.page().props.clone();
+    assert_eq!(
+        edited_props["chapter"]["generated_at"],
+        generated_page.page().props["chapter"]["generated_at"]
+    );
+    assert!(edited_props["chapter"]["edited_at"].is_string());
+    assert_eq!(edited_props["outline"]["objectives"][1]["chapter_id"], json!(edited.id));
+
+    let manual_page = no_ai
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}?chapter={}", manual.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    manual_page
+        .equals("chapter.title", "Vector spaces")
+        .equals("chapter.objective", "Vector embeddings")
+        .equals("chapter.authorship", "manual")
+        .equals("chapter.model", serde_json::Value::Null)
+        .equals("chapter.generated_at", serde_json::Value::Null)
+        .equals("chapter.edited_at", serde_json::Value::Null)
+        .equals("chapter.revision", manual.revision)
+        .equals("chapter.content.solution", "MANUAL_SELECTED_BODY")
+        .equals("outline.objectives.0.chapter_id", manual.id)
+        .equals("outline.objectives.1.chapter_id", edited.id)
+        .equals("chapters.0.id", outline.id)
+        .equals("chapters.0.kind", "outline")
+        .equals("chapters.0.title", serde_json::Value::Null)
+        .equals("chapters.0.revision", outline.revision)
+        .equals("chapters.1.id", manual.id)
+        .equals("chapters.1.kind", "lesson")
+        .equals("chapters.1.objective", "Vector embeddings")
+        .equals("chapters.1.title", "Vector spaces")
+        .equals("chapters.1.state", "ready")
+        .equals("chapters.1.revision", manual.revision)
+        .equals("chapters.2.id", unselected.id)
+        .equals("chapters.3.id", generated.id);
+    let serialized_props = serde_json::to_string(&manual_page.page().props)?;
+    assert!(serialized_props.contains("MANUAL_SELECTED_BODY"));
+    assert!(!serialized_props.contains("UNSELECTED_BODY"));
+    assert!(!serialized_props.contains("EDITED_GENERATED_BODY"));
+    assert!(!serialized_props.contains("GENERATED_SELECTED_BODY"));
+    for forbidden in ["\"attempt\"", "\"started_at\"", "\"objective_key\""] {
+        assert!(!serialized_props.contains(forbidden), "{forbidden}");
+    }
+
+    no_ai
+        .get(format!(
+            "/admin/knowledge-vault/topics/{postgres_id}?chapter={}",
+            manual.id
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_status(404);
+    no_ai
+        .get(format!(
+            "/admin/knowledge-vault/settings?section=chapters&topic_id={postgres_id}&chapter_id={}",
+            manual.id
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_status(404);
+
+    let settings_list = no_ai
+        .get("/admin/knowledge-vault/settings?section=chapters")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    settings_list.equals("section", "chapters");
+    let rows = settings_list.page().props["chapters"].as_array().expect("chapter rows");
+    let manual_row = rows
+        .iter()
+        .find(|row| row["id"] == json!(manual.id))
+        .expect("manual chapter row");
+    assert_eq!(manual_row["topic_id"], json!(rust_id));
+    assert_eq!(manual_row["subject"], json!("Rust"));
+    assert_eq!(manual_row["title"], json!("Vector spaces"));
+    assert_eq!(manual_row["objective"], json!("Vector embeddings"));
+    assert_eq!(manual_row["source"], json!("manual"));
+    assert_eq!(manual_row["state"], json!("ready"));
+    assert_eq!(manual_row["revision"], json!(manual.revision));
+    let edited_row = rows
+        .iter()
+        .find(|row| row["id"] == json!(edited.id))
+        .expect("edited chapter row");
+    assert_eq!(edited_row["title"], json!("Generated renamed"));
+    assert_eq!(edited_row["source"], json!("edited_generated"));
+    assert_eq!(edited_row["state"], json!("ready"));
+    assert_eq!(edited_row["revision"], json!(edited.revision));
+    let settings_serialized = serde_json::to_string(&settings_list.page().props)?;
+    assert!(!settings_serialized.contains("UNSELECTED_BODY"));
+    assert!(!settings_serialized.contains("MANUAL_SELECTED_BODY"));
+    assert!(!settings_serialized.contains("GENERATED_SELECTED_BODY"));
+    assert!(!settings_serialized.contains("EDITED_GENERATED_BODY"));
+
+    let title_search = no_ai
+        .get("/admin/knowledge-vault/settings?section=chapters&q=Vector%20spaces")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let title_rows = title_search.page().props["chapters"]
+        .as_array()
+        .expect("title search rows");
+    assert_eq!(title_rows.len(), 1);
+    assert_eq!(title_rows[0]["id"], json!(manual.id));
+    let subject_search = no_ai
+        .get("/admin/knowledge-vault/settings?section=chapters&q=Rust")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let subject_rows = subject_search.page().props["chapters"]
+        .as_array()
+        .expect("subject search rows");
+    assert!(!subject_rows.is_empty());
+    assert!(subject_rows.iter().all(|row| row["topic_id"] == json!(rust_id)));
+    assert!(subject_rows.iter().any(|row| row["id"] == json!(manual.id)));
+
+    let editor = no_ai
+        .get(format!(
+            "/admin/knowledge-vault/settings?section=chapters&chapter_id={}",
+            manual.id
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    editor
+        .equals("selected_chapter.id", manual.id)
+        .equals("selected_chapter.title", "Vector spaces")
+        .equals("selected_chapter.objective", "Vector embeddings")
+        .equals("selected_chapter.authorship", "manual")
+        .equals("selected_chapter.model", serde_json::Value::Null)
+        .equals("selected_chapter.revision", manual.revision)
+        .equals("selected_subject.id", rust_id);
+    let editor_serialized = serde_json::to_string(&editor.page().props)?;
+    assert!(editor_serialized.contains("MANUAL_SELECTED_BODY"));
+    assert!(!editor_serialized.contains("UNSELECTED_BODY"));
+
+    let create_editor = no_ai
+        .get(format!(
+            "/admin/knowledge-vault/settings?section=chapters&topic_id={rust_id}&objective=Vector%20embeddings"
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    create_editor
+        .equals("selected_subject.id", rust_id)
+        .equals("chapter_objective", "Vector embeddings");
+    assert!(create_editor.page().props["selected_chapter"].is_null());
+
+    let archived = setup_app
+        .scope(async || -> laravel::Result<KnowledgeChapter> {
+            let title = "Archived lesson";
+            create!(KnowledgeChapter {
+                topic_id: rust_id,
+                kind: ChapterKind::Lesson,
+                objective: title,
+                objective_key: key(title),
+                state: ChapterState::Ready,
+                attempt: 1,
+                started_at: None,
+                content: Some(db::Json(archive_lesson_content("ARCHIVED_BODY"))),
+                model: Some("test-model".to_string()),
+                generated_at: Some(laravel::now()),
+                title: Some(title.to_string()),
+                edited_at: None,
+                archived_at: Some(laravel::now()),
+            })
+            .await
+        })
+        .await?;
+    let archived_search = no_ai
+        .get("/admin/knowledge-vault/settings?section=chapters&q=Archived%20lesson")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let archived_rows = archived_search.page().props["chapters"]
+        .as_array()
+        .expect("archived rows");
+    assert_eq!(archived_rows.len(), 1);
+    assert_eq!(archived_rows[0]["id"], json!(archived.id));
+    assert_eq!(archived_rows[0]["state"], json!("archived"));
+    assert!(!serde_json::to_string(&archived_search.page().props)?.contains("ARCHIVED_BODY"));
+
+    setup_app
+        .scope(async || -> laravel::Result<()> {
+            for index in 0..27 {
+                let title = format!("Paged lesson {index:02}");
+                create!(KnowledgeChapter {
+                    topic_id: postgres_id,
+                    kind: ChapterKind::Lesson,
+                    objective: title.as_str(),
+                    objective_key: key(&title),
+                    state: ChapterState::Ready,
+                    attempt: 1,
+                    started_at: None,
+                    content: Some(db::Json(archive_lesson_content("PAGED_BODY_CANARY"))),
+                    model: Some("test-model".to_string()),
+                    generated_at: Some(laravel::now()),
+                    title: Some(title.clone()),
+                    edited_at: None,
+                    archived_at: None,
+                })
+                .await?;
+            }
+            Ok(())
+        })
+        .await?;
+    let first_page = no_ai
+        .get("/admin/knowledge-vault/settings?section=chapters&q=Paged%20lesson")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(
+        first_page.page().props["chapters"]
+            .as_array()
+            .expect("first page")
+            .len(),
+        25
+    );
+    assert_eq!(first_page.page().props["chapter_pagination"]["total"], json!(27));
+    assert_eq!(first_page.page().props["chapter_pagination"]["last_page"], json!(2));
+    let second_page = no_ai
+        .get("/admin/knowledge-vault/settings?section=chapters&q=Paged%20lesson&page=2")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(
+        second_page.page().props["chapters"]
+            .as_array()
+            .expect("second page")
+            .len(),
+        2
+    );
+    assert!(!serde_json::to_string(&first_page.page().props)?.contains("PAGED_BODY_CANARY"));
+    assert!(!serde_json::to_string(&second_page.page().props)?.contains("PAGED_BODY_CANARY"));
+
+    let corrupt = no_ai
+        .scope(async || -> laravel::Result<KnowledgeChapter> {
+            create!(KnowledgeChapter {
+                topic_id: rust_id,
+                kind: ChapterKind::Lesson,
+                objective: "Corrupt metadata",
+                objective_key: key("Corrupt metadata"),
+                state: ChapterState::Ready,
+                attempt: 1,
+                started_at: None,
+                content: Some(db::Json(archive_lesson_content("CORRUPT_METADATA_BODY"))),
+                model: None::<String>,
+                generated_at: Some(laravel::now()),
+                title: Some("Corrupt metadata".to_string()),
+                edited_at: None,
+                archived_at: None,
+            })
+            .await
+        })
+        .await?;
+    let corrupt_direct = no_ai
+        .get(format!(
+            "/admin/knowledge-vault/topics/{rust_id}?chapter={}",
+            corrupt.id
+        ))
+        .acting_as(&admin)
+        .await;
+    assert_eq!(corrupt_direct.status().as_u16(), 404);
+    assert!(!corrupt_direct.text().contains("CORRUPT_METADATA_BODY"));
+    no_ai
+        .get(format!(
+            "/admin/knowledge-vault/settings?section=chapters&chapter_id={}",
+            corrupt.id
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_status(404);
+    let corrupt_list = no_ai
+        .get("/admin/knowledge-vault/settings?section=chapters&q=Corrupt%20metadata")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    corrupt_list.equals("chapters.0.state", "failed");
+    assert!(!serde_json::to_string(&corrupt_list.page().props)?.contains("CORRUPT_METADATA_BODY"));
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
 

@@ -6,9 +6,16 @@ import { useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn, xsrfToken } from '@/lib/utils';
-import type { ChapterDisplayState, ChapterKind, ChapterSummaryView, KnowledgeFilters, ResourceView } from '@/types';
+import type {
+    ChapterAuthorship,
+    ChapterDisplayState,
+    ChapterKind,
+    ChapterSummaryView,
+    KnowledgeFilters,
+    ResourceView,
+} from '@/types';
 
-import { errorText, formatKnowledgeDate, knowledgeHref, type HandbookProps } from './types';
+import { chapterEditorHref, errorText, formatKnowledgeDate, knowledgeHref, type HandbookProps } from './types';
 
 const inlineLinkClass =
     'rounded-sm font-medium text-vault-link underline decoration-vault-rule/70 underline-offset-4 transition-colors hover:text-vault-link-hover';
@@ -74,8 +81,12 @@ interface SafeExample {
 interface SafeChapter {
     id: number;
     objective: string;
-    model: string;
-    generated_at: string;
+    title: string;
+    revision: number;
+    authorship: ChapterAuthorship;
+    model: string | null;
+    generated_at: string | null;
+    edited_at: string | null;
     explanation: string;
     examples: SafeExample[];
     exercise: string;
@@ -162,9 +173,41 @@ function parseChapter(chapter: HandbookProps['chapter']): ParsedChapter {
         !isChapterId(chapter.id) ||
         chapter.kind !== 'lesson' ||
         typeof chapter.objective !== 'string' ||
-        typeof chapter.model !== 'string' ||
-        typeof chapter.generated_at !== 'string' ||
+        typeof chapter.title !== 'string' ||
+        chapter.title.trim() === '' ||
+        !isChapterId(chapter.revision) ||
+        (chapter.authorship !== 'manual' &&
+            chapter.authorship !== 'generated' &&
+            chapter.authorship !== 'edited_generated') ||
+        (chapter.model !== null && typeof chapter.model !== 'string') ||
+        (chapter.generated_at !== null && typeof chapter.generated_at !== 'string') ||
+        (chapter.edited_at !== null && typeof chapter.edited_at !== 'string') ||
         !isRecord(chapter.content)
+    ) {
+        return { kind: 'malformed' };
+    }
+    const authorship = chapter.authorship as ChapterAuthorship;
+    const model = chapter.model as string | null;
+    const generated_at = chapter.generated_at as string | null;
+    const edited_at = chapter.edited_at as string | null;
+    if (authorship === 'manual') {
+        if (model !== null || generated_at !== null || edited_at !== null) {
+            return { kind: 'malformed' };
+        }
+    } else if (authorship === 'generated') {
+        if (
+            typeof model !== 'string' ||
+            model.trim() === '' ||
+            typeof generated_at !== 'string' ||
+            edited_at !== null
+        ) {
+            return { kind: 'malformed' };
+        }
+    } else if (
+        typeof model !== 'string' ||
+        model.trim() === '' ||
+        typeof generated_at !== 'string' ||
+        typeof edited_at !== 'string'
     ) {
         return { kind: 'malformed' };
     }
@@ -199,8 +242,12 @@ function parseChapter(chapter: HandbookProps['chapter']): ParsedChapter {
         chapter: {
             id: chapter.id,
             objective: chapter.objective,
-            model: chapter.model,
-            generated_at: chapter.generated_at,
+            title: chapter.title,
+            revision: chapter.revision,
+            authorship,
+            model,
+            generated_at,
+            edited_at,
             explanation: content.explanation,
             examples,
             exercise: content.exercise,
@@ -229,8 +276,18 @@ function safeChapters(chapters: HandbookProps['chapters']): ChapterSummaryView[]
         if (chapter.objective !== null && chapter.objective !== undefined && typeof chapter.objective !== 'string') {
             return false;
         }
+        if (chapter.title !== null && chapter.title !== undefined && typeof chapter.title !== 'string') {
+            return false;
+        }
+        if (!isChapterId(chapter.revision)) {
+            return false;
+        }
         return true;
     });
+}
+
+function chapterDisplayTitle(chapter: ChapterSummaryView): string {
+    return chapter.title?.trim() || chapter.objective || 'Untitled chapter';
 }
 
 function safeResources(resources: HandbookProps['resources']): ResourceView[] {
@@ -646,6 +703,12 @@ export default function Handbook({
             >
                 {status}
             </p>
+            <p className="mt-3 text-sm leading-5 text-muted-foreground">
+                <Link href={chapterEditorHref({ topicId })} className={cn(inlineLinkClass, 'text-sm leading-5')}>
+                    Write chapter
+                </Link>{' '}
+                without an AI provider, or use the explicit generation controls below.
+            </p>
 
             {standaloneChapters.length > 0 && (
                 <section aria-labelledby="handbook-saved-chapters-heading" className="mt-6">
@@ -663,9 +726,7 @@ export default function Handbook({
                                     key={item.id}
                                     className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-b border-border/50 pb-2 text-base leading-7"
                                 >
-                                    <span className="min-w-0 font-medium break-words">
-                                        {item.objective || 'Untitled chapter'}
-                                    </span>
+                                    <span className="min-w-0 font-medium break-words">{chapterDisplayTitle(item)}</span>
                                     {item.state === 'ready' ? (
                                         <Link
                                             href={chapterHref(item.id)}
@@ -834,20 +895,32 @@ export default function Handbook({
                                                 </Link>
                                             ) : (
                                                 <>
-                                                    <Button
-                                                        type="button"
-                                                        variant="outline"
-                                                        size="sm"
-                                                        disabled={controlsDisabled}
-                                                        aria-label={`Generate chapter: ${objective.objective}`}
-                                                        aria-describedby={rowError ? errorId : undefined}
-                                                        onClick={() =>
-                                                            void generate('lesson', targetKey, objective.objective)
-                                                        }
-                                                    >
-                                                        {loadingTarget(targetKey)}
-                                                        Generate chapter
-                                                    </Button>
+                                                    <span className="flex flex-wrap items-center gap-2">
+                                                        <Link
+                                                            href={chapterEditorHref({
+                                                                topicId,
+                                                                objective: objective.objective,
+                                                            })}
+                                                            aria-label={`Write chapter: ${objective.objective}`}
+                                                            className={cn(inlineLinkClass, 'text-sm leading-5')}
+                                                        >
+                                                            Write chapter
+                                                        </Link>
+                                                        <Button
+                                                            type="button"
+                                                            variant="outline"
+                                                            size="sm"
+                                                            disabled={controlsDisabled}
+                                                            aria-label={`Generate chapter: ${objective.objective}`}
+                                                            aria-describedby={rowError ? errorId : undefined}
+                                                            onClick={() =>
+                                                                void generate('lesson', targetKey, objective.objective)
+                                                            }
+                                                        >
+                                                            {loadingTarget(targetKey)}
+                                                            Generate chapter
+                                                        </Button>
+                                                    </span>
                                                     <ActionError
                                                         id={errorId}
                                                         message={rowError}
@@ -908,14 +981,57 @@ export default function Handbook({
                             id="handbook-chapter-heading"
                             className="mt-1 scroll-mt-6 text-2xl leading-8 font-semibold tracking-tight break-words"
                         >
-                            {currentChapter.objective}
+                            {currentChapter.title}
                         </h3>
-                        <p className="mt-2 text-sm leading-5 text-muted-foreground">
-                            AI-generated lesson · Model <span className="font-medium">{currentChapter.model}</span> ·{' '}
-                            <time dateTime={currentChapter.generated_at} title={currentChapter.generated_at}>
-                                {formatKnowledgeDate(currentChapter.generated_at)}
-                            </time>
-                        </p>
+                        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm leading-5 text-muted-foreground">
+                            <p>
+                                {currentChapter.authorship === 'manual' ? (
+                                    'Manually authored'
+                                ) : (
+                                    <>
+                                        {currentChapter.authorship === 'edited_generated'
+                                            ? 'AI-generated with manual edits'
+                                            : 'AI-generated lesson'}
+                                        {currentChapter.model && (
+                                            <>
+                                                {' '}
+                                                · Model <span className="font-medium">{currentChapter.model}</span>
+                                            </>
+                                        )}
+                                        {currentChapter.generated_at && (
+                                            <>
+                                                {' '}
+                                                ·{' '}
+                                                <time
+                                                    dateTime={currentChapter.generated_at}
+                                                    title={currentChapter.generated_at}
+                                                >
+                                                    {formatKnowledgeDate(currentChapter.generated_at)}
+                                                </time>
+                                            </>
+                                        )}
+                                        {currentChapter.edited_at && (
+                                            <>
+                                                {' '}
+                                                · Edited{' '}
+                                                <time
+                                                    dateTime={currentChapter.edited_at}
+                                                    title={currentChapter.edited_at}
+                                                >
+                                                    {formatKnowledgeDate(currentChapter.edited_at)}
+                                                </time>
+                                            </>
+                                        )}
+                                    </>
+                                )}
+                            </p>
+                            <Link
+                                href={chapterEditorHref({ chapterId: currentChapter.id })}
+                                className={cn(inlineLinkClass, 'text-sm leading-5')}
+                            >
+                                Edit chapter
+                            </Link>
+                        </div>
                     </header>
 
                     <nav aria-label="In this chapter" className="mt-4 border-y border-border/70 py-3 text-sm leading-5">

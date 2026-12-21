@@ -1,11 +1,14 @@
 use laravel::db;
-use laravel::time::Timestamp;
+use laravel::time::{Dates, Timestamp, ToSpan};
 use serde::Serialize;
 
 use crate::actions::knowledge_archives::{self, ArchiveImpact, ArchiveKind};
+use crate::actions::knowledge_chapters::CLAIM_EXPIRY_SECONDS;
 use crate::http::handlers::admin::requests::knowledge::{KnowledgeQuery, KnowledgeScope, SettingsQuery};
 use crate::services::knowledge::key;
-use crate::support::knowledge::{self, KnowledgeFilters, Navigation, PAGE_SIZE, Pagination};
+use crate::support::knowledge::{
+    self, CHAPTER_READ_COLUMNS, ChapterReadRow, ChapterView, KnowledgeFilters, Navigation, PAGE_SIZE, Pagination,
+};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SettingsCategoryRow {
@@ -49,6 +52,18 @@ pub struct SettingsArchiveRow {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct SettingsChapterRow {
+    pub id: i64,
+    pub topic_id: i64,
+    pub subject: String,
+    pub title: String,
+    pub objective: String,
+    pub source: String,
+    pub state: String,
+    pub revision: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct SettingsReindex {
     pub run_id: i64,
     pub after_id: i64,
@@ -70,6 +85,10 @@ pub struct SettingsPage {
     pub subject_pagination: Pagination,
     pub selected_subject: Option<SettingsSubjectRow>,
     pub subject_targets: Vec<SettingsSubjectTarget>,
+    pub chapters: Vec<SettingsChapterRow>,
+    pub chapter_pagination: Pagination,
+    pub selected_chapter: Option<ChapterView>,
+    pub chapter_objective: Option<String>,
     pub archive: Vec<SettingsArchiveRow>,
     pub archive_pagination: Pagination,
     pub reindex: SettingsReindex,
@@ -109,11 +128,38 @@ struct SubjectTargetRow {
 }
 
 #[derive(db::FromRow)]
+struct SubjectTopicStateRow {
+    status: String,
+    archived_at: Option<Timestamp>,
+}
+
+#[derive(db::FromRow)]
 struct ArchivedSubjectRow {
     id: i64,
     name: String,
     category: String,
     archived_at: Option<Timestamp>,
+}
+
+#[derive(db::FromRow)]
+struct ChapterSettingsReadRow {
+    id: i64,
+    topic_id: i64,
+    subject: String,
+    kind: String,
+    objective: String,
+    objective_key: String,
+    state: String,
+    started_at: Option<Timestamp>,
+    content: Option<String>,
+    model: Option<String>,
+    generated_at: Option<Timestamp>,
+    title: Option<String>,
+    authorship: String,
+    edited_at: Option<Timestamp>,
+    revision: i64,
+    archived_at: Option<Timestamp>,
+    parent_archived_at: Option<Timestamp>,
 }
 
 #[derive(db::FromRow)]
@@ -127,12 +173,12 @@ struct ArchivedLessonRow {
     parent_archived: i64,
 }
 
-pub async fn index(query: &SettingsQuery) -> laravel::Result<SettingsPage> {
+pub async fn index(query: &SettingsQuery) -> laravel::Result<Option<SettingsPage>> {
     let section = query
         .section
         .as_deref()
         .map(str::trim)
-        .filter(|value| matches!(*value, "categories" | "subjects" | "archive"))
+        .filter(|value| matches!(*value, "categories" | "subjects" | "chapters" | "archive"))
         .unwrap_or("categories")
         .to_string();
     let filters_query = KnowledgeQuery {
@@ -199,6 +245,15 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<SettingsPage> {
     };
     let mut selected_subject = None;
     let mut subject_targets = Vec::new();
+    let mut chapters = Vec::new();
+    let mut chapter_pagination = Pagination {
+        page: query.page.max(1),
+        per_page: PAGE_SIZE,
+        total: 0,
+        last_page: 1,
+    };
+    let mut selected_chapter = None;
+    let mut chapter_objective = None;
     let mut archive = Vec::new();
     let mut archive_pagination = Pagination {
         page: query.page.max(1),
@@ -248,21 +303,166 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<SettingsPage> {
             }
         }
 
-        let targets: Vec<SubjectTargetRow> = db::table("knowledge_topics")
-            .select(["id", "name"])
-            .filter(db::col("status").eq("accepted"))
-            .filter(db::col("archived_at").is_null())
-            .order_by(db::col("name").asc())
-            .order_by(db::col("id").asc())
+        subject_targets = active_subject_targets().await?;
+    }
+
+    if section == "chapters" {
+        subject_targets = active_subject_targets().await?;
+        if let Some(chapter_id) = query.chapter_id {
+            let Some(chapter_row) = db::table("knowledge_chapters")
+                .select(CHAPTER_READ_COLUMNS)
+                .filter(db::col("id").eq(chapter_id))
+                .first::<ChapterReadRow>()
+                .await?
+            else {
+                return Ok(None);
+            };
+            if let Some(topic_id) = query.topic_id
+                && topic_id != chapter_row.topic_id
+            {
+                return Ok(None);
+            }
+            let Some(topic) = db::table("knowledge_topics")
+                .select(["id", "status", "archived_at"])
+                .filter(db::col("id").eq(chapter_row.topic_id))
+                .first::<SubjectTopicStateRow>()
+                .await?
+            else {
+                return Ok(None);
+            };
+            if topic.status != "accepted" || topic.archived_at.is_some() {
+                return Ok(None);
+            }
+            let rows: Vec<ChapterReadRow> = db::table("knowledge_chapters")
+                .select(CHAPTER_READ_COLUMNS)
+                .filter(db::col("topic_id").eq(chapter_row.topic_id))
+                .filter(db::col("archived_at").is_null())
+                .order_by(db::col("id").asc())
+                .get()
+                .await?;
+            let Some(chapter) = knowledge::chapter_view(chapter_id, rows)? else {
+                return Ok(None);
+            };
+            selected_chapter = Some(chapter);
+            let row = subject_list_query()
+                .filter(db::col("knowledge_topics.id").eq(chapter_row.topic_id))
+                .filter(db::col("knowledge_topics.status").eq("accepted"))
+                .first::<SubjectReadRow>()
+                .await?;
+            if let Some(row) = row {
+                selected_subject = Some(subject_row(row).await?);
+            }
+        } else if let Some(topic_id) = query.topic_id {
+            let row = subject_list_query()
+                .filter(db::col("knowledge_topics.id").eq(topic_id))
+                .filter(db::col("knowledge_topics.status").eq("accepted"))
+                .first::<SubjectReadRow>()
+                .await?;
+            if let Some(row) = row {
+                selected_subject = Some(subject_row(row).await?);
+            }
+        }
+
+        let raw_q = query.q.as_deref().unwrap_or_default().trim();
+        let q_key = key(raw_q);
+        let selections: Vec<db::Selection> = vec![
+            "knowledge_chapters.id".into(),
+            "knowledge_chapters.topic_id".into(),
+            db::raw!("knowledge_topics.name").alias("subject"),
+            "knowledge_chapters.kind".into(),
+            "knowledge_chapters.objective".into(),
+            "knowledge_chapters.objective_key".into(),
+            "knowledge_chapters.state".into(),
+            "knowledge_chapters.started_at".into(),
+            "knowledge_chapters.content".into(),
+            "knowledge_chapters.model".into(),
+            "knowledge_chapters.generated_at".into(),
+            "knowledge_chapters.title".into(),
+            "knowledge_chapters.authorship".into(),
+            "knowledge_chapters.edited_at".into(),
+            "knowledge_chapters.revision".into(),
+            "knowledge_chapters.archived_at".into(),
+            db::raw!("knowledge_topics.archived_at").alias("parent_archived_at"),
+        ];
+        let mut chapter_query = db::table("knowledge_chapters")
+            .join(
+                "knowledge_topics",
+                db::col("knowledge_topics.id").eq(db::col("knowledge_chapters.topic_id")),
+            )
+            .select(selections)
+            .filter(db::col("knowledge_chapters.kind").eq("lesson"))
+            .filter(db::col("knowledge_topics.status").eq("accepted"));
+        if !q_key.is_empty() {
+            let title_key = q_key.clone();
+            let subject_key = q_key.clone();
+            chapter_query = chapter_query.filter(
+                db::raw!(
+                    "instr(lower(coalesce(knowledge_chapters.title, knowledge_chapters.objective)), {title_key}) > 0"
+                ) | db::raw!("instr(lower(knowledge_topics.name), {subject_key}) > 0"),
+            );
+        }
+        let total = chapter_query.count().await?;
+        let page = query.page.max(1);
+        chapter_pagination = Pagination {
+            page,
+            per_page: PAGE_SIZE,
+            total,
+            last_page: total.div_ceil(PAGE_SIZE as u64).max(1),
+        };
+        let read_rows: Vec<ChapterSettingsReadRow> = chapter_query
+            .order_by(db::col("knowledge_topics.name").asc())
+            .order_by(db::col("knowledge_chapters.id").asc())
+            .for_page(page as u64, PAGE_SIZE as u64)
             .get()
             .await?;
-        subject_targets = targets
-            .into_iter()
-            .map(|row| SettingsSubjectTarget {
+        let cutoff = laravel::now().minus(CLAIM_EXPIRY_SECONDS.seconds()).timestamp();
+        for row in read_rows {
+            let read_row = ChapterReadRow {
                 id: row.id,
-                name: row.name,
-            })
-            .collect();
+                topic_id: row.topic_id,
+                kind: row.kind.clone(),
+                objective: row.objective.clone(),
+                objective_key: row.objective_key.clone(),
+                state: row.state.clone(),
+                started_at: row.started_at,
+                content: row.content.clone(),
+                model: row.model.clone(),
+                generated_at: row.generated_at,
+                title: row.title.clone(),
+                authorship: row.authorship.clone(),
+                edited_at: row.edited_at,
+                revision: row.revision,
+            };
+            let archived = row.archived_at.is_some() || row.parent_archived_at.is_some();
+            let state = if archived {
+                "archived".to_string()
+            } else {
+                knowledge::chapter_row_state(&read_row, cutoff).to_string()
+            };
+            let title = row
+                .title
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| row.objective.clone());
+            let source = knowledge::canonical_authorship(&row.authorship)
+                .unwrap_or("generated")
+                .to_string();
+            chapters.push(SettingsChapterRow {
+                id: row.id,
+                topic_id: row.topic_id,
+                subject: row.subject,
+                title,
+                objective: row.objective,
+                source,
+                state,
+                revision: row.revision,
+            });
+        }
+        chapter_objective = query
+            .objective
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
     }
 
     if section == "archive" {
@@ -347,7 +547,7 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<SettingsPage> {
         }
     }
 
-    Ok(SettingsPage {
+    Ok(Some(SettingsPage {
         filters,
         pending_count,
         navigation,
@@ -359,6 +559,10 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<SettingsPage> {
         subject_pagination,
         selected_subject,
         subject_targets,
+        chapters,
+        chapter_pagination,
+        selected_chapter,
+        chapter_objective,
         archive,
         archive_pagination,
         reindex: SettingsReindex {
@@ -368,7 +572,25 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<SettingsPage> {
             remaining: reindex.remaining,
             stale: reindex.stale,
         },
-    })
+    }))
+}
+
+async fn active_subject_targets() -> laravel::Result<Vec<SettingsSubjectTarget>> {
+    let targets: Vec<SubjectTargetRow> = db::table("knowledge_topics")
+        .select(["id", "name"])
+        .filter(db::col("status").eq("accepted"))
+        .filter(db::col("archived_at").is_null())
+        .order_by(db::col("name").asc())
+        .order_by(db::col("id").asc())
+        .get()
+        .await?;
+    Ok(targets
+        .into_iter()
+        .map(|row| SettingsSubjectTarget {
+            id: row.id,
+            name: row.name,
+        })
+        .collect())
 }
 
 fn subject_list_query() -> db::Builder {

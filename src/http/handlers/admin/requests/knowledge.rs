@@ -42,6 +42,8 @@ pub struct SettingsQuery {
     #[validate(min_value(1))]
     pub page: u32,
     pub topic_id: Option<i64>,
+    pub chapter_id: Option<i64>,
+    pub objective: Option<String>,
 }
 
 #[laravel::input]

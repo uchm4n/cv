@@ -4,21 +4,25 @@ import type { FormEvent } from 'react';
 import { useEffect, useRef, useState } from 'react';
 
 import { ArchiveButton, ArchiveSettings } from '@/components/admin/knowledge/Archive';
+import ChapterEditor from '@/components/admin/knowledge/ChapterEditor';
 import GuideLayout from '@/components/admin/knowledge/GuideLayout';
 import SubjectEditor, { type SubjectCategoryOption } from '@/components/admin/knowledge/SubjectEditor';
+import { chapterEditorHref, chapterSourceLabel } from '@/components/admin/knowledge/types';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import type {
+    ChapterView,
     Pagination,
     SettingsCategoryRow,
+    SettingsChapterRow,
     SettingsPage,
     SettingsReindex,
     SettingsSubjectRow,
     SettingsSubjectTarget,
 } from '@/types';
 
-export { ArchiveButton, ArchiveSettings, SubjectEditor };
+export { ArchiveButton, ArchiveSettings, ChapterEditor, SubjectEditor };
 
 const selectClass =
     'flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50';
@@ -477,6 +481,7 @@ export function ReindexSettings({ revision, reindex = IDLE_REINDEX }: { revision
 const SECTION_LINKS = [
     { key: 'categories', label: 'Categories', href: '/admin/knowledge-vault/settings?section=categories' },
     { key: 'subjects', label: 'Subjects', href: '/admin/knowledge-vault/settings?section=subjects' },
+    { key: 'chapters', label: 'Chapters', href: '/admin/knowledge-vault/settings?section=chapters' },
     { key: 'archive', label: 'Archive', href: '/admin/knowledge-vault/settings?section=archive' },
 ];
 
@@ -1035,6 +1040,223 @@ export function SubjectSettings({
     );
 }
 
+const CHAPTER_STATE_LABELS: Record<SettingsChapterRow['state'], string> = {
+    ready: 'Ready',
+    pending: 'Generating',
+    failed: 'Failed',
+    retryable: 'Retryable',
+    archived: 'Archived',
+};
+
+function chapterSettingsHref(q: string, page: number): string {
+    const params = new URLSearchParams({ section: 'chapters' });
+    if (q.trim()) {
+        params.set('q', q.trim());
+    }
+    if (page > 1) {
+        params.set('page', String(page));
+    }
+    return `/admin/knowledge-vault/settings?${params.toString()}`;
+}
+
+export interface ChapterSettingsProps {
+    chapters: SettingsChapterRow[];
+    pagination?: Pagination;
+    selectedSubject: SettingsSubjectRow | null;
+    subjects: SettingsSubjectTarget[];
+    selectedChapter: ChapterView | null;
+    initialObjective?: string | null;
+    q?: string;
+}
+
+export function ChapterSettings({
+    chapters,
+    pagination,
+    selectedSubject,
+    subjects,
+    selectedChapter,
+    initialObjective = null,
+    q = '',
+}: ChapterSettingsProps) {
+    const selectedTarget = selectedSubject ? { id: selectedSubject.id, name: selectedSubject.name } : null;
+
+    return (
+        <section aria-labelledby="chapters-heading" className="mt-6 space-y-6">
+            <div>
+                <h2 id="chapters-heading" className="text-2xl leading-8 font-semibold tracking-tight">
+                    Chapters
+                </h2>
+                <p className="mt-2 text-base leading-7 text-muted-foreground">
+                    Find saved lessons by subject or title, write or edit them without an AI provider, move them between
+                    subjects, or archive them. Generation and retries stay behind the explicit controls on each subject
+                    page.
+                </p>
+            </div>
+
+            {selectedChapter ? (
+                <div className="space-y-2">
+                    <p className="text-sm leading-5">
+                        <Link
+                            href="/admin/knowledge-vault/settings?section=chapters#chapter-editor-heading"
+                            className="font-medium text-vault-link underline decoration-vault-rule/70 underline-offset-4"
+                        >
+                            Write a new chapter
+                        </Link>
+                    </p>
+                    <ChapterEditor
+                        key={`edit-chapter-${selectedChapter.id}-${selectedChapter.revision}`}
+                        selectedSubject={selectedTarget}
+                        subjects={subjects}
+                        chapter={selectedChapter}
+                    />
+                </div>
+            ) : (
+                <ChapterEditor
+                    key={`create-chapter-${selectedSubject?.id ?? 'none'}-${initialObjective ?? ''}`}
+                    selectedSubject={selectedTarget}
+                    subjects={subjects}
+                    initialObjective={initialObjective}
+                />
+            )}
+
+            <form role="search" method="get" action="/admin/knowledge-vault/settings" className="flex flex-wrap gap-2">
+                <input type="hidden" name="section" value="chapters" />
+                <label htmlFor="settings-chapter-search" className="sr-only">
+                    Search chapters
+                </label>
+                <Input
+                    id="settings-chapter-search"
+                    type="search"
+                    name="q"
+                    defaultValue={q}
+                    placeholder="Search chapters by subject or title…"
+                    className="min-w-0 flex-1"
+                />
+                <Button type="submit" variant="outline">
+                    Search
+                </Button>
+            </form>
+
+            {chapters.length === 0 ? (
+                <p className="text-sm leading-5 text-muted-foreground">No chapters match this search.</p>
+            ) : (
+                <ul className="space-y-3">
+                    {chapters.map((row) => (
+                        <li
+                            key={`${row.id}-${row.revision}`}
+                            className="rounded-lg border border-border bg-card/50 p-4"
+                        >
+                            <div className="flex flex-wrap items-center gap-2">
+                                <h3 className="text-base leading-7 font-semibold">{row.title}</h3>
+                                <span className="rounded-full border border-border px-2 py-0.5 text-xs font-medium">
+                                    {CHAPTER_STATE_LABELS[row.state]}
+                                </span>
+                                <span className="text-sm leading-5 text-muted-foreground">
+                                    {chapterSourceLabel(row.source)}
+                                </span>
+                                <span className="text-sm leading-5 text-muted-foreground">{row.subject}</span>
+                                <span className="text-sm leading-5 text-muted-foreground">Revision {row.revision}</span>
+                            </div>
+                            {row.title !== row.objective && (
+                                <p className="mt-1 text-sm leading-5 text-muted-foreground">
+                                    Objective: {row.objective}
+                                </p>
+                            )}
+                            <div className="mt-2 flex flex-wrap items-start gap-3">
+                                {row.state === 'ready' && (
+                                    <>
+                                        <Link
+                                            href={`/admin/knowledge-vault/settings?section=chapters&chapter_id=${row.id}#chapter-editor-heading`}
+                                            className="text-sm leading-5 font-medium text-vault-link underline decoration-vault-rule/70 underline-offset-4"
+                                        >
+                                            Edit
+                                        </Link>
+                                        <Link
+                                            href={`/admin/knowledge-vault/settings?section=chapters&chapter_id=${row.id}#chapter-subject`}
+                                            className="text-sm leading-5 font-medium text-vault-link underline decoration-vault-rule/70 underline-offset-4"
+                                        >
+                                            Move
+                                        </Link>
+                                        <Link
+                                            href={`/admin/knowledge-vault/topics/${row.topic_id}#handbook`}
+                                            className="text-sm leading-5 font-medium text-vault-link underline decoration-vault-rule/70 underline-offset-4"
+                                        >
+                                            Request generation
+                                        </Link>
+                                        <ArchiveButton
+                                            key={`archive-chapter-${row.id}-${row.revision}`}
+                                            kind="chapter"
+                                            id={row.id}
+                                            revision={row.revision}
+                                        />
+                                    </>
+                                )}
+                                {(row.state === 'failed' || row.state === 'retryable') && (
+                                    <>
+                                        <Link
+                                            href={chapterEditorHref({
+                                                topicId: row.topic_id,
+                                                objective: row.objective,
+                                            })}
+                                            className="text-sm leading-5 font-medium text-vault-link underline decoration-vault-rule/70 underline-offset-4"
+                                        >
+                                            Write chapter
+                                        </Link>
+                                        <Link
+                                            href={`/admin/knowledge-vault/topics/${row.topic_id}#handbook`}
+                                            className="text-sm leading-5 font-medium text-vault-link underline decoration-vault-rule/70 underline-offset-4"
+                                        >
+                                            Retry generation
+                                        </Link>
+                                    </>
+                                )}
+                                {row.state === 'pending' && (
+                                    <Link
+                                        href={`/admin/knowledge-vault/topics/${row.topic_id}#handbook`}
+                                        className="text-sm leading-5 font-medium text-vault-link underline decoration-vault-rule/70 underline-offset-4"
+                                    >
+                                        Generation controls
+                                    </Link>
+                                )}
+                                {row.state === 'archived' && (
+                                    <Link
+                                        href={`/admin/knowledge-vault/settings?section=archive#chapter-${row.id}`}
+                                        className="text-sm leading-5 font-medium text-vault-link underline decoration-vault-rule/70 underline-offset-4"
+                                    >
+                                        Restore
+                                    </Link>
+                                )}
+                            </div>
+                        </li>
+                    ))}
+                </ul>
+            )}
+
+            {pagination && pagination.last_page > 1 && (
+                <nav aria-label="Chapter pages" className="flex items-center justify-between gap-3">
+                    {pagination.page > 1 ? (
+                        <Link href={chapterSettingsHref(q, pagination.page - 1)} className="text-sm text-vault-link">
+                            Previous
+                        </Link>
+                    ) : (
+                        <span className="text-sm text-muted-foreground">Previous</span>
+                    )}
+                    <span className="text-sm text-muted-foreground">
+                        Page {pagination.page} of {pagination.last_page}
+                    </span>
+                    {pagination.page < pagination.last_page ? (
+                        <Link href={chapterSettingsHref(q, pagination.page + 1)} className="text-sm text-vault-link">
+                            Next
+                        </Link>
+                    ) : (
+                        <span className="text-sm text-muted-foreground">Next</span>
+                    )}
+                </nav>
+            )}
+        </section>
+    );
+}
+
 export default function KnowledgeSettings({
     filters,
     pending_count,
@@ -1047,6 +1269,10 @@ export default function KnowledgeSettings({
     subject_pagination,
     selected_subject,
     subject_targets,
+    chapters,
+    chapter_pagination,
+    selected_chapter,
+    chapter_objective,
     archive,
     archive_pagination,
     reindex,
@@ -1101,6 +1327,17 @@ export default function KnowledgeSettings({
                     q={filters.q}
                     pagination={subject_pagination}
                     reindex={reindex}
+                />
+            )}
+            {section === 'chapters' && (
+                <ChapterSettings
+                    chapters={chapters}
+                    pagination={chapter_pagination}
+                    selectedSubject={selected_subject}
+                    subjects={subject_targets}
+                    selectedChapter={selected_chapter}
+                    initialObjective={chapter_objective}
+                    q={filters.q}
                 />
             )}
             {section === 'archive' && <ArchiveSettings rows={archive} pagination={archive_pagination} />}

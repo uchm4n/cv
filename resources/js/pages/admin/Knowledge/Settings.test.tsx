@@ -1,11 +1,20 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vite-plus/test';
 
-import type { SettingsArchiveRow, SettingsCategoryRow, SettingsReindex, SettingsSubjectRow } from '@/types';
+import ChapterEditor, { buildLessonPayload } from '@/components/admin/knowledge/ChapterEditor';
+import type {
+    ChapterView,
+    SettingsArchiveRow,
+    SettingsCategoryRow,
+    SettingsChapterRow,
+    SettingsReindex,
+    SettingsSubjectRow,
+} from '@/types';
 
 import {
     ArchiveSettings,
     CategorySettings,
+    ChapterSettings,
     ReindexSettings,
     reclaimFormKey,
     retryReindexWithServerCursor,
@@ -221,6 +230,213 @@ describe('Knowledge Settings', () => {
         expect(outcome.progress.after_id).toBe(49);
         expect(outcome.refreshed).toBe(true);
         expect(outcome.result?.kind).toBe('success');
+    });
+
+    it('creates and edits chapters with field errors, save state and conflict guidance', () => {
+        const subjects = [
+            { id: 1, name: 'Rust' },
+            { id: 2, name: 'PostgreSQL' },
+        ];
+        const created = renderToStaticMarkup(
+            <ChapterEditor
+                selectedSubject={{ id: 1, name: 'Rust' }}
+                subjects={subjects}
+                initialObjective="Ownership"
+            />,
+        );
+        expect(created).toContain('Write chapter');
+        expect(created).toContain('Ownership');
+        expect(created).toContain('Example 1 explanation');
+        expect(created).toContain('Example 1 code (optional)');
+        expect(created).toContain('Add example');
+        expect(created).toContain('Save chapter');
+        expect(created).toContain('PostgreSQL');
+        expect(created).toContain('<option value="1" selected="">Rust</option>');
+
+        const chapter: ChapterView = {
+            id: 21,
+            kind: 'lesson',
+            objective: 'Borrow shared data',
+            title: 'Owning values',
+            content: {
+                kind: 'lesson',
+                explanation: 'Explain <b>this</b> clearly.',
+                examples: [
+                    { explanation: 'Example one.', code: '  let x = 1;\n' },
+                    { explanation: 'Example two.', code: null },
+                ],
+                exercise: 'Try it.',
+                solution: 'Done.',
+            },
+            authorship: 'edited_generated',
+            model: 'knowledge-test',
+            generated_at: '2026-12-20T12:00:00Z',
+            edited_at: '2026-12-21T12:00:00Z',
+            revision: 4,
+        };
+        const busy = renderToStaticMarkup(
+            <ChapterEditor
+                selectedSubject={{ id: 1, name: 'Rust' }}
+                subjects={subjects}
+                chapter={chapter}
+                errors={{
+                    title: 'Enter a title.',
+                    'vault_lesson.explanation': 'Explain the lesson.',
+                    'vault_lesson.examples.0.code': 'Code is too long.',
+                    revision: 'The lesson changed. Refresh and try again.',
+                }}
+                processing
+            />,
+        );
+        expect(busy).toContain('Edit chapter');
+        expect(busy).toContain('readOnly=""');
+        expect(busy).toContain('Enter a title.');
+        expect(busy).toContain('Explain the lesson.');
+        expect(busy).toContain('Code is too long.');
+        expect(busy).toContain('The lesson changed. Refresh and try again.');
+        expect(busy).toContain('Reload the page');
+        expect(busy).toContain('Your unsaved draft is kept');
+        expect(busy).toContain('Saving…');
+        expect(busy).toContain('disabled=""');
+        expect(busy).toContain('Owning values');
+        expect(busy).toContain('Borrow shared data');
+        expect(busy).toContain('  let x = 1;');
+        expect(busy).toContain('name="revision" value="4"');
+        expect(busy).toContain('Edit chapter');
+        expect(busy).toContain('Example 2');
+
+        const payload = buildLessonPayload(
+            {
+                topic_id: '1',
+                title: 'Vector spaces',
+                objective: '  Vector embeddings  ',
+                revision: 4,
+                vault_lesson: {
+                    explanation: ' Explain. ',
+                    examples: [
+                        { explanation: 'Example.', code: '    return x\n' },
+                        { explanation: 'No code.', code: '   ' },
+                    ],
+                    exercise: 'Try.',
+                    solution: 'Done.',
+                },
+            },
+            21,
+        );
+        expect(payload).toEqual({
+            topic_id: 1,
+            title: 'Vector spaces',
+            objective: 'Vector embeddings',
+            revision: 4,
+            vault_lesson: {
+                explanation: ' Explain. ',
+                examples: [{ explanation: 'Example.', code: '    return x\n' }, { explanation: 'No code.' }],
+                exercise: 'Try.',
+                solution: 'Done.',
+            },
+        });
+        const createPayload = buildLessonPayload({
+            topic_id: '1',
+            title: 'Own manual',
+            objective: '',
+            revision: 0,
+            vault_lesson: {
+                explanation: 'Explain.',
+                examples: [{ explanation: 'Example.', code: '' }],
+                exercise: 'Try.',
+                solution: 'Done.',
+            },
+        });
+        expect(createPayload).toEqual({
+            topic_id: 1,
+            title: 'Own manual',
+            vault_lesson: {
+                explanation: 'Explain.',
+                examples: [{ explanation: 'Example.' }],
+                exercise: 'Try.',
+                solution: 'Done.',
+            },
+        });
+        expect('revision' in createPayload).toBe(false);
+    });
+
+    it('lists searchable chapters with source, state, revision and action links', () => {
+        const rows: SettingsChapterRow[] = [
+            {
+                id: 21,
+                topic_id: 1,
+                subject: 'Rust',
+                title: 'Owning values',
+                objective: 'Borrow shared data',
+                source: 'edited_generated',
+                state: 'ready',
+                revision: 4,
+            },
+            {
+                id: 22,
+                topic_id: 1,
+                subject: 'Rust',
+                title: 'Manual lesson',
+                objective: 'Manual objective',
+                source: 'manual',
+                state: 'ready',
+                revision: 1,
+            },
+            {
+                id: 23,
+                topic_id: 2,
+                subject: 'PostgreSQL',
+                title: 'Failed lesson',
+                objective: 'Failed objective',
+                source: 'generated',
+                state: 'failed',
+                revision: 2,
+            },
+            {
+                id: 24,
+                topic_id: 2,
+                subject: 'PostgreSQL',
+                title: 'Archived lesson',
+                objective: 'Archived objective',
+                source: 'generated',
+                state: 'archived',
+                revision: 3,
+            },
+        ];
+        const html = renderToStaticMarkup(
+            <ChapterSettings
+                chapters={rows}
+                pagination={{ page: 1, per_page: 25, total: 4, last_page: 1 }}
+                selectedSubject={settingsSubject()}
+                subjects={[
+                    { id: 1, name: 'Rust' },
+                    { id: 2, name: 'PostgreSQL' },
+                ]}
+                selectedChapter={null}
+                initialObjective="Ownership"
+                q=""
+            />,
+        );
+
+        expect(html).toContain('Chapters');
+        expect(html).toContain('Owning values');
+        expect(html).toContain('AI-generated with manual edits');
+        expect(html).toContain('Manually authored');
+        expect(html).toContain('AI-generated');
+        expect(html).toContain('Ready');
+        expect(html).toContain('Failed');
+        expect(html).toContain('Archived');
+        expect(html).toContain('Revision 4');
+        expect(html).toContain('name="section" value="chapters"');
+        expect(html).toContain('name="q"');
+        expect(html).toContain('Write chapter');
+        expect(html).toContain('section=chapters&amp;chapter_id=21#chapter-editor-heading');
+        expect(html).toContain('Move');
+        expect(html).toContain('href="/admin/knowledge-vault/topics/1#handbook"');
+        expect(html).toContain('Retry generation');
+        expect(html).toContain('href="/admin/knowledge-vault/settings?section=archive#chapter-24"');
+        expect(html).toContain('Restore');
+        expect(html).toContain('Archive');
     });
 
     it('does not send a stale retry cursor when the progress reload fails or the run is stale', async () => {

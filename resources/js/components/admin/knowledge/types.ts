@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 
 import type {
+    ChapterAuthorship,
     ChapterSummaryView,
     ChapterView,
     KnowledgeFilters,
@@ -86,6 +87,34 @@ const dateFormatter = new Intl.DateTimeFormat('en-US', {
 export function formatKnowledgeDate(value: string): string {
     const date = new Date(value);
     return Number.isNaN(date.getTime()) ? value : dateFormatter.format(date);
+}
+
+export function chapterSourceLabel(authorship: ChapterAuthorship): string {
+    if (authorship === 'manual') {
+        return 'Manually authored';
+    }
+    if (authorship === 'edited_generated') {
+        return 'AI-generated with manual edits';
+    }
+    return 'AI-generated';
+}
+
+export function chapterEditorHref(options: {
+    topicId?: number;
+    chapterId?: number;
+    objective?: string | null;
+}): string {
+    const params = new URLSearchParams({ section: 'chapters' });
+    if (options.topicId !== undefined) {
+        params.set('topic_id', String(options.topicId));
+    }
+    if (options.chapterId !== undefined) {
+        params.set('chapter_id', String(options.chapterId));
+    }
+    if (options.objective) {
+        params.set('objective', options.objective);
+    }
+    return `/admin/knowledge-vault/settings?${params.toString()}#chapter-editor-heading`;
 }
 
 export function postingsLabel(count: number): string {

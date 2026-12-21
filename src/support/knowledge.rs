@@ -9,7 +9,7 @@ use serde::Serialize;
 use crate::actions::knowledge_chapters::CLAIM_EXPIRY_SECONDS;
 use crate::config::services::Ai;
 use crate::http::handlers::admin::requests::knowledge::{KnowledgeQuery, KnowledgeScope};
-use crate::models::{ChapterKind, KnowledgeCategory, Passage};
+use crate::models::{ChapterAuthorship, ChapterKind, KnowledgeCategory, Passage};
 use crate::services::ai::AiClient;
 use crate::services::knowledge::handbook::{self, Content};
 use crate::services::knowledge::{EXTRACTION_CONTRACT, Field, key};
@@ -152,6 +152,8 @@ pub struct ChapterSummaryView {
     pub kind: String,
     pub objective: Option<String>,
     pub state: String,
+    pub title: Option<String>,
+    pub revision: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -159,9 +161,13 @@ pub struct ChapterView {
     pub id: i64,
     pub kind: String,
     pub objective: String,
+    pub title: String,
     pub content: Content,
-    pub model: String,
-    pub generated_at: Timestamp,
+    pub authorship: String,
+    pub model: Option<String>,
+    pub generated_at: Option<Timestamp>,
+    pub edited_at: Option<Timestamp>,
+    pub revision: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -362,16 +368,80 @@ struct ResourceRow {
 }
 
 #[derive(db::FromRow)]
-struct ChapterReadRow {
-    id: i64,
-    kind: String,
-    objective: String,
-    objective_key: String,
-    state: String,
-    started_at: Option<Timestamp>,
-    content: Option<String>,
-    model: Option<String>,
-    generated_at: Option<Timestamp>,
+pub(crate) struct ChapterReadRow {
+    pub(crate) id: i64,
+    pub(crate) topic_id: i64,
+    pub(crate) kind: String,
+    pub(crate) objective: String,
+    pub(crate) objective_key: String,
+    pub(crate) state: String,
+    pub(crate) started_at: Option<Timestamp>,
+    pub(crate) content: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) generated_at: Option<Timestamp>,
+    pub(crate) title: Option<String>,
+    pub(crate) authorship: String,
+    pub(crate) edited_at: Option<Timestamp>,
+    pub(crate) revision: i64,
+}
+
+pub(crate) const CHAPTER_READ_COLUMNS: [&str; 14] = [
+    "id",
+    "topic_id",
+    "kind",
+    "objective",
+    "objective_key",
+    "state",
+    "started_at",
+    "content",
+    "model",
+    "generated_at",
+    "title",
+    "authorship",
+    "edited_at",
+    "revision",
+];
+
+pub(crate) fn canonical_authorship(value: &str) -> Option<&'static str> {
+    match ChapterAuthorship::parse(value)? {
+        ChapterAuthorship::Manual => Some("manual"),
+        ChapterAuthorship::Generated => Some("generated"),
+        ChapterAuthorship::EditedGenerated | ChapterAuthorship::Edited => Some("edited_generated"),
+    }
+}
+
+pub(crate) fn lesson_metadata_valid(row: &ChapterReadRow) -> bool {
+    let Some(title) = row.title.as_deref() else {
+        return false;
+    };
+    if title.trim().is_empty() || row.revision < 1 {
+        return false;
+    }
+    let Some(authorship) = canonical_authorship(&row.authorship) else {
+        return false;
+    };
+    let model_valid = row.model.as_deref().is_some_and(|model| !model.trim().is_empty());
+    match authorship {
+        "manual" => row.model.is_none() && row.generated_at.is_none() && row.edited_at.is_none(),
+        "generated" => model_valid && row.generated_at.is_some() && row.edited_at.is_none(),
+        "edited_generated" => model_valid && row.generated_at.is_some() && row.edited_at.is_some(),
+        _ => false,
+    }
+}
+
+pub(crate) fn chapter_row_state(row: &ChapterReadRow, cutoff: Timestamp) -> &'static str {
+    let kind = ChapterKind::parse(&row.kind);
+    let content_valid = row
+        .content
+        .as_deref()
+        .and_then(|content| handbook::parse_stored(content, &row.kind))
+        .is_some();
+    let metadata_valid = match kind {
+        Some(ChapterKind::Lesson) => lesson_metadata_valid(row),
+        Some(ChapterKind::Outline) => row.revision >= 1,
+        None => false,
+    };
+    display_chapter_state(row, content_valid && metadata_valid, cutoff, kind)
 }
 
 fn apply_topic_filters(mut query: db::Builder, filters: &NormalizedFilters) -> db::Builder {
@@ -982,17 +1052,7 @@ pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Opti
         .collect();
 
     let rows: Vec<ChapterReadRow> = db::table("knowledge_chapters")
-        .select([
-            "id",
-            "kind",
-            "objective",
-            "objective_key",
-            "state",
-            "started_at",
-            "content",
-            "model",
-            "generated_at",
-        ])
+        .select(CHAPTER_READ_COLUMNS)
         .filter(db::col("topic_id").eq(topic_id))
         .filter(db::col("archived_at").is_null())
         .order_by(db::col("id").asc())
@@ -1032,6 +1092,10 @@ struct ChapterViews {
     chapter: Option<ChapterView>,
 }
 
+pub(crate) fn chapter_view(requested: i64, rows: Vec<ChapterReadRow>) -> laravel::Result<Option<ChapterView>> {
+    Ok(chapter_views(Some(requested), rows)?.and_then(|views| views.chapter))
+}
+
 fn chapter_views(requested: Option<i64>, rows: Vec<ChapterReadRow>) -> laravel::Result<Option<ChapterViews>> {
     let cutoff = laravel::now().minus(CLAIM_EXPIRY_SECONDS.seconds()).timestamp();
     let parsed: Vec<Option<Content>> = rows
@@ -1048,6 +1112,7 @@ fn chapter_views(requested: Option<i64>, rows: Vec<ChapterReadRow>) -> laravel::
         if row.kind == ChapterKind::Lesson.as_str()
             && row.state == "ready"
             && matches!(content, Some(Content::Lesson(_)))
+            && lesson_metadata_valid(row)
         {
             ready_lessons.insert(row.objective_key.clone(), row.id);
         }
@@ -1058,7 +1123,12 @@ fn chapter_views(requested: Option<i64>, rows: Vec<ChapterReadRow>) -> laravel::
     let mut selected: Option<ChapterView> = None;
     for (index, row) in rows.iter().enumerate() {
         let kind = ChapterKind::parse(&row.kind);
-        let valid = parsed[index].is_some();
+        let metadata_valid = match kind {
+            Some(ChapterKind::Lesson) => lesson_metadata_valid(row),
+            Some(ChapterKind::Outline) => row.revision >= 1,
+            None => false,
+        };
+        let valid = parsed[index].is_some() && metadata_valid;
         let state = display_chapter_state(row, valid, cutoff, kind);
         if let Some(kind) = kind {
             chapters.push(ChapterSummaryView {
@@ -1066,6 +1136,13 @@ fn chapter_views(requested: Option<i64>, rows: Vec<ChapterReadRow>) -> laravel::
                 kind: kind.as_str().to_string(),
                 objective: (kind == ChapterKind::Lesson).then(|| row.objective.clone()),
                 state: state.to_string(),
+                title: (kind == ChapterKind::Lesson).then(|| {
+                    row.title
+                        .clone()
+                        .filter(|title| !title.trim().is_empty())
+                        .unwrap_or_else(|| row.objective.clone())
+                }),
+                revision: row.revision,
             });
         }
 
@@ -1100,16 +1177,23 @@ fn chapter_views(requested: Option<i64>, rows: Vec<ChapterReadRow>) -> laravel::
             let Some(content @ Content::Lesson(_)) = parsed[index].clone() else {
                 return Ok(None);
             };
-            let (Some(model), Some(generated_at)) = (row.model.clone(), row.generated_at) else {
+            let Some(title) = row.title.clone() else {
+                return Ok(None);
+            };
+            let Some(authorship) = canonical_authorship(&row.authorship) else {
                 return Ok(None);
             };
             selected = Some(ChapterView {
                 id: row.id,
                 kind: ChapterKind::Lesson.as_str().to_string(),
                 objective: row.objective.clone(),
+                title,
                 content,
-                model,
-                generated_at,
+                authorship: authorship.to_string(),
+                model: row.model.clone(),
+                generated_at: row.generated_at,
+                edited_at: row.edited_at,
+                revision: row.revision,
             });
         }
     }
