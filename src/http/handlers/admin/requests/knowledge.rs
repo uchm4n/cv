@@ -59,6 +59,35 @@ pub struct DeleteCategoryInput {
     pub confirmed: bool,
 }
 
+fn keep_old_name_default() -> bool {
+    true
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+pub struct SaveSubject {
+    pub name: String,
+    pub category_id: i64,
+    #[serde(default)]
+    pub aliases: Vec<Option<String>>,
+    #[serde(default = "keep_old_name_default")]
+    pub keep_old_name: bool,
+    #[serde(default)]
+    pub recognize_versions: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub require_review: bool,
+    pub revision: i64,
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+pub struct ReclaimSuggestion {
+    pub target_id: Option<i64>,
+    pub revision: i64,
+}
+
 #[laravel::input]
 #[validate(authenticated)]
 pub struct StoreKnowledgeChapter {

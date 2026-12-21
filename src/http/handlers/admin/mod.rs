@@ -15,7 +15,9 @@ pub mod knowledge_categories;
 pub mod knowledge_chapters;
 pub mod knowledge_indexes;
 pub mod knowledge_matches;
+pub mod knowledge_reclaims;
 pub mod knowledge_settings;
+pub mod knowledge_subjects;
 pub mod knowledge_suggestions;
 #[cfg(feature = "standalone")]
 pub mod local_password;

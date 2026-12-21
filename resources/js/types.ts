@@ -682,6 +682,24 @@ export interface SettingsCategoryRow {
     member_count: number;
 }
 
+export interface SettingsSubjectRow {
+    id: number;
+    name: string;
+    category_id: number;
+    category: string;
+    status: 'accepted' | 'pending' | 'dismissed';
+    archived: boolean;
+    aliases: string[];
+    recognize_versions: boolean;
+    case_sensitive: boolean;
+    require_review: boolean;
+}
+
+export interface SettingsSubjectTarget {
+    id: number;
+    name: string;
+}
+
 export interface SettingsPage {
     filters: KnowledgeFilters;
     pending_count: number;
@@ -690,6 +708,10 @@ export interface SettingsPage {
     revision: number;
     categories: string[];
     rows: SettingsCategoryRow[];
+    subjects: SettingsSubjectRow[];
+    subject_pagination: Pagination;
+    selected_subject: SettingsSubjectRow | null;
+    subject_targets: SettingsSubjectTarget[];
 }
 
 export type KnowledgePageProps = IndexPage;

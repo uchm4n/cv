@@ -3,16 +3,20 @@ import { Loader2 } from 'lucide-react';
 import type { FormEvent } from 'react';
 
 import GuideLayout from '@/components/admin/knowledge/GuideLayout';
+import SubjectEditor, { type SubjectCategoryOption } from '@/components/admin/knowledge/SubjectEditor';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
-import type { SettingsCategoryRow, SettingsPage } from '@/types';
+import type { Pagination, SettingsCategoryRow, SettingsPage, SettingsSubjectRow, SettingsSubjectTarget } from '@/types';
+
+export { SubjectEditor };
 
 const selectClass =
     'flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50';
 
 const SECTION_LINKS = [
     { key: 'categories', label: 'Categories', href: '/admin/knowledge-vault/settings?section=categories' },
+    { key: 'subjects', label: 'Subjects', href: '/admin/knowledge-vault/settings?section=subjects' },
 ];
 
 function messageFor(errors: unknown, field: string): string | null {
@@ -72,7 +76,11 @@ function CreateCategoryForm({ revision }: { revision: number }) {
                     />
                     <FieldError message={nameError} id="new-category-name-error" />
                 </div>
-                <Button type="submit" disabled={form.processing}>
+                <Button
+                    type="submit"
+                    disabled={form.processing}
+                    aria-describedby={revisionError ? 'new-category-revision-error' : undefined}
+                >
                     {form.processing && <Loader2 className="animate-spin" aria-hidden="true" />}
                     {form.processing ? 'Adding…' : 'Add category'}
                 </Button>
@@ -124,7 +132,13 @@ function RenameCategoryForm({ row, revision }: { row: SettingsCategoryRow; revis
                     />
                     <FieldError message={nameError} id={`category-name-${row.id}-error`} />
                 </div>
-                <Button type="submit" variant="outline" size="sm" disabled={form.processing}>
+                <Button
+                    type="submit"
+                    variant="outline"
+                    size="sm"
+                    disabled={form.processing}
+                    aria-describedby={revisionError ? `category-revision-${row.id}-error` : undefined}
+                >
                     {form.processing && <Loader2 className="animate-spin" aria-hidden="true" />}
                     {form.processing ? 'Saving…' : 'Save'}
                 </Button>
@@ -224,7 +238,13 @@ function DeleteCategoryForm({
             <FieldError message={confirmedError} id={`category-confirmed-${row.id}-error`} />
             <input type="hidden" name="revision" value={revision} readOnly />
             <FieldError message={revisionError} id={`category-delete-revision-${row.id}-error`} />
-            <Button type="submit" variant="outline" size="sm" disabled={form.processing}>
+            <Button
+                type="submit"
+                variant="outline"
+                size="sm"
+                disabled={form.processing}
+                aria-describedby={revisionError ? `category-delete-revision-${row.id}-error` : undefined}
+            >
                 {form.processing && <Loader2 className="animate-spin" aria-hidden="true" />}
                 {form.processing ? 'Deleting…' : 'Delete category'}
             </Button>
@@ -295,6 +315,233 @@ export function CategorySettings({
     );
 }
 
+function subjectSettingsHref(q: string, page: number, topicId?: number): string {
+    const params = new URLSearchParams({ section: 'subjects' });
+    if (q.trim()) {
+        params.set('q', q.trim());
+    }
+    if (page > 1) {
+        params.set('page', String(page));
+    }
+    if (topicId !== undefined) {
+        params.set('topic_id', String(topicId));
+    }
+    return `/admin/knowledge-vault/settings?${params.toString()}`;
+}
+
+function statusLabel(row: SettingsSubjectRow): string {
+    if (row.archived) {
+        return 'Archived';
+    }
+    return `${row.status.charAt(0).toUpperCase()}${row.status.slice(1)}`;
+}
+
+function DismissedReclaimForm({
+    row,
+    targets,
+    revision,
+}: {
+    row: SettingsSubjectRow;
+    targets: SettingsSubjectTarget[];
+    revision: number;
+}) {
+    const form = useForm({ target_id: '', revision });
+    const targetError = messageFor(form.errors, 'target_id');
+    const revisionError = messageFor(form.errors, 'revision');
+
+    function submit(event: FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        if (form.processing) {
+            return;
+        }
+        form.transform((data) => ({
+            target_id: data.target_id === '' ? null : Number(data.target_id),
+            revision: data.revision,
+        }));
+        form.post(`/admin/knowledge-vault/reclaims/${row.id}`, { preserveScroll: true });
+    }
+
+    return (
+        <form onSubmit={submit} className="mt-2 space-y-2 rounded-md border border-border/70 p-3">
+            <p className="text-sm leading-5 text-muted-foreground">
+                Dismissing removed its recorded links. Reclaiming does not index history; fresh matching or an optional
+                reindex can recover supporting text still present in saved jobs.
+            </p>
+            <div className="space-y-1">
+                <label htmlFor={`reclaim-target-${row.id}`} className="text-sm leading-5 font-medium">
+                    Merge into an active subject (optional)
+                </label>
+                <select
+                    id={`reclaim-target-${row.id}`}
+                    value={form.data.target_id}
+                    onChange={(event) => form.setData('target_id', event.target.value)}
+                    disabled={form.processing}
+                    aria-invalid={targetError ? true : undefined}
+                    aria-describedby={targetError ? `reclaim-target-${row.id}-error` : undefined}
+                    className={cn(selectClass)}
+                >
+                    <option value="">Reclaim in place</option>
+                    {targets.map((target) => (
+                        <option key={target.id} value={target.id}>
+                            {target.name}
+                        </option>
+                    ))}
+                </select>
+                <FieldError message={targetError} id={`reclaim-target-${row.id}-error`} />
+            </div>
+            <input type="hidden" name="revision" value={revision} readOnly />
+            <FieldError message={revisionError} id={`reclaim-revision-${row.id}-error`} />
+            <Button
+                type="submit"
+                variant="outline"
+                size="sm"
+                disabled={form.processing}
+                aria-describedby={revisionError ? `reclaim-revision-${row.id}-error` : undefined}
+            >
+                {form.processing && <Loader2 className="animate-spin" aria-hidden="true" />}
+                {form.processing ? 'Reclaiming…' : 'Reclaim'}
+            </Button>
+        </form>
+    );
+}
+
+export function SubjectSettings({
+    subjects,
+    selectedSubject,
+    targets,
+    categories,
+    revision,
+    q = '',
+    pagination,
+}: {
+    subjects: SettingsSubjectRow[];
+    selectedSubject: SettingsSubjectRow | null;
+    targets: SettingsSubjectTarget[];
+    categories: SubjectCategoryOption[];
+    revision: number;
+    q?: string;
+    pagination?: Pagination;
+}) {
+    return (
+        <section aria-labelledby="subjects-heading" className="mt-6 space-y-6">
+            <div>
+                <h2 id="subjects-heading" className="text-2xl leading-8 font-semibold tracking-tight">
+                    Subjects
+                </h2>
+                <p className="mt-2 text-base leading-7 text-muted-foreground">
+                    Find subjects by name or alias, create or edit spellings, move categories and configure matching.
+                    Dismissed suggestions keep their reserved spellings until reclaimed or merged.
+                </p>
+            </div>
+
+            <form role="search" method="get" action="/admin/knowledge-vault/settings" className="flex flex-wrap gap-2">
+                <input type="hidden" name="section" value="subjects" />
+                <label htmlFor="settings-subject-search" className="sr-only">
+                    Search subjects
+                </label>
+                <Input
+                    id="settings-subject-search"
+                    type="search"
+                    name="q"
+                    defaultValue={q}
+                    placeholder="Search subjects by name or alias…"
+                    className="min-w-0 flex-1"
+                />
+                <Button type="submit" variant="outline">
+                    Search
+                </Button>
+            </form>
+
+            <SubjectEditor
+                key={`create-subject-${revision}`}
+                mode="create"
+                subject={null}
+                categories={categories}
+                revision={revision}
+            />
+
+            {selectedSubject && (
+                <SubjectEditor
+                    key={`edit-subject-${selectedSubject.id}-${revision}`}
+                    mode="edit"
+                    subject={selectedSubject}
+                    categories={categories}
+                    revision={revision}
+                />
+            )}
+
+            {subjects.length === 0 ? (
+                <p className="text-sm leading-5 text-muted-foreground">No subjects match this search.</p>
+            ) : (
+                <ul className="space-y-3">
+                    {subjects.map((row) => (
+                        <li key={row.id} className="rounded-lg border border-border bg-card/50 p-4">
+                            <div className="flex flex-wrap items-center gap-2">
+                                <h3 className="text-base leading-7 font-semibold">{row.name}</h3>
+                                <span className="rounded-full border border-border px-2 py-0.5 text-xs font-medium">
+                                    {statusLabel(row)}
+                                </span>
+                                <span className="text-sm leading-5 text-muted-foreground">{row.category}</span>
+                            </div>
+                            {row.aliases.length > 0 && (
+                                <p className="mt-1 text-sm leading-5 text-muted-foreground">
+                                    Aliases: {row.aliases.join(', ')}
+                                </p>
+                            )}
+                            {row.status === 'accepted' && !row.archived && (
+                                <Link
+                                    href={subjectSettingsHref(q, pagination?.page ?? 1, row.id)}
+                                    className="mt-2 inline-block text-sm leading-5 font-medium text-vault-link underline decoration-vault-rule/70 underline-offset-4"
+                                >
+                                    Edit
+                                </Link>
+                            )}
+                            {row.status === 'pending' && (
+                                <Link
+                                    href={`/admin/knowledge-vault/suggestions?q=${encodeURIComponent(row.name)}`}
+                                    className="mt-2 inline-block text-sm leading-5 font-medium text-vault-link underline decoration-vault-rule/70 underline-offset-4"
+                                >
+                                    Review
+                                </Link>
+                            )}
+                            {row.status === 'dismissed' && (
+                                <DismissedReclaimForm row={row} targets={targets} revision={revision} />
+                            )}
+                            {row.archived && (
+                                <p className="mt-2 text-sm leading-5 text-muted-foreground">
+                                    Restore this subject from Archive before editing.
+                                </p>
+                            )}
+                        </li>
+                    ))}
+                </ul>
+            )}
+
+            {pagination && pagination.last_page > 1 && (
+                <nav aria-label="Subject pages" className="flex items-center justify-between gap-3">
+                    {pagination.page > 1 ? (
+                        <Link href={subjectSettingsHref(q, pagination.page - 1)} className="text-sm text-vault-link">
+                            Previous
+                        </Link>
+                    ) : (
+                        <span className="text-sm text-muted-foreground">Previous</span>
+                    )}
+                    <span className="text-sm text-muted-foreground">
+                        Page {pagination.page} of {pagination.last_page}
+                    </span>
+                    {pagination.page < pagination.last_page ? (
+                        <Link href={subjectSettingsHref(q, pagination.page + 1)} className="text-sm text-vault-link">
+                            Next
+                        </Link>
+                    ) : (
+                        <span className="text-sm text-muted-foreground">Next</span>
+                    )}
+                </nav>
+            )}
+        </section>
+    );
+}
+
 export default function KnowledgeSettings({
     filters,
     pending_count,
@@ -303,6 +550,10 @@ export default function KnowledgeSettings({
     revision,
     categories,
     rows,
+    subjects,
+    subject_pagination,
+    selected_subject,
+    subject_targets,
 }: SettingsPage) {
     return (
         <GuideLayout navigation={navigation} filters={filters} pending_count={pending_count}>
@@ -342,6 +593,17 @@ export default function KnowledgeSettings({
             </nav>
 
             {section === 'categories' && <CategorySettings rows={rows} categories={categories} revision={revision} />}
+            {section === 'subjects' && (
+                <SubjectSettings
+                    subjects={subjects}
+                    selectedSubject={selected_subject}
+                    targets={subject_targets}
+                    categories={rows.map((row) => ({ id: row.id, name: row.name }))}
+                    revision={revision}
+                    q={filters.q}
+                    pagination={subject_pagination}
+                />
+            )}
         </GuideLayout>
     );
 }

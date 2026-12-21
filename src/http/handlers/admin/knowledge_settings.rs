@@ -23,6 +23,10 @@ pub async fn index(
             revision => page.revision,
             categories => page.categories,
             rows => page.rows,
+            subjects => page.subjects,
+            subject_pagination => page.subject_pagination,
+            selected_subject => page.selected_subject,
+            subject_targets => page.subject_targets,
         },
     ))
 }

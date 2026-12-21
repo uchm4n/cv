@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use app::models::{KnowledgeCategory, KnowledgeTopic, TopicStatus, User};
+use app::models::{KnowledgeCategory, KnowledgeTopic, KnowledgeTopicAlias, TopicStatus, User};
 use app::standalone::handoff::{Destination, issue_at};
 use laravel::db;
 use laravel::model::create;
@@ -831,6 +831,30 @@ async fn knowledge_review_locked_workspace(app: Application) -> laravel::Result<
     })
     .await?;
     let before_status = suggestion.status;
+    let local_subject = create!(KnowledgeTopic {
+        name: "Local Locked Subject",
+        category_id: infrastructure.id,
+        status: TopicStatus::Accepted,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "local locked subject",
+        topic_id: local_subject.id,
+        spelling: "Local Locked Subject",
+    })
+    .await?;
+    let dismissed = create!(KnowledgeTopic {
+        name: "Local Dismissed",
+        category_id: infrastructure.id,
+        status: TopicStatus::Dismissed,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "local dismissed",
+        topic_id: dismissed.id,
+        spelling: "Local Dismissed",
+    })
+    .await?;
 
     let entered = redeem(&app, &ticket_for(Destination::Dashboard)).await;
     entered.assert_ok();
@@ -840,6 +864,12 @@ async fn knowledge_review_locked_workspace(app: Application) -> laravel::Result<
         .assert_ok()
         .assert_inertia()
         .equals("section", "categories");
+    app.get("/admin/knowledge-vault/settings?section=subjects")
+        .with_cookies_from(&entered)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("section", "subjects");
 
     let revision: i64 = db::query!("SELECT revision FROM knowledge_catalog_state WHERE id = 1")
         .scalar()
@@ -866,6 +896,57 @@ async fn knowledge_review_locked_workspace(app: Application) -> laravel::Result<
         KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Evil Origin"))
             .await?
             .is_none()
+    );
+    let subject_url = format!("/admin/knowledge-vault/subjects/{}", local_subject.id);
+    let reclaim_url = format!("/admin/knowledge-vault/reclaims/{}", dismissed.id);
+    app.post("/admin/knowledge-vault/subjects")
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({
+            "name": "Evil Subject",
+            "category_id": infrastructure.id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": revision,
+        }))
+        .await
+        .assert_status(403);
+    assert!(
+        KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Evil Subject"))
+            .await?
+            .is_none()
+    );
+    app.patch(&subject_url)
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({
+            "name": "Evil Rename",
+            "category_id": infrastructure.id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": revision,
+        }))
+        .await
+        .assert_status(403);
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(local_subject.id).await?.name,
+        "Local Locked Subject"
+    );
+    app.post(&reclaim_url)
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({"target_id": null, "revision": revision}))
+        .await
+        .assert_status(403);
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(dismissed.id).await?.status,
+        TopicStatus::Dismissed
     );
 
     let epoch = current_epoch().await + 1;
@@ -914,6 +995,46 @@ async fn knowledge_review_locked_workspace(app: Application) -> laravel::Result<
         .await
         .assert_redirect_to("/admin/login");
     assert!(KnowledgeCategory::find(local_category.id).await?.is_some());
+    let infrastructure_value = infrastructure.id.to_string();
+    app.post("/admin/knowledge-vault/subjects")
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([
+            ("name", "Locked Subject"),
+            ("category_id", infrastructure_value.as_str()),
+            ("revision", revision_value.as_str()),
+        ])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert!(
+        KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Locked Subject"))
+            .await?
+            .is_none()
+    );
+    app.patch(&subject_url)
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([
+            ("name", "Locked Rename"),
+            ("category_id", infrastructure_value.as_str()),
+            ("revision", revision_value.as_str()),
+        ])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(local_subject.id).await?.name,
+        "Local Locked Subject"
+    );
+    app.post(&reclaim_url)
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([("target_id", ""), ("revision", revision_value.as_str())])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(dismissed.id).await?.status,
+        TopicStatus::Dismissed
+    );
 
     app.patch(format!("/admin/knowledge-vault/suggestions/{}", suggestion.id))
         .header("origin", ORIGIN)

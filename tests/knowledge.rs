@@ -2002,6 +2002,1296 @@ async fn knowledge_management_categories(app: Application) -> laravel::Result<()
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_subjects(app: Application) -> laravel::Result<()> {
+    async fn revision() -> laravel::Result<i64> {
+        Ok(db::query!("SELECT revision FROM knowledge_catalog_state WHERE id = 1")
+            .scalar()
+            .await?
+            .unwrap_or_default())
+    }
+    async fn alias_owner(alias_key: &str) -> laravel::Result<Vec<i64>> {
+        KnowledgeTopicAlias::query()
+            .filter(KnowledgeTopicAlias::key.eq(alias_key))
+            .order_by(KnowledgeTopicAlias::id.asc())
+            .pluck(KnowledgeTopicAlias::topic_id)
+            .await
+    }
+
+    let admin = User::factory().admin().create().await?;
+    let other_id = category_id("Other").await;
+    let languages_id = category_id("Languages").await;
+
+    let page = app
+        .get("/admin/knowledge-vault/settings?section=subjects")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(page.page().component.as_str(), "admin/Knowledge/Settings");
+    page.has("revision").equals("section", "subjects");
+
+    let rev = revision().await?;
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "  Artificial Intelligence  ",
+            "category_id": other_id,
+            "aliases": [" AI "],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    let topic = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Artificial Intelligence"))
+        .await?
+        .expect("created subject");
+    let id = topic.id;
+    assert_eq!(topic.status, TopicStatus::Accepted);
+    assert_eq!(topic.category_id, other_id);
+    assert!(!topic.recognize_versions);
+    assert!(!topic.case_sensitive);
+    assert!(!topic.require_review);
+    assert!(!topic.professional);
+    assert_eq!(topic.seed_key, None);
+    let aliases = KnowledgeTopicAlias::query()
+        .filter(KnowledgeTopicAlias::topic_id.eq(id))
+        .order_by(KnowledgeTopicAlias::id.asc())
+        .get()
+        .await?;
+    assert_eq!(aliases.len(), 2);
+    let canonical_id = aliases
+        .iter()
+        .find(|alias| alias.key == "artificial intelligence")
+        .unwrap()
+        .id;
+    let ai_alias_id = aliases.iter().find(|alias| alias.key == "ai").unwrap().id;
+    assert_eq!(aliases.iter().find(|alias| alias.key == "ai").unwrap().spelling, "AI");
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("AI").unwrap().id, id);
+    assert_eq!(catalog.lookup(" artificial   intelligence ").unwrap().id, id);
+
+    let job = knowledge_job(Some("AI Engineer"), Some("AI required."));
+    let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/subject-edit-ai").await?;
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&[]), true).await?;
+    let chapter = create!(KnowledgeChapter {
+        topic_id: id,
+        kind: ChapterKind::Lesson,
+        objective: "AI fundamentals",
+        objective_key: "ai fundamentals",
+        state: ChapterState::Failed,
+        attempt: 1,
+        started_at: None,
+        content: None,
+        model: None,
+        generated_at: None,
+        title: Some("AI fundamentals"),
+        edited_at: None,
+        archived_at: None,
+    })
+    .await?;
+    let links_before: Vec<(i64, String, Option<String>, String)> = db::table("knowledge_topic_pipeline")
+        .select(["pipeline_id", "intent", "decision", "passages"])
+        .filter(db::col("topic_id").eq(id))
+        .order_by(db::col("pipeline_id").asc())
+        .get::<(i64, String, Option<String>, String)>()
+        .await?;
+    assert_eq!(links_before.len(), 1);
+    let chapter_ids_before: Vec<i64> = db::table("knowledge_chapters")
+        .select(["id"])
+        .filter(db::col("topic_id").eq(id))
+        .order_by(db::col("id").asc())
+        .pluck(db::col("id"))
+        .await?;
+    assert_eq!(chapter_ids_before, vec![chapter.id]);
+
+    let rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Artificial Intelligence Systems",
+            "category_id": other_id,
+            "aliases": ["AI"],
+            "keep_old_name": true,
+            "recognize_versions": true,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    let renamed = KnowledgeTopic::find_or_fail(id).await?;
+    assert_eq!(renamed.name, "Artificial Intelligence Systems");
+    assert!(renamed.recognize_versions);
+    assert!(renamed.require_review);
+    assert!(!renamed.case_sensitive);
+    assert!(!renamed.professional);
+    assert_eq!(renamed.seed_key, None);
+    let aliases = KnowledgeTopicAlias::query()
+        .filter(KnowledgeTopicAlias::topic_id.eq(id))
+        .order_by(KnowledgeTopicAlias::id.asc())
+        .get()
+        .await?;
+    assert!(aliases.iter().any(|alias| alias.key == "ai" && alias.id == ai_alias_id));
+    assert!(
+        aliases
+            .iter()
+            .any(|alias| alias.key == "artificial intelligence" && alias.id == canonical_id)
+    );
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("AI").unwrap().id, id);
+    assert_eq!(catalog.lookup("Artificial Intelligence").unwrap().id, id);
+    assert_eq!(catalog.lookup("Artificial Intelligence Systems").unwrap().id, id);
+
+    let rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Artificial Intelligence Systems",
+            "category_id": languages_id,
+            "aliases": ["AI", "Artificial Intelligence"],
+            "keep_old_name": true,
+            "recognize_versions": true,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    let moved = KnowledgeTopic::find_or_fail(id).await?;
+    assert_eq!(moved.category_id, languages_id);
+    assert!(moved.recognize_versions);
+    assert!(moved.require_review);
+
+    let rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Artificial Intelligence Systems",
+            "category_id": languages_id,
+            "aliases": ["AI"],
+            "keep_old_name": true,
+            "recognize_versions": true,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("AI").unwrap().id, id);
+    assert!(catalog.lookup("Artificial Intelligence").is_none());
+    assert_eq!(alias_owner("artificial intelligence").await?, Vec::<i64>::new());
+
+    let rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "AI",
+            "category_id": languages_id,
+            "aliases": [],
+            "keep_old_name": true,
+            "recognize_versions": true,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    let promoted = KnowledgeTopic::find_or_fail(id).await?;
+    assert_eq!(promoted.name, "AI");
+    let aliases = KnowledgeTopicAlias::query()
+        .filter(KnowledgeTopicAlias::topic_id.eq(id))
+        .order_by(KnowledgeTopicAlias::id.asc())
+        .get()
+        .await?;
+    assert!(aliases.iter().any(|alias| alias.key == "ai" && alias.id == ai_alias_id));
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("AI").unwrap().id, id);
+    assert_eq!(catalog.lookup("Artificial Intelligence Systems").unwrap().id, id);
+    assert!(catalog.lookup("Artificial Intelligence").is_none());
+
+    let rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Ai",
+            "category_id": languages_id,
+            "aliases": ["Artificial Intelligence Systems"],
+            "keep_old_name": false,
+            "recognize_versions": true,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    let case_renamed = KnowledgeTopic::find_or_fail(id).await?;
+    assert_eq!(case_renamed.name, "Ai");
+    let aliases = KnowledgeTopicAlias::query()
+        .filter(KnowledgeTopicAlias::topic_id.eq(id))
+        .order_by(KnowledgeTopicAlias::id.asc())
+        .get()
+        .await?;
+    let canonical = aliases.iter().find(|alias| alias.key == "ai").expect("canonical alias");
+    assert_eq!(canonical.id, ai_alias_id);
+    assert_eq!(canonical.spelling, "Ai");
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("AI").unwrap().id, id);
+    assert_eq!(catalog.lookup("Ai").unwrap().id, id);
+
+    let links_after: Vec<(i64, String, Option<String>, String)> = db::table("knowledge_topic_pipeline")
+        .select(["pipeline_id", "intent", "decision", "passages"])
+        .filter(db::col("topic_id").eq(id))
+        .order_by(db::col("pipeline_id").asc())
+        .get::<(i64, String, Option<String>, String)>()
+        .await?;
+    let chapter_ids_after: Vec<i64> = db::table("knowledge_chapters")
+        .select(["id"])
+        .filter(db::col("topic_id").eq(id))
+        .order_by(db::col("id").asc())
+        .pluck(db::col("id"))
+        .await?;
+    assert_eq!(links_after, links_before);
+    assert_eq!(chapter_ids_after, chapter_ids_before);
+
+    let stale_rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Stale Rename",
+            "category_id": languages_id,
+            "aliases": ["Artificial Intelligence Systems"],
+            "keep_old_name": false,
+            "recognize_versions": true,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": stale_rev - 1,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert_eq!(KnowledgeTopic::find_or_fail(id).await?.name, "Ai");
+    assert_eq!(revision().await?, stale_rev);
+
+    // Built-in identity and the hidden professional flag survive an edit.
+    let mentoring = Catalog::load().await?.lookup("Mentoring").unwrap().clone();
+    let mentoring_aliases: Vec<String> = KnowledgeTopicAlias::query()
+        .filter(KnowledgeTopicAlias::topic_id.eq(mentoring.id))
+        .order_by(KnowledgeTopicAlias::id.asc())
+        .get()
+        .await?
+        .into_iter()
+        .filter(|alias| alias.key != key("Mentoring"))
+        .map(|alias| alias.spelling)
+        .collect();
+    let rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{}", mentoring.id))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Coaching",
+            "category_id": mentoring.category_id,
+            "aliases": mentoring_aliases,
+            "keep_old_name": true,
+            "recognize_versions": mentoring.recognize_versions,
+            "case_sensitive": mentoring.case_sensitive,
+            "require_review": mentoring.require_review,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    let coaching = KnowledgeTopic::find_or_fail(mentoring.id).await?;
+    assert_eq!(coaching.name, "Coaching");
+    assert_eq!(coaching.seed_key.as_deref(), Some("mentoring"));
+    assert!(coaching.professional);
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("Coaching").unwrap().id, mentoring.id);
+    assert_eq!(catalog.lookup("Mentoring").unwrap().id, mentoring.id);
+
+    // Opting out releases the previous spelling for later reuse.
+    let rev = revision().await?;
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "  Deep Learning  ",
+            "category_id": other_id,
+            "aliases": ["DL"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    let ml = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Deep Learning"))
+        .await?
+        .expect("machine learning subject");
+    assert_eq!(ml.name, "Deep Learning");
+    let rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{}", ml.id))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "DL Ops",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("DL Ops").unwrap().id, ml.id);
+    assert!(catalog.lookup("Deep Learning").is_none());
+    assert!(catalog.lookup("DL").is_none());
+    assert_eq!(alias_owner("deep learning").await?, Vec::<i64>::new());
+    let rev = revision().await?;
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Deep Learning",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    let released = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Deep Learning"))
+        .await?
+        .expect("released spelling reused");
+    assert_ne!(released.id, ml.id);
+
+    let rev = revision().await?;
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Implicit Canonical",
+            "category_id": other_id,
+            "aliases": ["Implicit Canonical"],
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    let implicit = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Implicit Canonical"))
+        .await?
+        .expect("implicit canonical subject");
+    assert_eq!(alias_owner("implicit canonical").await?, vec![implicit.id]);
+    let rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{}", implicit.id))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Implicit Renamed",
+            "category_id": other_id,
+            "aliases": [],
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("Implicit Renamed").unwrap().id, implicit.id);
+    assert_eq!(catalog.lookup("Implicit Canonical").unwrap().id, implicit.id);
+
+    // Lengths, whitespace, duplicate explicit aliases and unsupported spellings.
+    let rev = revision().await?;
+    let long_name = "x".repeat(97);
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": long_name,
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["name"]);
+    let long_alias = "y".repeat(97);
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Long Alias Subject",
+            "category_id": other_id,
+            "aliases": [long_alias],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["aliases"]);
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Bad Spelling",
+            "category_id": other_id,
+            "aliases": ["AI-powered"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["aliases"]);
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "C--",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["name"]);
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Duplicate Aliases",
+            "category_id": other_id,
+            "aliases": ["Dup Term", " dup   term "],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["aliases"]);
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Blank Alias",
+            "category_id": other_id,
+            "aliases": ["   "],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["aliases"]);
+    assert_eq!(revision().await?, rev);
+    let ninety_six = "z".repeat(96);
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Punctuation Subject",
+            "category_id": other_id,
+            "aliases": ["X++", "X#", "X/Y", ninety_six],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    let punctuation = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Punctuation Subject"))
+        .await?
+        .expect("punctuation subject");
+    for alias in ["x++", "x#", "x/y", &ninety_six] {
+        assert_eq!(alias_owner(alias).await?, vec![punctuation.id]);
+    }
+
+    // One global alias owner across accepted, pending, dismissed, archived and
+    // case-sensitive subjects.
+    let pending = create!(KnowledgeTopic {
+        name: "Pending Claim",
+        category_id: other_id,
+        status: TopicStatus::Pending,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "pending claim",
+        topic_id: pending.id,
+        spelling: "Pending Claim",
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "pending alias",
+        topic_id: pending.id,
+        spelling: "Pending Alias",
+    })
+    .await?;
+    let dismissed = create!(KnowledgeTopic {
+        name: "Dismissed Claim",
+        category_id: other_id,
+        status: TopicStatus::Dismissed,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "dismissed claim",
+        topic_id: dismissed.id,
+        spelling: "Dismissed Claim",
+    })
+    .await?;
+    let archived = create!(KnowledgeTopic {
+        name: "Archived Claim",
+        category_id: other_id,
+        status: TopicStatus::Accepted,
+        archived_at: Some(laravel::now()),
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "archived claim",
+        topic_id: archived.id,
+        spelling: "Archived Claim",
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "archived alias",
+        topic_id: archived.id,
+        spelling: "Archived Alias",
+    })
+    .await?;
+    let active = create!(KnowledgeTopic {
+        name: "Active Owner",
+        category_id: other_id,
+        status: TopicStatus::Accepted,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "active owner",
+        topic_id: active.id,
+        spelling: "Active Owner",
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "active alias",
+        topic_id: active.id,
+        spelling: "Active Alias",
+    })
+    .await?;
+    let case_owner = create!(KnowledgeTopic {
+        name: "Case Owner",
+        category_id: other_id,
+        status: TopicStatus::Accepted,
+        case_sensitive: true,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "case owner",
+        topic_id: case_owner.id,
+        spelling: "Case Owner",
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "case reserved",
+        topic_id: case_owner.id,
+        spelling: "Case Reserved",
+    })
+    .await?;
+
+    let rev = revision().await?;
+    let pending_conflict = app
+        .post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Pending Collision",
+            "category_id": other_id,
+            "aliases": ["pending alias"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await;
+    pending_conflict.assert_status(422).assert_invalid(&["aliases"]);
+    assert!(pending_conflict.text().contains("Pending Claim"));
+    assert!(pending_conflict.text().contains("Review"));
+    let dismissed_conflict = app
+        .post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Dismissed Claim",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await;
+    dismissed_conflict.assert_status(422).assert_invalid(&["name"]);
+    assert!(dismissed_conflict.text().contains("Dismissed Claim"));
+    assert!(dismissed_conflict.text().contains("Reclaim"));
+    let archived_conflict = app
+        .post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Archived Collision",
+            "category_id": other_id,
+            "aliases": ["archived alias"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await;
+    archived_conflict.assert_status(422).assert_invalid(&["aliases"]);
+    assert!(archived_conflict.text().contains("Archived Claim"));
+    assert!(archived_conflict.text().contains("Restore"));
+    let active_conflict = app
+        .post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Active Collision",
+            "category_id": other_id,
+            "aliases": ["active alias"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await;
+    active_conflict.assert_status(422).assert_invalid(&["aliases"]);
+    assert!(active_conflict.text().contains("Active Owner"));
+    assert!(active_conflict.text().contains("Edit"));
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Case Collision",
+            "category_id": other_id,
+            "aliases": ["case reserved"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["aliases"]);
+    assert_eq!(revision().await?, rev);
+    assert!(
+        KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Pending Collision"))
+            .await?
+            .is_none()
+    );
+    assert!(
+        KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Archived Collision"))
+            .await?
+            .is_none()
+    );
+    assert_eq!(alias_owner("pending alias").await?, vec![pending.id]);
+    assert_eq!(alias_owner("archived alias").await?, vec![archived.id]);
+    assert_eq!(alias_owner("active alias").await?, vec![active.id]);
+    assert_eq!(alias_owner("case reserved").await?, vec![case_owner.id]);
+
+    // A database uniqueness race becomes a field error and rolls back every write.
+    db::query!(
+        "CREATE TRIGGER simulate_alias_unique BEFORE INSERT ON knowledge_topic_aliases \
+         WHEN NEW.key = 'raced alias' \
+         BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: knowledge_topic_aliases.key'); END"
+    )
+    .statement()
+    .await?;
+    let loser_before = (
+        revision().await?,
+        KnowledgeTopic::query().count().await?,
+        KnowledgeTopicAlias::query().count().await?,
+        KnowledgeTopic::find_or_fail(id).await?.name,
+        KnowledgeTopicAlias::query()
+            .filter(KnowledgeTopicAlias::topic_id.eq(id))
+            .pluck(KnowledgeTopicAlias::key)
+            .await?,
+    );
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Race Loser",
+            "category_id": other_id,
+            "aliases": ["Raced Alias"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": loser_before.0,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["aliases"]);
+    app.patch(format!("/admin/knowledge-vault/subjects/{id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Raced Rename",
+            "category_id": languages_id,
+            "aliases": ["Raced Alias"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": true,
+            "require_review": true,
+            "revision": loser_before.0,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["aliases"]);
+    let loser_after = (
+        revision().await?,
+        KnowledgeTopic::query().count().await?,
+        KnowledgeTopicAlias::query().count().await?,
+        KnowledgeTopic::find_or_fail(id).await?.name,
+        KnowledgeTopicAlias::query()
+            .filter(KnowledgeTopicAlias::topic_id.eq(id))
+            .pluck(KnowledgeTopicAlias::key)
+            .await?,
+    );
+    assert_eq!(loser_after, loser_before);
+    db::query!("DROP TRIGGER simulate_alias_unique").statement().await?;
+
+    // Concurrent editors claiming one alias leave a single owner and one intact loser.
+    let database = FileDatabase::new();
+    let first_app = database.app();
+    let second_app = database.app();
+    let (concurrent_admin, first_id, second_id, first_before, second_before, concurrent_rev) = first_app
+        .scope(async || {
+            let admin = User::factory().admin().create().await?;
+            let other = category_id("Other").await;
+            let snapshot = |topic: &KnowledgeTopic| {
+                let topic = topic.clone();
+                async move {
+                    let aliases: Vec<(i64, String, String)> = KnowledgeTopicAlias::query()
+                        .filter(KnowledgeTopicAlias::topic_id.eq(topic.id))
+                        .order_by(KnowledgeTopicAlias::id.asc())
+                        .get()
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|alias| (alias.id, alias.key, alias.spelling))
+                        .collect();
+                    (topic.name.clone(), topic.category_id, aliases)
+                }
+            };
+            let first = create!(KnowledgeTopic {
+                name: "Concurrent First",
+                category_id: other,
+                status: TopicStatus::Accepted,
+            })
+            .await?;
+            create!(KnowledgeTopicAlias {
+                key: "concurrent first",
+                topic_id: first.id,
+                spelling: "Concurrent First",
+            })
+            .await?;
+            let second = create!(KnowledgeTopic {
+                name: "Concurrent Second",
+                category_id: other,
+                status: TopicStatus::Accepted,
+            })
+            .await?;
+            create!(KnowledgeTopicAlias {
+                key: "concurrent second",
+                topic_id: second.id,
+                spelling: "Concurrent Second",
+            })
+            .await?;
+            let first_before = snapshot(&first).await;
+            let second_before = snapshot(&second).await;
+            Ok::<_, laravel::Error>((
+                admin,
+                first.id,
+                second.id,
+                first_before,
+                second_before,
+                revision().await?,
+            ))
+        })
+        .await?;
+    let first_url = format!("/admin/knowledge-vault/subjects/{first_id}");
+    let second_url = format!("/admin/knowledge-vault/subjects/{second_id}");
+    let first_request = first_app.patch(&first_url).acting_as(&concurrent_admin).json(json!({
+        "name": "Concurrent First",
+        "category_id": other_id,
+        "aliases": ["Shared Alias"],
+        "keep_old_name": false,
+        "recognize_versions": false,
+        "case_sensitive": false,
+        "require_review": false,
+        "revision": concurrent_rev,
+    }));
+    let second_request = second_app.patch(&second_url).acting_as(&concurrent_admin).json(json!({
+        "name": "Concurrent Second",
+        "category_id": other_id,
+        "aliases": ["Shared Alias"],
+        "keep_old_name": false,
+        "recognize_versions": false,
+        "case_sensitive": false,
+        "require_review": false,
+        "revision": concurrent_rev,
+    }));
+    let (first_response, second_response) = tokio::join!(first_request, second_request);
+    let statuses = [first_response.status().as_u16(), second_response.status().as_u16()];
+    assert!(
+        statuses.iter().any(|status| (200..400).contains(status)),
+        "one concurrent claim must succeed: {statuses:?}"
+    );
+    assert!(
+        statuses.contains(&422),
+        "one concurrent claim must be rejected: {statuses:?}"
+    );
+    first_app
+        .scope(async || {
+            let aliases = KnowledgeTopicAlias::query()
+                .filter(KnowledgeTopicAlias::key.eq("shared alias"))
+                .get()
+                .await?;
+            let owners = aliases.iter().map(|alias| alias.topic_id).collect::<HashSet<_>>().len();
+            assert_eq!(owners, 1);
+            let owner_id = aliases[0].topic_id;
+            let snapshot = |topic_id: i64| async move {
+                let topic = KnowledgeTopic::find_or_fail(topic_id).await?;
+                let aliases: Vec<(i64, String, String)> = KnowledgeTopicAlias::query()
+                    .filter(KnowledgeTopicAlias::topic_id.eq(topic_id))
+                    .order_by(KnowledgeTopicAlias::id.asc())
+                    .get()
+                    .await?
+                    .into_iter()
+                    .map(|alias| (alias.id, alias.key, alias.spelling))
+                    .collect();
+                Ok::<_, laravel::Error>((topic.name, topic.category_id, aliases))
+            };
+            let first_after = snapshot(first_id).await?;
+            let second_after = snapshot(second_id).await?;
+            let (loser_before, loser_after) = if owner_id == first_id {
+                (second_before, second_after)
+            } else {
+                (first_before, first_after)
+            };
+            assert_eq!(loser_after, loser_before);
+            assert_eq!(revision().await?, concurrent_rev + 1);
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_reclaim(app: Application) -> laravel::Result<()> {
+    async fn revision() -> laravel::Result<i64> {
+        Ok(db::query!("SELECT revision FROM knowledge_catalog_state WHERE id = 1")
+            .scalar()
+            .await?
+            .unwrap_or_default())
+    }
+
+    let admin = User::factory().admin().create().await?;
+    let other_id = category_id("Other").await;
+    let infrastructure_id = category_id("Infrastructure").await;
+
+    let catalog = Catalog::load().await?;
+    let job = knowledge_job(Some("Platform Engineer"), Some("Kube required."));
+    let observations = [Observation {
+        term: "Kube".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Required,
+        evidence: "Kube required.".into(),
+    }];
+    let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/reclaim-kube").await?;
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&observations), true).await?;
+    let kube = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Kube"))
+        .await?
+        .expect("pending Kube");
+    assert_eq!(kube.status, TopicStatus::Pending);
+    assert_eq!(topic_link_count(kube.id).await?, 1);
+
+    let before_dismiss = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/suggestions/{}", kube.id))
+        .acting_as(&admin)
+        .json(json!({ "action": "dismiss" }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, before_dismiss + 1);
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(kube.id).await?.status,
+        TopicStatus::Dismissed
+    );
+    assert_eq!(topic_link_count(kube.id).await?, 0);
+    app.patch(format!("/admin/knowledge-vault/suggestions/{}", kube.id))
+        .acting_as(&admin)
+        .json(json!({ "action": "accept" }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["action"]);
+    app.patch(format!("/admin/knowledge-vault/suggestions/{}", kube.id))
+        .acting_as(&admin)
+        .json(json!({ "action": "merge", "target_id": catalog.lookup("Kubernetes").unwrap().id }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["action"]);
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(kube.id).await?.status,
+        TopicStatus::Dismissed
+    );
+
+    let original = KnowledgeTopic::find_or_fail(kube.id).await?;
+    let rev = revision().await?;
+    app.post(format!("/admin/knowledge-vault/reclaims/{}", kube.id))
+        .acting_as(&admin)
+        .json(json!({ "target_id": null, "revision": rev }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    let reclaimed = KnowledgeTopic::find_or_fail(kube.id).await?;
+    assert_eq!(reclaimed.id, original.id);
+    assert_eq!(reclaimed.status, TopicStatus::Accepted);
+    assert_eq!(reclaimed.name, "Kube");
+    assert_eq!(topic_link_count(original.id).await?, 0);
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("Kube").unwrap().id, original.id);
+    let all_subjects = app
+        .get("/admin/knowledge-vault?scope=all&q=Kube")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let names: Vec<&str> = all_subjects.page().props["topics"]
+        .as_array()
+        .expect("topics prop")
+        .iter()
+        .filter_map(|topic| topic["name"].as_str())
+        .collect();
+    assert!(names.contains(&"Kube"), "{names:?}");
+    let rev_after_reclaim = revision().await?;
+    app.post(format!("/admin/knowledge-vault/reclaims/{}", kube.id))
+        .acting_as(&admin)
+        .json(json!({ "target_id": null, "revision": rev }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert_eq!(revision().await?, rev_after_reclaim);
+
+    // Separately merge a dismissed suggestion into an active target.
+    let helm_job = knowledge_job(Some("Platform Engineer"), Some("Helm required."));
+    let helm_observations = [Observation {
+        term: "Helm".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Required,
+        evidence: "Helm required.".into(),
+    }];
+    let (helm_pipeline, helm_scan) = evaluated_job(&helm_job, "https://example.org/jobs/reclaim-helm").await?;
+    knowledge_actions::replace(
+        &catalog,
+        &helm_pipeline,
+        &helm_scan,
+        &helm_job,
+        Some(&helm_observations),
+        true,
+    )
+    .await?;
+    let helm = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Helm"))
+        .await?
+        .expect("pending Helm");
+    app.patch(format!("/admin/knowledge-vault/suggestions/{}", helm.id))
+        .acting_as(&admin)
+        .json(json!({ "action": "dismiss" }))
+        .await
+        .assert_redirect();
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(helm.id).await?.status,
+        TopicStatus::Dismissed
+    );
+    assert_eq!(topic_link_count(helm.id).await?, 0);
+    let helm_id = helm.id;
+
+    let target = create!(KnowledgeTopic {
+        name: "Platform Tools",
+        category_id: infrastructure_id,
+        status: TopicStatus::Accepted,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "platform tools",
+        topic_id: target.id,
+        spelling: "Platform Tools",
+    })
+    .await?;
+    let archived_target = create!(KnowledgeTopic {
+        name: "Archived Target",
+        category_id: other_id,
+        status: TopicStatus::Accepted,
+        archived_at: Some(laravel::now()),
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "archived target",
+        topic_id: archived_target.id,
+        spelling: "Archived Target",
+    })
+    .await?;
+
+    let rev = revision().await?;
+    app.post(format!("/admin/knowledge-vault/reclaims/{helm_id}"))
+        .acting_as(&admin)
+        .json(json!({ "target_id": archived_target.id, "revision": rev }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["target_id"]);
+    assert_eq!(revision().await?, rev);
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(helm_id).await?.status,
+        TopicStatus::Dismissed
+    );
+    let alias_owner: Option<i64> = db::table("knowledge_topic_aliases")
+        .filter(db::col("key").eq("helm"))
+        .value("topic_id")
+        .await?;
+    assert_eq!(alias_owner, Some(helm_id));
+
+    app.post(format!("/admin/knowledge-vault/reclaims/{helm_id}"))
+        .acting_as(&admin)
+        .json(json!({ "target_id": target.id, "revision": rev }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    assert!(KnowledgeTopic::find(helm_id).await?.is_none());
+    assert_eq!(topic_link_count(helm_id).await?, 0);
+    let alias_owner: i64 = db::table("knowledge_topic_aliases")
+        .filter(db::col("key").eq("helm"))
+        .value("topic_id")
+        .await?
+        .expect("helm alias owner");
+    assert_eq!(alias_owner, target.id);
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("Helm").unwrap().id, target.id);
+    assert_eq!(catalog.lookup("Platform Tools").unwrap().id, target.id);
+
+    app.post(format!("/admin/knowledge-vault/reclaims/{helm_id}"))
+        .acting_as(&admin)
+        .json(json!({ "target_id": target.id, "revision": rev }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert_eq!(revision().await?, rev + 1);
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(target.id).await?.status,
+        TopicStatus::Accepted
+    );
+
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_subject_settings(app: Application) -> laravel::Result<()> {
+    let admin = User::factory().admin().create().await?;
+    let other_id = category_id("Other").await;
+    for index in 0..27 {
+        let name = format!("Batch Subject {index:02}");
+        let topic = create!(KnowledgeTopic {
+            name: name.as_str(),
+            category_id: other_id,
+            status: TopicStatus::Accepted,
+        })
+        .await?;
+        create!(KnowledgeTopicAlias {
+            key: &key(&name),
+            topic_id: topic.id,
+            spelling: name.as_str(),
+        })
+        .await?;
+    }
+    let dismissed = create!(KnowledgeTopic {
+        name: "Recoverable Suggestion",
+        category_id: other_id,
+        status: TopicStatus::Dismissed,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "recoverable suggestion",
+        topic_id: dismissed.id,
+        spelling: "Recoverable Suggestion",
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "recoverable alias",
+        topic_id: dismissed.id,
+        spelling: "Recoverable Alias",
+    })
+    .await?;
+    let tie_first = create!(KnowledgeTopic {
+        name: "Aaa Tie Subject",
+        category_id: other_id,
+        status: TopicStatus::Accepted,
+    })
+    .await?;
+    let tie_second = create!(KnowledgeTopic {
+        name: "Aaa Tie Subject",
+        category_id: other_id,
+        status: TopicStatus::Accepted,
+    })
+    .await?;
+    let selected = create!(KnowledgeTopic {
+        name: "Editor Subject",
+        category_id: other_id,
+        status: TopicStatus::Accepted,
+        recognize_versions: true,
+        case_sensitive: true,
+        require_review: true,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "editor subject",
+        topic_id: selected.id,
+        spelling: "Editor Subject",
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "editor alias",
+        topic_id: selected.id,
+        spelling: "Editor Alias",
+    })
+    .await?;
+
+    let total: u64 = db::table("knowledge_topics")
+        .filter(db::col("archived_at").is_null())
+        .count()
+        .await?;
+    let page = app
+        .get("/admin/knowledge-vault/settings?section=subjects")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(page.page().props["section"], json!("subjects"));
+    assert_eq!(page.page().props["subjects"].as_array().unwrap().len(), 25);
+    assert_eq!(page.page().props["subject_pagination"]["total"], json!(total));
+    assert_eq!(
+        page.page().props["subject_pagination"]["last_page"],
+        json!(total.div_ceil(25).max(1))
+    );
+    let second_page = app
+        .get("/admin/knowledge-vault/settings?section=subjects&page=2")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let first_ids: Vec<i64> = page.page().props["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    let second_ids: Vec<i64> = second_page.page().props["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    assert!(first_ids.iter().all(|id| !second_ids.contains(id)));
+
+    let tie_search = app
+        .get("/admin/knowledge-vault/settings?section=subjects&q=aaa%20tie")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let tie_ids: Vec<i64> = tie_search.page().props["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["name"] == json!("Aaa Tie Subject"))
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(tie_ids, vec![tie_first.id, tie_second.id]);
+
+    let alias_search = app
+        .get("/admin/knowledge-vault/settings?section=subjects&q=recoverable%20alias")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let found = alias_search.page().props["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == json!(dismissed.id))
+        .expect("dismissed suggestion found by alias");
+    assert_eq!(found["status"], json!("dismissed"));
+    assert_eq!(found["aliases"], json!(["Recoverable Alias"]));
+
+    let editor = app
+        .get(format!(
+            "/admin/knowledge-vault/settings?section=subjects&topic_id={}",
+            selected.id
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let selected_subject = &editor.page().props["selected_subject"];
+    assert_eq!(selected_subject["name"], json!("Editor Subject"));
+    assert_eq!(selected_subject["aliases"], json!(["Editor Alias"]));
+    assert_eq!(selected_subject["recognize_versions"], json!(true));
+    assert_eq!(selected_subject["case_sensitive"], json!(true));
+    assert_eq!(selected_subject["require_review"], json!(true));
+
+    let job = knowledge_job(Some("Platform Engineer"), Some("Rust required."));
+    let (pipeline, _scan) = evaluated_job(&job, "https://example.org/jobs/no-auto-reindex").await?;
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "No Reindex Subject",
+            "category_id": other_id,
+            "aliases": ["No Reindex Alias"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": 1,
+        }))
+        .await
+        .assert_redirect();
+    assert!(extraction_for(pipeline.id).await?.is_none());
+    assert_eq!(pipeline_link_count(pipeline.id).await?, 0);
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct QualityCorpus {
     cases: Vec<QualityCase>,
@@ -3904,6 +5194,19 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
         spelling: "Kube",
     })
     .await?;
+    let other_id = category_id("Other").await;
+    let dismissed = create!(KnowledgeTopic {
+        name: "Reclaim Access",
+        category_id: other_id,
+        status: TopicStatus::Dismissed,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "reclaim access",
+        topic_id: dismissed.id,
+        spelling: "Reclaim Access",
+    })
+    .await?;
 
     let go_job = knowledge_job(Some("Backend Engineer"), Some("Go"));
     let (go_pipeline, go_scan) = evaluated_job(&go_job, "https://example.org/jobs/access-go").await?;
@@ -3915,6 +5218,10 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
     let extraction_id = go_extraction.id.to_string();
     let settings_url = "/admin/knowledge-vault/settings?section=categories";
     let categories_url = "/admin/knowledge-vault/categories";
+    let subjects_url = "/admin/knowledge-vault/subjects";
+    let subject_url = format!("/admin/knowledge-vault/subjects/{go_id}");
+    let reclaim_url = format!("/admin/knowledge-vault/reclaims/{}", dismissed.id);
+    let other_id_value = other_id.to_string();
     let languages_id = category_id("Languages").await;
     let category_url = format!("/admin/knowledge-vault/categories/{languages_id}");
 
@@ -3952,6 +5259,26 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
         .form([("revision", "1"), ("confirmed", "true")])
         .await
         .assert_redirect_to("/admin/login");
+    app.post(subjects_url)
+        .form([
+            ("name", "Guest Subject"),
+            ("category_id", other_id_value.as_str()),
+            ("revision", "1"),
+        ])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.patch(&subject_url)
+        .form([
+            ("name", "Guest Rename"),
+            ("category_id", other_id_value.as_str()),
+            ("revision", "1"),
+        ])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.post(&reclaim_url)
+        .form([("target_id", ""), ("revision", "1")])
+        .await
+        .assert_redirect_to("/admin/login");
 
     app.get(settings_url).acting_as(&member).await.assert_status(404);
     app.post(categories_url)
@@ -3967,6 +5294,39 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
     app.delete(&category_url)
         .acting_as(&member)
         .json(json!({"destination_id": null, "revision": 1, "confirmed": true}))
+        .await
+        .assert_status(404);
+    app.post(subjects_url)
+        .acting_as(&member)
+        .json(json!({
+            "name": "Member Subject",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": 1,
+        }))
+        .await
+        .assert_status(404);
+    app.patch(&subject_url)
+        .acting_as(&member)
+        .json(json!({
+            "name": "Member Rename",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": 1,
+        }))
+        .await
+        .assert_status(404);
+    app.post(&reclaim_url)
+        .acting_as(&member)
+        .json(json!({"target_id": null, "revision": 1}))
         .await
         .assert_status(404);
 
@@ -3993,7 +5353,57 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
         .json(json!({"destination_id": null, "revision": 1, "confirmed": true}))
         .await
         .assert_status(404);
+    disabled_knowledge_app()
+        .post(subjects_url)
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Disabled Subject",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": 1,
+        }))
+        .await
+        .assert_status(404);
+    disabled_knowledge_app()
+        .patch(&subject_url)
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Disabled Rename",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": 1,
+        }))
+        .await
+        .assert_status(404);
+    disabled_knowledge_app()
+        .post(&reclaim_url)
+        .acting_as(&admin)
+        .json(json!({"target_id": null, "revision": 1}))
+        .await
+        .assert_status(404);
     assert_eq!(KnowledgeCategory::find_or_fail(languages_id).await?.name, "Languages");
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(dismissed.id).await?.status,
+        TopicStatus::Dismissed
+    );
+    assert!(
+        KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Member Subject"))
+            .await?
+            .is_none()
+    );
+    assert!(
+        KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Disabled Subject"))
+            .await?
+            .is_none()
+    );
     assert!(
         KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Member Category"))
             .await?
@@ -4146,6 +5556,109 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
         .await
         .assert_redirect();
     assert!(KnowledgeCategory::find(access_category.id).await?.is_none());
+
+    let current_revision: i64 = db::query!("SELECT revision FROM knowledge_catalog_state WHERE id = 1")
+        .scalar()
+        .await?
+        .unwrap_or_default();
+    app.post(subjects_url)
+        .acting_as(&admin)
+        .json(json!({
+            "name": "",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": current_revision,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["name"]);
+    app.post(subjects_url)
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Stale Access Subject",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": current_revision - 1,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.patch(&subject_url)
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Go",
+            "category_id": 999999,
+            "aliases": [],
+            "keep_old_name": true,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": current_revision,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["category_id"]);
+    app.post(&reclaim_url)
+        .acting_as(&admin)
+        .json(json!({"target_id": null, "revision": current_revision - 1}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.post(subjects_url)
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Access Subject",
+            "category_id": other_id,
+            "aliases": ["Access Alias"],
+            "keep_old_name": false,
+            "recognize_versions": true,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": current_revision,
+        }))
+        .await
+        .assert_redirect();
+    let access_subject = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Access Subject"))
+        .await?
+        .expect("admin-created subject");
+    app.patch(format!("/admin/knowledge-vault/subjects/{}", access_subject.id))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Access Subject Renamed",
+            "category_id": other_id,
+            "aliases": ["Access Alias"],
+            "keep_old_name": true,
+            "recognize_versions": true,
+            "case_sensitive": true,
+            "require_review": true,
+            "revision": current_revision + 1,
+        }))
+        .await
+        .assert_redirect();
+    app.post(&reclaim_url)
+        .acting_as(&admin)
+        .json(json!({"target_id": null, "revision": current_revision + 2}))
+        .await
+        .assert_redirect();
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(dismissed.id).await?.status,
+        TopicStatus::Accepted
+    );
+    let settings_subjects = app
+        .get("/admin/knowledge-vault/settings?section=subjects&topic_id=1")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    settings_subjects.equals("section", "subjects");
 
     let provider_calls = http.sent().len();
     assert_eq!(provider_calls, 0);

@@ -1,9 +1,14 @@
+use std::collections::HashSet;
+
 use laravel::db::{self, values};
+use laravel::time::Timestamp;
 use laravel::validation::InvalidInput;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{KnowledgeTopic, TopicStatus};
-use crate::services::knowledge::key;
+use crate::services::knowledge::{key, tokenizable_spelling};
+
+const MAX_SUBJECT_CHARS: usize = 96;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CategoryInput {
@@ -17,6 +22,46 @@ pub struct DeleteCategory {
     pub destination_id: Option<i64>,
     pub revision: i64,
     pub confirmed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubjectInput {
+    pub name: String,
+    pub category_id: i64,
+    pub aliases: Vec<String>,
+    pub keep_old_name: bool,
+    pub recognize_versions: bool,
+    pub case_sensitive: bool,
+    pub require_review: bool,
+    pub revision: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReclaimInput {
+    pub target_id: Option<i64>,
+    pub revision: i64,
+}
+
+#[derive(db::FromRow)]
+struct AliasRow {
+    id: i64,
+    key: String,
+    spelling: String,
+}
+
+#[derive(db::FromRow)]
+struct OwnerRow {
+    name: String,
+    status: String,
+    archived_at: Option<Timestamp>,
+}
+
+#[derive(db::FromRow)]
+struct TopicRow {
+    id: i64,
+    name: String,
+    status: String,
+    archived_at: Option<Timestamp>,
 }
 
 pub(crate) async fn advance_revision(expected: Option<i64>) -> laravel::Result<()> {
@@ -115,6 +160,328 @@ pub async fn save_category(id: Option<i64>, input: CategoryInput) -> laravel::Re
         Ok(saved_id)
     })
     .await
+}
+
+pub async fn save_subject(id: Option<i64>, input: SubjectInput) -> laravel::Result<i64> {
+    db::transaction_with_attempts(3, async move |_| {
+        advance_revision(Some(input.revision)).await?;
+
+        let name = input.name.trim().to_string();
+        validate_subject_name(&name)?;
+        if !db::table("knowledge_categories")
+            .filter(db::col("id").eq(input.category_id))
+            .exists()
+            .await?
+        {
+            return Err(invalid("category_id", "Choose a current category."));
+        }
+
+        let existing = match id {
+            Some(id) => {
+                let Some(row) = db::table("knowledge_topics")
+                    .select(["id", "name", "status", "archived_at"])
+                    .filter(db::col("id").eq(id))
+                    .first::<TopicRow>()
+                    .await?
+                else {
+                    return Err(laravel::abort(404));
+                };
+                if row.status != "accepted" {
+                    return Err(invalid(
+                        "name",
+                        "Only accepted subjects can be edited. Reclaim a dismissed suggestion first.",
+                    ));
+                }
+                if row.archived_at.is_some() {
+                    return Err(invalid("name", "Restore this archived subject before editing it."));
+                }
+                Some(row)
+            }
+            None => None,
+        };
+
+        let mut explicit = Vec::new();
+        let mut explicit_keys = HashSet::new();
+        for raw in &input.aliases {
+            let spelling = raw.trim().to_string();
+            if spelling.is_empty() {
+                return Err(invalid("aliases", "Remove blank aliases or enter a spelling."));
+            }
+            if spelling.chars().count() > MAX_SUBJECT_CHARS {
+                return Err(invalid("aliases", "Use 96 characters or fewer for each alias."));
+            }
+            if !tokenizable_spelling(&spelling) {
+                return Err(invalid(
+                    "aliases",
+                    "Some aliases cannot be matched. Use words and supported punctuation.",
+                ));
+            }
+            let alias_key = key(&spelling);
+            if !explicit_keys.insert(alias_key.clone()) {
+                return Err(invalid("aliases", "Remove duplicate aliases."));
+            }
+            explicit.push((alias_key, spelling));
+        }
+
+        let new_key = key(&name);
+        let mut final_spellings = vec![(new_key.clone(), name.clone())];
+        if let Some(existing) = &existing {
+            let old_key = key(&existing.name);
+            if input.keep_old_name && old_key != new_key {
+                final_spellings.push((old_key, existing.name.clone()));
+            }
+        }
+        for (alias_key, spelling) in explicit {
+            if !final_spellings.iter().any(|(key, _)| key == &alias_key) {
+                final_spellings.push((alias_key, spelling));
+            }
+        }
+
+        for (spelling_key, spelling) in &final_spellings {
+            let mut query = db::table("knowledge_topic_aliases")
+                .join(
+                    "knowledge_topics",
+                    db::col("knowledge_topics.id").eq(db::col("knowledge_topic_aliases.topic_id")),
+                )
+                .select((
+                    "knowledge_topics.name",
+                    "knowledge_topics.status",
+                    "knowledge_topics.archived_at",
+                ))
+                .filter(db::col("knowledge_topic_aliases.key").eq(spelling_key));
+            if let Some(existing) = &existing {
+                query = query.filter(db::col("knowledge_topics.id").ne(existing.id));
+            }
+            if let Some(owner) = query.first::<OwnerRow>().await? {
+                let field = if spelling_key == &new_key { "name" } else { "aliases" };
+                return Err(invalid(field, &conflict_message(spelling, &owner)));
+            }
+        }
+
+        let now = laravel::now();
+        let saved_id = match &existing {
+            None => {
+                db::table("knowledge_topics")
+                    .insert_get_id(
+                        values! {
+                            name: &name,
+                            category_id: input.category_id,
+                            status: "accepted",
+                            seed_key: None::<String>,
+                            archived_at: None::<Timestamp>,
+                            recognize_versions: input.recognize_versions,
+                            professional: false,
+                            case_sensitive: input.case_sensitive,
+                            require_review: input.require_review,
+                            created_at: now.clone(),
+                            updated_at: now.clone(),
+                        },
+                        "id",
+                    )
+                    .await?
+            }
+            Some(existing) => {
+                let result = db::table("knowledge_topics")
+                    .filter(db::col("id").eq(existing.id))
+                    .update(values! {
+                        name: &name,
+                        category_id: input.category_id,
+                        recognize_versions: input.recognize_versions,
+                        case_sensitive: input.case_sensitive,
+                        require_review: input.require_review,
+                        updated_at: now.clone(),
+                    })
+                    .await?;
+                if result == 0 {
+                    return Err(laravel::abort(404));
+                }
+                existing.id
+            }
+        };
+
+        let existing_aliases: Vec<AliasRow> = db::table("knowledge_topic_aliases")
+            .select(["id", "key", "spelling"])
+            .filter(db::col("topic_id").eq(saved_id))
+            .order_by(db::col("id").asc())
+            .get()
+            .await?;
+        let mut remaining = final_spellings;
+        for row in existing_aliases {
+            if let Some(position) = remaining.iter().position(|(key, _)| key == &row.key) {
+                let (_, spelling) = remaining.remove(position);
+                if spelling != row.spelling {
+                    let result = db::table("knowledge_topic_aliases")
+                        .filter(db::col("id").eq(row.id))
+                        .update(values! {
+                            spelling: &spelling,
+                            updated_at: now.clone(),
+                        })
+                        .await;
+                    match result {
+                        Ok(0) => return Err(laravel::abort(404)),
+                        Ok(_) => {}
+                        Err(error) if is_unique_violation(&error) => {
+                            return Err(invalid(
+                                field_for_spelling(&row.key, &new_key),
+                                unique_spelling_message(),
+                            ));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            } else {
+                db::table("knowledge_topic_aliases")
+                    .filter(db::col("id").eq(row.id))
+                    .delete()
+                    .await?;
+            }
+        }
+        for (alias_key, spelling) in remaining {
+            let result = db::table("knowledge_topic_aliases")
+                .insert(values! {
+                    key: &alias_key,
+                    topic_id: saved_id,
+                    spelling: &spelling,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                })
+                .await;
+            match result {
+                Ok(_) => {}
+                Err(error) if is_unique_violation(&error) => {
+                    return Err(invalid(
+                        field_for_spelling(&alias_key, &new_key),
+                        unique_spelling_message(),
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(saved_id)
+    })
+    .await
+}
+
+pub async fn reclaim(id: i64, input: ReclaimInput) -> laravel::Result<i64> {
+    db::transaction_with_attempts(3, async move |_| {
+        advance_revision(Some(input.revision)).await?;
+        let Some(source) = db::table("knowledge_topics")
+            .select(["id", "name", "status", "archived_at"])
+            .filter(db::col("id").eq(id))
+            .first::<TopicRow>()
+            .await?
+        else {
+            return Err(invalid(
+                "revision",
+                "This suggestion is no longer available. Refresh and try again.",
+            ));
+        };
+        if source.status != "dismissed" {
+            return Err(invalid(
+                "revision",
+                "Only dismissed suggestions can be reclaimed. Refresh and try again.",
+            ));
+        }
+        if source.archived_at.is_some() {
+            return Err(invalid(
+                "revision",
+                "Restore this archived record before reclaiming it.",
+            ));
+        }
+        let Some(target_id) = input.target_id else {
+            let updated = db::table("knowledge_topics")
+                .filter(db::col("id").eq(id))
+                .filter(db::col("status").eq("dismissed"))
+                .update(values! {
+                    status: "accepted",
+                    updated_at: laravel::now(),
+                })
+                .await?;
+            if updated != 1 {
+                return Err(invalid(
+                    "revision",
+                    "This suggestion has already been handled. Refresh and try again.",
+                ));
+            }
+            return Ok(id);
+        };
+        if target_id == id {
+            return Err(invalid("target_id", "Choose a different subject."));
+        }
+        let Some(target) = db::table("knowledge_topics")
+            .select(["id", "name", "status", "archived_at"])
+            .filter(db::col("id").eq(target_id))
+            .first::<TopicRow>()
+            .await?
+        else {
+            return Err(invalid("target_id", "Choose an active subject to merge into."));
+        };
+        if target.status != "accepted" {
+            return Err(invalid("target_id", "Choose an active subject to merge into."));
+        }
+        if target.archived_at.is_some() {
+            return Err(invalid(
+                "target_id",
+                "Restore the archived subject before merging into it.",
+            ));
+        }
+        match crate::actions::knowledge::merge_topic_rows(id, target_id, TopicStatus::Dismissed).await {
+            Ok(()) => Ok(target_id),
+            Err(error) if crate::actions::knowledge::is_stale_review(&error) => Err(invalid(
+                "revision",
+                "This suggestion has already been handled. Refresh and try again.",
+            )),
+            Err(error) => Err(error),
+        }
+    })
+    .await
+}
+
+fn validate_subject_name(name: &str) -> laravel::Result<()> {
+    if name.is_empty() {
+        return Err(invalid("name", "Enter a subject name."));
+    }
+    if name.chars().count() > MAX_SUBJECT_CHARS {
+        return Err(invalid("name", "Use 96 characters or fewer."));
+    }
+    if !tokenizable_spelling(name) {
+        return Err(invalid(
+            "name",
+            "Use words and supported punctuation so this spelling can be matched.",
+        ));
+    }
+    Ok(())
+}
+
+fn conflict_message(spelling: &str, owner: &OwnerRow) -> String {
+    if owner.archived_at.is_some() {
+        return format!(
+            "{spelling} is reserved by the archived subject {}. Restore that subject to free this spelling.",
+            owner.name
+        );
+    }
+    match owner.status.as_str() {
+        "pending" => format!(
+            "{spelling} is reserved by the pending suggestion {}. Review that suggestion to free this spelling.",
+            owner.name
+        ),
+        "dismissed" => format!(
+            "{spelling} belongs to the dismissed suggestion {}. Reclaim that suggestion or merge it into this subject.",
+            owner.name
+        ),
+        _ => format!(
+            "{spelling} is already used by {}. Edit that subject to free this spelling.",
+            owner.name
+        ),
+    }
+}
+
+fn field_for_spelling(alias_key: &str, canonical_key: &str) -> &'static str {
+    if alias_key == canonical_key { "name" } else { "aliases" }
+}
+
+fn unique_spelling_message() -> &'static str {
+    "That spelling is already used by another subject. Refresh and try again."
 }
 
 pub async fn delete_category(id: i64, input: DeleteCategory) -> laravel::Result<()> {

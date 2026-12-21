@@ -17,6 +17,7 @@ pub use context::{
 };
 pub use extraction::{EXTRACTION_CONTRACT, Prepared, fingerprint, prepare};
 pub use observations::ground;
+pub(crate) use tokens::tokenizable_spelling;
 pub use tokens::{Field, Mention};
 
 pub fn enabled() -> laravel::Result<bool> {

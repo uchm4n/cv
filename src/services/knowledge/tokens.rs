@@ -91,6 +91,31 @@ fn is_separator(ch: char) -> bool {
     matches!(ch, '/' | '+' | '#')
 }
 
+/// Whether a configured spelling can ever be produced by the tokenizer.
+pub(crate) fn tokenizable_spelling(spelling: &str) -> bool {
+    let normalized = key(spelling);
+    let mut tokens = 0;
+    for token in normalized.split_whitespace() {
+        tokens += 1;
+        let chars: Vec<char> = token.chars().collect();
+        let Some(&first) = chars.first() else {
+            return false;
+        };
+        let next_is_word = chars.get(1).is_some_and(|ch| is_word(*ch));
+        if !is_word(first) && !(first == '.' && next_is_word) {
+            return false;
+        }
+        for (index, ch) in chars.iter().enumerate().skip(1) {
+            let next_is_word = chars.get(index + 1).is_some_and(|ch| is_word(*ch));
+            let continues = is_word(*ch) || matches!(*ch, '+' | '#') || (matches!(*ch, '.' | '/') && next_is_word);
+            if !continues {
+                return false;
+            }
+        }
+    }
+    tokens > 0
+}
+
 fn tokenize(text: &str, index: &Index) -> Vec<Token> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut tokens = Vec::new();

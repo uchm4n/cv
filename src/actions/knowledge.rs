@@ -292,25 +292,36 @@ async fn dismiss_topic(topic_id: i64) -> laravel::Result<()> {
 }
 
 async fn merge_topic(topic_id: i64, target_id: i64) -> laravel::Result<()> {
+    merge_topic_rows(topic_id, target_id, TopicStatus::Pending).await?;
+    advance_revision(None).await?;
+    Ok(())
+}
+
+pub(crate) async fn merge_topic_rows(topic_id: i64, target_id: i64, source_status: TopicStatus) -> laravel::Result<()> {
     if topic_id == target_id {
         return Err(stale_review());
     }
+    let source_status_name = match source_status {
+        TopicStatus::Accepted => "accepted",
+        TopicStatus::Pending => "pending",
+        TopicStatus::Dismissed => "dismissed",
+    };
     let Some(source) = KnowledgeTopic::find(topic_id).await? else {
         return Err(stale_review());
     };
-    if source.status != TopicStatus::Pending {
+    if source.status != source_status || source.archived_at.is_some() {
         return Err(stale_review());
     }
     let Some(target) = KnowledgeTopic::find(target_id).await? else {
         return Err(stale_review());
     };
-    if target.status != TopicStatus::Accepted {
+    if target.status != TopicStatus::Accepted || target.archived_at.is_some() {
         return Err(stale_review());
     }
 
     let claimed = db::table("knowledge_topics")
         .filter(db::col("id").eq(topic_id))
-        .filter(db::col("status").eq("pending"))
+        .filter(db::col("status").eq(source_status_name))
         .update(values! {
             status: "accepted",
             updated_at: laravel::now(),
@@ -391,7 +402,6 @@ async fn merge_topic(topic_id: i64, target_id: i64) -> laravel::Result<()> {
         .filter(db::col("id").eq(topic_id))
         .delete()
         .await?;
-    advance_revision(None).await?;
     Ok(())
 }
 
