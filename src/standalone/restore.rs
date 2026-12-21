@@ -401,7 +401,7 @@ fn load_archive(source: &Path, limits: &Limits) -> Result<LoadedArchive, Standal
     }
 
     let manifest = read_manifest(&mut zip, limits)?;
-    if manifest.format != FORMAT || !matches!(manifest.version, 1 | 2) {
+    if manifest.format != FORMAT || !matches!(manifest.version, 1..=3) {
         return bad();
     }
     let version = u16::try_from(manifest.version).map_err(|_| StandaloneError::InvalidArchive)?;
@@ -1903,6 +1903,7 @@ fn json_text<T: Serialize>(value: &T) -> Result<String, StandaloneError> {
 }
 
 struct KnowledgeBaseline {
+    categories: u64,
     topics: u64,
     aliases: u64,
     relations: u64,
@@ -1918,6 +1919,7 @@ fn knowledge_baseline(tx: &rusqlite::Transaction<'_>) -> Result<KnowledgeBaselin
             .map(|value| value as u64)
             .map_err(|_| StandaloneError::RestoreFailed)
     };
+    let categories = count("knowledge_categories")?;
     let topics = count("knowledge_topics")?;
     let aliases = count("knowledge_topic_aliases")?;
     let relations = count("knowledge_topic_relations")?;
@@ -1959,6 +1961,7 @@ fn knowledge_baseline(tx: &rusqlite::Transaction<'_>) -> Result<KnowledgeBaselin
             .map_err(|_| StandaloneError::RestoreFailed)?
     };
     Ok(KnowledgeBaseline {
+        categories,
         topics,
         aliases,
         relations,
@@ -2303,38 +2306,50 @@ pub fn import_records(
 
     let archived_counts = knowledge::validate(records, loaded.manifest.version)?;
     let baseline = knowledge_baseline(&tx)?;
-    let (expected_topics, expected_aliases, expected_relations) = match &records.knowledge {
-        Some(vault) => {
-            let topic_keys: HashMap<i64, String> =
-                vault.topics.iter().map(|topic| (topic.id, key(&topic.name))).collect();
-            let topics = baseline.topics
-                + vault
-                    .topics
-                    .iter()
-                    .filter(|topic| !baseline.topic_keys.contains(&key(&topic.name)))
-                    .count() as u64;
-            let aliases = baseline.aliases
-                + vault
-                    .aliases
-                    .iter()
-                    .filter(|alias| !baseline.alias_keys.contains(&alias.key))
-                    .count() as u64;
-            let relations = baseline.relations
-                + vault
-                    .relations
-                    .iter()
-                    .filter(|relation| {
-                        let pair = (
-                            topic_keys.get(&relation.parent_id).cloned().unwrap_or_default(),
-                            topic_keys.get(&relation.child_id).cloned().unwrap_or_default(),
-                        );
-                        !baseline.relation_keys.contains(&pair)
-                    })
-                    .count() as u64;
-            (topics, aliases, relations)
-        }
-        None => (baseline.topics, baseline.aliases, baseline.relations),
-    };
+    let (expected_categories, expected_topics, expected_aliases, expected_relations) =
+        match (loaded.manifest.version, &records.knowledge) {
+            (3, Some(vault)) => (
+                vault.categories.as_ref().map(Vec::len).unwrap_or_default() as u64,
+                vault.topics.len() as u64,
+                vault.aliases.len() as u64,
+                vault.relations.len() as u64,
+            ),
+            (_, Some(vault)) => {
+                let topic_keys: HashMap<i64, String> =
+                    vault.topics.iter().map(|topic| (topic.id, key(&topic.name))).collect();
+                let topics = baseline.topics
+                    + vault
+                        .topics
+                        .iter()
+                        .filter(|topic| !baseline.topic_keys.contains(&key(&topic.name)))
+                        .count() as u64;
+                let aliases = baseline.aliases
+                    + vault
+                        .aliases
+                        .iter()
+                        .filter(|alias| !baseline.alias_keys.contains(&alias.key))
+                        .count() as u64;
+                let relations = baseline.relations
+                    + vault
+                        .relations
+                        .iter()
+                        .filter(|relation| {
+                            let pair = (
+                                topic_keys.get(&relation.parent_id).cloned().unwrap_or_default(),
+                                topic_keys.get(&relation.child_id).cloned().unwrap_or_default(),
+                            );
+                            !baseline.relation_keys.contains(&pair)
+                        })
+                        .count() as u64;
+                (baseline.categories, topics, aliases, relations)
+            }
+            (_, None) => (
+                baseline.categories,
+                baseline.topics,
+                baseline.aliases,
+                baseline.relations,
+            ),
+        };
     let expected_extractions = archived_counts
         .as_ref()
         .map(|counts| counts.extractions)
@@ -2345,7 +2360,7 @@ pub fn import_records(
         .map(|counts| counts.chapters)
         .unwrap_or_default();
     if let Some(vault) = &records.knowledge {
-        knowledge::import(&tx, vault, &pipeline_map, &scan_map)?;
+        knowledge::import(&tx, vault, &pipeline_map, &scan_map, loaded.manifest.version)?;
     }
 
     tx.commit().map_err(|_| StandaloneError::RestoreFailed)?;
@@ -2385,6 +2400,42 @@ pub fn import_records(
         )
         .map(|value| value as u64)
         .map_err(|_| StandaloneError::InvalidDatabase)?;
+    let vault_owner_errors = check
+        .query_row(
+            "SELECT \
+               (SELECT COUNT(*) FROM knowledge_topics t \
+                LEFT JOIN knowledge_categories c ON c.id = t.category_id WHERE c.id IS NULL) \
+             + (SELECT COUNT(*) FROM knowledge_topic_aliases a \
+                LEFT JOIN knowledge_topics t ON t.id = a.topic_id WHERE t.id IS NULL) \
+             + (SELECT COUNT(*) FROM knowledge_topic_relations r \
+                LEFT JOIN knowledge_topics p ON p.id = r.parent_id \
+                LEFT JOIN knowledge_topics c ON c.id = r.child_id \
+                WHERE p.id IS NULL OR c.id IS NULL OR p.status != 'accepted' OR c.status != 'accepted') \
+             + (SELECT COUNT(*) FROM knowledge_topic_pipeline l \
+                LEFT JOIN knowledge_topics t ON t.id = l.topic_id \
+                LEFT JOIN knowledge_extractions e ON e.id = l.extraction_id \
+                LEFT JOIN pipelines p ON p.id = l.pipeline_id \
+                LEFT JOIN scans s ON s.id = e.scan_id \
+                WHERE t.id IS NULL OR e.id IS NULL OR p.id IS NULL OR s.id IS NULL \
+                   OR e.pipeline_id != l.pipeline_id OR s.pipeline_id != l.pipeline_id) \
+             + (SELECT COUNT(*) FROM knowledge_chapters c \
+                LEFT JOIN knowledge_topics t ON t.id = c.topic_id \
+                WHERE t.id IS NULL OR t.status != 'accepted')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(|_| StandaloneError::InvalidDatabase)?;
+    let catalog_state_ok = check
+        .query_row(
+            "SELECT COUNT(*) FROM knowledge_catalog_state s \
+             JOIN knowledge_categories c ON c.id = s.fallback_category_id \
+             WHERE s.id = 1 AND s.revision = 1 AND s.run_id = 0 AND s.after_id = 0 \
+               AND s.through_id IS NULL AND s.run_revision IS NULL",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(|_| StandaloneError::InvalidDatabase)?
+        == 1;
     if count("cvs")? != counts.profiles
         || count("cover_letters")? != counts.cover_letters
         || count("pipelines")? != counts.pipelines
@@ -2394,6 +2445,7 @@ pub fn import_records(
         || count("scan_source_settings")? != counts.source_settings
         || count("assistant_messages")? != counts.assistant_messages
         || count("apply_runs")? != counts.apply_runs
+        || count("knowledge_categories")? != expected_categories
         || count("knowledge_topics")? != expected_topics
         || count("knowledge_topic_aliases")? != expected_aliases
         || count("knowledge_topic_relations")? != expected_relations
@@ -2401,6 +2453,8 @@ pub fn import_records(
         || count("knowledge_topic_pipeline")? != expected_links
         || count("knowledge_chapters")? != expected_chapters
         || chapter_claims != 0
+        || vault_owner_errors != 0
+        || !catalog_state_ok
         || count("jobs")? != 0
         || count("sessions")? != 0
     {

@@ -569,6 +569,7 @@ struct RawLink {
     intent: String,
     passages: Value,
     decision: Value,
+    matched: Value,
 }
 
 struct RawChapter {
@@ -582,12 +583,36 @@ struct RawChapter {
     generated_at: Value,
     created_at: Value,
     updated_at: Value,
+    authorship: Value,
+    title: Value,
+    archived_at: Value,
+    edited_at: Value,
 }
 
 pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
+    let categories = collect(
+        conn,
+        "SELECT id, name, source_label FROM knowledge_categories ORDER BY id",
+        |row| {
+            Ok(KnowledgeCategoryRecord {
+                id: int(&row.get(0)?),
+                name: text(&row.get(1)?),
+                source_label: opt_text(&row.get(2)?),
+            })
+        },
+    )?;
+    let fallback_category_id: i64 = conn
+        .query_row(
+            "SELECT fallback_category_id FROM knowledge_catalog_state WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| StandaloneError::ExportFailed)?;
     let topics = collect(
         conn,
-        "SELECT t.id, t.name, c.name, t.status FROM knowledge_topics t \
+        "SELECT t.id, t.name, c.name, t.status, t.seed_key, t.recognize_versions, t.professional, \
+                t.case_sensitive, t.require_review, t.archived_at \
+         FROM knowledge_topics t \
          JOIN knowledge_categories c ON c.id = t.category_id \
          ORDER BY t.id",
         |row| {
@@ -596,7 +621,14 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
                 name: text(&row.get(1)?),
                 category: text(&row.get(2)?),
                 status: text(&row.get(3)?),
-                settings: None,
+                settings: Some(KnowledgeTopicSettings {
+                    seed_key: opt_text(&row.get(4)?),
+                    recognize_versions: boolean(&row.get(5)?),
+                    professional: boolean(&row.get(6)?),
+                    case_sensitive: boolean(&row.get(7)?),
+                    require_review: boolean(&row.get(8)?),
+                    archived_at: opt_text(&row.get(9)?),
+                }),
             })
         },
     )?;
@@ -708,7 +740,7 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
 
     let raw_links: Vec<RawLink> = collect(
         conn,
-        "SELECT topic_id, pipeline_id, extraction_id, intent, passages, decision \
+        "SELECT topic_id, pipeline_id, extraction_id, intent, passages, decision, matched \
          FROM knowledge_topic_pipeline ORDER BY pipeline_id, topic_id",
         |row| {
             Ok(RawLink {
@@ -718,6 +750,7 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
                 intent: text(&row.get(3)?),
                 passages: row.get(4)?,
                 decision: row.get(5)?,
+                matched: row.get(6)?,
             })
         },
     )?;
@@ -771,14 +804,14 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
             intent: raw.intent,
             passages,
             decision,
-            matched: None,
+            matched: Some(boolean(&raw.matched)),
         });
     }
 
     let raw_chapters: Vec<RawChapter> = collect(
         conn,
         "SELECT c.id, c.topic_id, c.kind, c.objective, c.objective_key, c.content, c.model, \
-                c.generated_at, c.created_at, c.updated_at \
+                c.generated_at, c.created_at, c.updated_at, c.authorship, c.title, c.archived_at, c.edited_at \
          FROM knowledge_chapters c \
          JOIN knowledge_topics t ON t.id = c.topic_id AND t.status = 'accepted' \
          WHERE c.state = 'ready' \
@@ -795,6 +828,10 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
                 generated_at: row.get(7)?,
                 created_at: row.get(8)?,
                 updated_at: row.get(9)?,
+                authorship: row.get(10)?,
+                title: row.get(11)?,
+                archived_at: row.get(12)?,
+                edited_at: row.get(13)?,
             })
         },
     )?;
@@ -823,12 +860,27 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
         if !valid_objective {
             return Err(StandaloneError::ExportFailed);
         }
-        let model = opt_text(&raw.model)
-            .filter(|value| !value.trim().is_empty())
-            .ok_or(StandaloneError::ExportFailed)?;
-        let generated_at = opt_text(&raw.generated_at)
-            .filter(|value| !value.trim().is_empty())
-            .ok_or(StandaloneError::ExportFailed)?;
+        let authorship = ChapterAuthorship::parse(&text(&raw.authorship)).ok_or(StandaloneError::ExportFailed)?;
+        let model = opt_text(&raw.model).filter(|value| !value.trim().is_empty());
+        let generated_at = opt_text(&raw.generated_at).filter(|value| !value.trim().is_empty());
+        let edited_at = opt_text(&raw.edited_at).filter(|value| !value.trim().is_empty());
+        match authorship {
+            ChapterAuthorship::Generated => {
+                if model.is_none() || generated_at.is_none() || edited_at.is_some() {
+                    return Err(StandaloneError::ExportFailed);
+                }
+            }
+            ChapterAuthorship::Manual => {
+                if model.is_some() || generated_at.is_some() || edited_at.is_some() {
+                    return Err(StandaloneError::ExportFailed);
+                }
+            }
+            ChapterAuthorship::Edited => {
+                if model.is_none() || generated_at.is_none() || edited_at.is_none() {
+                    return Err(StandaloneError::ExportFailed);
+                }
+            }
+        }
         let created_at = opt_text(&raw.created_at)
             .filter(|value| !value.trim().is_empty())
             .ok_or(StandaloneError::ExportFailed)?;
@@ -842,14 +894,14 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
             objective: raw.objective,
             objective_key: raw.objective_key,
             content,
-            model: Some(model),
-            generated_at: Some(generated_at),
+            model,
+            generated_at,
             created_at,
             updated_at,
-            authorship: None,
-            title: None,
-            archived_at: None,
-            edited_at: None,
+            authorship: Some(authorship.as_str().to_string()),
+            title: opt_text(&raw.title),
+            archived_at: opt_text(&raw.archived_at),
+            edited_at,
         });
     }
 
@@ -860,8 +912,8 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
         extractions,
         links,
         chapters,
-        categories: None,
-        fallback_category_id: None,
+        categories: Some(categories),
+        fallback_category_id: Some(fallback_category_id),
     })
 }
 
@@ -877,110 +929,115 @@ pub fn import(
     vault: &KnowledgeRecords,
     pipelines: &HashMap<i64, i64>,
     scans: &HashMap<i64, i64>,
+    version: u32,
 ) -> Result<(), StandaloneError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or_default();
-
-    let existing_topics: Vec<CatalogTopic> = {
-        let mut stmt = tx
-            .prepare(
-                "SELECT t.id, t.name, c.name, t.status FROM knowledge_topics t \
-                 JOIN knowledge_categories c ON c.id = t.category_id ORDER BY t.id",
-            )
-            .map_err(|_| StandaloneError::RestoreFailed)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(CatalogTopic {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    category: row.get(2)?,
-                    status: row.get(3)?,
-                })
-            })
-            .map_err(|_| StandaloneError::RestoreFailed)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|_| StandaloneError::RestoreFailed)?
-    };
-    let categories_by_name: HashMap<String, i64> = {
-        let mut stmt = tx
-            .prepare("SELECT name, id FROM knowledge_categories")
-            .map_err(|_| StandaloneError::RestoreFailed)?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|_| StandaloneError::RestoreFailed)?;
-        rows.collect::<Result<HashMap<_, _>, _>>()
-            .map_err(|_| StandaloneError::RestoreFailed)?
-    };
-    let category_id = |name: &str| -> Result<i64, StandaloneError> {
-        categories_by_name
-            .get(name)
-            .copied()
-            .ok_or(StandaloneError::InvalidArchive)
-    };
-    let mut topics_by_key: HashMap<String, CatalogTopic> = existing_topics
-        .into_iter()
-        .map(|topic| (key(&topic.name), topic))
-        .collect();
-    let mut topic_status: HashMap<i64, String> = topics_by_key
-        .values()
-        .map(|topic| (topic.id, topic.status.clone()))
-        .collect();
-
-    let existing_aliases: Vec<(i64, String, i64, String)> = {
-        let mut stmt = tx
-            .prepare("SELECT id, key, topic_id, spelling FROM knowledge_topic_aliases ORDER BY id")
-            .map_err(|_| StandaloneError::RestoreFailed)?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
-            .map_err(|_| StandaloneError::RestoreFailed)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|_| StandaloneError::RestoreFailed)?
-    };
-    let mut aliases_by_key: HashMap<String, (i64, i64, String)> = existing_aliases
-        .into_iter()
-        .map(|(id, alias_key, topic_id, spelling)| (alias_key, (id, topic_id, spelling)))
-        .collect();
-
-    let existing_relations: Vec<(i64, i64, i64)> = {
-        let mut stmt = tx
-            .prepare("SELECT parent_id, child_id, position FROM knowledge_topic_relations ORDER BY id")
-            .map_err(|_| StandaloneError::RestoreFailed)?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .map_err(|_| StandaloneError::RestoreFailed)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|_| StandaloneError::RestoreFailed)?
-    };
-    let mut relation_pairs: HashSet<(i64, i64)> = HashSet::new();
-    let mut used_positions: HashMap<i64, HashSet<i64>> = HashMap::new();
-    for (parent_id, child_id, position) in existing_relations {
-        relation_pairs.insert((parent_id, child_id));
-        used_positions.entry(parent_id).or_default().insert(position);
-    }
-
     let mut topic_map: HashMap<i64, i64> = HashMap::new();
-    for topic in &vault.topics {
-        let canonical = key(&topic.name);
-        if canonical.is_empty() || !CATEGORIES.contains(&topic.category.as_str()) {
-            return Err(StandaloneError::InvalidArchive);
-        }
-        if let Some(seed) = topics_by_key.get(&canonical) {
-            if topic.name != seed.name || topic.status != "accepted" || seed.status != "accepted" {
-                return Err(StandaloneError::InvalidArchive);
+    let mut topic_status: HashMap<i64, String> = HashMap::new();
+
+    match version {
+        3 => import_managed_catalog(tx, vault, now, &mut topic_map, &mut topic_status)?,
+        2 => {
+            let existing_topics: Vec<CatalogTopic> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT t.id, t.name, c.name, t.status FROM knowledge_topics t \
+                 JOIN knowledge_categories c ON c.id = t.category_id ORDER BY t.id",
+                    )
+                    .map_err(|_| StandaloneError::RestoreFailed)?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok(CatalogTopic {
+                            id: row.get(0)?,
+                            name: row.get(1)?,
+                            category: row.get(2)?,
+                            status: row.get(3)?,
+                        })
+                    })
+                    .map_err(|_| StandaloneError::RestoreFailed)?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| StandaloneError::RestoreFailed)?
+            };
+            let categories_by_name: HashMap<String, i64> = {
+                let mut stmt = tx
+                    .prepare("SELECT name, id FROM knowledge_categories")
+                    .map_err(|_| StandaloneError::RestoreFailed)?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(|_| StandaloneError::RestoreFailed)?;
+                rows.collect::<Result<HashMap<_, _>, _>>()
+                    .map_err(|_| StandaloneError::RestoreFailed)?
+            };
+            let category_id = |name: &str| -> Result<i64, StandaloneError> {
+                categories_by_name
+                    .get(name)
+                    .copied()
+                    .ok_or(StandaloneError::InvalidArchive)
+            };
+            let mut topics_by_key: HashMap<String, CatalogTopic> = existing_topics
+                .into_iter()
+                .map(|topic| (key(&topic.name), topic))
+                .collect();
+            topic_status = topics_by_key
+                .values()
+                .map(|topic| (topic.id, topic.status.clone()))
+                .collect();
+
+            let existing_aliases: Vec<(i64, String, i64, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT id, key, topic_id, spelling FROM knowledge_topic_aliases ORDER BY id")
+                    .map_err(|_| StandaloneError::RestoreFailed)?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+                    .map_err(|_| StandaloneError::RestoreFailed)?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| StandaloneError::RestoreFailed)?
+            };
+            let mut aliases_by_key: HashMap<String, (i64, i64, String)> = existing_aliases
+                .into_iter()
+                .map(|(id, alias_key, topic_id, spelling)| (alias_key, (id, topic_id, spelling)))
+                .collect();
+
+            let existing_relations: Vec<(i64, i64, i64)> = {
+                let mut stmt = tx
+                    .prepare("SELECT parent_id, child_id, position FROM knowledge_topic_relations ORDER BY id")
+                    .map_err(|_| StandaloneError::RestoreFailed)?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .map_err(|_| StandaloneError::RestoreFailed)?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| StandaloneError::RestoreFailed)?
+            };
+            let mut relation_pairs: HashSet<(i64, i64)> = HashSet::new();
+            let mut used_positions: HashMap<i64, HashSet<i64>> = HashMap::new();
+            for (parent_id, child_id, position) in existing_relations {
+                relation_pairs.insert((parent_id, child_id));
+                used_positions.entry(parent_id).or_default().insert(position);
             }
-            if topic.category != seed.category {
-                tx.execute(
-                    "UPDATE knowledge_topics SET category_id = ?1 WHERE id = ?2",
-                    rusqlite::params![category_id(&topic.category)?, seed.id],
-                )
-                .map_err(|_| StandaloneError::RestoreFailed)?;
-            }
-            topic_map.insert(topic.id, seed.id);
-        } else {
-            let (recognize_versions, professional) = legacy_rules(&topic.category);
-            tx.execute(
+
+            for topic in &vault.topics {
+                let canonical = key(&topic.name);
+                if canonical.is_empty() || !CATEGORIES.contains(&topic.category.as_str()) {
+                    return Err(StandaloneError::InvalidArchive);
+                }
+                if let Some(seed) = topics_by_key.get(&canonical) {
+                    if topic.name != seed.name || topic.status != "accepted" || seed.status != "accepted" {
+                        return Err(StandaloneError::InvalidArchive);
+                    }
+                    if topic.category != seed.category {
+                        tx.execute(
+                            "UPDATE knowledge_topics SET category_id = ?1 WHERE id = ?2",
+                            rusqlite::params![category_id(&topic.category)?, seed.id],
+                        )
+                        .map_err(|_| StandaloneError::RestoreFailed)?;
+                    }
+                    topic_map.insert(topic.id, seed.id);
+                } else {
+                    let (recognize_versions, professional) = legacy_rules(&topic.category);
+                    tx.execute(
                 "INSERT INTO knowledge_topics (name, category_id, status, recognize_versions, professional, created_at, updated_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
                 rusqlite::params![
@@ -993,96 +1050,99 @@ pub fn import(
                 ],
             )
             .map_err(|_| StandaloneError::RestoreFailed)?;
-            let id = tx.last_insert_rowid();
-            topic_map.insert(topic.id, id);
-            topic_status.insert(id, topic.status.clone());
-            topics_by_key.insert(
-                canonical,
-                CatalogTopic {
-                    id,
-                    name: topic.name.clone(),
-                    category: topic.category.clone(),
-                    status: topic.status.clone(),
-                },
-            );
-        }
-    }
-
-    for alias in &vault.aliases {
-        let topic_id = *topic_map.get(&alias.topic_id).ok_or(StandaloneError::InvalidArchive)?;
-        if alias.key.is_empty() || key(&alias.spelling) != alias.key {
-            return Err(StandaloneError::InvalidArchive);
-        }
-        if let Some((_, existing_topic, _)) = aliases_by_key.get(&alias.key) {
-            if *existing_topic != topic_id {
-                return Err(StandaloneError::InvalidArchive);
+                    let id = tx.last_insert_rowid();
+                    topic_map.insert(topic.id, id);
+                    topic_status.insert(id, topic.status.clone());
+                    topics_by_key.insert(
+                        canonical,
+                        CatalogTopic {
+                            id,
+                            name: topic.name.clone(),
+                            category: topic.category.clone(),
+                            status: topic.status.clone(),
+                        },
+                    );
+                }
             }
-            continue;
-        }
-        tx.execute(
-            "INSERT INTO knowledge_topic_aliases (key, topic_id, spelling, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?4)",
-            rusqlite::params![alias.key, topic_id, alias.spelling, now],
-        )
-        .map_err(|_| StandaloneError::RestoreFailed)?;
-        let id = tx.last_insert_rowid();
-        aliases_by_key.insert(alias.key.clone(), (id, topic_id, alias.spelling.clone()));
-    }
 
-    for relation in &vault.relations {
-        if relation.position < 0 {
-            return Err(StandaloneError::InvalidArchive);
-        }
-        let parent = *topic_map
-            .get(&relation.parent_id)
-            .ok_or(StandaloneError::InvalidArchive)?;
-        let child = *topic_map
-            .get(&relation.child_id)
-            .ok_or(StandaloneError::InvalidArchive)?;
-        if topic_status.get(&parent).map(String::as_str) != Some("accepted")
-            || topic_status.get(&child).map(String::as_str) != Some("accepted")
-        {
-            return Err(StandaloneError::InvalidArchive);
-        }
-        if relation_pairs.contains(&(parent, child)) {
-            continue;
-        }
-        let positions = used_positions.entry(parent).or_default();
-        let mut position = relation.position;
-        while positions.contains(&position) {
-            position = position.checked_add(1).ok_or(StandaloneError::InvalidArchive)?;
-        }
-        tx.execute(
-            "INSERT INTO knowledge_topic_relations (parent_id, child_id, position, created_at, updated_at) \
+            for alias in &vault.aliases {
+                let topic_id = *topic_map.get(&alias.topic_id).ok_or(StandaloneError::InvalidArchive)?;
+                if alias.key.is_empty() || key(&alias.spelling) != alias.key {
+                    return Err(StandaloneError::InvalidArchive);
+                }
+                if let Some((_, existing_topic, _)) = aliases_by_key.get(&alias.key) {
+                    if *existing_topic != topic_id {
+                        return Err(StandaloneError::InvalidArchive);
+                    }
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO knowledge_topic_aliases (key, topic_id, spelling, created_at, updated_at) \
              VALUES (?1, ?2, ?3, ?4, ?4)",
-            rusqlite::params![parent, child, position, now],
-        )
-        .map_err(|_| StandaloneError::RestoreFailed)?;
-        positions.insert(position);
-        relation_pairs.insert((parent, child));
+                    rusqlite::params![alias.key, topic_id, alias.spelling, now],
+                )
+                .map_err(|_| StandaloneError::RestoreFailed)?;
+                let id = tx.last_insert_rowid();
+                aliases_by_key.insert(alias.key.clone(), (id, topic_id, alias.spelling.clone()));
+            }
+
+            for relation in &vault.relations {
+                if relation.position < 0 {
+                    return Err(StandaloneError::InvalidArchive);
+                }
+                let parent = *topic_map
+                    .get(&relation.parent_id)
+                    .ok_or(StandaloneError::InvalidArchive)?;
+                let child = *topic_map
+                    .get(&relation.child_id)
+                    .ok_or(StandaloneError::InvalidArchive)?;
+                if topic_status.get(&parent).map(String::as_str) != Some("accepted")
+                    || topic_status.get(&child).map(String::as_str) != Some("accepted")
+                {
+                    return Err(StandaloneError::InvalidArchive);
+                }
+                if relation_pairs.contains(&(parent, child)) {
+                    continue;
+                }
+                let positions = used_positions.entry(parent).or_default();
+                let mut position = relation.position;
+                while positions.contains(&position) {
+                    position = position.checked_add(1).ok_or(StandaloneError::InvalidArchive)?;
+                }
+                tx.execute(
+                    "INSERT INTO knowledge_topic_relations (parent_id, child_id, position, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+                    rusqlite::params![parent, child, position, now],
+                )
+                .map_err(|_| StandaloneError::RestoreFailed)?;
+                positions.insert(position);
+                relation_pairs.insert((parent, child));
+            }
+            let final_topics: Vec<i64> = {
+                let mut stmt = tx
+                    .prepare("SELECT id FROM knowledge_topics ORDER BY id")
+                    .map_err(|_| StandaloneError::RestoreFailed)?;
+                let rows = stmt
+                    .query_map([], |row| row.get(0))
+                    .map_err(|_| StandaloneError::RestoreFailed)?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| StandaloneError::RestoreFailed)?
+            };
+            let final_relations: Vec<(i64, i64)> = {
+                let mut stmt = tx
+                    .prepare("SELECT parent_id, child_id FROM knowledge_topic_relations ORDER BY id")
+                    .map_err(|_| StandaloneError::RestoreFailed)?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(|_| StandaloneError::RestoreFailed)?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| StandaloneError::RestoreFailed)?
+            };
+            validate_paths(final_topics.into_iter(), final_relations.into_iter())
+                .map_err(|_| StandaloneError::InvalidArchive)?;
+        }
+        _ => return Err(StandaloneError::InvalidArchive),
     }
-    let final_topics: Vec<i64> = {
-        let mut stmt = tx
-            .prepare("SELECT id FROM knowledge_topics ORDER BY id")
-            .map_err(|_| StandaloneError::RestoreFailed)?;
-        let rows = stmt
-            .query_map([], |row| row.get(0))
-            .map_err(|_| StandaloneError::RestoreFailed)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|_| StandaloneError::RestoreFailed)?
-    };
-    let final_relations: Vec<(i64, i64)> = {
-        let mut stmt = tx
-            .prepare("SELECT parent_id, child_id FROM knowledge_topic_relations ORDER BY id")
-            .map_err(|_| StandaloneError::RestoreFailed)?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|_| StandaloneError::RestoreFailed)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|_| StandaloneError::RestoreFailed)?
-    };
-    validate_paths(final_topics.into_iter(), final_relations.into_iter())
-        .map_err(|_| StandaloneError::InvalidArchive)?;
 
     let mut extraction_map: HashMap<i64, i64> = HashMap::new();
     let mut extraction_pipeline: HashMap<i64, i64> = HashMap::new();
@@ -1141,10 +1201,11 @@ pub fn import(
             return Err(StandaloneError::InvalidArchive);
         }
         let passages = serde_json::to_string(&link.passages).map_err(|_| StandaloneError::RestoreFailed)?;
+        let matched = link.matched.unwrap_or(true);
         tx.execute(
             "INSERT INTO knowledge_topic_pipeline \
-             (topic_id, pipeline_id, extraction_id, intent, passages, decision, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+             (topic_id, pipeline_id, extraction_id, intent, passages, decision, matched, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
             rusqlite::params![
                 topic_id,
                 pipeline_id,
@@ -1152,6 +1213,7 @@ pub fn import(
                 link.intent,
                 passages,
                 link.decision,
+                matched,
                 now
             ],
         )
@@ -1166,12 +1228,27 @@ pub fn import(
             return Err(StandaloneError::InvalidArchive);
         }
         let content = serde_json::to_string(&chapter.content).map_err(|_| StandaloneError::RestoreFailed)?;
-        let title = (chapter.kind == "lesson").then_some(chapter.objective.as_str());
+        let title = if version == 3 {
+            chapter.title.clone()
+        } else {
+            (chapter.kind == "lesson").then(|| chapter.objective.clone())
+        };
+        let authorship = if version == 3 {
+            chapter.authorship.clone().ok_or(StandaloneError::InvalidArchive)?
+        } else {
+            "generated".to_string()
+        };
+        let archived_at = if version == 3 {
+            chapter.archived_at.clone()
+        } else {
+            None
+        };
+        let edited_at = if version == 3 { chapter.edited_at.clone() } else { None };
         tx.execute(
             "INSERT INTO knowledge_chapters \
              (topic_id, kind, objective, objective_key, state, attempt, started_at, content, model, generated_at, \
-              title, authorship, revision, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, 'ready', 1, NULL, ?5, ?6, ?7, ?8, 'generated', 1, ?9, ?10)",
+              title, authorship, revision, archived_at, edited_at, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, 'ready', 1, NULL, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13)",
             rusqlite::params![
                 topic_id,
                 chapter.kind,
@@ -1185,12 +1262,205 @@ pub fn import(
                     .map(timestamp_value)
                     .unwrap_or(Value::Null),
                 title,
+                authorship,
+                archived_at,
+                edited_at,
                 timestamp_value(&chapter.created_at),
                 timestamp_value(&chapter.updated_at)
             ],
         )
         .map_err(|_| StandaloneError::RestoreFailed)?;
     }
+    Ok(())
+}
+
+type SeededResource = (String, String, String, Value, Value);
+type SeededResources = HashMap<String, Vec<SeededResource>>;
+
+fn capture_seeded_resources(tx: &Transaction<'_>) -> Result<SeededResources, StandaloneError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT t.seed_key, r.kind, r.title, r.url, r.created_at, r.updated_at \
+             FROM knowledge_resources r JOIN knowledge_topics t ON t.id = r.topic_id \
+             WHERE t.seed_key IS NOT NULL ORDER BY t.seed_key, r.id",
+        )
+        .map_err(|_| StandaloneError::RestoreFailed)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Value>(4)?,
+                row.get::<_, Value>(5)?,
+            ))
+        })
+        .map_err(|_| StandaloneError::RestoreFailed)?;
+    let mut resources: SeededResources = HashMap::new();
+    for row in rows {
+        let (seed_key, kind, title, url, created_at, updated_at) = row.map_err(|_| StandaloneError::RestoreFailed)?;
+        resources
+            .entry(seed_key)
+            .or_default()
+            .push((kind, title, url, created_at, updated_at));
+    }
+    Ok(resources)
+}
+
+fn import_managed_catalog(
+    tx: &Transaction<'_>,
+    vault: &KnowledgeRecords,
+    now: i64,
+    topic_map: &mut HashMap<i64, i64>,
+    topic_status: &mut HashMap<i64, String>,
+) -> Result<(), StandaloneError> {
+    let categories = vault.categories.as_ref().ok_or(StandaloneError::InvalidArchive)?;
+    let fallback_archive = vault.fallback_category_id.ok_or(StandaloneError::InvalidArchive)?;
+    let seeded_resources = capture_seeded_resources(tx)?;
+
+    // Only the staged Vault is replaced; pipelines, scans, profiles and
+    // staging owner/security rows stay. Clear in foreign-key dependency order.
+    for table in [
+        "knowledge_chapters",
+        "knowledge_topic_pipeline",
+        "knowledge_extractions",
+        "knowledge_resources",
+        "knowledge_topic_relations",
+        "knowledge_topic_aliases",
+        "knowledge_catalog_state",
+        "knowledge_topics",
+        "knowledge_categories",
+    ] {
+        tx.execute(&format!("DELETE FROM {table}"), [])
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+    }
+
+    let mut category_map: HashMap<i64, i64> = HashMap::new();
+    let mut category_names: HashMap<String, i64> = HashMap::new();
+    for category in categories {
+        tx.execute(
+            "INSERT INTO knowledge_categories (name, key, source_label, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            rusqlite::params![category.name, key(&category.name), category.source_label, now],
+        )
+        .map_err(|_| StandaloneError::RestoreFailed)?;
+        let id = tx.last_insert_rowid();
+        category_map.insert(category.id, id);
+        category_names.insert(category.name.clone(), id);
+    }
+    let fallback = *category_map
+        .get(&fallback_archive)
+        .ok_or(StandaloneError::InvalidArchive)?;
+    // Catalog revision and reindex cursors are local counters, reset on restore.
+    tx.execute(
+        "INSERT INTO knowledge_catalog_state \
+         (id, fallback_category_id, revision, run_id, after_id, through_id, run_revision) \
+         VALUES (1, ?1, 1, 0, 0, NULL, NULL)",
+        [fallback],
+    )
+    .map_err(|_| StandaloneError::RestoreFailed)?;
+
+    for topic in &vault.topics {
+        let category_id = *category_names
+            .get(&topic.category)
+            .ok_or(StandaloneError::InvalidArchive)?;
+        let settings = topic.settings.as_ref().ok_or(StandaloneError::InvalidArchive)?;
+        tx.execute(
+            "INSERT INTO knowledge_topics \
+             (name, category_id, status, seed_key, archived_at, recognize_versions, professional, \
+              case_sensitive, require_review, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+            rusqlite::params![
+                topic.name,
+                category_id,
+                topic.status,
+                settings.seed_key,
+                settings.archived_at,
+                settings.recognize_versions,
+                settings.professional,
+                settings.case_sensitive,
+                settings.require_review,
+                now
+            ],
+        )
+        .map_err(|_| StandaloneError::RestoreFailed)?;
+        let id = tx.last_insert_rowid();
+        topic_map.insert(topic.id, id);
+        topic_status.insert(id, topic.status.clone());
+        if let Some(seed_key) = settings.seed_key.as_deref()
+            && let Some(resources) = seeded_resources.get(seed_key)
+        {
+            for (kind, title, url, created_at, updated_at) in resources {
+                tx.execute(
+                    "INSERT INTO knowledge_resources \
+                     (topic_id, kind, title, url, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![id, kind, title, url, created_at, updated_at],
+                )
+                .map_err(|_| StandaloneError::RestoreFailed)?;
+            }
+        }
+    }
+
+    for alias in &vault.aliases {
+        let topic_id = *topic_map.get(&alias.topic_id).ok_or(StandaloneError::InvalidArchive)?;
+        if alias.key.is_empty() || key(&alias.spelling) != alias.key {
+            return Err(StandaloneError::InvalidArchive);
+        }
+        tx.execute(
+            "INSERT INTO knowledge_topic_aliases (key, topic_id, spelling, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            rusqlite::params![alias.key, topic_id, alias.spelling, now],
+        )
+        .map_err(|_| StandaloneError::RestoreFailed)?;
+    }
+
+    for relation in &vault.relations {
+        if relation.position < 0 {
+            return Err(StandaloneError::InvalidArchive);
+        }
+        let parent = *topic_map
+            .get(&relation.parent_id)
+            .ok_or(StandaloneError::InvalidArchive)?;
+        let child = *topic_map
+            .get(&relation.child_id)
+            .ok_or(StandaloneError::InvalidArchive)?;
+        if topic_status.get(&parent).map(String::as_str) != Some("accepted")
+            || topic_status.get(&child).map(String::as_str) != Some("accepted")
+        {
+            return Err(StandaloneError::InvalidArchive);
+        }
+        tx.execute(
+            "INSERT INTO knowledge_topic_relations (parent_id, child_id, position, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            rusqlite::params![parent, child, relation.position, now],
+        )
+        .map_err(|_| StandaloneError::RestoreFailed)?;
+    }
+
+    let final_topics: Vec<i64> = {
+        let mut stmt = tx
+            .prepare("SELECT id FROM knowledge_topics ORDER BY id")
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StandaloneError::RestoreFailed)?
+    };
+    let final_relations: Vec<(i64, i64)> = {
+        let mut stmt = tx
+            .prepare("SELECT parent_id, child_id FROM knowledge_topic_relations ORDER BY id")
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StandaloneError::RestoreFailed)?
+    };
+    validate_paths(final_topics.into_iter(), final_relations.into_iter())
+        .map_err(|_| StandaloneError::InvalidArchive)?;
     Ok(())
 }
 

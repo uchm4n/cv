@@ -289,7 +289,17 @@ fn write_archive(
         .iter()
         .filter(|(entry_name, _)| entry_name.starts_with("files/documents/"))
         .count() as u64;
-    let version = if records.knowledge.is_some() { 2 } else { 1 };
+    let version = if records
+        .knowledge
+        .as_ref()
+        .is_some_and(|vault| vault.categories.is_some())
+    {
+        3
+    } else if records.knowledge.is_some() {
+        2
+    } else {
+        1
+    };
     let knowledge = records.knowledge.as_ref().map(|vault| KnowledgeCounts {
         topics: vault.topics.len() as u64,
         aliases: vault.aliases.len() as u64,
@@ -972,13 +982,16 @@ fn knowledge_archive_validation() -> Result<(), Box<dyn std::error::Error>> {
     assert!(knowledge::validate(&v1, 1)?.is_none());
     assert!(knowledge::validate(&v1, 2).is_err(), "v2 requires a Vault block");
     assert!(knowledge::validate(&records, 0).is_err(), "unknown version rejected");
-    assert!(knowledge::validate(&records, 3).is_err(), "unknown version rejected");
+    assert!(knowledge::validate(&records, 4).is_err(), "unknown version rejected");
 
     // v1 serialization stays byte-shaped like before: optional Vault keys are omitted.
     let v1_json = serde_json::to_value(&v1)?;
     assert!(v1_json.get("knowledge").is_none());
     let v2_json = serde_json::to_value(&records)?;
     assert!(v2_json.get("knowledge").is_some());
+    let v3 = valid_v3_records();
+    let v3_counts = knowledge::validate(&v3, 3)?.expect("v3 knowledge counts");
+    assert_eq!(v3_counts.categories, Some(2));
     let counts_json = serde_json::to_value(Counts {
         knowledge: None,
         ..Counts::default()
@@ -988,6 +1001,12 @@ fn knowledge_archive_validation() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let v1_archive = write_archive(dir.path(), "v1.zip", &v1, &ok_files(), |_| {});
     assert_eq!(restore::inspect(&v1_archive)?.version, 1);
+    let v3_archive = write_archive(dir.path(), "v3.zip", &v3, &ok_files(), |_| {});
+    assert_eq!(
+        restore::inspect(&v3_archive)?.version,
+        3,
+        "valid v3 archive transport is accepted"
+    );
 
     // Version pairing also holds through the archive inspection path.
     let mut v1_with_vault = valid_records();
@@ -3099,13 +3118,13 @@ fn effective_votes(db: &Path) -> Vec<(String, String, i64)> {
     rows.collect::<Result<Vec<_>, _>>().expect("votes collect")
 }
 
-type LogicalLink = (String, String, String, Option<String>, Vec<Passage>);
+type LogicalLink = (String, String, String, Option<String>, Vec<Passage>, bool);
 
 fn logical_links(db: &Path) -> Vec<LogicalLink> {
     let conn = dest_open(db);
     let mut stmt = conn
         .prepare(
-            "SELECT t.name, p.url, l.intent, l.decision, l.passages \
+            "SELECT t.name, p.url, l.intent, l.decision, l.passages, l.matched \
              FROM knowledge_topic_pipeline l \
              JOIN knowledge_topics t ON t.id = l.topic_id \
              JOIN knowledge_extractions e ON e.id = l.extraction_id \
@@ -3123,37 +3142,45 @@ fn logical_links(db: &Path) -> Vec<LogicalLink> {
                 row.get::<_, String>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)? != 0,
             ))
         })
         .expect("links rows");
     rows.collect::<Result<Vec<_>, _>>()
         .expect("links collect")
         .into_iter()
-        .map(|(topic, url, intent, decision, passages)| {
+        .map(|(topic, url, intent, decision, passages, matched)| {
             let passages: Vec<Passage> = serde_json::from_str(&passages).expect("passages parse");
-            (topic, url, intent, decision, passages)
+            (topic, url, intent, decision, passages, matched)
         })
         .collect()
 }
 
-type ReadyChapter = (
-    String,
-    String,
-    String,
-    String,
-    serde_json::Value,
-    String,
-    String,
-    String,
-    String,
-);
+#[derive(Debug, PartialEq, Eq)]
+struct ReadyChapter {
+    topic: String,
+    kind: String,
+    objective: String,
+    objective_key: String,
+    content: serde_json::Value,
+    model: Option<String>,
+    generated_at: Option<String>,
+    created_at: String,
+    updated_at: String,
+    authorship: String,
+    title: Option<String>,
+    archived_at: Option<String>,
+    edited_at: Option<String>,
+}
 
 fn ready_chapters(db: &Path) -> Vec<ReadyChapter> {
     let conn = dest_open(db);
     let mut stmt = conn
         .prepare(
-            "SELECT t.name, c.kind, c.objective, c.objective_key, c.content, c.model, c.generated_at, \
-                    c.created_at, c.updated_at \
+            "SELECT t.name, c.kind, c.objective, c.objective_key, CAST(c.content AS TEXT), \
+                    CAST(c.model AS TEXT), CAST(c.generated_at AS TEXT), CAST(c.created_at AS TEXT), \
+                    CAST(c.updated_at AS TEXT), c.authorship, CAST(c.title AS TEXT), \
+                    CAST(c.archived_at AS TEXT), CAST(c.edited_at AS TEXT) \
              FROM knowledge_chapters c JOIN knowledge_topics t ON t.id = c.topic_id \
              WHERE c.state = 'ready' ORDER BY t.name, c.kind, c.objective_key",
         )
@@ -3170,6 +3197,10 @@ fn ready_chapters(db: &Path) -> Vec<ReadyChapter> {
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, Option<String>>(7)?,
                 row.get::<_, Option<String>>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?,
             ))
         })
         .expect("chapters rows");
@@ -3177,23 +3208,248 @@ fn ready_chapters(db: &Path) -> Vec<ReadyChapter> {
         .expect("chapters collect")
         .into_iter()
         .map(
-            |(topic, kind, objective, key, content, model, generated, created, updated)| {
+            |(
+                topic,
+                kind,
+                objective,
+                key,
+                content,
+                model,
+                generated,
+                created,
+                updated,
+                authorship,
+                title,
+                archived,
+                edited,
+            )| {
                 let content: serde_json::Value =
                     serde_json::from_str(&content.expect("ready content")).expect("content json");
-                (
+                ReadyChapter {
                     topic,
                     kind,
                     objective,
-                    key,
+                    objective_key: key,
                     content,
-                    model.expect("ready model"),
-                    generated.expect("ready generated"),
-                    created.expect("ready created"),
-                    updated.expect("ready updated"),
-                )
+                    model,
+                    generated_at: generated,
+                    created_at: created.expect("ready created"),
+                    updated_at: updated.expect("ready updated"),
+                    authorship,
+                    title,
+                    archived_at: archived,
+                    edited_at: edited,
+                }
             },
         )
         .collect()
+}
+
+fn sorted_catalog_rows(mut rows: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    rows.sort_by_key(serde_json::Value::to_string);
+    rows
+}
+
+fn logical_catalog_from_records(records: &Records) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    let vault = records.knowledge.as_ref().ok_or("missing vault block")?;
+    let categories = vault.categories.as_ref().ok_or("missing categories")?;
+    let fallback = vault.fallback_category_id.ok_or("missing fallback")?;
+    let topic_names: HashMap<i64, String> = vault
+        .topics
+        .iter()
+        .map(|topic| (topic.id, topic.name.clone()))
+        .collect();
+    let mut rows = Vec::new();
+    for category in categories {
+        rows.push(serde_json::json!({
+            "kind": "category",
+            "name": category.name,
+            "source_label": category.source_label,
+            "fallback": category.id == fallback,
+        }));
+    }
+    for topic in &vault.topics {
+        let settings = topic.settings.as_ref().ok_or("missing topic settings")?;
+        rows.push(serde_json::json!({
+            "kind": "topic",
+            "name": topic.name,
+            "category": topic.category,
+            "status": topic.status,
+            "seed_key": settings.seed_key,
+            "recognize_versions": settings.recognize_versions,
+            "professional": settings.professional,
+            "case_sensitive": settings.case_sensitive,
+            "require_review": settings.require_review,
+            "archived_at": settings.archived_at,
+        }));
+    }
+    for alias in &vault.aliases {
+        rows.push(serde_json::json!({
+            "kind": "alias",
+            "topic": topic_names.get(&alias.topic_id).ok_or("dangling alias owner")?,
+            "key": alias.key,
+            "spelling": alias.spelling,
+        }));
+    }
+    for relation in &vault.relations {
+        rows.push(serde_json::json!({
+            "kind": "relation",
+            "parent": topic_names.get(&relation.parent_id).ok_or("dangling relation parent")?,
+            "child": topic_names.get(&relation.child_id).ok_or("dangling relation child")?,
+            "position": relation.position,
+        }));
+    }
+    for chapter in &vault.chapters {
+        rows.push(serde_json::json!({
+            "kind": "chapter",
+            "topic": topic_names.get(&chapter.topic_id).ok_or("dangling chapter topic")?,
+            "chapter_kind": chapter.kind,
+            "objective": chapter.objective,
+            "objective_key": chapter.objective_key,
+            "content": serde_json::to_value(&chapter.content)?,
+            "model": chapter.model,
+            "generated_at": chapter.generated_at,
+            "created_at": chapter.created_at,
+            "updated_at": chapter.updated_at,
+            "authorship": chapter.authorship,
+            "title": chapter.title,
+            "archived_at": chapter.archived_at,
+            "edited_at": chapter.edited_at,
+        }));
+    }
+    Ok(sorted_catalog_rows(rows))
+}
+
+fn logical_catalog_from_db(db: &Path) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    let conn = dest_open(db);
+    let fallback: i64 = conn.query_row(
+        "SELECT fallback_category_id FROM knowledge_catalog_state WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let mut rows = Vec::new();
+    {
+        let mut stmt = conn.prepare("SELECT id, name, source_label FROM knowledge_categories ORDER BY id")?;
+        let mut query = stmt.query([])?;
+        while let Some(row) = query.next()? {
+            let id: i64 = row.get(0)?;
+            let name: String = row.get(1)?;
+            let source_label: Option<String> = row.get(2)?;
+            rows.push(serde_json::json!({
+                "kind": "category",
+                "name": name,
+                "source_label": source_label,
+                "fallback": id == fallback,
+            }));
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT t.name, c.name, t.status, t.seed_key, t.recognize_versions, t.professional, \
+                    t.case_sensitive, t.require_review, t.archived_at \
+             FROM knowledge_topics t JOIN knowledge_categories c ON c.id = t.category_id ORDER BY t.id",
+        )?;
+        let mut query = stmt.query([])?;
+        while let Some(row) = query.next()? {
+            rows.push(serde_json::json!({
+                "kind": "topic",
+                "name": row.get::<_, String>(0)?,
+                "category": row.get::<_, String>(1)?,
+                "status": row.get::<_, String>(2)?,
+                "seed_key": row.get::<_, Option<String>>(3)?,
+                "recognize_versions": row.get::<_, i64>(4)? != 0,
+                "professional": row.get::<_, i64>(5)? != 0,
+                "case_sensitive": row.get::<_, i64>(6)? != 0,
+                "require_review": row.get::<_, i64>(7)? != 0,
+                "archived_at": row.get::<_, Option<String>>(8)?,
+            }));
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT t.name, a.key, a.spelling \
+             FROM knowledge_topic_aliases a JOIN knowledge_topics t ON t.id = a.topic_id ORDER BY a.id",
+        )?;
+        let mut query = stmt.query([])?;
+        while let Some(row) = query.next()? {
+            rows.push(serde_json::json!({
+                "kind": "alias",
+                "topic": row.get::<_, String>(0)?,
+                "key": row.get::<_, String>(1)?,
+                "spelling": row.get::<_, String>(2)?,
+            }));
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT p.name, c.name, r.position \
+             FROM knowledge_topic_relations r \
+             JOIN knowledge_topics p ON p.id = r.parent_id \
+             JOIN knowledge_topics c ON c.id = r.child_id ORDER BY r.id",
+        )?;
+        let mut query = stmt.query([])?;
+        while let Some(row) = query.next()? {
+            rows.push(serde_json::json!({
+                "kind": "relation",
+                "parent": row.get::<_, String>(0)?,
+                "child": row.get::<_, String>(1)?,
+                "position": row.get::<_, i64>(2)?,
+            }));
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT t.name, c.kind, c.objective, c.objective_key, CAST(c.content AS TEXT), \
+                    CAST(c.model AS TEXT), CAST(c.generated_at AS TEXT), CAST(c.created_at AS TEXT), \
+                    CAST(c.updated_at AS TEXT), c.authorship, CAST(c.title AS TEXT), \
+                    CAST(c.archived_at AS TEXT), CAST(c.edited_at AS TEXT) \
+             FROM knowledge_chapters c JOIN knowledge_topics t ON t.id = c.topic_id ORDER BY c.id",
+        )?;
+        let mut query = stmt.query([])?;
+        while let Some(row) = query.next()? {
+            let content_raw: Option<String> = row.get(4)?;
+            let content: serde_json::Value = serde_json::from_str(&content_raw.ok_or("missing chapter content")?)?;
+            rows.push(serde_json::json!({
+                "kind": "chapter",
+                "topic": row.get::<_, String>(0)?,
+                "chapter_kind": row.get::<_, String>(1)?,
+                "objective": row.get::<_, String>(2)?,
+                "objective_key": row.get::<_, String>(3)?,
+                "content": content,
+                "model": row.get::<_, Option<String>>(5)?,
+                "generated_at": row.get::<_, Option<String>>(6)?,
+                "created_at": row.get::<_, String>(7)?,
+                "updated_at": row.get::<_, String>(8)?,
+                "authorship": row.get::<_, String>(9)?,
+                "title": row.get::<_, Option<String>>(10)?,
+                "archived_at": row.get::<_, Option<String>>(11)?,
+                "edited_at": row.get::<_, Option<String>>(12)?,
+            }));
+        }
+    }
+    Ok(sorted_catalog_rows(rows))
+}
+
+type SeededResourceRow = (String, String, String, String);
+
+fn seeded_resources(db: &Path) -> Result<Vec<SeededResourceRow>, Box<dyn std::error::Error>> {
+    let conn = dest_open(db);
+    let mut stmt = conn.prepare(
+        "SELECT t.seed_key, r.kind, r.title, r.url \
+         FROM knowledge_resources r JOIN knowledge_topics t ON t.id = r.topic_id \
+         WHERE t.seed_key IS NOT NULL ORDER BY t.seed_key, r.url",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 fn fixture_job(title: &str, company: &str, description: &str) -> (JobPayload, serde_json::Value) {
@@ -3285,6 +3541,7 @@ fn insert_knowledge_link(
 }
 
 /// The knowledge_topics shape that [`seed_source_knowledge_graph`] writes into.
+#[derive(Clone, Copy)]
 enum VaultShape {
     /// The pre-management schema with a topic `category` text column.
     Legacy,
@@ -3547,24 +3804,55 @@ fn seed_source_knowledge_graph(
         solution: "fn borrow(value: &str) {}".into(),
     });
     let follow_up = "Follow up on lifetimes";
-    conn.execute(
-        "INSERT INTO knowledge_chapters \
-         (id, topic_id, kind, objective, objective_key, state, attempt, started_at, content, model, generated_at, created_at, updated_at) \
-         VALUES \
-         (9001, ?1, 'outline', '', '', 'ready', 1, NULL, ?2, 'fixture-model', '2026-01-08 00:00:00', '2026-01-08 00:00:00', '2026-01-08 00:00:00'), \
-         (9002, ?1, 'lesson', ?3, ?4, 'ready', 1, NULL, ?5, 'fixture-model', '2026-01-09 00:00:00', '2026-01-09 00:00:00', '2026-01-09 00:00:00'), \
-         (9003, ?1, 'lesson', 'Pending claim', ?6, 'pending', 1, '2026-01-10 00:00:00', NULL, NULL, NULL, '2026-01-10 00:00:00', '2026-01-10 00:00:00'), \
-         (9004, ?1, 'lesson', 'Failed claim', ?7, 'failed', 2, '2026-01-11 00:00:00', NULL, NULL, NULL, '2026-01-11 00:00:00', '2026-01-11 00:00:00')",
-        rusqlite::params![
-            rust,
-            serde_json::to_string(&outline)?,
-            follow_up,
-            key(follow_up),
-            serde_json::to_string(&lesson)?,
-            key("Pending claim"),
-            key("Failed claim")
-        ],
-    )?;
+    let outline_json = serde_json::to_string(&outline)?;
+    let lesson_json = serde_json::to_string(&lesson)?;
+    match shape {
+        VaultShape::Legacy => {
+            conn.execute(
+                "INSERT INTO knowledge_chapters \
+                 (id, topic_id, kind, objective, objective_key, state, attempt, started_at, content, model, generated_at, created_at, updated_at) \
+                 VALUES \
+                 (9001, ?1, 'outline', '', '', 'ready', 1, NULL, ?2, 'fixture-model', '2026-01-08 00:00:00', '2026-01-08 00:00:00', '2026-01-08 00:00:00'), \
+                 (9002, ?1, 'lesson', ?3, ?4, 'ready', 1, NULL, ?5, 'fixture-model', '2026-01-09 00:00:00', '2026-01-09 00:00:00', '2026-01-09 00:00:00'), \
+                 (9003, ?1, 'lesson', 'Pending claim', ?6, 'pending', 1, '2026-01-10 00:00:00', NULL, NULL, NULL, '2026-01-10 00:00:00', '2026-01-10 00:00:00'), \
+                 (9004, ?1, 'lesson', 'Failed claim', ?7, 'failed', 2, '2026-01-11 00:00:00', NULL, NULL, NULL, '2026-01-11 00:00:00', '2026-01-11 00:00:00')",
+                rusqlite::params![
+                    rust,
+                    outline_json,
+                    follow_up,
+                    key(follow_up),
+                    lesson_json,
+                    key("Pending claim"),
+                    key("Failed claim")
+                ],
+            )?;
+        }
+        VaultShape::Managed => {
+            conn.execute(
+                "INSERT INTO knowledge_chapters \
+                 (id, topic_id, kind, objective, objective_key, state, attempt, started_at, content, model, generated_at, \
+                  created_at, updated_at, title, authorship, revision) \
+                 VALUES \
+                 (9001, ?1, 'outline', '', '', 'ready', 1, NULL, ?2, 'fixture-model', '2026-01-08 00:00:00', \
+                  '2026-01-08 00:00:00', '2026-01-08 00:00:00', NULL, 'generated', 1), \
+                 (9002, ?1, 'lesson', ?3, ?4, 'ready', 1, NULL, ?5, 'fixture-model', '2026-01-09 00:00:00', \
+                  '2026-01-09 00:00:00', '2026-01-09 00:00:00', ?3, 'generated', 1), \
+                 (9003, ?1, 'lesson', 'Pending claim', ?6, 'pending', 1, '2026-01-10 00:00:00', NULL, NULL, NULL, \
+                  '2026-01-10 00:00:00', '2026-01-10 00:00:00', NULL, 'generated', 1), \
+                 (9004, ?1, 'lesson', 'Failed claim', ?7, 'failed', 2, '2026-01-11 00:00:00', NULL, NULL, NULL, \
+                  '2026-01-11 00:00:00', '2026-01-11 00:00:00', NULL, 'generated', 1)",
+                rusqlite::params![
+                    rust,
+                    outline_json,
+                    follow_up,
+                    key(follow_up),
+                    lesson_json,
+                    key("Pending claim"),
+                    key("Failed claim")
+                ],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -3589,6 +3877,202 @@ fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn st
     drop(conn);
 
     let destination = dir.join("exports").join("cv-workspace-knowledge.zip");
+    std::fs::create_dir_all(destination.parent().expect("export parent"))?;
+    backup::export(&paths, &destination)?;
+    Ok((destination, paths.database))
+}
+
+/// Builds a genuinely managed v3 source workspace: renamed and released
+/// built-in spelling, custom replacement subject, deleted built-in, renamed
+/// fallback, empty custom category, archived subject and lesson, dormant
+/// decision, edited and manual lessons, an unfinished reindex and enabled
+/// scheduling.
+fn source_v3_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+    let home = dir.join("source-v3");
+    let roots = Roots {
+        config: home.join("config"),
+        data: home.join("data"),
+        cache: home.join("cache"),
+        logs: home.join("logs"),
+    };
+    let paths = Paths::resolve(&roots, &Settings::default())?;
+    app::standalone::settings::ensure_installation(&paths.config)?;
+    let child = dest_child(&paths);
+    database::initialize(&paths, &child)?;
+    for folder in [&paths.documents, &paths.media] {
+        std::fs::create_dir_all(folder)?;
+    }
+    let mut settings = Settings::load(&paths.config)?;
+    settings.scheduled_scans = true;
+    settings.write(&paths.config, settings.revision)?;
+
+    let conn = dest_open(&paths.database);
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    seed_source_knowledge_graph(&conn, VaultShape::Managed)?;
+
+    conn.execute(
+        "INSERT INTO scan_sources (user_id, url, enabled, kind, needs_browser, scan_interval_seconds, \
+         next_fetch_at, fetching_since, created_at, updated_at) \
+         VALUES (1, 'https://jobs.example/v3-feed', 1, 'json', 0, 900, '2026-01-04 00:00:00', NULL, \
+         '2026-01-03 00:00:00', '2026-01-03 00:00:00')",
+        [],
+    )?;
+
+    // Rename the fallback and add an empty custom category.
+    conn.execute(
+        "UPDATE knowledge_categories SET name = 'General', key = 'general' WHERE name = 'Other'",
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO knowledge_categories (name, key, source_label, created_at, updated_at) \
+         VALUES ('Data and AI', 'data and ai', NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [],
+    )?;
+    let languages: i64 = conn.query_row(
+        "SELECT id FROM knowledge_categories WHERE name = 'Languages'",
+        [],
+        |row| row.get(0),
+    )?;
+
+    // Rename the built-in subject and release its old canonical spelling.
+    let rust: i64 = conn.query_row("SELECT id FROM knowledge_topics WHERE seed_key = 'rust'", [], |row| {
+        row.get(0)
+    })?;
+    conn.execute(
+        "UPDATE knowledge_topics SET name = 'Rust systems' WHERE id = ?1",
+        [rust],
+    )?;
+    conn.execute(
+        "DELETE FROM knowledge_topic_aliases WHERE topic_id = ?1 AND key = 'rust'",
+        [rust],
+    )?;
+    conn.execute(
+        "INSERT INTO knowledge_topic_aliases (key, topic_id, spelling, created_at, updated_at) \
+         VALUES ('rust systems', ?1, 'Rust systems', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [rust],
+    )?;
+
+    // Create a custom subject owning the released spelling.
+    conn.execute(
+        "INSERT INTO knowledge_topics (name, category_id, status, seed_key, recognize_versions, \
+         professional, case_sensitive, require_review, created_at, updated_at) \
+         VALUES ('Rust', ?1, 'accepted', NULL, 1, 1, 1, 1, '2026-01-02 00:00:00', '2026-01-02 00:00:00')",
+        [languages],
+    )?;
+    let custom_rust = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO knowledge_topic_aliases (key, topic_id, spelling, created_at, updated_at) \
+         VALUES ('rust', ?1, 'Rust', '2026-01-02 00:00:00', '2026-01-02 00:00:00')",
+        [custom_rust],
+    )?;
+
+    // Delete a different built-in subject (Go) and its owned rows.
+    conn.execute("DELETE FROM knowledge_topics WHERE seed_key = 'go'", [])?;
+
+    // Archive a subject and keep an accepted relation pointing at it.
+    let kubernetes: i64 = conn.query_row(
+        "SELECT id FROM knowledge_topics WHERE seed_key = 'kubernetes'",
+        [],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "UPDATE knowledge_topics SET archived_at = '2026-01-12 00:00:00' WHERE id = ?1",
+        [kubernetes],
+    )?;
+    let next_position: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(position), -1) + 1 FROM knowledge_topic_relations WHERE parent_id = ?1",
+        [rust],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO knowledge_topic_relations (parent_id, child_id, position, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        rusqlite::params![rust, kubernetes, next_position],
+    )?;
+
+    // Dormant decision on an existing link.
+    conn.execute(
+        "UPDATE knowledge_topic_pipeline SET matched = 0, decision = 'excluded' \
+         WHERE topic_id = ?1 AND pipeline_id = 100",
+        [rust],
+    )?;
+
+    // Edit a generated lesson.
+    let edited = Content::Lesson(Lesson {
+        explanation: "Edited explanation of lifetimes.".into(),
+        examples: vec![Example {
+            explanation: "A borrowed value.".into(),
+            code: Some("let value = 1;".into()),
+        }],
+        exercise: "Explain borrowing.".into(),
+        solution: "A borrow references live data.".into(),
+    });
+    conn.execute(
+        "UPDATE knowledge_chapters SET authorship = 'edited', edited_at = '2026-01-14 00:00:00', \
+         title = 'Lifetimes in practice', content = ?1 WHERE id = 9002",
+        [serde_json::to_string(&edited)?],
+    )?;
+
+    // Manual lesson preserving indented code.
+    let manual = Content::Lesson(Lesson {
+        explanation: "Write a manual example.".into(),
+        examples: vec![Example {
+            explanation: "Indented code.".into(),
+            code: Some("fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}".into()),
+        }],
+        exercise: "Write it.".into(),
+        solution: "Done.".into(),
+    });
+    conn.execute(
+        "INSERT INTO knowledge_chapters \
+         (topic_id, kind, objective, objective_key, state, attempt, started_at, content, model, \
+          generated_at, title, authorship, revision, archived_at, edited_at, created_at, updated_at) \
+         VALUES (?1, 'lesson', 'Manual indentation', ?2, 'ready', 1, NULL, ?3, NULL, NULL, \
+                 'Manual indentation', 'manual', 4, NULL, NULL, '2026-01-15 00:00:00', '2026-01-15 00:00:00')",
+        rusqlite::params![rust, key("Manual indentation"), serde_json::to_string(&manual)?],
+    )?;
+
+    // Separately archived lesson on an active subject.
+    let archived = Content::Lesson(Lesson {
+        explanation: "Archived lesson.".into(),
+        examples: vec![Example {
+            explanation: "Example.".into(),
+            code: None,
+        }],
+        exercise: "Exercise.".into(),
+        solution: "Solution.".into(),
+    });
+    conn.execute(
+        "INSERT INTO knowledge_chapters \
+         (topic_id, kind, objective, objective_key, state, attempt, started_at, content, model, \
+          generated_at, title, authorship, revision, archived_at, edited_at, created_at, updated_at) \
+         VALUES (?1, 'lesson', 'Archived lifetimes', ?2, 'ready', 1, NULL, ?3, 'fixture-model', \
+                 '2026-01-16 00:00:00', 'Archived lifetimes', 'generated', 1, '2026-01-17 00:00:00', \
+                 NULL, '2026-01-16 00:00:00', '2026-01-17 00:00:00')",
+        rusqlite::params![rust, key("Archived lifetimes"), serde_json::to_string(&archived)?],
+    )?;
+
+    // A non-seeded subject carries a custom resource that must not travel;
+    // v3 restores only trusted resources by stable seed identity.
+    let php: i64 = conn.query_row("SELECT id FROM knowledge_topics WHERE name = 'PHP'", [], |row| {
+        row.get(0)
+    })?;
+    conn.execute(
+        "INSERT INTO knowledge_resources (topic_id, kind, title, url, created_at, updated_at) \
+         VALUES (?1, 'Book', 'Untrusted custom resource', 'https://doc.rust-lang.org/book/', \
+                 '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [php],
+    )?;
+
+    // Leave a paused/unfinished reindex cursor in the local catalog state.
+    conn.execute(
+        "UPDATE knowledge_catalog_state SET revision = 7, run_id = 3, after_id = 5, \
+         through_id = NULL, run_revision = 7 WHERE id = 1",
+        [],
+    )?;
+    drop(conn);
+
+    let destination = dir.join("exports").join("cv-workspace-v3.zip");
     std::fs::create_dir_all(destination.parent().expect("export parent"))?;
     backup::export(&paths, &destination)?;
     Ok((destination, paths.database))
@@ -3928,14 +4412,15 @@ fn knowledge_workspace_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(scalar_i64(&source_db, "SELECT COUNT(*) FROM knowledge_extractions"), 5);
 
     let (manifest, archive_records, _records_json, manifest_json) = read_archive_parts(&archive);
-    assert_eq!(manifest.version, 2);
+    assert_eq!(manifest.version, 3);
     assert_eq!(manifest.format, "cv.workspace");
     assert!(
         manifest_json["counts"].get("knowledge").is_some(),
-        "v2 manifest carries knowledge counts"
+        "v3 manifest carries knowledge counts"
     );
-    let counts = knowledge::validate(&archive_records, 2)?.expect("v2 knowledge counts");
+    let counts = knowledge::validate(&archive_records, 3)?.expect("v3 knowledge counts");
     assert_eq!(manifest.counts.knowledge, Some(counts.clone()));
+    assert_eq!(counts.categories, Some(7));
     assert_eq!(counts.extractions, 3);
     assert_eq!(counts.links, 4);
     assert_eq!(counts.chapters, 2);
@@ -4105,6 +4590,300 @@ fn knowledge_workspace_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[test]
+fn knowledge_v3_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    let source_dir = tempfile::tempdir()?;
+    let (archive, source_db) = source_v3_archive(source_dir.path())?;
+    let fixture = dest_fixture();
+
+    let (manifest, exported_records, _records_json, manifest_json) = read_archive_parts(&archive);
+    assert_eq!(manifest.version, 3);
+    assert_eq!(manifest.format, "cv.workspace");
+    assert!(
+        manifest_json["counts"]["knowledge"].get("categories").is_some(),
+        "v3 manifest carries category counts"
+    );
+    let exported_counts = knowledge::validate(&exported_records, 3)?.expect("v3 knowledge counts");
+    assert_eq!(manifest.counts.knowledge, Some(exported_counts.clone()));
+    assert_eq!(exported_counts.categories, Some(8));
+    let exported_catalog = logical_catalog_from_records(&exported_records)?;
+    let original_chapters = ready_chapters(&source_db);
+    let original_votes = effective_votes(&source_db);
+
+    let live_before = std::fs::read(&fixture.paths.database)?;
+    let resolved = apply_and_commit(&fixture, &archive)?;
+    let restored = &resolved.database;
+
+    assert_eq!(
+        std::fs::read(&fixture.paths.database)?,
+        live_before,
+        "staged import never rewrites the original live database"
+    );
+    let restored_catalog = logical_catalog_from_db(restored)?;
+    assert_eq!(restored_catalog, exported_catalog);
+    assert_eq!(logical_links(restored), logical_links(&source_db));
+    assert_eq!(ready_chapters(restored), original_chapters);
+    assert_eq!(effective_votes(restored), original_votes);
+    assert_eq!(dest_owner_id(restored), fixture.owner_id);
+    assert_eq!(foreign_key_errors(restored), 0);
+    database::verify_snapshot(restored)?;
+
+    // Deleted built-in is not revived; renamed built-in keeps its stable
+    // identity while the released spelling belongs to the custom subject.
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topics WHERE seed_key = 'go' OR name = 'Go'"
+        ),
+        0,
+        "deleted built-in must not be revived"
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topic_aliases WHERE key IN ('go', 'golang')"
+        ),
+        0,
+        "no revived aliases for the deleted built-in"
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topics WHERE name = 'Rust systems' AND seed_key = 'rust'"
+        ),
+        1,
+        "renamed built-in keeps its stable seed identity"
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topics WHERE name = 'Rust' AND seed_key IS NULL"
+        ),
+        1,
+        "custom subject owns the released name"
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topic_aliases a JOIN knowledge_topics t ON t.id = a.topic_id \
+             WHERE a.key = 'rust' AND t.name = 'Rust'"
+        ),
+        1,
+        "released spelling is owned by the custom subject"
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topic_aliases a JOIN knowledge_topics t ON t.id = a.topic_id \
+             WHERE a.key = 'rust' AND t.name = 'Rust systems'"
+        ),
+        0
+    );
+
+    // Renamed fallback and empty custom category are preserved, with no
+    // default Other category revived.
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_categories WHERE name = 'Other'"
+        ),
+        0,
+        "default fallback name must not be revived"
+    );
+    let restored_fallback: String = dest_open(restored).query_row(
+        "SELECT c.name FROM knowledge_catalog_state s \
+         JOIN knowledge_categories c ON c.id = s.fallback_category_id WHERE s.id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(restored_fallback, "General");
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_categories WHERE name = 'Data and AI'"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topics t \
+             JOIN knowledge_categories c ON c.id = t.category_id WHERE c.name = 'Data and AI'"
+        ),
+        0,
+        "empty category stays empty"
+    );
+
+    // Archived subject and separately archived lesson keep their metadata.
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topics \
+             WHERE name = 'Kubernetes' AND status = 'accepted' AND archived_at = '2026-01-12 00:00:00'"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_chapters \
+             WHERE objective = 'Archived lifetimes' AND archived_at = '2026-01-17 00:00:00'"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_chapters \
+             WHERE objective = 'Follow up on lifetimes' AND authorship = 'edited' \
+               AND edited_at = '2026-01-14 00:00:00' AND title = 'Lifetimes in practice'"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_chapters \
+             WHERE objective = 'Manual indentation' AND authorship = 'manual' \
+               AND model IS NULL AND generated_at IS NULL"
+        ),
+        1
+    );
+    assert!(
+        dest_open(restored)
+            .query_row(
+                "SELECT CAST(content AS TEXT) FROM knowledge_chapters WHERE objective = 'Manual indentation'",
+                [],
+                |row| row.get::<_, String>(0)
+            )?
+            .contains("\\n    let x = 1;"),
+        "manual lesson preserves indented code"
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topic_pipeline WHERE matched = 0 AND decision = 'excluded'"
+        ),
+        1,
+        "dormant decision survives restore"
+    );
+
+    assert_eq!(
+        scalar_i64(restored, "SELECT COUNT(*) FROM knowledge_topic_aliases"),
+        scalar_i64(&source_db, "SELECT COUNT(*) FROM knowledge_topic_aliases"),
+        "no extra aliases are created"
+    );
+    assert_eq!(
+        seeded_resources(restored)?,
+        seeded_resources(&source_db)?,
+        "trusted seeded resources are reattached by seed_key"
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_resources r \
+             JOIN knowledge_topics t ON t.id = r.topic_id WHERE t.seed_key IS NULL"
+        ),
+        0,
+        "non-seeded subjects never receive restored resources"
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_resources r \
+             JOIN knowledge_topics t ON t.id = r.topic_id WHERE t.name = 'PHP'"
+        ),
+        0,
+        "custom source resource does not travel through the archive"
+    );
+
+    // Transient claims, paused reindex cursors and enabled schedules reset.
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_chapters WHERE state != 'ready'"
+        ),
+        0,
+        "no pending or failed claims are restored"
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_chapters WHERE objective IN ('Pending claim', 'Failed claim')"
+        ),
+        0
+    );
+    let state: (i64, i64, i64, i64, Option<i64>, Option<i64>) = dest_open(restored).query_row(
+        "SELECT fallback_category_id, revision, run_id, after_id, through_id, run_revision \
+         FROM knowledge_catalog_state WHERE id = 1",
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        },
+    )?;
+    assert_eq!(
+        (state.1, state.2, state.3, state.4, state.5),
+        (1, 0, 0, None, None),
+        "paused reindex counters reset"
+    );
+    assert_eq!(
+        scalar_i64(restored, "SELECT COUNT(*) FROM scan_sources WHERE enabled != 0"),
+        0,
+        "scheduled sources stay disabled after restore"
+    );
+    assert!(
+        !Settings::load(&fixture.paths.config)?.scheduled_scans,
+        "scheduled scans stay disabled after restore"
+    );
+    Ok(())
+}
+
+#[test]
+fn knowledge_v2_preserves_manual_other() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let fixture = dest_fixture();
+    let mut records = valid_v2_records();
+    records.knowledge.as_mut().expect("vault").topics[0].category = "Other".into();
+    let archive = write_archive(dir.path(), "v2-manual-other.zip", &records, &ok_files(), |_| {});
+    let preview = restore::inspect(&archive)?;
+    assert_eq!(preview.version, 2);
+
+    let resolved = apply_and_commit(&fixture, &archive)?;
+    let restored = &resolved.database;
+    let rust_category: String = dest_open(restored).query_row(
+        "SELECT c.name FROM knowledge_topics t \
+         JOIN knowledge_categories c ON c.id = t.category_id WHERE t.name = 'Rust'",
+        [],
+        |row| row.get(0),
+    )?;
+    let lesson_authorship: String = dest_open(restored).query_row(
+        "SELECT authorship FROM knowledge_chapters WHERE objective = 'Use Posting safely'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(rust_category, "Other");
+    assert_eq!(lesson_authorship, "generated");
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_chapters \
+             WHERE objective = 'Use Posting safely' AND title = 'Use Posting safely'"
+        ),
+        1,
+        "v2 lessons restore with generated authorship and objective title"
+    );
+    assert_eq!(dest_owner_id(restored), fixture.owner_id);
+    assert_eq!(foreign_key_errors(restored), 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn knowledge_workspace_legacy_and_tampering() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
@@ -4220,14 +4999,15 @@ async fn knowledge_workspace_legacy_and_tampering() -> Result<(), Box<dyn std::e
         1
     );
 
-    // Tampering: v2 excerpt, count mismatch, unknown version, and failed apply never touch live state.
+    // Tampering: v3 archives with valid member digests but invalid graph
+    // data, count mismatches, unknown future versions, and failed apply
+    // never touch live state.
     let tamper = dest_fixture();
     let live_before = sha256_hex(&std::fs::read(&tamper.paths.database)?);
     let owner_before = dest_owner_id(&tamper.paths.database);
     let settings_before = sha256_hex(&std::fs::read(tamper.paths.config.join("settings.json"))?);
 
-    let mut forged = valid_v2_records();
-    let mut passage = serde_json::to_value(&forged.knowledge.as_ref().unwrap().links[0].passages[0])?;
+    let mut passage = serde_json::to_value(&valid_v2_records().knowledge.as_ref().unwrap().links[0].passages[0])?;
     passage["unexpected"] = serde_json::Value::Bool(true);
     assert!(serde_json::from_value::<Passage>(passage).is_err());
     for heading in [true, false] {
@@ -4240,43 +5020,95 @@ async fn knowledge_workspace_legacy_and_tampering() -> Result<(), Box<dyn std::e
         }
         assert!(knowledge::validate(&invalid, 2).is_err());
     }
-    forged.knowledge.as_mut().expect("vault").links[0].passages[0].excerpt = "Forged excerpt".into();
-    let forged_path = write_archive(dir.path(), "forged-v2.zip", &forged, &ok_files(), |_| {});
-    assert!(restore::inspect(&forged_path).is_err());
+
+    let mut v3_bad_cases: Vec<(&str, JsonMutation)> = vec![
+        (
+            "forged excerpt",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["passages"][0]["excerpt"] = serde_json::json!("Forged excerpt");
+            }),
+        ),
+        (
+            "archived pending subject",
+            Box::new(|value| {
+                value["knowledge"]["topics"][1]["status"] = serde_json::json!("pending");
+                value["knowledge"]["topics"][1]["settings"]["archived_at"] = serde_json::json!("2026-01-08 00:00:00");
+                value["knowledge"]["relations"] = serde_json::json!([]);
+            }),
+        ),
+        (
+            "dormant link without decision",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["matched"] = serde_json::json!(false);
+            }),
+        ),
+        (
+            "manual lesson claiming provider",
+            Box::new(|value| {
+                value["knowledge"]["chapters"][0]["model"] = serde_json::json!("model-a");
+            }),
+        ),
+    ];
+    let mut forged_path = PathBuf::new();
+    for (label, mutate) in v3_bad_cases.drain(..) {
+        let mut value = valid_v3_value();
+        mutate(&mut value);
+        let records: Records = serde_json::from_value(value)
+            .unwrap_or_else(|error| panic!("tampered v3 graph must parse before validation ({label}): {error}"));
+        let bad = write_archive(
+            dir.path(),
+            &format!("tampered-{}.zip", label.replace(' ', "-")),
+            &records,
+            &ok_files(),
+            |_| {},
+        );
+        if label == "forged excerpt" {
+            forged_path = bad.clone();
+        }
+        assert!(restore::inspect(&bad).is_err());
+        let live_after = sha256_hex(&std::fs::read(&tamper.paths.database)?);
+        assert_eq!(live_after, live_before);
+    }
     let count_bad = write_archive(
         dir.path(),
         "count-bad.zip",
-        &valid_v2_records(),
+        &valid_v3_records(),
         &ok_files(),
         |manifest| {
             manifest.counts.knowledge.as_mut().expect("knowledge counts").links += 1;
         },
     );
     assert!(restore::inspect(&count_bad).is_err());
+    let live_after = sha256_hex(&std::fs::read(&tamper.paths.database)?);
+    assert_eq!(live_after, live_before);
     let missing_counts = write_archive(
         dir.path(),
         "missing-counts.zip",
-        &valid_v2_records(),
+        &valid_v3_records(),
         &ok_files(),
         |manifest| manifest.counts.knowledge = None,
     );
     assert!(restore::inspect(&missing_counts).is_err());
+    let live_after = sha256_hex(&std::fs::read(&tamper.paths.database)?);
+    assert_eq!(live_after, live_before);
     let unknown = write_archive(
         dir.path(),
         "unknown-version.zip",
-        &valid_v2_records(),
+        &valid_v3_records(),
         &ok_files(),
         |manifest| {
-            manifest.version = 3;
+            manifest.version = 4;
         },
     );
     assert!(restore::inspect(&unknown).is_err());
+    let live_after = sha256_hex(&std::fs::read(&tamper.paths.database)?);
+    assert_eq!(live_after, live_before);
 
     let revision = Settings::load(&tamper.paths.config)?.revision;
     let mut pending = PendingPreview::new(
         forged_path.clone(),
         sha256_hex(&std::fs::read(&forged_path)?),
-        2,
+        3,
         BackupSummary {
             profiles: 2,
             pipelines: 1,

@@ -131,10 +131,11 @@ export default function BackupPanel({ passwordEnabled = false }: { passwordEnabl
                 <CardHeader>
                     <CardTitle>Workspace backup</CardTitle>
                     <CardDescription>
-                        Exports your profiles, pipelines and scan history, Knowledge Vault topics, employer evidence and
-                        saved handbook chapters, cover letters, assistant conversation, application timeline, persistent
-                        documents, and intro media as one portable archive (cv-workspace-YYYY-MM-DD.zip) that a future
-                        restore can validate before changing anything. Installation secrets, AI key references,
+                        Exports your profiles, pipelines and scan history, the complete Knowledge Vault catalog with
+                        categories, subject matching options, aliases, archived subjects and lessons, employer evidence
+                        and saved handbook chapters, cover letters, assistant conversation, application timeline,
+                        persistent documents, and intro media as one portable archive (cv-workspace-YYYY-MM-DD.zip) that
+                        a future restore can validate before changing anything. Installation secrets, AI key references,
                         sessions, and queued or running work are never included — after restoring you will be asked to
                         set up your AI key again.
                     </CardDescription>
@@ -154,9 +155,11 @@ export default function BackupPanel({ passwordEnabled = false }: { passwordEnabl
                             <DialogHeader>
                                 <DialogTitle>Export workspace?</DialogTitle>
                                 <DialogDescription>
-                                    The CV desktop app will ask where to save the archive. The export reads a consistent
-                                    snapshot, so work in progress is recorded as interrupted history — never as runnable
-                                    work — and no secrets or sign-in data are included.
+                                    The CV desktop app will ask where to save the archive as workspace format v3. The
+                                    export reads a consistent snapshot and includes the full Knowledge Vault catalog,
+                                    matching settings, archived subjects and lessons, and saved chapters — while work in
+                                    progress is recorded as interrupted history, never as runnable work, and no secrets
+                                    or sign-in data are included.
                                 </DialogDescription>
                             </DialogHeader>
                             <DialogFooter>
@@ -192,11 +195,13 @@ export default function BackupPanel({ passwordEnabled = false }: { passwordEnabl
                     <CardTitle>Restore workspace</CardTitle>
                     <CardDescription>
                         Choose a workspace archive in the desktop app. CV validates it read-only first — member names,
-                        checksums, sizes, and the whole profile/pipeline graph — and shows you exactly what it contains.
-                        Nothing in your current workspace changes until you confirm the replacement below. Newer v2
-                        archives include saved Knowledge Vault chapters and employer evidence. Older v1 archives restore
-                        your history without Vault data, and you can index saved jobs locally after restoring to rebuild
-                        employer evidence without starting AI generation.
+                        checksums, sizes, and the whole profile/pipeline/Vault graph — and shows you exactly what it
+                        contains. Nothing in your current workspace changes until you confirm the replacement below. v3
+                        archives include the complete Knowledge Vault catalog, matching options, archived subjects and
+                        lessons, saved chapters and employer evidence. v2 archives restore saved Vault chapters and
+                        employer evidence while merging the existing catalog. Older v1 archives restore your history
+                        without any Vault data; you can index saved jobs locally after restoring to rebuild employer
+                        evidence without starting AI generation.
                     </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
@@ -226,13 +231,19 @@ export default function BackupPanel({ passwordEnabled = false }: { passwordEnabl
                         <div className="space-y-3 rounded-md border p-3">
                             {preview.version < 2 ? (
                                 <p role="status" className="text-sm text-muted-foreground">
-                                    This v1 archive does not include Knowledge Vault data. After restoring, index saved
-                                    jobs locally to rebuild employer evidence; no AI generation is started
+                                    This v1 archive does not include any Knowledge Vault history. After restoring, index
+                                    saved jobs locally to rebuild employer evidence; no AI generation is started
                                     automatically.
+                                </p>
+                            ) : preview.version < 3 ? (
+                                <p role="status" className="text-sm text-muted-foreground">
+                                    This v2 archive includes saved Knowledge Vault chapters and employer evidence, with
+                                    its manual category choices merged into the current catalog.
                                 </p>
                             ) : (
                                 <p role="status" className="text-sm text-muted-foreground">
-                                    This v2 archive includes saved Knowledge Vault chapters and employer evidence.
+                                    This v3 archive includes the complete Knowledge Vault catalog, matching options,
+                                    archived subjects and lessons, saved chapters and employer evidence.
                                 </p>
                             )}
                             <dl className="grid gap-2 text-sm sm:grid-cols-2">
@@ -300,9 +311,12 @@ export default function BackupPanel({ passwordEnabled = false }: { passwordEnabl
                                             Scheduled sources stay disabled after the restore until you enable them.
                                         </li>
                                         <li>
-                                            v2 archives restore saved Knowledge Vault chapters and employer evidence. A
-                                            v1 archive restores history without Vault data; you can index saved jobs
-                                            locally afterwards without starting AI generation.
+                                            v3 archives restore the complete Knowledge Vault catalog — categories,
+                                            matching options, archived subjects and lessons, saved chapters — and
+                                            employer evidence. v2 archives merge saved Vault chapters and employer
+                                            evidence into the current catalog. A v1 archive restores history without any
+                                            Vault data; you can index saved jobs locally afterwards without starting AI
+                                            generation.
                                         </li>
                                         <li>
                                             The confirmation is bound to this exact archive and the current settings —
