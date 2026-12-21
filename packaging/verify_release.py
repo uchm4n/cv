@@ -91,6 +91,20 @@ SECRET_KEYWORD = re.compile(
     r"(?i)(?:SECRET|API[_-]?KEY|APP[_-]?KEY|PASSWORD|PASSWD|ACCESS[_-]TOKEN|AUTH[_-]TOKEN|PRIVATE[_-]KEY)"
 )
 SECRET_VALUE = re.compile(r"[ \t]*=[ \t]*[\"']?([A-Za-z0-9][A-Za-z0-9._\-+/=]{15,})")
+# Packed tables and minified strings concatenate identifiers; only treat a
+# keyword as an assignment key when it sits on a real identifier boundary and
+# the surrounding token is plausibly a key name.
+MAX_SECRET_KEY_LENGTH = 64
+
+
+def keyword_aligned(text, token_start, keyword_start, keyword_end, token_end):
+    before = keyword_start == token_start or text[keyword_start - 1] in "_-" or (
+        text[keyword_start - 1].islower() and text[keyword_start].isupper()
+    )
+    after = keyword_end == token_end or text[keyword_end] in "_-" or (
+        text[keyword_end - 1].islower() and text[keyword_end].isupper()
+    )
+    return before and after
 
 
 def find_secret_assignment(text):
@@ -104,6 +118,10 @@ def find_secret_assignment(text):
         if end in checked_ends:
             continue
         checked_ends.add(end)
+        if end - start > MAX_SECRET_KEY_LENGTH:
+            continue
+        if not keyword_aligned(text, start, keyword.start(), keyword.end(), end):
+            continue
         if SECRET_VALUE.match(text, end):
             return start
     return None

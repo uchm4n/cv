@@ -220,6 +220,37 @@ class VerifyReleaseTests(unittest.TestCase):
         clean = run_verify(clean_dir, "x86_64-unknown-linux-gnu")
         self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
 
+    def test_packed_binary_tokens_do_not_trigger_secret_assignment(self):
+        packed = (
+            b"leadersecretsecond = abcdefghijklmnopqrstuvwxyz123456\n"
+            b"completionPasswordTooLongFormattedBacktraceStylefgbgunderlineeffectsMissingInvalidEncodingInvalidLengthcipherlength"
+            b" = abcdefghijklmnopqrstuvwxyz123456\n"
+        )
+        dist = self.dist("packed-binary-tokens")
+        write_file(dist / "cv-linux-x64", elf64(62) + packed, 0o755)
+
+        clean = run_verify(dist, "x86_64-unknown-linux-gnu")
+
+        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+
+    def test_real_secret_assignments_still_fail_in_ascii_and_utf16(self):
+        secret = b"abcdefghijklmnopqrstuvwxyz123456"
+        cases = {
+            "ascii": b"xx AWS_SECRET_ACCESS_KEY=" + secret + b" yy\n",
+            "quoted": b'xx client_secret = "' + secret + b'" yy\n',
+            "utf16": ("xx AI_API_KEY=" + secret.decode() + " yy\n").encode("utf-16le"),
+        }
+        for label, payload in cases.items():
+            with self.subTest(label=label):
+                dist = self.dist(f"real-secret-{label}")
+                write_file(dist / "cv-linux-x64", elf64(62) + payload, 0o755)
+
+                bad = run_verify(dist, "x86_64-unknown-linux-gnu")
+
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn("class=secret-assignment", bad.stderr)
+                self.assertNotIn(secret.decode(), bad.stdout + bad.stderr)
+
     def test_only_expected_artifact(self):
         clean_dir = self.dist("only-clean")
         write_file(clean_dir / "cv-linux-x64", elf64(62), 0o755)
