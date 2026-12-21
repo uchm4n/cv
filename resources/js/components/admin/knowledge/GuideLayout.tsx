@@ -114,6 +114,7 @@ interface SubjectNavigationProps {
     idPrefix: string;
     isIndex: boolean;
     isSuggestions: boolean;
+    isSettings?: boolean;
     activeTopicId: number | null;
     chapters: ChapterSummaryView[];
     activeChapterId: number | null;
@@ -135,6 +136,7 @@ export function SubjectNavigation({
     idPrefix,
     isIndex,
     isSuggestions,
+    isSettings = false,
     activeTopicId,
     chapters,
     activeChapterId,
@@ -173,6 +175,7 @@ export function SubjectNavigation({
 
     const allSubjectsHref = knowledgeHref('/admin/knowledge-vault', { ...filters, scope: 'all' });
     const suggestionsHref = knowledgeHref('/admin/knowledge-vault/suggestions', { q: filters.q });
+    const settingsHref = '/admin/knowledge-vault/settings';
 
     return (
         <div className="space-y-4 text-sm leading-5">
@@ -270,6 +273,16 @@ export function SubjectNavigation({
                         </ul>
                     </details>
                 ))}
+
+                <div className="border-t border-border/60 pt-2">
+                    <Link
+                        href={settingsHref}
+                        aria-current={isSettings ? 'page' : undefined}
+                        className={subjectLinkClass(isSettings)}
+                    >
+                        Vault Settings
+                    </Link>
+                </div>
             </nav>
 
             {activeTopicId !== null && readyChapters.length > 0 && (
@@ -318,6 +331,7 @@ export default function GuideLayout({
     const isIndex = path === '/admin/knowledge-vault' || path === '/admin/knowledge-vault/';
     const isSuggestions =
         path === '/admin/knowledge-vault/suggestions' || path === '/admin/knowledge-vault/suggestions/';
+    const isSettings = path === '/admin/knowledge-vault/settings' || path === '/admin/knowledge-vault/settings/';
 
     return (
         <AdminLayout active="knowledge-vault">
@@ -332,6 +346,7 @@ export default function GuideLayout({
                                 idPrefix="rail"
                                 isIndex={isIndex}
                                 isSuggestions={isSuggestions}
+                                isSettings={isSettings}
                                 activeTopicId={activeTopicId}
                                 chapters={chapters}
                                 activeChapterId={activeChapterId}
@@ -352,6 +367,7 @@ export default function GuideLayout({
                                     idPrefix="browse"
                                     isIndex={isIndex}
                                     isSuggestions={isSuggestions}
+                                    isSettings={isSettings}
                                     activeTopicId={activeTopicId}
                                     chapters={chapters}
                                     activeChapterId={activeChapterId}

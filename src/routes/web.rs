@@ -86,6 +86,16 @@ pub fn routes(route: &mut Router) {
                 "/knowledge-vault/suggestions/{topic}",
                 admin::knowledge_suggestions::update,
             );
+            route.get("/knowledge-vault/settings", admin::knowledge_settings::index);
+            route.post("/knowledge-vault/categories", admin::knowledge_categories::store);
+            route.patch(
+                "/knowledge-vault/categories/{category}",
+                admin::knowledge_categories::update,
+            );
+            route.delete(
+                "/knowledge-vault/categories/{category}",
+                admin::knowledge_categories::destroy,
+            );
             route.patch(
                 "/knowledge-vault/topics/{topic}/matches/{pipeline}",
                 admin::knowledge_matches::update,

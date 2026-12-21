@@ -9,7 +9,7 @@ use serde::Serialize;
 use crate::actions::knowledge_chapters::CLAIM_EXPIRY_SECONDS;
 use crate::config::services::Ai;
 use crate::http::handlers::admin::requests::knowledge::{KnowledgeQuery, KnowledgeScope};
-use crate::models::{ChapterKind, Passage};
+use crate::models::{ChapterKind, KnowledgeCategory, Passage};
 use crate::services::ai::AiClient;
 use crate::services::knowledge::handbook::{self, Content};
 use crate::services::knowledge::{EXTRACTION_CONTRACT, Field, key};
@@ -80,6 +80,7 @@ pub struct IndexPage {
     pub remaining: u64,
     pub pending_count: u64,
     pub navigation: Navigation,
+    pub categories: Vec<String>,
     pub topics: Vec<TopicSummary>,
     pub pagination: Pagination,
 }
@@ -326,6 +327,7 @@ struct TopicBasicRow {
 struct NavigationRow {
     id: i64,
     name: String,
+    category_id: i64,
     category: String,
     postings: i64,
 }
@@ -487,7 +489,7 @@ async fn remaining() -> laravel::Result<u64> {
     crate::actions::knowledge::indexable_pipelines().count().await
 }
 
-async fn pending_count() -> laravel::Result<u64> {
+pub(crate) async fn pending_count() -> laravel::Result<u64> {
     let pending = current_source_links()
         .filter(db::col("knowledge_topics.status").eq("pending"))
         .select(["knowledge_topics.id"])
@@ -515,6 +517,7 @@ async fn navigation(filters: &NormalizedFilters) -> laravel::Result<Navigation> 
         .select((
             "knowledge_topics.id",
             "knowledge_topics.name",
+            db::raw!("knowledge_categories.id").alias("category_id"),
             db::raw!("knowledge_categories.name").alias("category"),
             db::raw!("count(e.pipeline_id)").alias("postings"),
         ))
@@ -522,6 +525,7 @@ async fn navigation(filters: &NormalizedFilters) -> laravel::Result<Navigation> 
         .group_by([
             "knowledge_topics.id",
             "knowledge_topics.name",
+            "knowledge_categories.id",
             "knowledge_categories.name",
         ])
         .order_by(db::raw!("count(e.pipeline_id)").desc())
@@ -529,24 +533,41 @@ async fn navigation(filters: &NormalizedFilters) -> laravel::Result<Navigation> 
         .order_by(db::col("knowledge_topics.id").asc())
         .get()
         .await?;
-    let mut categories: Vec<NavigationCategory> = Vec::new();
+    let mut categories: Vec<(i64, NavigationCategory)> = Vec::new();
     for row in rows {
         let topic = NavigationTopic {
             id: row.id,
             name: row.name,
             postings: row.postings.max(0) as u64,
         };
-        if let Some(category) = categories.iter_mut().find(|category| category.name == row.category) {
+        if let Some((_, category)) = categories.iter_mut().find(|(id, _)| *id == row.category_id) {
             category.topics.push(topic);
         } else {
-            categories.push(NavigationCategory {
-                name: row.category,
-                topics: vec![topic],
-            });
+            categories.push((
+                row.category_id,
+                NavigationCategory {
+                    name: row.category,
+                    topics: vec![topic],
+                },
+            ));
         }
     }
-    categories.sort_by_key(|category| category.topics.iter().map(|topic| topic.id).min());
+    categories.sort_by_key(|(id, _)| *id);
+    let categories = categories.into_iter().map(|(_, category)| category).collect();
     Ok(Navigation { categories })
+}
+
+pub(crate) async fn navigation_for(query: &KnowledgeQuery) -> laravel::Result<(KnowledgeFilters, Navigation)> {
+    let filters = NormalizedFilters::from_query(query);
+    let navigation = navigation(&filters).await?;
+    Ok((filters.display, navigation))
+}
+
+pub async fn category_names() -> laravel::Result<Vec<String>> {
+    KnowledgeCategory::query()
+        .order_by(KnowledgeCategory::id.asc())
+        .pluck(KnowledgeCategory::name)
+        .await
 }
 
 fn pagination(page: u32, total: u64) -> Pagination {
@@ -570,6 +591,7 @@ pub async fn index(query: &KnowledgeQuery) -> laravel::Result<IndexPage> {
     let remaining = remaining().await?;
     let pending_count = pending_count().await?;
     let navigation = navigation(&filters).await?;
+    let categories = category_names().await?;
 
     let eligible = eligible_links(&filters, None);
     let mut index = db::table("knowledge_topics")
@@ -638,6 +660,7 @@ pub async fn index(query: &KnowledgeQuery) -> laravel::Result<IndexPage> {
         remaining,
         pending_count,
         navigation,
+        categories,
         topics,
         pagination: pagination(page, total),
     })

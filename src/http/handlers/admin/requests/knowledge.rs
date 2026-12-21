@@ -1,9 +1,8 @@
 use laravel::Enum;
-use laravel::validation::{Field, RuleError, Sometimes, ValidationRule};
+use laravel::validation::Sometimes;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::knowledge::Decision;
-use crate::services::knowledge::CATEGORIES;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +30,35 @@ pub struct KnowledgeQuery {
     pub cursor: Option<String>,
 }
 
+#[laravel::query]
+pub struct SettingsQuery {
+    pub section: Option<String>,
+    pub q: Option<String>,
+    #[default = 1]
+    #[validate(min_value(1))]
+    pub page: u32,
+    pub topic_id: Option<i64>,
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+pub struct SaveCategory {
+    #[validate(required)]
+    pub name: String,
+    #[serde(default)]
+    pub make_fallback: bool,
+    pub revision: i64,
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+pub struct DeleteCategoryInput {
+    pub destination_id: Option<i64>,
+    pub revision: i64,
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
 #[laravel::input]
 #[validate(authenticated)]
 pub struct StoreKnowledgeChapter {
@@ -46,26 +74,15 @@ pub struct UpdateSuggestion {
     pub action: String,
     #[validate(min_value(1))]
     pub target_id: Option<i64>,
-    #[validate(required, TopicCategory)]
+    #[validate(required)]
     pub category: Sometimes<String>,
 }
 
 #[laravel::input]
 #[validate(authenticated)]
 pub struct UpdateTopic {
-    #[validate(required, TopicCategory)]
+    #[validate(required)]
     pub category: String,
-}
-
-struct TopicCategory;
-
-impl ValidationRule for TopicCategory {
-    async fn validate(&self, field: &Field<'_>) -> Result<(), RuleError> {
-        match field.value.and_then(|value| value.as_str()) {
-            Some(category) if CATEGORIES.contains(&category) => Ok(()),
-            _ => Err(field.reject("Choose a valid category.")),
-        }
-    }
 }
 
 #[laravel::input]

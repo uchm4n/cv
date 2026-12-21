@@ -834,11 +834,86 @@ async fn knowledge_review_locked_workspace(app: Application) -> laravel::Result<
 
     let entered = redeem(&app, &ticket_for(Destination::Dashboard)).await;
     entered.assert_ok();
+    app.get("/admin/knowledge-vault/settings?section=categories")
+        .with_cookies_from(&entered)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("section", "categories");
+
+    let revision: i64 = db::query!("SELECT revision FROM knowledge_catalog_state WHERE id = 1")
+        .scalar()
+        .await?
+        .unwrap_or_default();
+    app.post("/admin/knowledge-vault/categories")
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .json(json!({"name": "Local Empty", "make_fallback": false, "revision": revision}))
+        .await
+        .assert_redirect();
+    let local_category = KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Local Empty"))
+        .await?
+        .expect("local category");
+    let revision = revision + 1;
+
+    app.post("/admin/knowledge-vault/categories")
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({"name": "Evil Origin", "make_fallback": false, "revision": revision}))
+        .await
+        .assert_status(403);
+    assert!(
+        KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Evil Origin"))
+            .await?
+            .is_none()
+    );
 
     let epoch = current_epoch().await + 1;
     db::query!("UPDATE local_workspaces SET session_epoch = {epoch} WHERE id = 1")
         .update()
         .await?;
+
+    app.get("/admin/knowledge-vault/settings?section=categories")
+        .with_cookies_from(&entered)
+        .await
+        .assert_redirect_to("/admin/login");
+    let revision_value = revision.to_string();
+    app.post("/admin/knowledge-vault/categories")
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([
+            ("name", "Locked Category"),
+            ("make_fallback", "false"),
+            ("revision", revision_value.as_str()),
+        ])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert!(
+        KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Locked Category"))
+            .await?
+            .is_none()
+    );
+    app.patch(format!("/admin/knowledge-vault/categories/{}", local_category.id))
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([
+            ("name", "Locked Rename"),
+            ("make_fallback", "false"),
+            ("revision", revision_value.as_str()),
+        ])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert_eq!(
+        KnowledgeCategory::find_or_fail(local_category.id).await?.name,
+        "Local Empty"
+    );
+    app.delete(format!("/admin/knowledge-vault/categories/{}", local_category.id))
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([("revision", revision_value.as_str()), ("confirmed", "true")])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert!(KnowledgeCategory::find(local_category.id).await?.is_some());
 
     app.patch(format!("/admin/knowledge-vault/suggestions/{}", suggestion.id))
         .header("origin", ORIGIN)

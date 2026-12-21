@@ -11,9 +11,11 @@ pub mod cv_exports;
 pub mod cv_imports;
 pub mod dashboard;
 pub mod knowledge;
+pub mod knowledge_categories;
 pub mod knowledge_chapters;
 pub mod knowledge_indexes;
 pub mod knowledge_matches;
+pub mod knowledge_settings;
 pub mod knowledge_suggestions;
 #[cfg(feature = "standalone")]
 pub mod local_password;

@@ -5,6 +5,7 @@ use laravel::db::{self, values};
 use laravel::model::{create, joined};
 use serde::{Deserialize, Serialize};
 
+use crate::actions::knowledge_catalog::{advance_revision, category_id_for_name, invalid};
 use crate::models::{
     Finding, Intent, JobPayload, KnowledgeCategory, KnowledgeExtraction, KnowledgeTopic, KnowledgeTopicAlias,
     Observation, PageType, Passage, Pipeline, PipelineStatus, Scan, TopicEvidence, TopicStatus,
@@ -214,7 +215,9 @@ async fn accept_topic(topic_id: i64, category: Option<&str>) -> laravel::Result<
         TopicStatus::Dismissed => Err(stale_review()),
         TopicStatus::Pending => {
             let category_id = match category {
-                Some(name) => resolve_category_id(name).await?,
+                Some(name) => category_id_for_name(name)
+                    .await?
+                    .ok_or_else(|| invalid("category", "Choose a valid category."))?,
                 None => topic.category_id,
             };
             let updated = db::table("knowledge_topics")
@@ -227,6 +230,7 @@ async fn accept_topic(topic_id: i64, category: Option<&str>) -> laravel::Result<
                 })
                 .await?;
             if updated == 1 {
+                advance_revision(None).await?;
                 return Ok(());
             }
             match KnowledgeTopic::find(topic_id).await? {
@@ -244,10 +248,13 @@ async fn dismiss_topic(topic_id: i64) -> laravel::Result<()> {
     match topic.status {
         TopicStatus::Accepted => Err(stale_review()),
         TopicStatus::Dismissed => {
-            db::table("knowledge_topic_pipeline")
+            let deleted = db::table("knowledge_topic_pipeline")
                 .filter(db::col("topic_id").eq(topic_id))
                 .delete()
                 .await?;
+            if deleted > 0 {
+                advance_revision(None).await?;
+            }
             Ok(())
         }
         TopicStatus::Pending => {
@@ -264,14 +271,18 @@ async fn dismiss_topic(topic_id: i64) -> laravel::Result<()> {
                     .filter(db::col("topic_id").eq(topic_id))
                     .delete()
                     .await?;
+                advance_revision(None).await?;
                 return Ok(());
             }
             match KnowledgeTopic::find(topic_id).await? {
                 Some(current) if current.status == TopicStatus::Dismissed => {
-                    db::table("knowledge_topic_pipeline")
+                    let deleted = db::table("knowledge_topic_pipeline")
                         .filter(db::col("topic_id").eq(topic_id))
                         .delete()
                         .await?;
+                    if deleted > 0 {
+                        advance_revision(None).await?;
+                    }
                     Ok(())
                 }
                 _ => Err(stale_review()),
@@ -380,6 +391,7 @@ async fn merge_topic(topic_id: i64, target_id: i64) -> laravel::Result<()> {
         .filter(db::col("id").eq(topic_id))
         .delete()
         .await?;
+    advance_revision(None).await?;
     Ok(())
 }
 
@@ -775,25 +787,6 @@ async fn resolve_source_category_id(label: &str) -> laravel::Result<i64> {
                 .is_some_and(|source| key(source) == normalized)
         })
         .map_or(fallback, |category| category.id))
-}
-
-/// Resolve a category display name to its stored ID; unknown labels fall
-/// back to the configured fallback category.
-async fn resolve_category_id(name: &str) -> laravel::Result<i64> {
-    if let Some(id) = db::table("knowledge_categories")
-        .select(["id"])
-        .filter(db::col("name").eq(name))
-        .value("id")
-        .await?
-    {
-        return Ok(id);
-    }
-    let fallback = db::table("knowledge_catalog_state")
-        .filter(db::col("id").eq(1))
-        .value("fallback_category_id")
-        .await?
-        .ok_or_else(|| laravel::abort(422))?;
-    Ok(fallback)
 }
 
 fn prepare_findings(findings: Vec<Finding>) -> Vec<FindingPlan> {

@@ -519,6 +519,7 @@ export interface IndexPage {
     remaining: number;
     pending_count: number;
     navigation: Navigation;
+    categories: string[];
     topics: TopicSummary[];
     pagination: Pagination;
 }
@@ -673,6 +674,25 @@ export interface SuggestionsPage {
     dispute_pagination: Pagination;
 }
 
+export interface SettingsCategoryRow {
+    id: number;
+    name: string;
+    source_label: string | null;
+    is_fallback: boolean;
+    member_count: number;
+}
+
+export interface SettingsPage {
+    filters: KnowledgeFilters;
+    pending_count: number;
+    navigation: Navigation;
+    section: string;
+    revision: number;
+    categories: string[];
+    rows: SettingsCategoryRow[];
+}
+
 export type KnowledgePageProps = IndexPage;
 export type KnowledgeShowProps = ShowPage;
 export type KnowledgeSuggestionsProps = SuggestionsPage;
+export type KnowledgeSettingsProps = SettingsPage;

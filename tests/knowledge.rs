@@ -1591,6 +1591,417 @@ async fn knowledge_management_current_catalog_revision(_app: Application) -> lar
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_categories(app: Application) -> laravel::Result<()> {
+    async fn revision() -> laravel::Result<i64> {
+        Ok(db::query!("SELECT revision FROM knowledge_catalog_state WHERE id = 1")
+            .scalar()
+            .await?
+            .unwrap_or_default())
+    }
+
+    let admin = User::factory().admin().create().await?;
+    let languages_id = category_id("Languages").await;
+    let databases_id = category_id("Databases").await;
+    let other_id = category_id("Other").await;
+
+    let page = app
+        .get("/admin/knowledge-vault/settings?section=categories")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(page.page().component.as_str(), "admin/Knowledge/Settings");
+    page.has("revision").equals("section", "categories");
+    page.equals(
+        "categories",
+        json!([
+            "Languages",
+            "Frameworks and runtimes",
+            "Databases",
+            "Infrastructure",
+            "Engineering practices",
+            "Professional skills",
+            "Other"
+        ]),
+    );
+
+    assert_eq!(revision().await?, 1);
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "Data and AI", "make_fallback": false, "revision": 1}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 2);
+    let custom = KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Data and AI"))
+        .await?
+        .expect("custom category");
+    assert_eq!(custom.source_label, None);
+    let after_create = app
+        .get("/admin/knowledge-vault/settings?section=categories")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    after_create
+        .equals("rows.7.name", "Data and AI")
+        .equals("rows.7.member_count", 0);
+
+    app.patch(format!("/admin/knowledge-vault/categories/{languages_id}"))
+        .acting_as(&admin)
+        .json(json!({"name": "Code", "make_fallback": false, "revision": 2}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 3);
+    let renamed = KnowledgeCategory::find_or_fail(languages_id).await?;
+    assert_eq!(renamed.name, "Code");
+    assert_eq!(renamed.source_label.as_deref(), Some("Languages"));
+    let index_categories = app
+        .get("/admin/knowledge-vault")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    index_categories
+        .equals("categories.0", "Code")
+        .equals("categories.7", "Data and AI");
+    let suggestion_categories = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    suggestion_categories
+        .equals("categories.0", "Code")
+        .equals("categories.7", "Data and AI");
+
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.source_category_id("Languages"), languages_id);
+    let php_job = knowledge_job(None, Some("PHP required."));
+    let (php_pipeline, php_scan) = evaluated_job(&php_job, "https://example.org/jobs/managed-category-php").await?;
+    let php_hints = [Observation {
+        term: "PHP".into(),
+        category: "Languages".into(),
+        intent: Intent::Required,
+        evidence: "PHP required.".into(),
+    }];
+    knowledge_actions::replace(&catalog, &php_pipeline, &php_scan, &php_job, Some(&php_hints), true).await?;
+    let php = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("PHP"))
+        .await?
+        .expect("pending PHP");
+    assert_eq!(php.status, TopicStatus::Pending);
+    assert_eq!(php.category_id, languages_id);
+
+    app.patch(format!("/admin/knowledge-vault/suggestions/{}", php.id))
+        .acting_as(&admin)
+        .json(json!({"action": "accept", "category": "Data and AI"}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 4);
+    let saved_php = KnowledgeTopic::find_or_fail(php.id).await?;
+    assert_eq!(saved_php.status, TopicStatus::Accepted);
+    assert_eq!(saved_php.category_id, custom.id);
+    let php_show = app
+        .get(format!("/admin/knowledge-vault/topics/{}", php.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    php_show
+        .equals("topic.category", "Data and AI")
+        .equals("categories.7", "Data and AI");
+    let filtered_by_category = app
+        .get("/admin/knowledge-vault?category=Data%20and%20AI")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    filtered_by_category
+        .has_count("topics", 1)
+        .equals("topics.0.name", "PHP");
+
+    app.patch(format!("/admin/knowledge-vault/suggestions/{}", php.id))
+        .acting_as(&admin)
+        .json(json!({"action": "accept", "category": "Code"}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 4);
+    assert_eq!(KnowledgeTopic::find_or_fail(php.id).await?.category_id, custom.id);
+
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "  data   and ai  ", "make_fallback": false, "revision": 4}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["name"]);
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "x".repeat(65), "make_fallback": false, "revision": 4}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["name"]);
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "Stale", "make_fallback": false, "revision": 3}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert!(
+        KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Stale"))
+            .await?
+            .is_none()
+    );
+
+    app.delete(format!("/admin/knowledge-vault/categories/{}", custom.id))
+        .acting_as(&admin)
+        .json(json!({"destination_id": other_id, "revision": 4, "confirmed": false}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["confirmed"]);
+    app.delete(format!("/admin/knowledge-vault/categories/{}", custom.id))
+        .acting_as(&admin)
+        .json(json!({"destination_id": null, "revision": 4, "confirmed": true}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["destination_id"]);
+    app.delete(format!("/admin/knowledge-vault/categories/{}", custom.id))
+        .acting_as(&admin)
+        .json(json!({"destination_id": custom.id, "revision": 4, "confirmed": true}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["destination_id"]);
+    app.delete(format!("/admin/knowledge-vault/categories/{other_id}"))
+        .acting_as(&admin)
+        .json(json!({"destination_id": custom.id, "revision": 4, "confirmed": true}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["fallback"]);
+    assert_eq!(revision().await?, 4);
+    assert_eq!(KnowledgeTopic::find_or_fail(php.id).await?.category_id, custom.id);
+    assert!(KnowledgeCategory::find(other_id).await?.is_some());
+
+    app.patch(format!("/admin/knowledge-vault/categories/{databases_id}"))
+        .acting_as(&admin)
+        .json(json!({"name": "Databases", "make_fallback": true, "revision": 4}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 5);
+    let fallback: i64 = db::query!("SELECT fallback_category_id FROM knowledge_catalog_state WHERE id = 1")
+        .scalar()
+        .await?
+        .expect("fallback category");
+    assert_eq!(fallback, databases_id);
+    app.patch(format!("/admin/knowledge-vault/categories/{databases_id}"))
+        .acting_as(&admin)
+        .json(json!({"name": "Storage", "make_fallback": false, "revision": 5}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 6);
+    let fallback_row = KnowledgeCategory::find_or_fail(databases_id).await?;
+    assert_eq!(fallback_row.name, "Storage");
+    assert_eq!(fallback_row.source_label.as_deref(), Some("Databases"));
+    let fallback_after_rename: i64 =
+        db::query!("SELECT fallback_category_id FROM knowledge_catalog_state WHERE id = 1")
+            .scalar()
+            .await?
+            .expect("fallback category");
+    assert_eq!(fallback_after_rename, databases_id);
+
+    let member_ids_before: Vec<i64> = KnowledgeTopic::query()
+        .filter(KnowledgeTopic::category_id.eq(languages_id))
+        .order_by(KnowledgeTopic::id.asc())
+        .pluck(KnowledgeTopic::id)
+        .await?;
+    assert!(!member_ids_before.is_empty());
+    app.delete(format!("/admin/knowledge-vault/categories/{languages_id}"))
+        .acting_as(&admin)
+        .json(json!({"destination_id": custom.id, "revision": 6, "confirmed": true}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 7);
+    assert!(KnowledgeCategory::find(languages_id).await?.is_none());
+    let custom_members: Vec<i64> = KnowledgeTopic::query()
+        .filter(KnowledgeTopic::category_id.eq(custom.id))
+        .order_by(KnowledgeTopic::id.asc())
+        .pluck(KnowledgeTopic::id)
+        .await?;
+    for id in &member_ids_before {
+        assert!(custom_members.contains(id), "subject {id} must survive reassignment");
+    }
+    assert_eq!(custom_members.len(), member_ids_before.len() + 1);
+
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "Languages", "make_fallback": false, "revision": 7}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 8);
+    let new_languages = KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Languages"))
+        .await?
+        .expect("new Languages category");
+    assert_ne!(new_languages.id, languages_id);
+    assert_eq!(new_languages.source_label, None);
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.source_category_id("Languages"), fallback);
+
+    let kotlin_job = knowledge_job(None, Some("Kotlin required."));
+    let (kotlin_pipeline, kotlin_scan) =
+        evaluated_job(&kotlin_job, "https://example.org/jobs/managed-category-kotlin").await?;
+    let kotlin_hints = [Observation {
+        term: "Kotlin".into(),
+        category: "Other".into(),
+        intent: Intent::Required,
+        evidence: "Kotlin required.".into(),
+    }];
+    knowledge_actions::replace(
+        &catalog,
+        &kotlin_pipeline,
+        &kotlin_scan,
+        &kotlin_job,
+        Some(&kotlin_hints),
+        true,
+    )
+    .await?;
+    let kotlin = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Kotlin"))
+        .await?
+        .expect("pending Kotlin");
+    assert_eq!(kotlin.category_id, fallback);
+
+    let unknown_job = knowledge_job(None, Some("MysteryTool required."));
+    let (unknown_pipeline, unknown_scan) =
+        evaluated_job(&unknown_job, "https://example.org/jobs/managed-category-unknown").await?;
+    let unknown_hints = [Observation {
+        term: "MysteryTool".into(),
+        category: "Unknown Provider Label".into(),
+        intent: Intent::Required,
+        evidence: "MysteryTool required.".into(),
+    }];
+    knowledge_actions::replace(
+        &catalog,
+        &unknown_pipeline,
+        &unknown_scan,
+        &unknown_job,
+        Some(&unknown_hints),
+        true,
+    )
+    .await?;
+    let unknown = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("MysteryTool"))
+        .await?
+        .expect("pending unknown provider category");
+    assert_eq!(unknown.category_id, fallback);
+
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "Temporary", "make_fallback": false, "revision": 8}))
+        .await
+        .assert_redirect();
+    let temporary = KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Temporary"))
+        .await?
+        .expect("temporary category");
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "Destination", "make_fallback": false, "revision": 9}))
+        .await
+        .assert_redirect();
+    let destination = KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Destination"))
+        .await?
+        .expect("destination category");
+
+    let accepted = create!(KnowledgeTopic {
+        name: "Accepted Member",
+        category_id: temporary.id,
+        status: TopicStatus::Accepted,
+    })
+    .await?;
+    let pending = create!(KnowledgeTopic {
+        name: "Pending Member",
+        category_id: temporary.id,
+        status: TopicStatus::Pending,
+    })
+    .await?;
+    let dismissed = create!(KnowledgeTopic {
+        name: "Dismissed Member",
+        category_id: temporary.id,
+        status: TopicStatus::Dismissed,
+    })
+    .await?;
+    let archived = create!(KnowledgeTopic {
+        name: "Archived Member",
+        category_id: temporary.id,
+        status: TopicStatus::Accepted,
+        archived_at: Some(laravel::now()),
+    })
+    .await?;
+    let member_ids_before: Vec<i64> = KnowledgeTopic::query()
+        .filter(KnowledgeTopic::category_id.eq(temporary.id))
+        .order_by(KnowledgeTopic::id.asc())
+        .pluck(KnowledgeTopic::id)
+        .await?;
+    app.delete(format!("/admin/knowledge-vault/categories/{}", temporary.id))
+        .acting_as(&admin)
+        .json(json!({"destination_id": destination.id, "revision": 10, "confirmed": true}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 11);
+    let member_ids_after: Vec<i64> = KnowledgeTopic::query()
+        .filter(KnowledgeTopic::category_id.eq(destination.id))
+        .order_by(KnowledgeTopic::id.asc())
+        .pluck(KnowledgeTopic::id)
+        .await?;
+    assert_eq!(member_ids_after, member_ids_before);
+    for (id, status) in [
+        (accepted.id, TopicStatus::Accepted),
+        (pending.id, TopicStatus::Pending),
+        (dismissed.id, TopicStatus::Dismissed),
+        (archived.id, TopicStatus::Accepted),
+    ] {
+        let saved = KnowledgeTopic::find_or_fail(id).await?;
+        assert_eq!(saved.status, status);
+        assert_eq!(saved.category_id, destination.id);
+    }
+    assert!(KnowledgeTopic::find_or_fail(archived.id).await?.archived_at.is_some());
+
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "Rollback", "make_fallback": false, "revision": 11}))
+        .await
+        .assert_redirect();
+    let rollback_category = KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Rollback"))
+        .await?
+        .expect("rollback category");
+    let rollback_member = create!(KnowledgeTopic {
+        name: "Rollback Member",
+        category_id: rollback_category.id,
+        status: TopicStatus::Accepted,
+    })
+    .await?;
+    db::query!(
+        "CREATE TRIGGER fail_category_move BEFORE UPDATE OF category_id ON knowledge_topics BEGIN SELECT RAISE(ABORT, 'move failed'); END"
+    )
+    .statement()
+    .await?;
+    let before = (
+        KnowledgeCategory::find(rollback_category.id).await?.map(|row| row.name),
+        KnowledgeTopic::find_or_fail(rollback_member.id).await?.category_id,
+        revision().await?,
+    );
+    app.delete(format!("/admin/knowledge-vault/categories/{}", rollback_category.id))
+        .acting_as(&admin)
+        .json(json!({"destination_id": destination.id, "revision": 12, "confirmed": true}))
+        .await
+        .assert_server_error();
+    let after = (
+        KnowledgeCategory::find(rollback_category.id).await?.map(|row| row.name),
+        KnowledgeTopic::find_or_fail(rollback_member.id).await?.category_id,
+        revision().await?,
+    );
+    assert_eq!(after, before);
+    db::query!("DROP TRIGGER fail_category_move").statement().await?;
+
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct QualityCorpus {
     cases: Vec<QualityCase>,
@@ -3502,6 +3913,10 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
     let suggestion_url = format!("/admin/knowledge-vault/suggestions/{}", kube.id);
     let match_url = format!("/admin/knowledge-vault/topics/{go_id}/matches/{}", go_pipeline.id);
     let extraction_id = go_extraction.id.to_string();
+    let settings_url = "/admin/knowledge-vault/settings?section=categories";
+    let categories_url = "/admin/knowledge-vault/categories";
+    let languages_id = category_id("Languages").await;
+    let category_url = format!("/admin/knowledge-vault/categories/{languages_id}");
 
     let topic_url = format!("/admin/knowledge-vault/topics/{go_id}");
     app.patch(&topic_url)
@@ -3519,6 +3934,71 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
         .form([("category", "Other")])
         .await
         .assert_status(404);
+
+    app.get(settings_url).await.assert_redirect_to("/admin/login");
+    app.post(categories_url)
+        .form([
+            ("name", "Guest Category"),
+            ("make_fallback", "false"),
+            ("revision", "1"),
+        ])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.patch(&category_url)
+        .form([("name", "Guest Rename"), ("make_fallback", "false"), ("revision", "1")])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.delete(&category_url)
+        .form([("revision", "1"), ("confirmed", "true")])
+        .await
+        .assert_redirect_to("/admin/login");
+
+    app.get(settings_url).acting_as(&member).await.assert_status(404);
+    app.post(categories_url)
+        .acting_as(&member)
+        .json(json!({"name": "Member Category", "make_fallback": false, "revision": 1}))
+        .await
+        .assert_status(404);
+    app.patch(&category_url)
+        .acting_as(&member)
+        .json(json!({"name": "Member Rename", "make_fallback": false, "revision": 1}))
+        .await
+        .assert_status(404);
+    app.delete(&category_url)
+        .acting_as(&member)
+        .json(json!({"destination_id": null, "revision": 1, "confirmed": true}))
+        .await
+        .assert_status(404);
+
+    disabled_knowledge_app()
+        .get(settings_url)
+        .acting_as(&admin)
+        .await
+        .assert_status(404);
+    disabled_knowledge_app()
+        .post(categories_url)
+        .acting_as(&admin)
+        .json(json!({"name": "Disabled Category", "make_fallback": false, "revision": 1}))
+        .await
+        .assert_status(404);
+    disabled_knowledge_app()
+        .patch(&category_url)
+        .acting_as(&admin)
+        .json(json!({"name": "Disabled Rename", "make_fallback": false, "revision": 1}))
+        .await
+        .assert_status(404);
+    disabled_knowledge_app()
+        .delete(&category_url)
+        .acting_as(&admin)
+        .json(json!({"destination_id": null, "revision": 1, "confirmed": true}))
+        .await
+        .assert_status(404);
+    assert_eq!(KnowledgeCategory::find_or_fail(languages_id).await?.name, "Languages");
+    assert!(
+        KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Member Category"))
+            .await?
+            .is_none()
+    );
 
     app.patch(&suggestion_url)
         .form([("action", "accept")])
@@ -3618,6 +4098,54 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
         .await
         .assert_redirect()
         .assert_session_has("status", "Indexed 0 saved jobs.");
+
+    let settings = app
+        .get(settings_url)
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(settings.page().component.as_str(), "admin/Knowledge/Settings");
+    settings.has("revision").equals("section", "categories");
+    app.post(categories_url)
+        .acting_as(&admin)
+        .json(json!({"name": "", "make_fallback": false, "revision": 1}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["name"]);
+    app.post(categories_url)
+        .acting_as(&admin)
+        .json(json!({"name": "Stale Access Category", "make_fallback": false, "revision": 1}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    let revision: i64 = db::query!("SELECT revision FROM knowledge_catalog_state WHERE id = 1")
+        .scalar()
+        .await?
+        .unwrap_or_default();
+    app.post(categories_url)
+        .acting_as(&admin)
+        .json(json!({"name": "Access Category", "make_fallback": false, "revision": revision}))
+        .await
+        .assert_redirect();
+    let access_category = KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Access Category"))
+        .await?
+        .expect("admin-created category");
+    app.patch(format!("/admin/knowledge-vault/categories/{}", access_category.id))
+        .acting_as(&admin)
+        .json(json!({"name": "Access Category Renamed", "make_fallback": false, "revision": revision + 1}))
+        .await
+        .assert_redirect();
+    assert_eq!(
+        KnowledgeCategory::find_or_fail(access_category.id).await?.name,
+        "Access Category Renamed"
+    );
+    app.delete(format!("/admin/knowledge-vault/categories/{}", access_category.id))
+        .acting_as(&admin)
+        .json(json!({"destination_id": null, "revision": revision + 2, "confirmed": true}))
+        .await
+        .assert_redirect();
+    assert!(KnowledgeCategory::find(access_category.id).await?.is_none());
 
     let provider_calls = http.sent().len();
     assert_eq!(provider_calls, 0);
