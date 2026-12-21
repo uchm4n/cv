@@ -102,8 +102,50 @@ function requestReindex(
     });
 }
 
+function requestReindexReload(): Promise<ReindexResult> {
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = (result: ReindexResult) => {
+            if (!settled) {
+                settled = true;
+                resolve(result);
+            }
+        };
+        router.reload({
+            onSuccess: (page: { props: unknown; component: string }) => {
+                const reindex = parseReindexProps(page.props);
+                if (reindex === null) {
+                    finish({ kind: 'validation' });
+                    return;
+                }
+                finish({ kind: 'success', reindex, component: page.component });
+            },
+            onError: () => finish({ kind: 'validation' }),
+            onHttpException: (response: { status: number }) => finish({ kind: 'http', status: response.status }),
+            onNetworkError: (error: { message: string }) => finish({ kind: 'network', message: error.message }),
+            onCancel: () => finish({ kind: 'cancelled' }),
+        });
+    });
+}
+
 function reindexIsActive(reindex: SettingsReindex): boolean {
     return reindex.through_id !== null && reindex.after_id < reindex.through_id && reindex.remaining > 0;
+}
+
+export async function retryReindexWithServerCursor(
+    lastKnown: SettingsReindex,
+    reload: () => Promise<SettingsReindex | null>,
+    request: (progress: SettingsReindex) => Promise<ReindexResult>,
+): Promise<{ progress: SettingsReindex; result: ReindexResult | null; refreshed: boolean }> {
+    const refreshed = await reload();
+    if (refreshed === null) {
+        return { progress: lastKnown, result: null, refreshed: false };
+    }
+    if (!reindexIsActive(refreshed) || refreshed.stale) {
+        return { progress: refreshed, result: null, refreshed: true };
+    }
+    const result = await request(refreshed);
+    return { progress: refreshed, result, refreshed: true };
 }
 
 export function ReindexSettings({ revision, reindex = IDLE_REINDEX }: { revision: number; reindex?: SettingsReindex }) {
@@ -141,7 +183,9 @@ export function ReindexSettings({ revision, reindex = IDLE_REINDEX }: { revision
             const visit = event.detail.visit;
             const method = visit.method.toLowerCase();
             const path = visit.url.pathname;
+            const isOwnRefresh = method === 'get' && path === '/admin/knowledge-vault/settings';
             const isOwnBatch =
+                isOwnRefresh ||
                 (method === 'post' && path === '/admin/knowledge-vault/reindexes') ||
                 (method === 'patch' && path.startsWith('/admin/knowledge-vault/reindexes/'));
             if (!isOwnBatch) {
@@ -161,16 +205,38 @@ export function ReindexSettings({ revision, reindex = IDLE_REINDEX }: { revision
         };
     }, [running]);
 
-    function fail(result: Exclude<ReindexResult, { kind: 'success' }>) {
+    async function reloadReindexProgress(): Promise<SettingsReindex | null> {
+        const result = await requestReindexReload();
+        return result.kind === 'success' ? result.reindex : null;
+    }
+
+    async function fail(result: Exclude<ReindexResult, { kind: 'success' }>) {
+        let message = '';
         if (result.kind === 'http') {
-            setError(`Reindex paused (${result.status}). Retry to continue from the last saved position.`);
+            message = `Reindex paused (${result.status}). Retry to continue from the last saved position.`;
         } else if (result.kind === 'network') {
-            setError(
-                `Reindex paused${result.message ? `: ${result.message}` : ''}. Retry to continue from the last saved position.`,
-            );
+            message = `Reindex paused${result.message ? `: ${result.message}` : ''}. Retry to continue from the last saved position.`;
         } else {
-            setError('Reindex could not be saved. Retry to continue from the last saved position.');
+            message = 'Reindex could not be saved. Retry to continue from the last saved position.';
         }
+        const wasActive = reindexIsActive(progressRef.current);
+        const refreshed = await reloadReindexProgress();
+        if (!mountedRef.current) {
+            return;
+        }
+        if (refreshed !== null) {
+            progressRef.current = refreshed;
+            setProgress(refreshed);
+            if (wasActive && !reindexIsActive(refreshed) && !refreshed.stale) {
+                setMessage('Reindex complete. Saved jobs were revisited against the current catalog.');
+                setError(null);
+                setFailed(false);
+                return;
+            }
+        } else {
+            message += ' Could not refresh progress; Retry will reload the saved position first.';
+        }
+        setError(message);
         setFailed(true);
     }
 
@@ -185,13 +251,58 @@ export function ReindexSettings({ revision, reindex = IDLE_REINDEX }: { revision
         setFailed(false);
         let current = progressRef.current;
         let started = kind === 'resume';
+        let pending: ReindexResult | null = null;
         setMessage(
             started && reindexIsActive(current)
                 ? `Reindexing saved jobs… ${current.remaining} remaining.`
-                : 'Starting reindex…',
+                : started
+                  ? 'Refreshing reindex progress…'
+                  : 'Starting reindex…',
         );
 
         try {
+            if (started) {
+                const resumed = await retryReindexWithServerCursor(
+                    progressRef.current,
+                    reloadReindexProgress,
+                    (fresh) =>
+                        !mountedRef.current || cancelledRef.current
+                            ? Promise.resolve({ kind: 'cancelled' as const })
+                            : requestReindex('patch', `/admin/knowledge-vault/reindexes/${fresh.run_id}`, {
+                                  after_id: fresh.after_id,
+                              }),
+                );
+                if (!mountedRef.current) {
+                    return;
+                }
+                if (cancelledRef.current || resumed.result?.kind === 'cancelled') {
+                    setMessage('Reindex paused.');
+                    return;
+                }
+                if (!resumed.refreshed) {
+                    setError('Could not refresh reindex progress. Retry will reload the saved position first.');
+                    setFailed(true);
+                    return;
+                }
+                current = resumed.progress;
+                progressRef.current = current;
+                setProgress(current);
+                if (resumed.result === null) {
+                    if (current.stale) {
+                        setError('The catalog changed during reindex. Restart against the current catalog.');
+                        setFailed(true);
+                    } else if (!reindexIsActive(current)) {
+                        setMessage('Reindex complete. Saved jobs were revisited against the current catalog.');
+                    } else {
+                        setError('Could not refresh reindex progress. Retry will reload the saved position first.');
+                        setFailed(true);
+                    }
+                    return;
+                }
+                pending = resumed.result;
+                setMessage(`Reindexing saved jobs… ${current.remaining} remaining.`);
+            }
+
             while (mountedRef.current) {
                 if (cancelledRef.current) {
                     setMessage('Reindex paused.');
@@ -207,7 +318,7 @@ export function ReindexSettings({ revision, reindex = IDLE_REINDEX }: { revision
                         return;
                     }
                     if (result.kind !== 'success') {
-                        fail(result);
+                        await fail(result);
                         return;
                     }
                     if (result.component !== 'admin/Knowledge/Settings') {
@@ -226,27 +337,32 @@ export function ReindexSettings({ revision, reindex = IDLE_REINDEX }: { revision
                     setMessage(`Reindexing saved jobs… ${current.remaining} remaining.`);
                     continue;
                 }
-                if (!reindexIsActive(current)) {
-                    setMessage('Reindex complete. Saved jobs were revisited against the current catalog.');
-                    return;
+                if (pending === null) {
+                    if (!reindexIsActive(current)) {
+                        setMessage('Reindex complete. Saved jobs were revisited against the current catalog.');
+                        return;
+                    }
+                    if (current.stale) {
+                        setError('The catalog changed during reindex. Reload and restart against the current catalog.');
+                        setFailed(true);
+                        return;
+                    }
+                    const result = await requestReindex('patch', `/admin/knowledge-vault/reindexes/${current.run_id}`, {
+                        after_id: current.after_id,
+                    });
+                    if (!mountedRef.current) {
+                        return;
+                    }
+                    if (cancelledRef.current || result.kind === 'cancelled') {
+                        setMessage('Reindex paused.');
+                        return;
+                    }
+                    pending = result;
                 }
-                if (current.stale) {
-                    setError('The catalog changed during reindex. Reload and restart against the current catalog.');
-                    setFailed(true);
-                    return;
-                }
-                const result = await requestReindex('patch', `/admin/knowledge-vault/reindexes/${current.run_id}`, {
-                    after_id: current.after_id,
-                });
-                if (!mountedRef.current) {
-                    return;
-                }
-                if (cancelledRef.current || result.kind === 'cancelled') {
-                    setMessage('Reindex paused.');
-                    return;
-                }
+                const result = pending;
+                pending = null;
                 if (result.kind !== 'success') {
-                    fail(result);
+                    await fail(result);
                     return;
                 }
                 if (result.component !== 'admin/Knowledge/Settings') {

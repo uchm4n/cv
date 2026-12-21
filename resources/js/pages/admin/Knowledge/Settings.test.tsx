@@ -1,13 +1,14 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vite-plus/test';
 
-import type { SettingsArchiveRow, SettingsCategoryRow, SettingsSubjectRow } from '@/types';
+import type { SettingsArchiveRow, SettingsCategoryRow, SettingsReindex, SettingsSubjectRow } from '@/types';
 
 import {
     ArchiveSettings,
     CategorySettings,
     ReindexSettings,
     reclaimFormKey,
+    retryReindexWithServerCursor,
     SubjectEditor,
     SubjectSettings,
 } from './Settings';
@@ -191,6 +192,65 @@ describe('Knowledge Settings', () => {
             />,
         );
         expect(paused).toContain('Resume');
+    });
+
+    it('refreshes the saved cursor before retrying a partially committed batch', async () => {
+        const stale: SettingsReindex = { run_id: 3, after_id: 0, through_id: 120, remaining: 101, stale: false };
+        const refreshed: SettingsReindex = { run_id: 3, after_id: 49, through_id: 120, remaining: 52, stale: false };
+        const calls: string[] = [];
+        const cursors: number[] = [];
+        const outcome = await retryReindexWithServerCursor(
+            stale,
+            async () => {
+                calls.push('reload');
+                return refreshed;
+            },
+            async (progress) => {
+                calls.push('patch');
+                cursors.push(progress.after_id);
+                return {
+                    kind: 'success',
+                    reindex: { ...progress, after_id: progress.after_id + 1, remaining: progress.remaining - 1 },
+                    component: 'admin/Knowledge/Settings',
+                };
+            },
+        );
+
+        expect(calls).toEqual(['reload', 'patch']);
+        expect(cursors).toEqual([49]);
+        expect(outcome.progress.after_id).toBe(49);
+        expect(outcome.refreshed).toBe(true);
+        expect(outcome.result?.kind).toBe('success');
+    });
+
+    it('does not send a stale retry cursor when the progress reload fails or the run is stale', async () => {
+        const stale: SettingsReindex = { run_id: 3, after_id: 0, through_id: 120, remaining: 101, stale: false };
+        let patched = false;
+        const failedReload = await retryReindexWithServerCursor(
+            stale,
+            async () => null,
+            async () => {
+                patched = true;
+                return { kind: 'validation' };
+            },
+        );
+        expect(patched).toBe(false);
+        expect(failedReload.refreshed).toBe(false);
+        expect(failedReload.result).toBeNull();
+        expect(failedReload.progress.after_id).toBe(0);
+
+        const staleCatalog = await retryReindexWithServerCursor(
+            stale,
+            async () => ({ ...stale, after_id: 49, remaining: 52, stale: true }),
+            async () => {
+                patched = true;
+                return { kind: 'validation' };
+            },
+        );
+        expect(patched).toBe(false);
+        expect(staleCatalog.refreshed).toBe(true);
+        expect(staleCatalog.progress.stale).toBe(true);
+        expect(staleCatalog.result).toBeNull();
     });
 });
 
