@@ -117,7 +117,9 @@ fn fixture() -> Fixture {
          CREATE TABLE jobs (id INTEGER PRIMARY KEY, queue TEXT, payload TEXT);
          CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id INTEGER, ip_address TEXT, user_agent TEXT, payload TEXT, last_activity TEXT);
          CREATE TABLE cache (key TEXT PRIMARY KEY, value TEXT);
-         CREATE TABLE knowledge_topics (id INTEGER PRIMARY KEY, name TEXT, category TEXT, status TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE knowledge_categories (id INTEGER PRIMARY KEY, name TEXT, key TEXT, source_label TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE knowledge_catalog_state (id INTEGER PRIMARY KEY, fallback_category_id INTEGER, revision INTEGER, run_id INTEGER, after_id INTEGER, through_id INTEGER, run_revision INTEGER);
+         CREATE TABLE knowledge_topics (id INTEGER PRIMARY KEY, name TEXT, category_id INTEGER, status TEXT, created_at TEXT, updated_at TEXT);
          CREATE TABLE knowledge_topic_aliases (id INTEGER PRIMARY KEY, key TEXT, topic_id INTEGER, spelling TEXT, created_at TEXT, updated_at TEXT);
          CREATE TABLE knowledge_topic_relations (id INTEGER PRIMARY KEY, parent_id INTEGER, child_id INTEGER, position INTEGER, created_at TEXT, updated_at TEXT);
          CREATE TABLE knowledge_resources (id INTEGER PRIMARY KEY, topic_id INTEGER, kind TEXT, title TEXT, url TEXT, created_at TEXT, updated_at TEXT);
@@ -221,6 +223,23 @@ fn fixture() -> Fixture {
     .expect("session");
     conn.execute("INSERT INTO cache VALUES ('k', 'cache-canary')", [])
         .expect("cache");
+    conn.execute(
+        "INSERT INTO knowledge_categories (id, name, key, source_label, created_at, updated_at) VALUES \
+         (1, 'Languages', 'languages', 'Languages', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+         (2, 'Frameworks and runtimes', 'frameworks and runtimes', 'Frameworks and runtimes', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+         (3, 'Databases', 'databases', 'Databases', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+         (4, 'Infrastructure', 'infrastructure', 'Infrastructure', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+         (5, 'Engineering practices', 'engineering practices', 'Engineering practices', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+         (6, 'Professional skills', 'professional skills', 'Professional skills', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+         (7, 'Other', 'other', 'Other', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [],
+    )
+    .expect("categories");
+    conn.execute(
+        "INSERT INTO knowledge_catalog_state VALUES (1, 7, 1, 0, 0, NULL, NULL)",
+        [],
+    )
+    .expect("catalog state");
     drop(conn);
 
     // ---- user files ----
@@ -312,7 +331,7 @@ fn seed_valid_vault(fixture: &Fixture) {
     )
     .expect("evaluated pipeline");
     conn.execute(
-        "INSERT INTO knowledge_topics VALUES (1, 'Rust', 'Languages', 'accepted', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        "INSERT INTO knowledge_topics VALUES (1, 'Rust', 1, 'accepted', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
         [],
     )
     .expect("topic");

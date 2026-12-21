@@ -188,16 +188,16 @@ async fn accept_topic(topic_id: i64, category: Option<&str>) -> laravel::Result<
         TopicStatus::Accepted => Ok(()),
         TopicStatus::Dismissed => Err(stale_review()),
         TopicStatus::Pending => {
-            let category = category.unwrap_or(&topic.category);
-            if !crate::services::knowledge::CATEGORIES.contains(&category) {
-                return Err(laravel::abort(422));
-            }
+            let category_id = match category {
+                Some(name) => resolve_category_id(name).await?,
+                None => topic.category_id,
+            };
             let updated = db::table("knowledge_topics")
                 .filter(db::col("id").eq(topic_id))
                 .filter(db::col("status").eq("pending"))
                 .update(values! {
                     status: "accepted",
-                    category: category,
+                    category_id: category_id,
                     updated_at: laravel::now(),
                 })
                 .await?;
@@ -677,10 +677,14 @@ async fn resolve_topic(term: &str, category: &str, intent: Intent) -> laravel::R
         return Ok(None);
     }
     let category = if category.trim().is_empty() { "Other" } else { category };
+    let category_id = resolve_category_id(category).await?;
+    let (recognize_versions, professional) = crate::services::knowledge::legacy_rules(category);
     let topic = create!(KnowledgeTopic {
         name: name.to_string(),
-        category: category.to_string(),
+        category_id,
         status: TopicStatus::Pending,
+        recognize_versions,
+        professional,
     })
     .await?;
     let inserted = db::table("knowledge_topic_aliases")
@@ -701,6 +705,25 @@ async fn resolve_topic(term: &str, category: &str, intent: Intent) -> laravel::R
         return Ok(None);
     };
     KnowledgeTopic::find(alias.topic_id).await
+}
+
+/// Resolve a category display name to its stored ID; unknown labels fall
+/// back to the configured fallback category.
+async fn resolve_category_id(name: &str) -> laravel::Result<i64> {
+    if let Some(id) = db::table("knowledge_categories")
+        .select(["id"])
+        .filter(db::col("name").eq(name))
+        .value("id")
+        .await?
+    {
+        return Ok(id);
+    }
+    let fallback = db::table("knowledge_catalog_state")
+        .filter(db::col("id").eq(1))
+        .value("fallback_category_id")
+        .await?
+        .ok_or_else(|| laravel::abort(422))?;
+    Ok(fallback)
 }
 
 fn prepare_findings(findings: Vec<Finding>) -> Vec<FindingPlan> {

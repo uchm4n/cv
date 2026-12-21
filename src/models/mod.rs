@@ -16,8 +16,9 @@ pub use assistant_message::{AssistantMessage, AssistantRole, AssistantStatus};
 pub use cover_letter::{CoverLetter, CoverLetterContent};
 pub use cv::{Certificate, Cv, CvType, Education, Project, SkillGroup, WorkExperience, WorkType};
 pub use knowledge::{
-    ChapterKind, ChapterState, Finding, Intent, KnowledgeChapter, KnowledgeExtraction, KnowledgeResource,
-    KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation, Observation, Passage, TopicEvidence, TopicStatus,
+    ChapterAuthorship, ChapterKind, ChapterState, Finding, Intent, KnowledgeCategory, KnowledgeChapter,
+    KnowledgeExtraction, KnowledgeResource, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation, Observation,
+    Passage, TopicEvidence, TopicStatus,
 };
 pub use local_workspace::{LocalWorkspace, OnboardingStep, SESSION_EPOCH_KEY};
 pub use pipeline::{JobPayload, PageType, Pipeline, PipelineStatus};

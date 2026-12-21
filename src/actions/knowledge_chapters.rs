@@ -134,6 +134,7 @@ async fn claim(
     let kind_value = kind.as_str();
     let objective_value = objective.as_str();
     let key_value = objective_key.as_str();
+    let title = (kind == ChapterKind::Lesson).then(|| objective.clone());
     db::transaction_with_attempts(5, async move |_| {
         let Some(topic) = db::table("knowledge_topics")
             .select(["name"])
@@ -190,6 +191,7 @@ async fn claim(
                     content: None::<db::Json<Content>>,
                     model: None::<String>,
                     generated_at: None::<Timestamp>,
+                    title: title.clone(),
                     created_at: now_ts,
                     updated_at: now_ts,
                 })

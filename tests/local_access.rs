@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use app::models::{KnowledgeTopic, TopicStatus, User};
+use app::models::{KnowledgeCategory, KnowledgeTopic, TopicStatus, User};
 use app::standalone::handoff::{Destination, issue_at};
 use laravel::db;
 use laravel::model::create;
@@ -821,9 +821,12 @@ async fn logout_revokes_all_tabs_and_tickets(app: Application) -> laravel::Resul
 #[laravel::test(app = local_app)]
 async fn knowledge_review_locked_workspace(app: Application) -> laravel::Result<()> {
     let _owner = owner(false).await?;
+    let infrastructure = KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Infrastructure"))
+        .await?
+        .expect("seeded Infrastructure category");
     let suggestion = create!(KnowledgeTopic {
         name: "Kube",
-        category: "Infrastructure",
+        category_id: infrastructure.id,
         status: TopicStatus::Pending,
     })
     .await?;

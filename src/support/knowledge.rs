@@ -359,7 +359,11 @@ struct ChapterReadRow {
 
 fn apply_topic_filters(mut query: db::Builder, filters: &NormalizedFilters) -> db::Builder {
     if let Some(category) = &filters.category {
-        query = query.filter(db::col("knowledge_topics.category").eq(category));
+        let category_id = db::table("knowledge_categories")
+            .select(["id"])
+            .filter(db::col("knowledge_categories.id").eq(db::col("knowledge_topics.category_id")))
+            .filter(db::col("knowledge_categories.name").eq(category));
+        query = query.filter(db::exists(category_id));
     }
     if let Some(q_key) = &filters.q_key {
         let aliases = db::table("knowledge_topic_aliases")
@@ -377,6 +381,10 @@ fn live_links() -> db::Builder {
         .join(
             "knowledge_topics",
             db::col("knowledge_topics.id").eq(db::col("knowledge_topic_pipeline.topic_id")),
+        )
+        .join(
+            "knowledge_categories",
+            db::col("knowledge_categories.id").eq(db::col("knowledge_topics.category_id")),
         )
         .join(
             "knowledge_extractions",
@@ -441,7 +449,7 @@ fn current_source_links() -> db::Builder {
         .select((
             "knowledge_topics.id as topic_id",
             "knowledge_topics.name as topic_name",
-            "knowledge_topics.category as topic_category",
+            "knowledge_categories.name as topic_category",
             "knowledge_topic_pipeline.pipeline_id",
             "knowledge_topic_pipeline.extraction_id",
             "knowledge_topic_pipeline.passages",
@@ -496,6 +504,10 @@ async fn navigation(filters: &NormalizedFilters) -> laravel::Result<Navigation> 
         "knowledge_topic_pipeline.pipeline_id",
     ));
     let rows: Vec<NavigationRow> = db::table("knowledge_topics")
+        .join(
+            "knowledge_categories",
+            db::col("knowledge_categories.id").eq(db::col("knowledge_topics.category_id")),
+        )
         .left_join(
             db::sub(eligible, "e"),
             db::col("e.topic_id").eq(db::col("knowledge_topics.id")),
@@ -503,14 +515,14 @@ async fn navigation(filters: &NormalizedFilters) -> laravel::Result<Navigation> 
         .select((
             "knowledge_topics.id",
             "knowledge_topics.name",
-            "knowledge_topics.category",
+            db::raw!("knowledge_categories.name").alias("category"),
             db::raw!("count(e.pipeline_id)").alias("postings"),
         ))
         .filter(db::col("knowledge_topics.status").eq("accepted"))
         .group_by([
             "knowledge_topics.id",
             "knowledge_topics.name",
-            "knowledge_topics.category",
+            "knowledge_categories.name",
         ])
         .order_by(db::raw!("count(e.pipeline_id)").desc())
         .order_by(db::raw!("lower(knowledge_topics.name)").asc())
@@ -561,6 +573,10 @@ pub async fn index(query: &KnowledgeQuery) -> laravel::Result<IndexPage> {
 
     let eligible = eligible_links(&filters, None);
     let mut index = db::table("knowledge_topics")
+        .join(
+            "knowledge_categories",
+            db::col("knowledge_categories.id").eq(db::col("knowledge_topics.category_id")),
+        )
         .left_join(
             db::sub(eligible, "e"),
             db::col("e.topic_id").eq(db::col("knowledge_topics.id")),
@@ -573,7 +589,7 @@ pub async fn index(query: &KnowledgeQuery) -> laravel::Result<IndexPage> {
         .select((
             "knowledge_topics.id",
             "knowledge_topics.name",
-            "knowledge_topics.category",
+            db::raw!("knowledge_categories.name").alias("category"),
             db::raw!("count(e.pipeline_id)").alias("postings"),
             db::raw!(
                 "count(distinct case when e.company_key is not null and e.company_key <> '' then e.company_key end)"
@@ -590,7 +606,7 @@ pub async fn index(query: &KnowledgeQuery) -> laravel::Result<IndexPage> {
         .group_by([
             "knowledge_topics.id",
             "knowledge_topics.name",
-            "knowledge_topics.category",
+            "knowledge_categories.name",
         ])
         .order_by(db::raw!("count(e.pipeline_id)").desc())
         .order_by(db::col("knowledge_topics.name").asc())
@@ -801,9 +817,17 @@ pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Opti
     let filters = NormalizedFilters::from_query(query);
     let page = query.page.max(1);
     let Some(topic) = db::table("knowledge_topics")
-        .select(["id", "name", "category"])
-        .filter(db::col("id").eq(topic_id))
-        .filter(db::col("status").eq("accepted"))
+        .join(
+            "knowledge_categories",
+            db::col("knowledge_categories.id").eq(db::col("knowledge_topics.category_id")),
+        )
+        .select((
+            "knowledge_topics.id",
+            "knowledge_topics.name",
+            db::raw!("knowledge_categories.name").alias("category"),
+        ))
+        .filter(db::col("knowledge_topics.id").eq(topic_id))
+        .filter(db::col("knowledge_topics.status").eq("accepted"))
         .first::<TopicBasicRow>()
         .await?
     else {
@@ -992,8 +1016,16 @@ fn display_chapter_state(
 
 async fn paths_for(topic_id: i64) -> laravel::Result<Vec<Vec<TopicLink>>> {
     let topics: Vec<TopicBasicRow> = db::table("knowledge_topics")
-        .select(["id", "name", "category"])
-        .filter(db::col("status").eq("accepted"))
+        .join(
+            "knowledge_categories",
+            db::col("knowledge_categories.id").eq(db::col("knowledge_topics.category_id")),
+        )
+        .select((
+            "knowledge_topics.id",
+            "knowledge_topics.name",
+            db::raw!("knowledge_categories.name").alias("category"),
+        ))
+        .filter(db::col("knowledge_topics.status").eq("accepted"))
         .get()
         .await?;
     let names: HashMap<i64, String> = topics.into_iter().map(|topic| (topic.id, topic.name)).collect();
@@ -1147,7 +1179,15 @@ pub async fn suggestions(query: &KnowledgeQuery) -> laravel::Result<SuggestionsP
     let pending_count = suggestions_total + disputes_total;
 
     let mut targets = db::table("knowledge_topics")
-        .select(["id", "name", "category"])
+        .join(
+            "knowledge_categories",
+            db::col("knowledge_categories.id").eq(db::col("knowledge_topics.category_id")),
+        )
+        .select((
+            "knowledge_topics.id",
+            "knowledge_topics.name",
+            db::raw!("knowledge_categories.name").alias("category"),
+        ))
         .filter(db::col("knowledge_topics.status").eq("accepted"));
     targets = apply_topic_filters(targets, &filters);
     let merge_targets: Vec<MergeTarget> = targets

@@ -10,7 +10,8 @@ use super::backup::{PipelineRecord, Records, ScanRecord, boolean, collect, int, 
 use crate::models::{JobPayload, Observation, PageType, Passage};
 use crate::services::knowledge::handbook::{self, Content};
 use crate::services::knowledge::{
-    CATEGORIES, EXTRACTION_CONTRACT, Field, aggregate_intent, fingerprint, ground, key, same_passage, validate_paths,
+    CATEGORIES, EXTRACTION_CONTRACT, Field, aggregate_intent, fingerprint, ground, key, legacy_rules, same_passage,
+    validate_paths,
 };
 
 const INTENTS: &[&str] = &[
@@ -410,7 +411,9 @@ struct RawChapter {
 pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
     let topics = collect(
         conn,
-        "SELECT id, name, category, status FROM knowledge_topics ORDER BY id",
+        "SELECT t.id, t.name, c.name, t.status FROM knowledge_topics t \
+         JOIN knowledge_categories c ON c.id = t.category_id \
+         ORDER BY t.id",
         |row| {
             Ok(KnowledgeTopicRecord {
                 id: int(&row.get(0)?),
@@ -698,7 +701,10 @@ pub fn import(
 
     let existing_topics: Vec<CatalogTopic> = {
         let mut stmt = tx
-            .prepare("SELECT id, name, category, status FROM knowledge_topics ORDER BY id")
+            .prepare(
+                "SELECT t.id, t.name, c.name, t.status FROM knowledge_topics t \
+                 JOIN knowledge_categories c ON c.id = t.category_id ORDER BY t.id",
+            )
             .map_err(|_| StandaloneError::RestoreFailed)?;
         let rows = stmt
             .query_map([], |row| {
@@ -712,6 +718,22 @@ pub fn import(
             .map_err(|_| StandaloneError::RestoreFailed)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|_| StandaloneError::RestoreFailed)?
+    };
+    let categories_by_name: HashMap<String, i64> = {
+        let mut stmt = tx
+            .prepare("SELECT name, id FROM knowledge_categories")
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        rows.collect::<Result<HashMap<_, _>, _>>()
+            .map_err(|_| StandaloneError::RestoreFailed)?
+    };
+    let category_id = |name: &str| -> Result<i64, StandaloneError> {
+        categories_by_name
+            .get(name)
+            .copied()
+            .ok_or(StandaloneError::InvalidArchive)
     };
     let mut topics_by_key: HashMap<String, CatalogTopic> = existing_topics
         .into_iter()
@@ -766,17 +788,25 @@ pub fn import(
             }
             if topic.category != seed.category {
                 tx.execute(
-                    "UPDATE knowledge_topics SET category = ?1 WHERE id = ?2",
-                    rusqlite::params![topic.category, seed.id],
+                    "UPDATE knowledge_topics SET category_id = ?1 WHERE id = ?2",
+                    rusqlite::params![category_id(&topic.category)?, seed.id],
                 )
                 .map_err(|_| StandaloneError::RestoreFailed)?;
             }
             topic_map.insert(topic.id, seed.id);
         } else {
+            let (recognize_versions, professional) = legacy_rules(&topic.category);
             tx.execute(
-                "INSERT INTO knowledge_topics (name, category, status, created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?4)",
-                rusqlite::params![topic.name, topic.category, topic.status, now],
+                "INSERT INTO knowledge_topics (name, category_id, status, recognize_versions, professional, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                rusqlite::params![
+                    topic.name,
+                    category_id(&topic.category)?,
+                    topic.status,
+                    recognize_versions,
+                    professional,
+                    now
+                ],
             )
             .map_err(|_| StandaloneError::RestoreFailed)?;
             let id = tx.last_insert_rowid();
@@ -952,10 +982,12 @@ pub fn import(
             return Err(StandaloneError::InvalidArchive);
         }
         let content = serde_json::to_string(&chapter.content).map_err(|_| StandaloneError::RestoreFailed)?;
+        let title = (chapter.kind == "lesson").then_some(chapter.objective.as_str());
         tx.execute(
             "INSERT INTO knowledge_chapters \
-             (topic_id, kind, objective, objective_key, state, attempt, started_at, content, model, generated_at, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, 'ready', 1, NULL, ?5, ?6, ?7, ?8, ?9)",
+             (topic_id, kind, objective, objective_key, state, attempt, started_at, content, model, generated_at, \
+              title, authorship, revision, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, 'ready', 1, NULL, ?5, ?6, ?7, ?8, 'generated', 1, ?9, ?10)",
             rusqlite::params![
                 topic_id,
                 chapter.kind,
@@ -964,6 +996,7 @@ pub fn import(
                 content,
                 chapter.model,
                 timestamp_value(&chapter.generated_at),
+                title,
                 timestamp_value(&chapter.created_at),
                 timestamp_value(&chapter.updated_at)
             ],

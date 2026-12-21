@@ -4,7 +4,7 @@ use std::hash::Hash;
 use laravel::db;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::models::{JobPayload, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation};
+use crate::models::{JobPayload, KnowledgeCategory, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation};
 
 mod context;
 pub mod extraction;
@@ -34,11 +34,26 @@ pub fn key(text: &str) -> String {
         .collect()
 }
 
+/// The matching rules every legacy category label implied before the
+/// managed catalog: technical categories recognized versions, and
+/// Professional skills carried an implicit responsibility rule. Frozen in
+/// the migration and reused for v2 import and newly discovered subjects.
+pub(crate) fn legacy_rules(category: &str) -> (bool, bool) {
+    let recognize_versions = matches!(
+        category,
+        "Languages" | "Frameworks and runtimes" | "Databases" | "Infrastructure"
+    );
+    let professional = category == "Professional skills";
+    (recognize_versions, professional)
+}
+
 #[derive(Default)]
 pub struct Catalog {
     topics: HashMap<i64, KnowledgeTopic>,
     aliases: HashMap<String, i64>,
     index: tokens::Index,
+    categories: HashMap<i64, KnowledgeCategory>,
+    revision: i64,
 }
 
 impl Catalog {
@@ -46,6 +61,11 @@ impl Catalog {
         if !enabled()? {
             return Ok(Self::default());
         }
+        let categories = KnowledgeCategory::all().await?;
+        let revision = db::table("knowledge_catalog_state")
+            .value("revision")
+            .await?
+            .unwrap_or_default();
         let topics = KnowledgeTopic::all().await?;
         let relations = KnowledgeTopicRelation::all().await?;
         validate_paths(
@@ -59,7 +79,14 @@ impl Catalog {
             .map(|alias| (alias.key, alias.topic_id))
             .collect();
         let index = tokens::build_index(&aliases, &topics);
-        Ok(Self { topics, aliases, index })
+        let categories = categories.into_iter().map(|category| (category.id, category)).collect();
+        Ok(Self {
+            topics,
+            aliases,
+            index,
+            categories,
+            revision,
+        })
     }
 
     pub fn lookup(&self, spelling: &str) -> Option<&KnowledgeTopic> {
@@ -68,6 +95,14 @@ impl Catalog {
 
     pub fn mentions(&self, job: &JobPayload) -> Vec<Mention> {
         tokens::mentions(self, job)
+    }
+
+    pub fn category_name(&self, id: i64) -> Option<&str> {
+        self.categories.get(&id).map(|category| category.name.as_str())
+    }
+
+    pub fn revision(&self) -> i64 {
+        self.revision
     }
 }
 

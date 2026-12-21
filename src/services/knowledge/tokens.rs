@@ -41,12 +41,7 @@ pub(super) fn build_index(aliases: &HashMap<String, i64>, topics: &HashMap<i64, 
         let Some(first) = tokens.first() else {
             continue;
         };
-        let versionable = topics.get(topic_id).is_some_and(|topic| {
-            matches!(
-                topic.category.as_str(),
-                "Languages" | "Frameworks and runtimes" | "Databases" | "Infrastructure"
-            )
-        });
+        let versionable = topics.get(topic_id).is_some_and(|topic| topic.recognize_versions);
         index.entry(first.clone()).or_default().push(Candidate {
             tokens,
             topic_id: *topic_id,

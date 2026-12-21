@@ -3,9 +3,15 @@ use std::ops::Range;
 
 use unicode_normalization::char::is_combining_mark;
 
-use crate::models::{Finding, Intent, JobPayload, Observation, Passage};
+use crate::models::{Finding, Intent, JobPayload, KnowledgeTopic, Observation, Passage};
 
 use super::{Catalog, Field, key};
+
+fn topic_category(catalog: &Catalog, topic: &KnowledgeTopic) -> String {
+    catalog
+        .category_name(topic.category_id)
+        .map_or_else(|| "Other".to_string(), str::to_string)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum UnitKey {
@@ -272,7 +278,7 @@ fn classify_with(catalog: &Catalog, job: &JobPayload, hints: &[Observation], anc
         occurrences.push(new_occurrence(
             UnitKey::Topic(mention.topic_id),
             topic.name.clone(),
-            topic.category.clone(),
+            topic_category(catalog, topic),
             mention.field,
             mention.span,
             mention.version,
@@ -293,7 +299,7 @@ fn classify_with(catalog: &Catalog, job: &JobPayload, hints: &[Observation], anc
         };
         let resolved = catalog
             .lookup(term)
-            .map(|topic| (topic.id, topic.name.clone(), topic.category.clone()));
+            .map(|topic| (topic.id, topic.name.clone(), topic_category(catalog, topic)));
         let (unit_key, display_term, display_category, topic_name) = match resolved {
             Some((id, name, topic_category)) => (UnitKey::Topic(id), name.clone(), topic_category, Some(name)),
             None => (

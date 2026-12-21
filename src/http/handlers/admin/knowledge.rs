@@ -104,10 +104,18 @@ pub async fn update(
     Valid(form): Valid<UpdateTopic>,
 ) -> laravel::Result<Redirect> {
     ensure_knowledge_access(&user)?;
+    let Some(category_id) = db::table("knowledge_categories")
+        .select(["id"])
+        .filter(db::col("name").eq(&form.category))
+        .value::<i64>("id")
+        .await?
+    else {
+        return Err(laravel::abort(422));
+    };
     let updated = db::table("knowledge_topics")
         .filter(db::col("id").eq(topic_id))
         .filter(db::col("status").eq("accepted"))
-        .update(values! { category: form.category, updated_at: laravel::now() })
+        .update(values! { category_id: category_id, updated_at: laravel::now() })
         .await?;
     if updated == 0 {
         return Err(laravel::abort(404));

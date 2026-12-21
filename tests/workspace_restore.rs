@@ -1,6 +1,6 @@
 #![cfg(feature = "standalone")]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -2982,24 +2982,23 @@ fn insert_knowledge_link(
     .map(|_| ())
 }
 
-fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
-    let home = dir.join("source-knowledge");
-    let roots = Roots {
-        config: home.join("config"),
-        data: home.join("data"),
-        cache: home.join("cache"),
-        logs: home.join("logs"),
-    };
-    let paths = Paths::resolve(&roots, &Settings::default())?;
-    app::standalone::settings::ensure_installation(&paths.config)?;
-    let child = dest_child(&paths);
-    database::initialize(&paths, &child)?;
-    for folder in [&paths.documents, &paths.media] {
-        std::fs::create_dir_all(folder)?;
-    }
-    let conn = dest_open(&paths.database);
-    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+/// The knowledge_topics shape that [`seed_source_knowledge_graph`] writes into.
+enum VaultShape {
+    /// The pre-management schema with a topic `category` text column.
+    Legacy,
+    /// The managed schema with a topic `category_id` column.
+    Managed,
+}
 
+/// Seeds the complete knowledge graph shared by the workspace round-trip
+/// and upgrade fixtures: a manual Other choice (Rust), a review decision
+/// (Go), a custom alias (ferris), the shared PostgreSQL path, seeded
+/// resources, pending/dismissed subjects (OpenTofu/COBOL) and ready,
+/// pending and failed lessons.
+fn seed_source_knowledge_graph(
+    conn: &rusqlite::Connection,
+    shape: VaultShape,
+) -> Result<(), Box<dyn std::error::Error>> {
     conn.execute(
         "INSERT INTO cvs (id, cv_type, profile_name, base_cv_id, full_name, role, location, linkedin_url, github_url, \
          summary, work_history, skills, projects, education, certificates, status, pipeline_id, created_at, updated_at) \
@@ -3103,14 +3102,32 @@ fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn st
     let go = topic_id("Go");
     let docker = topic_id("Docker");
 
-    conn.execute("UPDATE knowledge_topics SET category = 'Other' WHERE id = ?1", [rust])?;
-    conn.execute(
-        "INSERT INTO knowledge_topics (id, name, category, status, created_at, updated_at) \
-         VALUES (400, 'OpenTofu', 'Infrastructure', 'pending', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
-                (401, 'COBOL', 'Languages', 'dismissed', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
-                (405, 'PHP', 'Other', 'accepted', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
-        [],
-    )?;
+    match shape {
+        VaultShape::Legacy => {
+            conn.execute("UPDATE knowledge_topics SET category = 'Other' WHERE id = ?1", [rust])?;
+            conn.execute(
+                "INSERT INTO knowledge_topics (id, name, category, status, created_at, updated_at) \
+                 VALUES (400, 'OpenTofu', 'Infrastructure', 'pending', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+                        (401, 'COBOL', 'Languages', 'dismissed', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+                        (405, 'PHP', 'Other', 'accepted', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+                [],
+            )?;
+        }
+        VaultShape::Managed => {
+            conn.execute(
+                "UPDATE knowledge_topics SET category_id = \
+                 (SELECT id FROM knowledge_categories WHERE name = 'Other') WHERE id = ?1",
+                [rust],
+            )?;
+            conn.execute(
+                "INSERT INTO knowledge_topics (id, name, category_id, status, created_at, updated_at) \
+                 VALUES (400, 'OpenTofu', (SELECT id FROM knowledge_categories WHERE name = 'Infrastructure'), 'pending', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+                        (401, 'COBOL', (SELECT id FROM knowledge_categories WHERE name = 'Languages'), 'dismissed', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+                        (405, 'PHP', (SELECT id FROM knowledge_categories WHERE name = 'Other'), 'accepted', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+                [],
+            )?;
+        }
+    }
     conn.execute(
         "INSERT INTO knowledge_topic_aliases (id, key, topic_id, spelling, created_at, updated_at) \
          VALUES (402, 'ferris', ?1, 'Ferris', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
@@ -3137,15 +3154,15 @@ fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn st
     let (_, _, job_tofu) = &built_jobs[2];
     let (_, _, job_fetched) = &built_jobs[3];
     let (_, _, job_legacy) = &built_jobs[4];
-    insert_knowledge_extraction(&conn, 500, 100, 200, job_rust, 1, Some(&obs_rust), true)?;
-    insert_knowledge_extraction(&conn, 501, 101, 201, job_go, 1, None, false)?;
-    insert_knowledge_extraction(&conn, 502, 102, 202, job_tofu, 1, Some(&obs_open_tofu), true)?;
-    insert_knowledge_extraction(&conn, 503, 103, 203, job_fetched, 1, None, false)?;
-    insert_knowledge_extraction(&conn, 504, 104, 204, job_legacy, 0, None, false)?;
+    insert_knowledge_extraction(conn, 500, 100, 200, job_rust, 1, Some(&obs_rust), true)?;
+    insert_knowledge_extraction(conn, 501, 101, 201, job_go, 1, None, false)?;
+    insert_knowledge_extraction(conn, 502, 102, 202, job_tofu, 1, Some(&obs_open_tofu), true)?;
+    insert_knowledge_extraction(conn, 503, 103, 203, job_fetched, 1, None, false)?;
+    insert_knowledge_extraction(conn, 504, 104, 204, job_legacy, 0, None, false)?;
 
     let desc_rust = "Rust required.\nKubernetes is a plus.";
     insert_knowledge_link(
-        &conn,
+        conn,
         rust,
         100,
         500,
@@ -3154,7 +3171,7 @@ fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn st
         None,
     )?;
     insert_knowledge_link(
-        &conn,
+        conn,
         kubernetes,
         100,
         500,
@@ -3167,7 +3184,7 @@ fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn st
         None,
     )?;
     insert_knowledge_link(
-        &conn,
+        conn,
         go,
         101,
         501,
@@ -3176,7 +3193,7 @@ fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn st
         Some("excluded"),
     )?;
     insert_knowledge_link(
-        &conn,
+        conn,
         400,
         102,
         502,
@@ -3189,7 +3206,7 @@ fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn st
         None,
     )?;
     insert_knowledge_link(
-        &conn,
+        conn,
         docker,
         103,
         503,
@@ -3202,7 +3219,7 @@ fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn st
         None,
     )?;
     insert_knowledge_link(
-        &conn,
+        conn,
         docker,
         104,
         504,
@@ -3246,6 +3263,27 @@ fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn st
             key("Failed claim")
         ],
     )?;
+    Ok(())
+}
+
+fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+    let home = dir.join("source-knowledge");
+    let roots = Roots {
+        config: home.join("config"),
+        data: home.join("data"),
+        cache: home.join("cache"),
+        logs: home.join("logs"),
+    };
+    let paths = Paths::resolve(&roots, &Settings::default())?;
+    app::standalone::settings::ensure_installation(&paths.config)?;
+    let child = dest_child(&paths);
+    database::initialize(&paths, &child)?;
+    for folder in [&paths.documents, &paths.media] {
+        std::fs::create_dir_all(folder)?;
+    }
+    let conn = dest_open(&paths.database);
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    seed_source_knowledge_graph(&conn, VaultShape::Managed)?;
     drop(conn);
 
     let destination = dir.join("exports").join("cv-workspace-knowledge.zip");
@@ -3254,36 +3292,319 @@ fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn st
     Ok((destination, paths.database))
 }
 
+/// Recreates the six Vault tables at the pre-management schema on an
+/// initialized fixture, reseeding the shipped catalog exactly like the
+/// original catalog migration. The management migration stays recorded so
+/// the tests below control when it runs.
+fn recreate_legacy_vault(conn: &rusqlite::Connection) -> Result<(), Box<dyn std::error::Error>> {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS knowledge_chapters;
+         DROP TABLE IF EXISTS knowledge_topic_pipeline;
+         DROP TABLE IF EXISTS knowledge_extractions;
+         DROP TABLE IF EXISTS knowledge_resources;
+         DROP TABLE IF EXISTS knowledge_topic_relations;
+         DROP TABLE IF EXISTS knowledge_topic_aliases;
+         DROP TABLE IF EXISTS knowledge_topics;
+         DROP TABLE IF EXISTS knowledge_catalog_state;
+         DROP TABLE IF EXISTS knowledge_categories;
+         CREATE TABLE knowledge_topics (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             name TEXT NOT NULL,
+             category TEXT NOT NULL,
+             status TEXT NOT NULL,
+             created_at DATETIME NOT NULL,
+             updated_at DATETIME NOT NULL,
+             CONSTRAINT topic_status CHECK (status IN ('accepted', 'pending', 'dismissed'))
+         );
+         CREATE INDEX knowledge_topics_status_category_id_index ON knowledge_topics (status, category, id);
+         CREATE TABLE knowledge_topic_aliases (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             key TEXT NOT NULL UNIQUE,
+             topic_id INTEGER NOT NULL REFERENCES knowledge_topics(id) ON DELETE CASCADE,
+             spelling TEXT NOT NULL,
+             created_at DATETIME NOT NULL,
+             updated_at DATETIME NOT NULL
+         );
+         CREATE INDEX knowledge_topic_aliases_topic_id_index ON knowledge_topic_aliases (topic_id);
+         CREATE TABLE knowledge_topic_relations (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             parent_id INTEGER NOT NULL REFERENCES knowledge_topics(id) ON DELETE CASCADE,
+             child_id INTEGER NOT NULL REFERENCES knowledge_topics(id) ON DELETE CASCADE,
+             position INTEGER NOT NULL,
+             created_at DATETIME NOT NULL,
+             updated_at DATETIME NOT NULL,
+             UNIQUE (parent_id, child_id)
+         );
+         CREATE INDEX knowledge_topic_relations_child_id_index ON knowledge_topic_relations (child_id);
+         CREATE TABLE knowledge_resources (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             topic_id INTEGER NOT NULL REFERENCES knowledge_topics(id) ON DELETE CASCADE,
+             kind TEXT NOT NULL,
+             title TEXT NOT NULL,
+             url TEXT NOT NULL,
+             created_at DATETIME NOT NULL,
+             updated_at DATETIME NOT NULL,
+             UNIQUE (topic_id, url)
+         );
+         CREATE TABLE knowledge_extractions (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             pipeline_id INTEGER NOT NULL UNIQUE REFERENCES pipelines(id) ON DELETE CASCADE,
+             scan_id INTEGER NOT NULL UNIQUE REFERENCES scans(id) ON DELETE CASCADE,
+             fingerprint TEXT NOT NULL,
+             contract INTEGER NOT NULL,
+             observations TEXT,
+             complete INTEGER NOT NULL,
+             company TEXT,
+             company_key TEXT,
+             title TEXT,
+             title_key TEXT,
+             created_at DATETIME NOT NULL,
+             updated_at DATETIME NOT NULL
+         );
+         CREATE INDEX knowledge_extractions_contract_fingerprint_index ON knowledge_extractions (contract, fingerprint);
+         CREATE TABLE knowledge_topic_pipeline (
+             topic_id INTEGER NOT NULL REFERENCES knowledge_topics(id) ON DELETE CASCADE,
+             pipeline_id INTEGER NOT NULL REFERENCES pipelines(id) ON DELETE CASCADE,
+             extraction_id INTEGER NOT NULL REFERENCES knowledge_extractions(id) ON DELETE CASCADE,
+             intent TEXT NOT NULL,
+             passages TEXT NOT NULL,
+             decision TEXT,
+             created_at DATETIME NOT NULL,
+             updated_at DATETIME NOT NULL,
+             UNIQUE (topic_id, pipeline_id)
+         );
+         CREATE INDEX knowledge_topic_pipeline_pipeline_id_index ON knowledge_topic_pipeline (pipeline_id);
+         CREATE INDEX knowledge_topic_pipeline_extraction_id_index ON knowledge_topic_pipeline (extraction_id);
+         CREATE TABLE knowledge_chapters (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             topic_id INTEGER NOT NULL REFERENCES knowledge_topics(id) ON DELETE CASCADE,
+             kind TEXT NOT NULL,
+             objective TEXT NOT NULL,
+             objective_key TEXT NOT NULL,
+             state TEXT NOT NULL,
+             attempt INTEGER NOT NULL,
+             started_at DATETIME,
+             content TEXT,
+             model TEXT,
+             generated_at DATETIME,
+             created_at DATETIME NOT NULL,
+             updated_at DATETIME NOT NULL,
+             UNIQUE (topic_id, kind, objective_key)
+         );
+         CREATE INDEX knowledge_chapters_topic_id_index ON knowledge_chapters (topic_id);",
+    )?;
+    seed_legacy_catalog(conn)
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyCatalogCategory {
+    category: String,
+    topics: Vec<LegacyCatalogTopic>,
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyCatalogTopic {
+    key: String,
+    name: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default)]
+    children: Vec<String>,
+    #[serde(default)]
+    resources: Vec<LegacyCatalogResource>,
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyCatalogResource {
+    kind: String,
+    title: String,
+    url: String,
+}
+
+/// Seeds the shipped catalog into the recreated legacy tables, mirroring
+/// the original `2026_12_20_000000_create_knowledge_catalog` migration.
+fn seed_legacy_catalog(conn: &rusqlite::Connection) -> Result<(), Box<dyn std::error::Error>> {
+    let catalog: Vec<LegacyCatalogCategory> =
+        serde_json::from_str(include_str!("../src/services/knowledge/catalog-v1.json"))?;
+    let mut ids = HashMap::<&str, i64>::new();
+    for category in &catalog {
+        for topic in &category.topics {
+            conn.execute(
+                "INSERT INTO knowledge_topics (name, category, status, created_at, updated_at) \
+                 VALUES (?1, ?2, 'accepted', 1, 1)",
+                rusqlite::params![topic.name, category.category],
+            )?;
+            ids.insert(topic.key.as_str(), conn.last_insert_rowid());
+        }
+    }
+    for category in &catalog {
+        for topic in &category.topics {
+            let id = ids[topic.key.as_str()];
+            for spelling in std::iter::once(&topic.name).chain(&topic.aliases) {
+                conn.execute(
+                    "INSERT INTO knowledge_topic_aliases (key, topic_id, spelling, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, 1, 1)",
+                    rusqlite::params![key(spelling), id, spelling],
+                )?;
+            }
+            for (position, child) in topic.children.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO knowledge_topic_relations (parent_id, child_id, position, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, 1, 1)",
+                    rusqlite::params![id, ids[child.as_str()], position as i64],
+                )?;
+            }
+            for resource in &topic.resources {
+                conn.execute(
+                    "INSERT INTO knowledge_resources (topic_id, kind, title, url, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, 1, 1)",
+                    rusqlite::params![id, resource.kind, resource.title, resource.url],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The Vault rows in the pre-management shape: the topic category is the
+/// stored label.
+fn legacy_vault_rows(db: &Path) -> Vec<String> {
+    vault_rows(
+        db,
+        "SELECT json_array(id, name, category, status, created_at, updated_at) \
+         FROM knowledge_topics ORDER BY id",
+    )
+}
+
+/// The Vault rows in the managed shape: the topic category is the resolved
+/// category name.
+fn managed_vault_rows(db: &Path) -> Vec<String> {
+    vault_rows(
+        db,
+        "SELECT json_array(t.id, t.name, c.name, t.status, t.created_at, t.updated_at) \
+         FROM knowledge_topics t JOIN knowledge_categories c ON c.id = t.category_id ORDER BY t.id",
+    )
+}
+
+fn vault_rows(db: &Path, topics_sql: &str) -> Vec<String> {
+    let conn = dest_open(db);
+    let mut rows = Vec::new();
+    for sql in [
+        topics_sql.to_string(),
+        "SELECT json_array(id, key, topic_id, spelling, created_at, updated_at) \
+         FROM knowledge_topic_aliases ORDER BY id"
+            .into(),
+        "SELECT json_array(id, parent_id, child_id, position, created_at, updated_at) \
+         FROM knowledge_topic_relations ORDER BY id"
+            .into(),
+        "SELECT json_array(id, topic_id, kind, title, url, created_at, updated_at) \
+         FROM knowledge_resources ORDER BY id"
+            .into(),
+        "SELECT json_array(id, pipeline_id, scan_id, fingerprint, contract, observations, complete, \
+                company, company_key, title, title_key, created_at, updated_at) \
+         FROM knowledge_extractions ORDER BY id"
+            .into(),
+        "SELECT json_array(topic_id, pipeline_id, extraction_id, intent, passages, decision, created_at, updated_at) \
+         FROM knowledge_topic_pipeline ORDER BY pipeline_id, topic_id"
+            .into(),
+        "SELECT json_array(id, topic_id, kind, objective, objective_key, state, attempt, started_at, \
+                content, model, generated_at, created_at, updated_at) \
+         FROM knowledge_chapters ORDER BY id"
+            .into(),
+    ] {
+        let mut stmt = conn.prepare(&sql).expect("vault rows query");
+        let mut query = stmt.query([]).expect("vault rows");
+        while let Some(row) = query.next().expect("vault row") {
+            rows.push(row.get::<_, String>(0).expect("row json"));
+        }
+    }
+    rows
+}
+
+#[test]
+fn knowledge_management_upgrade_preserves_graph() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = dest_fixture();
+    let db = &fixture.paths.database;
+    {
+        let conn = dest_open(db);
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        recreate_legacy_vault(&conn)?;
+        // The source graph seeds its own active CV: clear the fixture's
+        // destination-only profile so the single-active-profile rule holds.
+        conn.execute("DELETE FROM cvs WHERE profile_name = 'DEST ONLY'", [])?;
+        seed_source_knowledge_graph(&conn, VaultShape::Legacy)?;
+    }
+    let before = legacy_vault_rows(db);
+
+    // Only the management migration is pending: the correction migration
+    // stays recorded, so the upgrade runs against post-correction data.
+    dest_open(db).execute(
+        "DELETE FROM migrations WHERE migration = '2026_12_21_000001_manage_knowledge_vault'",
+        [],
+    )?;
+    database::initialize(&fixture.paths, &fixture.child)?;
+    let after = managed_vault_rows(db);
+    assert_eq!(after, before, "upgrade preserves every Vault row");
+
+    // The pre-upgrade snapshot is recorded and verifiable.
+    let snapshot = database::recorded_snapshot(&fixture.paths)?.expect("upgrade snapshot");
+    database::verify_snapshot(&snapshot)?;
+
+    // A second launch changes nothing.
+    database::initialize(&fixture.paths, &fixture.child)?;
+    let reopened = managed_vault_rows(db);
+    assert_eq!(reopened, after, "relaunch preserves every Vault row");
+    assert_eq!(foreign_key_errors(db), 0);
+    Ok(())
+}
+
 #[test]
 fn knowledge_category_upgrade_runs_once() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = dest_fixture();
     let db = &fixture.paths.database;
-    dest_open(db).execute_batch(
-        "DELETE FROM migrations WHERE migration = '2026_12_21_000000_correct_knowledge_categories';
-         INSERT INTO knowledge_topics (name,category,status,created_at,updated_at) VALUES
-         ('pHp','Other','accepted',1,1),
-         ('Database   architecture','Other','pending',1,1),
-         ('Ruby','Other','dismissed',1,1),
-         ('Swift','Infrastructure','accepted',1,1),
-         ('PHP tools','Other','pending',1,1);",
+    {
+        let conn = dest_open(db);
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        // A genuinely pre-correction fixture: the category correction and
+        // the management conversion have not run.
+        recreate_legacy_vault(&conn)?;
+        conn.execute(
+            "DELETE FROM migrations WHERE migration IN \
+             ('2026_12_21_000000_correct_knowledge_categories', '2026_12_21_000001_manage_knowledge_vault')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO knowledge_topics (name,category,status,created_at,updated_at) VALUES
+             ('pHp','Other','accepted',1,1),
+             ('Database   architecture','Other','pending',1,1),
+             ('Ruby','Other','dismissed',1,1),
+             ('Swift','Infrastructure','accepted',1,1),
+             ('PHP tools','Other','pending',1,1);",
+            [],
+        )?;
+    }
+    database::initialize(&fixture.paths, &fixture.child)?;
+    assert_eq!(
+        scalar_i64(
+            db,
+            "SELECT COUNT(*) FROM knowledge_topics t JOIN knowledge_categories c ON c.id = t.category_id WHERE
+        (t.name='pHp' AND c.name='Languages') OR (t.name='Database   architecture' AND c.name='Databases')
+        OR (t.name='Ruby' AND c.name='Other') OR (t.name='Swift' AND c.name='Infrastructure')
+        OR (t.name='PHP tools' AND c.name='Other')"
+        ),
+        5
+    );
+    dest_open(db).execute(
+        "UPDATE knowledge_topics SET category_id = (SELECT id FROM knowledge_categories WHERE name = 'Other') \
+         WHERE name='pHp'",
+        [],
     )?;
     database::initialize(&fixture.paths, &fixture.child)?;
     assert_eq!(
         scalar_i64(
             db,
-            "SELECT COUNT(*) FROM knowledge_topics WHERE
-        (name='pHp' AND category='Languages') OR (name='Database   architecture' AND category='Databases')
-        OR (name='Ruby' AND category='Other') OR (name='Swift' AND category='Infrastructure')
-        OR (name='PHP tools' AND category='Other')"
-        ),
-        5
-    );
-    dest_open(db).execute("UPDATE knowledge_topics SET category='Other' WHERE name='pHp'", [])?;
-    database::initialize(&fixture.paths, &fixture.child)?;
-    assert_eq!(
-        scalar_i64(
-            db,
-            "SELECT COUNT(*) FROM knowledge_topics WHERE name='pHp' AND category='Other'"
+            "SELECT COUNT(*) FROM knowledge_topics t JOIN knowledge_categories c ON c.id = t.category_id \
+             WHERE t.name='pHp' AND c.name='Other'"
         ),
         1
     );
@@ -3414,7 +3735,8 @@ fn knowledge_workspace_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
         scalar_i64(
             restored,
-            "SELECT COUNT(*) FROM knowledge_topics WHERE name IN ('PHP','Rust') AND category = 'Other' AND status = 'accepted'"
+            "SELECT COUNT(*) FROM knowledge_topics t JOIN knowledge_categories c ON c.id = t.category_id \
+             WHERE t.name IN ('PHP','Rust') AND c.name = 'Other' AND t.status = 'accepted'"
         ),
         2
     );

@@ -2,9 +2,9 @@ use app::actions::knowledge as knowledge_actions;
 #[cfg(not(feature = "standalone"))]
 use app::models::{ChapterKind, ChapterState, KnowledgeChapter, User};
 use app::models::{
-    Confidence, Cv, Decision, Evaluation, Finding, Importance, Intent, JobPayload, KnowledgeExtraction,
-    KnowledgeResource, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation, Match, Observation, PageType,
-    Passage, Pipeline, PipelineStatus, RequirementMatch, Scan, TopicEvidence, TopicStatus,
+    Confidence, Cv, Decision, Evaluation, Finding, Importance, Intent, JobPayload, KnowledgeCategory,
+    KnowledgeExtraction, KnowledgeResource, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation, Match,
+    Observation, PageType, Passage, Pipeline, PipelineStatus, RequirementMatch, Scan, TopicEvidence, TopicStatus,
 };
 use app::services::job_scan::ai::ScoreMode;
 #[cfg(not(feature = "standalone"))]
@@ -47,6 +47,14 @@ fn sqlite() -> Application {
         .create()
 }
 
+async fn category_id(name: &str) -> i64 {
+    KnowledgeCategory::first_where(KnowledgeCategory::name.eq(name))
+        .await
+        .expect("category lookup")
+        .expect("seeded category")
+        .id
+}
+
 #[laravel::test(app = sqlite)]
 async fn knowledge_catalog_migrates_on_sqlite(_app: Application) -> laravel::Result<()> {
     assert!(enabled()?);
@@ -60,6 +68,78 @@ async fn knowledge_catalog_migrates_on_sqlite(_app: Application) -> laravel::Res
     .await?
     .unwrap();
     assert_eq!(vault_table_count, 6);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_schema(_app: Application) -> laravel::Result<()> {
+    use app::models::KnowledgeCategory;
+    let categories = KnowledgeCategory::all().await?;
+    assert_eq!(categories.len(), 7);
+    let names: Vec<&str> = categories.iter().map(|category| category.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "Languages",
+            "Frameworks and runtimes",
+            "Databases",
+            "Infrastructure",
+            "Engineering practices",
+            "Professional skills",
+            "Other",
+        ]
+    );
+    let fallback_id: i64 = db::query!("SELECT fallback_category_id FROM knowledge_catalog_state WHERE id = 1")
+        .scalar()
+        .await?
+        .unwrap();
+    let fallback = KnowledgeCategory::find(fallback_id).await?.unwrap();
+    assert_eq!(fallback.name, "Other");
+    assert_eq!(fallback.source_label.as_deref(), Some("Other"));
+
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.revision(), 1);
+    let rust = catalog.lookup("Rust").unwrap();
+    assert!(rust.recognize_versions);
+    assert!(!rust.professional);
+    assert_eq!(rust.seed_key.as_deref(), Some("rust"));
+    assert_eq!(catalog.category_name(rust.category_id), Some("Languages"));
+    let mentoring = catalog.lookup("Mentoring").unwrap();
+    assert!(mentoring.professional);
+    assert!(!mentoring.recognize_versions);
+    assert_eq!(mentoring.seed_key.as_deref(), Some("mentoring"));
+    assert_eq!(
+        catalog.category_name(mentoring.category_id),
+        Some("Professional skills")
+    );
+    let go = catalog.lookup("Go").unwrap();
+    assert_eq!(go.seed_key.as_deref(), Some("go"));
+
+    // Null and unknown category references are rejected at the database.
+    let null_reference = db::query!(
+        "INSERT INTO knowledge_topics (name, category_id, status, created_at, updated_at) \
+         VALUES ('Missing category', NULL, 'accepted', 1, 1)"
+    )
+    .insert()
+    .await;
+    assert!(null_reference.is_err(), "null category_id must be rejected");
+    let unknown_reference = db::query!(
+        "INSERT INTO knowledge_topics (name, category_id, status, created_at, updated_at) \
+         VALUES ('Unknown category', 99999, 'accepted', 1, 1)"
+    )
+    .insert()
+    .await;
+    assert!(unknown_reference.is_err(), "unknown category_id must be rejected");
+    let mut updated = KnowledgeTopic::find_or_fail(rust.id).await?;
+    update!(updated {
+        case_sensitive: true,
+        require_review: true,
+    })
+    .await?;
+    let stored = KnowledgeTopic::find_or_fail(rust.id).await?;
+    assert!(stored.case_sensitive);
+    assert!(stored.require_review);
+    assert!(stored.archived_at.is_none());
     Ok(())
 }
 
@@ -1170,15 +1250,16 @@ async fn knowledge_quality_full_description(_app: Application) -> laravel::Resul
 
 #[laravel::test(app = sqlite)]
 async fn knowledge_catalog_rejects_cycle(_app: Application) -> laravel::Result<()> {
+    let other = category_id("Other").await;
     let a = create!(KnowledgeTopic {
         name: "A",
-        category: "Other",
+        category_id: other,
         status: TopicStatus::Accepted
     })
     .await?;
     let b = create!(KnowledgeTopic {
         name: "B",
-        category: "Other",
+        category_id: other,
         status: TopicStatus::Accepted
     })
     .await?;
@@ -1514,7 +1595,7 @@ async fn knowledge_replace_claims_pending_terms_once_and_suppresses_dismissed(
     assert_eq!(pending.len(), 1);
     let open_tofu = &pending[0];
     assert_eq!(open_tofu.status, TopicStatus::Pending);
-    assert_eq!(open_tofu.category, "Infrastructure");
+    assert_eq!(catalog.category_name(open_tofu.category_id), Some("Infrastructure"));
     let aliases = KnowledgeTopicAlias::query()
         .filter(KnowledgeTopicAlias::topic_id.eq(open_tofu.id))
         .get()
@@ -1907,6 +1988,14 @@ async fn knowledge_postgres_disabled(_app: Application) -> laravel::Result<()> {
     .await?
     .unwrap();
     assert_eq!(vault_table_count, 0);
+    let managed_table_count: i64 = db::query!(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() \
+         AND table_name IN ('knowledge_categories', 'knowledge_catalog_state')"
+    )
+    .scalar()
+    .await?
+    .unwrap();
+    assert_eq!(managed_table_count, 0);
     Ok(())
 }
 
@@ -2049,7 +2138,7 @@ async fn knowledge_category_review_and_rescan(app: Application) -> laravel::Resu
     let catalog = Catalog::load().await?;
     let php = catalog.lookup("php").unwrap();
     assert_eq!(php.status, TopicStatus::Pending);
-    assert_eq!(php.category, "Languages");
+    assert_eq!(catalog.category_name(php.category_id), Some("Languages"));
     let suggestion = format!("/admin/knowledge-vault/suggestions/{}", php.id);
     let topic = format!("/admin/knowledge-vault/topics/{}", php.id);
     app.patch(&topic)
@@ -2073,7 +2162,10 @@ async fn knowledge_category_review_and_rescan(app: Application) -> laravel::Resu
             .assert_redirect();
         let saved = KnowledgeTopic::find_or_fail(php.id).await?;
         assert_eq!(saved.status, TopicStatus::Accepted);
-        assert_eq!(saved.category, "Infrastructure");
+        assert_eq!(
+            Catalog::load().await?.category_name(saved.category_id),
+            Some("Infrastructure")
+        );
     }
     for body in [json!({}), json!({"category":"Invalid"})] {
         app.patch(&topic)
@@ -2105,7 +2197,12 @@ async fn knowledge_category_review_and_rescan(app: Application) -> laravel::Resu
     knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&hints), true).await?;
     let refreshed = Catalog::load().await?;
     assert_eq!(refreshed.lookup("php").unwrap().id, php.id);
-    assert_eq!(refreshed.lookup("php").unwrap().category, "Other");
+    assert_eq!(
+        refreshed
+            .lookup("php")
+            .and_then(|topic| refreshed.category_name(topic.category_id)),
+        Some("Other")
+    );
     assert!(link(&pipeline, php.id).await?.is_some());
     http.assert_sent_count(0);
     Ok(())
@@ -2450,7 +2547,7 @@ async fn review_concurrent_accept_merge() -> laravel::Result<()> {
             let kubernetes_id = catalog.lookup("Kubernetes").unwrap().id;
             let kube = create!(KnowledgeTopic {
                 name: "Kube",
-                category: "Infrastructure",
+                category_id: category_id("Infrastructure").await,
                 status: TopicStatus::Pending,
             })
             .await?;
@@ -2849,7 +2946,7 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
 
     let kube = create!(KnowledgeTopic {
         name: "Kube",
-        category: "Infrastructure",
+        category_id: category_id("Infrastructure").await,
         status: TopicStatus::Pending,
     })
     .await?;
@@ -3428,7 +3525,7 @@ async fn knowledge_pages_counts(app: Application) -> laravel::Result<()> {
     for index in 0..26 {
         create!(KnowledgeTopic {
             name: format!("Paged {index:02}"),
-            category: "Other",
+            category_id: category_id("Other").await,
             status: TopicStatus::Accepted,
         })
         .await?;
@@ -4951,13 +5048,13 @@ async fn knowledge_chapter_access(_app: Application) -> laravel::Result<()> {
             let rust = catalog.lookup("Rust").unwrap();
             let pending = create!(KnowledgeTopic {
                 name: "Pending Chapter Topic",
-                category: "Other",
+                category_id: category_id("Other").await,
                 status: TopicStatus::Pending,
             })
             .await?;
             let dismissed = create!(KnowledgeTopic {
                 name: "Dismissed Chapter Topic",
-                category: "Other",
+                category_id: category_id("Other").await,
                 status: TopicStatus::Dismissed,
             })
             .await?;
