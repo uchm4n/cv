@@ -50,8 +50,6 @@ describe('SubjectNavigation counts', () => {
                 isIndex={false}
                 isSuggestions={false}
                 activeTopicId={null}
-                chapters={[]}
-                activeChapterId={null}
             />,
         );
 
@@ -63,6 +61,8 @@ describe('SubjectNavigation counts', () => {
         expect(html).toMatch(/opacity-60[^>]*>\(0\)/);
         expect(html).toContain('company=ACME');
         expect(html).not.toContain('category=Languages');
+        expect(html).toContain('Vault Settings');
+        expect(html).not.toContain('Saved chapters');
     });
 });
 

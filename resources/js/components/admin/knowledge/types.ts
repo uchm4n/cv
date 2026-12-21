@@ -16,6 +16,7 @@ export interface GuideLayoutProps {
     filters: KnowledgeFilters;
     pending_count: number;
     chapters?: ChapterSummaryView[];
+    outline?: OutlineView | null;
     activeChapterId?: number | null;
     titlePage?: number;
     children: ReactNode;

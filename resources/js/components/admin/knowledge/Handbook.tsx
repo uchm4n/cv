@@ -1,7 +1,7 @@
 import { Link, router } from '@inertiajs/react';
 import { Loader2 } from 'lucide-react';
 import type { FormEvent } from 'react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -473,6 +473,7 @@ export default function Handbook({
     const [actionError, setActionError] = useState<{ targetKey: string; message: string; restoreUrl?: string } | null>(
         null,
     );
+    const solutionRef = useRef<HTMLDetailsElement>(null);
     const inFlight = useRef(false);
 
     const parsedOutline = parseOutline(outline);
@@ -496,8 +497,57 @@ export default function Handbook({
         .sort((left, right) => Number(right.state === 'ready') - Number(left.state === 'ready'));
     const chapterIsOk = parsedChapter.kind === 'ok';
     const currentChapter = chapterIsOk ? parsedChapter.chapter : null;
+    const currentChapterId = currentChapter?.id ?? null;
     const busy = pending !== null;
     const controlsDisabled = busy || !aiConfigured;
+
+    useEffect(() => {
+        if (typeof window === 'undefined') {
+            return;
+        }
+        const details = solutionRef.current;
+        if (!details) {
+            return;
+        }
+        if (currentChapterId !== null && window.location.hash === '#handbook-solution') {
+            details.open = true;
+            const frame = window.requestAnimationFrame(() => {
+                details.scrollIntoView({ block: 'start' });
+                details.focus({ preventScroll: true });
+            });
+            return () => window.cancelAnimationFrame(frame);
+        }
+        details.open = false;
+    }, [currentChapterId]);
+
+    useEffect(() => {
+        if (typeof window === 'undefined') {
+            return;
+        }
+        let frame: number | null = null;
+        function handleHashChange() {
+            const details = solutionRef.current;
+            if (!details || currentChapterId === null || window.location.hash !== '#handbook-solution') {
+                return;
+            }
+            details.open = true;
+            if (frame !== null) {
+                window.cancelAnimationFrame(frame);
+            }
+            frame = window.requestAnimationFrame(() => {
+                frame = null;
+                details.scrollIntoView({ block: 'start' });
+                details.focus({ preventScroll: true });
+            });
+        }
+        window.addEventListener('hashchange', handleHashChange);
+        return () => {
+            window.removeEventListener('hashchange', handleHashChange);
+            if (frame !== null) {
+                window.cancelAnimationFrame(frame);
+            }
+        };
+    }, [currentChapterId]);
 
     const chapterPosition =
         chapterIsOk && outlineReadyObjectives.length > 0
@@ -1125,7 +1175,12 @@ export default function Handbook({
                         <div className="mt-3">
                             <Paragraphs text={currentChapter.exercise} idPrefix="handbook-exercise" />
                         </div>
-                        <details id="handbook-solution" className="handbook-solution mt-4 scroll-mt-6">
+                        <details
+                            ref={solutionRef}
+                            id="handbook-solution"
+                            tabIndex={-1}
+                            className="handbook-solution mt-4 scroll-mt-6"
+                        >
                             <summary>Show solution</summary>
                             <div className="mt-3">
                                 <Paragraphs text={currentChapter.solution} idPrefix="handbook-solution" />

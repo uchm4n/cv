@@ -7,8 +7,9 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import AdminLayout from '@/layouts/AdminLayout';
 import { cn } from '@/lib/utils';
-import type { ChapterSummaryView, KnowledgeFilters, Navigation, Pagination, SharedData } from '@/types';
+import type { KnowledgeFilters, Navigation, Pagination, SharedData } from '@/types';
 
+import ChapterNavigation, { orderedLessons } from './ChapterNavigation';
 import { knowledgeHref, type GuideLayoutProps } from './types';
 
 export interface SavedPassageData {
@@ -117,8 +118,6 @@ interface SubjectNavigationProps {
     isSuggestions: boolean;
     isSettings?: boolean;
     activeTopicId: number | null;
-    chapters: ChapterSummaryView[];
-    activeChapterId: number | null;
     titlePage?: number;
 }
 
@@ -140,8 +139,6 @@ export function SubjectNavigation({
     isSuggestions,
     isSettings = false,
     activeTopicId,
-    chapters,
-    activeChapterId,
     titlePage,
 }: SubjectNavigationProps) {
     const [search, setSearch] = useState(filters.q);
@@ -149,13 +146,6 @@ export function SubjectNavigation({
     const activeCategory =
         navigation.categories.find((category) => category.topics.some((topic) => topic.id === activeTopicId))?.name ??
         null;
-    const readyChapters = (Array.isArray(chapters) ? chapters : []).filter(
-        (chapter) =>
-            chapter.kind === 'lesson' &&
-            chapter.state === 'ready' &&
-            typeof chapter.objective === 'string' &&
-            chapter.objective.trim() !== '',
-    );
 
     useEffect(() => {
         setSearch(filters.q);
@@ -288,34 +278,6 @@ export function SubjectNavigation({
                     </Link>
                 </div>
             </nav>
-
-            {activeTopicId !== null && readyChapters.length > 0 && (
-                <nav aria-label="Topic chapters" className="space-y-1 border-t border-border/60 pt-2">
-                    <p className="px-3 text-xs leading-5 font-semibold tracking-wide text-muted-foreground uppercase">
-                        Chapters
-                    </p>
-                    <ul className="space-y-0.5">
-                        {readyChapters.map((chapter) => {
-                            const active = chapter.id === activeChapterId;
-                            return (
-                                <li key={chapter.id}>
-                                    <Link
-                                        href={`${knowledgeHref(
-                                            `/admin/knowledge-vault/topics/${activeTopicId}`,
-                                            filters,
-                                            { chapter: chapter.id, title_page: titlePage },
-                                        )}#handbook`}
-                                        aria-current={active ? 'page' : undefined}
-                                        className={subjectLinkClass(active)}
-                                    >
-                                        {chapter.objective}
-                                    </Link>
-                                </li>
-                            );
-                        })}
-                    </ul>
-                </nav>
-            )}
         </div>
     );
 }
@@ -325,6 +287,7 @@ export default function GuideLayout({
     filters,
     pending_count,
     chapters = [],
+    outline = null,
     activeChapterId = null,
     titlePage,
     children,
@@ -337,13 +300,15 @@ export default function GuideLayout({
     const isSuggestions =
         path === '/admin/knowledge-vault/suggestions' || path === '/admin/knowledge-vault/suggestions/';
     const isSettings = path === '/admin/knowledge-vault/settings' || path === '/admin/knowledge-vault/settings/';
+    const ordered = orderedLessons(chapters, outline);
+    const showChapters = activeTopicId !== null && ordered.length > 0;
 
     return (
         <AdminLayout active="knowledge-vault">
             <div className="knowledge-vault">
-                <div className="xl:grid xl:grid-cols-[14rem_minmax(0,1fr)] xl:gap-8">
-                    <aside className="hidden xl:block">
-                        <div className="sticky top-6 max-h-[calc(100vh-3rem)] overflow-y-auto pr-2">
+                <div className={cn('vault-layout', showChapters && 'has-chapters')}>
+                    <aside className="vault-subjects">
+                        <div className="vault-menu-scroll">
                             <SubjectNavigation
                                 navigation={navigation}
                                 filters={filters}
@@ -353,15 +318,13 @@ export default function GuideLayout({
                                 isSuggestions={isSuggestions}
                                 isSettings={isSettings}
                                 activeTopicId={activeTopicId}
-                                chapters={chapters}
-                                activeChapterId={activeChapterId}
                                 titlePage={titlePage}
                             />
                         </div>
                     </aside>
 
-                    <div className="min-w-0">
-                        <details className="mb-6 rounded-lg border border-border bg-card/70 xl:hidden">
+                    <div className="vault-main">
+                        <details className="vault-subject-demand mb-6 rounded-lg border border-border bg-card/70">
                             <summary className="cursor-pointer rounded-md px-3 py-2 text-sm leading-5 font-medium text-vault-link">
                                 Browse subjects
                             </summary>
@@ -375,15 +338,44 @@ export default function GuideLayout({
                                     isSuggestions={isSuggestions}
                                     isSettings={isSettings}
                                     activeTopicId={activeTopicId}
-                                    chapters={chapters}
-                                    activeChapterId={activeChapterId}
                                     titlePage={titlePage}
                                 />
                             </div>
                         </details>
 
-                        <div className="mx-auto min-w-0 max-w-[46rem]">{children}</div>
+                        {showChapters && activeTopicId !== null && (
+                            <details className="vault-chapter-demand mb-6 rounded-lg border border-border bg-card/70">
+                                <summary className="cursor-pointer rounded-md px-3 py-2 text-sm leading-5 font-medium text-vault-link">
+                                    Chapters
+                                </summary>
+                                <div className="border-t border-border/70 px-3 py-3">
+                                    <ChapterNavigation
+                                        topicId={activeTopicId}
+                                        filters={filters}
+                                        lessons={ordered}
+                                        activeChapterId={activeChapterId}
+                                        idPrefix="chapters-demand"
+                                    />
+                                </div>
+                            </details>
+                        )}
+
+                        <div className="vault-reader">{children}</div>
                     </div>
+
+                    {showChapters && activeTopicId !== null && (
+                        <aside className="vault-chapters">
+                            <div className="vault-menu-scroll">
+                                <ChapterNavigation
+                                    topicId={activeTopicId}
+                                    filters={filters}
+                                    lessons={ordered}
+                                    activeChapterId={activeChapterId}
+                                    idPrefix="chapters"
+                                />
+                            </div>
+                        </aside>
+                    )}
                 </div>
             </div>
         </AdminLayout>

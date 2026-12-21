@@ -238,6 +238,14 @@ describe('Handbook', () => {
         expect(hrefs).toContain('/admin/knowledge-vault/topics/7?company=Acme&scope=all&chapter=31#handbook');
     });
 
+    it('marks the solution disclosure as a focusable deep-link target', () => {
+        const html = renderHandbook({ chapter: lesson() });
+
+        expect(html).toContain('id="handbook-solution"');
+        expect(html).toContain('tabindex="-1"');
+        expect(html).toContain('href="#handbook-solution"');
+    });
+
     it('shows an unavailable message while keeping saved lessons readable without an AI provider', () => {
         const html = renderHandbook({
             aiConfigured: false,

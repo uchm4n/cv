@@ -103,6 +103,7 @@ export default function KnowledgeShow({
             filters={filters}
             pending_count={pending_count}
             chapters={chapters}
+            outline={outline}
             activeChapterId={chapter?.id ?? null}
             titlePage={title_matches.pagination.page}
         >
