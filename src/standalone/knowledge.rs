@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::StandaloneError;
 use super::backup::{PipelineRecord, Records, ScanRecord, boolean, collect, int, opt_text, text};
-use crate::models::{JobPayload, Observation, PageType, Passage};
+use crate::models::{ChapterAuthorship, JobPayload, Observation, PageType, Passage};
 use crate::services::knowledge::handbook::{self, Content};
 use crate::services::knowledge::{
     CATEGORIES, EXTRACTION_CONTRACT, Field, aggregate_intent, fingerprint, ground, key, legacy_rules, same_passage,
@@ -35,6 +35,10 @@ pub struct KnowledgeRecords {
     pub extractions: Vec<KnowledgeExtractionRecord>,
     pub links: Vec<KnowledgeLinkRecord>,
     pub chapters: Vec<KnowledgeChapterRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub categories: Option<Vec<KnowledgeCategoryRecord>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_category_id: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +50,27 @@ pub struct KnowledgeCounts {
     pub extractions: u64,
     pub links: u64,
     pub chapters: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub categories: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KnowledgeCategoryRecord {
+    pub id: i64,
+    pub name: String,
+    pub source_label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KnowledgeTopicSettings {
+    pub seed_key: Option<String>,
+    pub recognize_versions: bool,
+    pub professional: bool,
+    pub case_sensitive: bool,
+    pub require_review: bool,
+    pub archived_at: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +80,8 @@ pub struct KnowledgeTopicRecord {
     pub name: String,
     pub category: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<KnowledgeTopicSettings>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +126,8 @@ pub struct KnowledgeLinkRecord {
     pub intent: String,
     pub passages: Vec<Passage>,
     pub decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,10 +139,18 @@ pub struct KnowledgeChapterRecord {
     pub objective: String,
     pub objective_key: String,
     pub content: Content,
-    pub model: String,
-    pub generated_at: String,
+    pub model: Option<String>,
+    pub generated_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorship: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<String>,
 }
 
 pub fn validate(records: &Records, version: u32) -> Result<Option<KnowledgeCounts>, StandaloneError> {
@@ -122,15 +159,19 @@ pub fn validate(records: &Records, version: u32) -> Result<Option<KnowledgeCount
             require(records.knowledge.is_none())?;
             Ok(None)
         }
-        2 => {
+        2 | 3 => {
             let vault = records.knowledge.as_ref().ok_or(StandaloneError::InvalidArchive)?;
-            validate_vault(records, vault).map(Some)
+            validate_vault(records, vault, version).map(Some)
         }
         _ => Err(StandaloneError::InvalidArchive),
     }
 }
 
-fn validate_vault(records: &Records, vault: &KnowledgeRecords) -> Result<KnowledgeCounts, StandaloneError> {
+fn validate_vault(
+    records: &Records,
+    vault: &KnowledgeRecords,
+    version: u32,
+) -> Result<KnowledgeCounts, StandaloneError> {
     let mut pipelines: HashMap<i64, &PipelineRecord> = HashMap::new();
     for pipeline in &records.pipelines {
         pipelines.insert(pipeline.id, pipeline);
@@ -140,12 +181,61 @@ fn validate_vault(records: &Records, vault: &KnowledgeRecords) -> Result<Knowled
         scans.insert(scan.id, scan);
     }
 
+    let mut category_names = HashSet::new();
+    match version {
+        2 => {
+            require(vault.categories.is_none())?;
+            require(vault.fallback_category_id.is_none())?;
+        }
+        3 => {
+            let categories = vault.categories.as_ref().ok_or(StandaloneError::InvalidArchive)?;
+            let mut category_ids = HashSet::new();
+            let mut category_keys = HashSet::new();
+            let mut source_labels = HashSet::new();
+            for category in categories {
+                require(category.id > 0 && category_ids.insert(category.id))?;
+                require(!category.name.trim().is_empty() && category.name == category.name.trim())?;
+                require(category.name.chars().count() <= 64)?;
+                let normalized = key(&category.name);
+                require(!normalized.is_empty() && category_keys.insert(normalized))?;
+                if let Some(source_label) = &category.source_label {
+                    require(CATEGORIES.contains(&source_label.as_str()))?;
+                    require(source_labels.insert(source_label.as_str()))?;
+                }
+                category_names.insert(category.name.as_str());
+            }
+            let fallback = vault.fallback_category_id.ok_or(StandaloneError::InvalidArchive)?;
+            require(category_ids.contains(&fallback))?;
+        }
+        _ => return Err(StandaloneError::InvalidArchive),
+    }
+
     let mut topics: HashMap<i64, &KnowledgeTopicRecord> = HashMap::new();
+    let mut seeds = HashSet::new();
+    let builtin_seeds = builtin_seed_keys();
     for topic in &vault.topics {
         require(topic.id > 0 && !topics.contains_key(&topic.id))?;
         require(!topic.name.trim().is_empty())?;
         require(matches!(topic.status.as_str(), "accepted" | "pending" | "dismissed"))?;
-        require(CATEGORIES.contains(&topic.category.as_str()))?;
+        match version {
+            2 => {
+                require(CATEGORIES.contains(&topic.category.as_str()))?;
+                require(topic.settings.is_none())?;
+            }
+            3 => {
+                require(category_names.contains(topic.category.as_str()))?;
+                let settings = topic.settings.as_ref().ok_or(StandaloneError::InvalidArchive)?;
+                if let Some(archived_at) = &settings.archived_at {
+                    require(!archived_at.trim().is_empty())?;
+                    require(topic.status == "accepted")?;
+                }
+                if let Some(seed_key) = &settings.seed_key {
+                    require(builtin_seeds.contains(seed_key.as_str()))?;
+                    require(seeds.insert(seed_key.as_str()))?;
+                }
+            }
+            _ => return Err(StandaloneError::InvalidArchive),
+        }
         topics.insert(topic.id, topic);
     }
 
@@ -239,6 +329,16 @@ fn validate_vault(records: &Records, vault: &KnowledgeRecords) -> Result<Knowled
         if let Some(decision) = &link.decision {
             require(DECISIONS.contains(&decision.as_str()))?;
         }
+        match version {
+            2 => require(link.matched.is_none())?,
+            3 => {
+                let matched = link.matched.ok_or(StandaloneError::InvalidArchive)?;
+                if !matched {
+                    require(link.decision.is_some())?;
+                }
+            }
+            _ => return Err(StandaloneError::InvalidArchive),
+        }
         require(!link.passages.is_empty() && link.passages.len() <= 5)?;
         let (job, _, _) = saved_job(pipeline.payload.as_ref())?;
         for (index, passage) in link.passages.iter().enumerate() {
@@ -273,10 +373,55 @@ fn validate_vault(records: &Records, vault: &KnowledgeRecords) -> Result<Knowled
             _ => return Err(StandaloneError::InvalidArchive),
         }
         require(handbook::validate(&chapter.content).is_ok())?;
-        require(!chapter.model.trim().is_empty())?;
-        require(!chapter.generated_at.trim().is_empty())?;
         require(!chapter.created_at.trim().is_empty())?;
         require(!chapter.updated_at.trim().is_empty())?;
+        match version {
+            2 => {
+                require(chapter.authorship.is_none())?;
+                require(chapter.title.is_none())?;
+                require(chapter.archived_at.is_none())?;
+                require(chapter.edited_at.is_none())?;
+                require_generated_attribution(&chapter.model, &chapter.generated_at)?;
+            }
+            3 => {
+                let authorship = chapter
+                    .authorship
+                    .as_deref()
+                    .and_then(ChapterAuthorship::parse)
+                    .ok_or(StandaloneError::InvalidArchive)?;
+                if let Some(archived_at) = &chapter.archived_at {
+                    require(!archived_at.trim().is_empty())?;
+                }
+                if let Some(edited_at) = &chapter.edited_at {
+                    require(!edited_at.trim().is_empty())?;
+                }
+                match (chapter.kind.as_str(), authorship) {
+                    ("outline", ChapterAuthorship::Generated) => {
+                        require(chapter.title.is_none())?;
+                        require_generated_attribution(&chapter.model, &chapter.generated_at)?;
+                        require(chapter.edited_at.is_none())?;
+                    }
+                    ("lesson", ChapterAuthorship::Generated) => {
+                        require_lesson_title(&chapter.title)?;
+                        require_generated_attribution(&chapter.model, &chapter.generated_at)?;
+                        require(chapter.edited_at.is_none())?;
+                    }
+                    ("lesson", ChapterAuthorship::Manual) => {
+                        require_lesson_title(&chapter.title)?;
+                        require(chapter.model.is_none() && chapter.generated_at.is_none())?;
+                        require(chapter.edited_at.is_none())?;
+                    }
+                    ("lesson", ChapterAuthorship::Edited) => {
+                        require_lesson_title(&chapter.title)?;
+                        require_generated_attribution(&chapter.model, &chapter.generated_at)?;
+                        let edited_at = chapter.edited_at.as_deref().ok_or(StandaloneError::InvalidArchive)?;
+                        require(!edited_at.trim().is_empty())?;
+                    }
+                    _ => return Err(StandaloneError::InvalidArchive),
+                }
+            }
+            _ => return Err(StandaloneError::InvalidArchive),
+        }
         require(chapter_identities.insert((chapter.topic_id, chapter.content.kind(), chapter.objective_key.clone())))?;
     }
 
@@ -287,6 +432,7 @@ fn validate_vault(records: &Records, vault: &KnowledgeRecords) -> Result<Knowled
         extractions: vault.extractions.len() as u64,
         links: vault.links.len() as u64,
         chapters: vault.chapters.len() as u64,
+        categories: vault.categories.as_ref().map(|categories| categories.len() as u64),
     })
 }
 
@@ -363,6 +509,36 @@ fn normalized_key(value: Option<&str>) -> Option<String> {
     value.map(key).filter(|value| !value.is_empty())
 }
 
+fn require_generated_attribution(model: &Option<String>, generated_at: &Option<String>) -> Result<(), StandaloneError> {
+    let model = model.as_deref().ok_or(StandaloneError::InvalidArchive)?;
+    let generated_at = generated_at.as_deref().ok_or(StandaloneError::InvalidArchive)?;
+    require(!model.trim().is_empty() && !generated_at.trim().is_empty())
+}
+
+fn require_lesson_title(title: &Option<String>) -> Result<(), StandaloneError> {
+    let title = title.as_deref().ok_or(StandaloneError::InvalidArchive)?;
+    require(!title.is_empty() && title == title.trim() && title.chars().count() <= 160)
+}
+
+fn builtin_seed_keys() -> HashSet<String> {
+    #[derive(Deserialize)]
+    struct SeedCategory {
+        #[serde(default)]
+        topics: Vec<SeedTopic>,
+    }
+    #[derive(Deserialize)]
+    struct SeedTopic {
+        key: String,
+    }
+    let categories: Vec<SeedCategory> =
+        serde_json::from_str(include_str!("../services/knowledge/catalog-v1.json")).expect("shipped catalog parses");
+    categories
+        .into_iter()
+        .flat_map(|category| category.topics)
+        .map(|topic| topic.key)
+        .collect()
+}
+
 fn require(condition: bool) -> Result<(), StandaloneError> {
     if condition {
         Ok(())
@@ -420,6 +596,7 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
                 name: text(&row.get(1)?),
                 category: text(&row.get(2)?),
                 status: text(&row.get(3)?),
+                settings: None,
             })
         },
     )?;
@@ -594,6 +771,7 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
             intent: raw.intent,
             passages,
             decision,
+            matched: None,
         });
     }
 
@@ -664,10 +842,14 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
             objective: raw.objective,
             objective_key: raw.objective_key,
             content,
-            model,
-            generated_at,
+            model: Some(model),
+            generated_at: Some(generated_at),
             created_at,
             updated_at,
+            authorship: None,
+            title: None,
+            archived_at: None,
+            edited_at: None,
         });
     }
 
@@ -678,6 +860,8 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
         extractions,
         links,
         chapters,
+        categories: None,
+        fallback_category_id: None,
     })
 }
 
@@ -995,7 +1179,11 @@ pub fn import(
                 chapter.objective_key,
                 content,
                 chapter.model,
-                timestamp_value(&chapter.generated_at),
+                chapter
+                    .generated_at
+                    .as_deref()
+                    .map(timestamp_value)
+                    .unwrap_or(Value::Null),
                 title,
                 timestamp_value(&chapter.created_at),
                 timestamp_value(&chapter.updated_at)

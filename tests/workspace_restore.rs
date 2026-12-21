@@ -193,6 +193,69 @@ fn v2_value() -> serde_json::Value {
     serde_json::to_value(valid_v2_records()).expect("v2 records value")
 }
 
+fn valid_v3_value() -> serde_json::Value {
+    let mut value = v2_value();
+    let knowledge = value["knowledge"].as_object_mut().expect("knowledge object");
+    knowledge.insert(
+        "categories".into(),
+        serde_json::json!([
+            { "id": 1, "name": "Languages", "source_label": "Languages" },
+            { "id": 2, "name": "Other", "source_label": "Other" }
+        ]),
+    );
+    knowledge.insert("fallback_category_id".into(), serde_json::json!(2));
+    {
+        let topics = knowledge
+            .get_mut("topics")
+            .and_then(serde_json::Value::as_array_mut)
+            .expect("topics");
+        topics[0]["settings"] = serde_json::json!({
+            "seed_key": "rust",
+            "recognize_versions": true,
+            "professional": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "archived_at": null
+        });
+        topics[1]["settings"] = serde_json::json!({
+            "seed_key": "ownership",
+            "recognize_versions": true,
+            "professional": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "archived_at": null
+        });
+    }
+    {
+        let link = knowledge
+            .get_mut("links")
+            .and_then(serde_json::Value::as_array_mut)
+            .expect("links")[0]
+            .as_object_mut()
+            .expect("link");
+        link.insert("matched".into(), serde_json::json!(true));
+    }
+    {
+        let chapter = knowledge
+            .get_mut("chapters")
+            .and_then(serde_json::Value::as_array_mut)
+            .expect("chapters")[0]
+            .as_object_mut()
+            .expect("chapter");
+        chapter.insert("model".into(), serde_json::Value::Null);
+        chapter.insert("generated_at".into(), serde_json::Value::Null);
+        chapter.insert("authorship".into(), serde_json::json!("manual"));
+        chapter.insert("title".into(), serde_json::json!("Use Posting safely"));
+        chapter.insert("archived_at".into(), serde_json::json!("2026-01-08 00:00:00"));
+        chapter.insert("edited_at".into(), serde_json::Value::Null);
+    }
+    value
+}
+
+fn valid_v3_records() -> Records {
+    serde_json::from_value(valid_v3_value()).expect("v3 template records parse")
+}
+
 fn documents(records: &Records) -> u64 {
     records.profiles.len() as u64
 }
@@ -234,6 +297,7 @@ fn write_archive(
         extractions: vault.extractions.len() as u64,
         links: vault.links.len() as u64,
         chapters: vault.chapters.len() as u64,
+        categories: vault.categories.as_ref().map(|categories| categories.len() as u64),
     });
     let mut manifest = Manifest {
         format: backup::FORMAT.to_string(),
@@ -1304,6 +1368,244 @@ fn knowledge_archive_rejects_bad_graph() {
         assert!(
             serde_json::from_value::<Records>(value).is_err(),
             "forged Vault field must fail parse: {label}"
+        );
+    }
+}
+
+#[test]
+fn knowledge_v3_validation() -> Result<(), Box<dyn std::error::Error>> {
+    let v2 = valid_v2_records();
+    let v3 = valid_v3_records();
+
+    let v2_counts = knowledge::validate(&v2, 2)?.expect("v2 knowledge counts");
+    assert_eq!(v2_counts.categories, None);
+    let counts = knowledge::validate(&v3, 3)?.expect("v3 knowledge counts");
+    assert_eq!(counts.categories, Some(2));
+    assert_eq!(counts.chapters, 1);
+
+    assert!(knowledge::validate(&v2, 3).is_err());
+    assert!(knowledge::validate(&v3, 2).is_err());
+    Ok(())
+}
+
+#[test]
+fn knowledge_v3_rejects_invalid_metadata() {
+    let semantic: Vec<(&str, JsonMutation)> = vec![
+        (
+            "duplicate normalized category name",
+            Box::new(|value| {
+                value["knowledge"]["categories"][1]["name"] = serde_json::json!("languages");
+            }),
+        ),
+        (
+            "unknown fallback",
+            Box::new(|value| {
+                value["knowledge"]["fallback_category_id"] = serde_json::json!(999);
+            }),
+        ),
+        (
+            "missing fallback",
+            Box::new(|value| {
+                value["knowledge"]["fallback_category_id"] = serde_json::Value::Null;
+            }),
+        ),
+        (
+            "unknown source label",
+            Box::new(|value| {
+                value["knowledge"]["categories"][0]["source_label"] = serde_json::json!("Magic");
+            }),
+        ),
+        (
+            "duplicate source label",
+            Box::new(|value| {
+                value["knowledge"]["categories"][1]["source_label"] = serde_json::json!("Languages");
+            }),
+        ),
+        (
+            "duplicate built-in seed",
+            Box::new(|value| {
+                value["knowledge"]["topics"][1]["settings"]["seed_key"] = serde_json::json!("rust");
+            }),
+        ),
+        (
+            "unknown built-in seed",
+            Box::new(|value| {
+                value["knowledge"]["topics"][0]["settings"]["seed_key"] = serde_json::json!("not-a-built-in");
+            }),
+        ),
+        (
+            "orphan category",
+            Box::new(|value| {
+                value["knowledge"]["topics"][0]["category"] = serde_json::json!("Magic");
+            }),
+        ),
+        (
+            "archived pending subject",
+            Box::new(|value| {
+                value["knowledge"]["topics"][1]["status"] = serde_json::json!("pending");
+                value["knowledge"]["topics"][1]["settings"]["archived_at"] = serde_json::json!("2026-01-08 00:00:00");
+                value["knowledge"]["relations"] = serde_json::json!([]);
+            }),
+        ),
+        (
+            "unmatched link without decision",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["matched"] = serde_json::json!(false);
+            }),
+        ),
+        (
+            "forged quote",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["passages"][0]["excerpt"] = serde_json::json!("Posting source");
+            }),
+        ),
+        (
+            "alias conflict",
+            Box::new(|value| {
+                value["knowledge"]["aliases"][1]["key"] = serde_json::json!("ownership");
+                value["knowledge"]["aliases"][1]["spelling"] = serde_json::json!("Ownership");
+            }),
+        ),
+        (
+            "canonical alias ownership",
+            Box::new(|value| {
+                value["knowledge"]["aliases"][0]["topic_id"] = serde_json::json!(2);
+            }),
+        ),
+        (
+            "path cycle",
+            Box::new(|value| {
+                value["knowledge"]["relations"]
+                    .as_array_mut()
+                    .expect("relations")
+                    .push(serde_json::json!({ "parent_id": 2, "child_id": 1, "position": 0 }));
+            }),
+        ),
+        (
+            "blank title",
+            Box::new(|value| {
+                value["knowledge"]["chapters"][0]["title"] = serde_json::json!("   ");
+            }),
+        ),
+        (
+            "missing lesson title",
+            Box::new(|value| {
+                value["knowledge"]["chapters"][0]["title"] = serde_json::Value::Null;
+            }),
+        ),
+        (
+            "manual outline",
+            Box::new(|value| {
+                let chapter = value["knowledge"]["chapters"][0].as_object_mut().expect("chapter");
+                chapter.insert("kind".into(), serde_json::json!("outline"));
+                chapter.insert("objective".into(), serde_json::json!(""));
+                chapter.insert("objective_key".into(), serde_json::json!(""));
+                chapter.insert(
+                    "content".into(),
+                    serde_json::json!({ "kind": "outline", "objectives": ["Learn Posting"] }),
+                );
+                chapter.insert("title".into(), serde_json::Value::Null);
+                chapter.insert("authorship".into(), serde_json::json!("manual"));
+            }),
+        ),
+        (
+            "generated lesson missing a model",
+            Box::new(|value| {
+                let chapter = value["knowledge"]["chapters"][0].as_object_mut().expect("chapter");
+                chapter.insert("authorship".into(), serde_json::json!("generated"));
+                chapter.insert("model".into(), serde_json::Value::Null);
+                chapter.insert("generated_at".into(), serde_json::json!("2026-01-07 00:00:00"));
+                chapter.insert("edited_at".into(), serde_json::Value::Null);
+            }),
+        ),
+        (
+            "generated lesson missing generation time",
+            Box::new(|value| {
+                let chapter = value["knowledge"]["chapters"][0].as_object_mut().expect("chapter");
+                chapter.insert("authorship".into(), serde_json::json!("generated"));
+                chapter.insert("model".into(), serde_json::json!("model-a"));
+                chapter.insert("generated_at".into(), serde_json::Value::Null);
+                chapter.insert("edited_at".into(), serde_json::Value::Null);
+            }),
+        ),
+        (
+            "manual lesson claiming a provider",
+            Box::new(|value| {
+                value["knowledge"]["chapters"][0]["model"] = serde_json::json!("model-a");
+            }),
+        ),
+        (
+            "manual lesson claiming generation time",
+            Box::new(|value| {
+                value["knowledge"]["chapters"][0]["generated_at"] = serde_json::json!("2026-01-07 00:00:00");
+            }),
+        ),
+        (
+            "edited lesson missing edit time",
+            Box::new(|value| {
+                let chapter = value["knowledge"]["chapters"][0].as_object_mut().expect("chapter");
+                chapter.insert("authorship".into(), serde_json::json!("edited"));
+                chapter.insert("model".into(), serde_json::json!("model-a"));
+                chapter.insert("generated_at".into(), serde_json::json!("2026-01-07 00:00:00"));
+                chapter.insert("edited_at".into(), serde_json::Value::Null);
+            }),
+        ),
+        (
+            "missing topic settings",
+            Box::new(|value| {
+                value["knowledge"]["topics"][0]["settings"] = serde_json::Value::Null;
+            }),
+        ),
+        (
+            "missing link match state",
+            Box::new(|value| {
+                value["knowledge"]["links"][0]["matched"] = serde_json::Value::Null;
+            }),
+        ),
+        (
+            "missing chapter authorship",
+            Box::new(|value| {
+                value["knowledge"]["chapters"][0]["authorship"] = serde_json::Value::Null;
+            }),
+        ),
+    ];
+    for (label, mutate) in semantic {
+        let mut value = valid_v3_value();
+        mutate(&mut value);
+        let bad: Records = serde_json::from_value(value)
+            .unwrap_or_else(|error| panic!("mutation must parse before validation ({label}): {error}"));
+        assert!(
+            knowledge::validate(&bad, 3).is_err(),
+            "bad v3 metadata must be rejected: {label}"
+        );
+    }
+
+    let parse_rejections: Vec<(&str, JsonMutation)> = vec![
+        (
+            "unknown topic settings field",
+            Box::new(|value| {
+                value["knowledge"]["topics"][0]["settings"]["resources"] = serde_json::json!([]);
+            }),
+        ),
+        (
+            "unknown category field",
+            Box::new(|value| {
+                value["knowledge"]["categories"][0]["key"] = serde_json::json!("languages");
+            }),
+        ),
+        (
+            "chapter revision field",
+            Box::new(|value| {
+                value["knowledge"]["chapters"][0]["revision"] = serde_json::json!(1);
+            }),
+        ),
+    ];
+    for (label, mutate) in parse_rejections {
+        let mut value = valid_v3_value();
+        mutate(&mut value);
+        assert!(
+            serde_json::from_value::<Records>(value).is_err(),
+            "forged v3 Vault field must fail parse: {label}"
         );
     }
 }
