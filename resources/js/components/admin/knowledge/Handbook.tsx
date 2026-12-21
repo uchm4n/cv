@@ -32,6 +32,24 @@ export function busyReloadOptions(clear: () => void): { onFinish: () => void } {
     return { onFinish: clear };
 }
 
+export function archivedGenerationConflict(
+    status: number,
+    payload: unknown,
+): { message: string; restoreUrl: string } | null {
+    if (status !== 409 || !isRecord(payload)) {
+        return null;
+    }
+    const restoreUrl = payload.restore_url;
+    if (typeof restoreUrl !== 'string' || !restoreUrl.startsWith('/admin/knowledge-vault/settings?section=archive')) {
+        return null;
+    }
+    const message =
+        typeof payload.message === 'string' && payload.message
+            ? payload.message
+            : 'This objective is archived. Restore it from Archive before generating it again.';
+    return { message, restoreUrl };
+}
+
 interface SafeObjective {
     objective: string;
     chapter_id: number | null;
@@ -68,6 +86,7 @@ type ParsedChapter = { kind: 'none' } | { kind: 'malformed' } | { kind: 'ok'; ch
 
 type GenerationResult =
     | { type: 'ok'; id: number }
+    | { type: 'archived'; message: string; restoreUrl: string }
     | { type: 'busy' | 'unavailable' | 'failed' | 'validation' | 'error'; message: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -262,15 +281,30 @@ function Paragraphs({ text, idPrefix }: { text: string; idPrefix: string }) {
     );
 }
 
-function ActionError({ id, message, className }: { id: string; message: string | null; className?: string }) {
+export function ActionError({
+    id,
+    message,
+    restoreUrl,
+    className,
+}: {
+    id: string;
+    message: string | null;
+    restoreUrl?: string | null;
+    className?: string;
+}) {
     if (!message) {
         return null;
     }
 
     return (
-        <p id={id} role="alert" className={cn('text-sm leading-5 text-destructive', className)}>
-            {message}
-        </p>
+        <div id={id} role="alert" className={cn('space-y-1 text-sm leading-5 text-destructive', className)}>
+            <p>{message}</p>
+            {restoreUrl && (
+                <Link href={restoreUrl} className={cn(inlineLinkClass, 'text-sm leading-5')}>
+                    Restore in Archive
+                </Link>
+            )}
+        </div>
     );
 }
 
@@ -278,6 +312,7 @@ export interface FollowUpFormProps {
     context: string;
     value: string;
     error: string | null;
+    restoreUrl?: string | null;
     disabled: boolean;
     loading: boolean;
     onChange: (value: string) => void;
@@ -289,6 +324,7 @@ export function FollowUpForm({
     context,
     value,
     error,
+    restoreUrl,
     disabled,
     loading,
     onChange,
@@ -332,9 +368,20 @@ export function FollowUpForm({
                         disabled={disabled}
                     />
                     {error && (
-                        <p id="handbook-follow-up-error" role="alert" className="text-sm leading-5 text-destructive">
-                            {error}
-                        </p>
+                        <div className="space-y-1">
+                            <p
+                                id="handbook-follow-up-error"
+                                role="alert"
+                                className="text-sm leading-5 text-destructive"
+                            >
+                                {error}
+                            </p>
+                            {restoreUrl && (
+                                <Link href={restoreUrl} className={cn(inlineLinkClass, 'text-sm leading-5')}>
+                                    Restore in Archive
+                                </Link>
+                            )}
+                        </div>
                     )}
                 </div>
                 <Button
@@ -366,7 +413,9 @@ export default function Handbook({
     const [followUp, setFollowUp] = useState('');
     const [pending, setPending] = useState<{ kind: ChapterKind; targetKey: string; objective?: string } | null>(null);
     const [status, setStatus] = useState('');
-    const [actionError, setActionError] = useState<{ targetKey: string; message: string } | null>(null);
+    const [actionError, setActionError] = useState<{ targetKey: string; message: string; restoreUrl?: string } | null>(
+        null,
+    );
     const inFlight = useRef(false);
 
     const parsedOutline = parseOutline(outline);
@@ -423,6 +472,10 @@ export default function Handbook({
                 return { type: 'failed', message: 'The chapter could not be generated. Try again.' };
             }
             if (response.status === 409) {
+                const archived = archivedGenerationConflict(response.status, payload);
+                if (archived) {
+                    return { type: 'archived', ...archived };
+                }
                 return {
                     type: 'busy',
                     message:
@@ -502,6 +555,14 @@ export default function Handbook({
             return;
         }
 
+        if (result.type === 'archived') {
+            inFlight.current = false;
+            setPending(null);
+            setStatus('');
+            setActionError({ targetKey, message: result.message, restoreUrl: result.restoreUrl });
+            return;
+        }
+
         if (result.type === 'busy') {
             setActionError({ targetKey, message: result.message });
             setStatus('Refreshing this topic…');
@@ -542,8 +603,11 @@ export default function Handbook({
 
     const loading = (active: boolean) => (active ? <Loader2 className="animate-spin" aria-hidden="true" /> : null);
     const loadingTarget = (targetKey: string) => loading(pending?.targetKey === targetKey);
-    const outlineError = actionError?.targetKey === 'outline' ? actionError.message : null;
-    const followUpError = actionError?.targetKey === 'follow-up' ? actionError.message : null;
+    const errorFor = (targetKey: string) => (actionError?.targetKey === targetKey ? actionError : null);
+    const outlineFailure = errorFor('outline');
+    const followUpFailure = errorFor('follow-up');
+    const outlineError = outlineFailure?.message ?? null;
+    const followUpError = followUpFailure?.message ?? null;
 
     const currentChapterInOutline = chapterIsOk && chapterPosition >= 0;
     const previousObjective = currentChapterInOutline ? outlineReadyObjectives[chapterPosition - 1] : undefined;
@@ -592,7 +656,8 @@ export default function Handbook({
                         {standaloneChapters.map((item) => {
                             const targetKey = `chapter-retry:${item.id}`;
                             const errorId = `handbook-chapter-${item.id}-error`;
-                            const itemError = actionError?.targetKey === targetKey ? actionError.message : null;
+                            const itemFailure = errorFor(targetKey);
+                            const itemError = itemFailure?.message ?? null;
                             return (
                                 <li
                                     key={item.id}
@@ -636,7 +701,12 @@ export default function Handbook({
                                             </Button>
                                         </span>
                                     ) : null}
-                                    <ActionError id={errorId} message={itemError} className="w-full" />
+                                    <ActionError
+                                        id={errorId}
+                                        message={itemError}
+                                        restoreUrl={itemFailure?.restoreUrl}
+                                        className="w-full"
+                                    />
                                 </li>
                             );
                         })}
@@ -674,7 +744,12 @@ export default function Handbook({
                                 Generate outline
                             </Button>
                         </div>
-                        <ActionError id="handbook-outline-error" message={outlineError} className="mt-2" />
+                        <ActionError
+                            id="handbook-outline-error"
+                            message={outlineError}
+                            restoreUrl={outlineFailure?.restoreUrl}
+                            className="mt-2"
+                        />
                     </>
                 ) : parsedOutline.state === 'pending' ? (
                     <p role="status" className="mt-3 flex items-center gap-2 text-base leading-7 text-muted-foreground">
@@ -701,7 +776,12 @@ export default function Handbook({
                                 Retry
                             </Button>
                         </div>
-                        <ActionError id="handbook-outline-error" message={outlineError} className="mt-2" />
+                        <ActionError
+                            id="handbook-outline-error"
+                            message={outlineError}
+                            restoreUrl={outlineFailure?.restoreUrl}
+                            className="mt-2"
+                        />
                     </>
                 ) : (
                     <>
@@ -728,7 +808,8 @@ export default function Handbook({
                                 {parsedOutline.objectives.map((objective, index) => {
                                     const targetKey = `outline-lesson:${index}`;
                                     const errorId = `${objectiveAnchorId(index)}-error`;
-                                    const rowError = actionError?.targetKey === targetKey ? actionError.message : null;
+                                    const rowFailure = errorFor(targetKey);
+                                    const rowError = rowFailure?.message ?? null;
                                     return (
                                         <li
                                             key={`${index}-${objective.objective}`}
@@ -767,7 +848,12 @@ export default function Handbook({
                                                         {loadingTarget(targetKey)}
                                                         Generate chapter
                                                     </Button>
-                                                    <ActionError id={errorId} message={rowError} className="w-full" />
+                                                    <ActionError
+                                                        id={errorId}
+                                                        message={rowError}
+                                                        restoreUrl={rowFailure?.restoreUrl}
+                                                        className="w-full"
+                                                    />
                                                 </>
                                             )}
                                         </li>
@@ -795,7 +881,12 @@ export default function Handbook({
                                 An existing saved outline is reused.
                             </span>
                         </div>
-                        <ActionError id="handbook-outline-error" message={outlineError} className="mt-2" />
+                        <ActionError
+                            id="handbook-outline-error"
+                            message={outlineError}
+                            restoreUrl={outlineFailure?.restoreUrl}
+                            className="mt-2"
+                        />
                     </>
                 )}
             </section>
@@ -1036,6 +1127,7 @@ export default function Handbook({
                     }
                     value={followUp}
                     error={followUpError}
+                    restoreUrl={followUpFailure?.restoreUrl}
                     disabled={controlsDisabled}
                     loading={pending?.targetKey === 'follow-up'}
                     onChange={changeFollowUp}

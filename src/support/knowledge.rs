@@ -405,6 +405,8 @@ fn live_links() -> db::Builder {
         .filter(db::col("knowledge_extractions.scan_id").eq(db::col("scans.id")))
         .filter(db::col("scans.pipeline_id").eq(db::col("knowledge_topic_pipeline.pipeline_id")))
         .filter(db::col("knowledge_extractions.contract").eq(EXTRACTION_CONTRACT))
+        .filter(db::col("knowledge_topics.archived_at").is_null())
+        .filter(db::col("knowledge_topic_pipeline.matched").eq(true))
 }
 
 fn demand_links(filters: &NormalizedFilters) -> db::Builder {
@@ -522,6 +524,7 @@ async fn navigation(filters: &NormalizedFilters) -> laravel::Result<Navigation> 
             db::raw!("count(e.pipeline_id)").alias("postings"),
         ))
         .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::col("knowledge_topics.archived_at").is_null())
         .group_by([
             "knowledge_topics.id",
             "knowledge_topics.name",
@@ -570,6 +573,15 @@ pub async fn category_names() -> laravel::Result<Vec<String>> {
         .await
 }
 
+pub async fn topic_visible(topic_id: i64) -> laravel::Result<bool> {
+    db::table("knowledge_topics")
+        .filter(db::col("id").eq(topic_id))
+        .filter(db::col("status").eq("accepted"))
+        .filter(db::col("archived_at").is_null())
+        .exists()
+        .await
+}
+
 fn pagination(page: u32, total: u64) -> Pagination {
     let last_page = total.div_ceil(PAGE_SIZE as u64).max(1);
     Pagination {
@@ -603,7 +615,8 @@ pub async fn index(query: &KnowledgeQuery) -> laravel::Result<IndexPage> {
             db::sub(eligible, "e"),
             db::col("e.topic_id").eq(db::col("knowledge_topics.id")),
         )
-        .filter(db::col("knowledge_topics.status").eq("accepted"));
+        .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::col("knowledge_topics.archived_at").is_null());
     index = apply_topic_filters(index, &filters);
     let include_empty =
         filters.scope == KnowledgeScope::All && filters.company_key.is_none() && filters.role_key.is_none();
@@ -851,6 +864,7 @@ pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Opti
         ))
         .filter(db::col("knowledge_topics.id").eq(topic_id))
         .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::col("knowledge_topics.archived_at").is_null())
         .first::<TopicBasicRow>()
         .await?
     else {
@@ -890,6 +904,7 @@ pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Opti
             "generated_at",
         ])
         .filter(db::col("topic_id").eq(topic_id))
+        .filter(db::col("archived_at").is_null())
         .order_by(db::col("id").asc())
         .get()
         .await?;
@@ -1049,6 +1064,7 @@ async fn paths_for(topic_id: i64) -> laravel::Result<Vec<Vec<TopicLink>>> {
             db::raw!("knowledge_categories.name").alias("category"),
         ))
         .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::col("knowledge_topics.archived_at").is_null())
         .get()
         .await?;
     let names: HashMap<i64, String> = topics.into_iter().map(|topic| (topic.id, topic.name)).collect();
@@ -1211,7 +1227,8 @@ pub async fn suggestions(query: &KnowledgeQuery) -> laravel::Result<SuggestionsP
             "knowledge_topics.name",
             db::raw!("knowledge_categories.name").alias("category"),
         ))
-        .filter(db::col("knowledge_topics.status").eq("accepted"));
+        .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::col("knowledge_topics.archived_at").is_null());
     targets = apply_topic_filters(targets, &filters);
     let merge_targets: Vec<MergeTarget> = targets
         .order_by(db::col("knowledge_topics.name").asc())

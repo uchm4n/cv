@@ -572,7 +572,7 @@ pub async fn move_topic(topic_id: i64, category: &str) -> laravel::Result<()> {
         let Some(topic) = KnowledgeTopic::find(topic_id).await? else {
             return Err(laravel::abort(404));
         };
-        if topic.status != TopicStatus::Accepted {
+        if topic.status != TopicStatus::Accepted || topic.archived_at.is_some() {
             return Err(laravel::abort(404));
         }
         if topic.category_id == category_id {
@@ -581,6 +581,7 @@ pub async fn move_topic(topic_id: i64, category: &str) -> laravel::Result<()> {
         let updated = db::table("knowledge_topics")
             .filter(db::col("id").eq(topic_id))
             .filter(db::col("status").eq("accepted"))
+            .filter(db::col("archived_at").is_null())
             .update(values! {
                 category_id: category_id,
                 updated_at: laravel::now(),

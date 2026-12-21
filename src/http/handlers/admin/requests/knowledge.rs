@@ -83,6 +83,31 @@ pub struct SaveSubject {
 
 #[laravel::input]
 #[validate(authenticated)]
+pub struct ArchiveRevisionInput {
+    pub revision: i64,
+}
+
+#[laravel::input]
+pub struct ArchiveImpactInput {
+    pub aliases: u64,
+    pub links: u64,
+    pub relations: u64,
+    pub resources: u64,
+    pub outlines: u64,
+    pub lessons: u64,
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+pub struct PurgeArchiveInput {
+    pub revision: i64,
+    #[serde(default)]
+    pub confirmed: bool,
+    pub impact: ArchiveImpactInput,
+}
+
+#[laravel::input]
+#[validate(authenticated)]
 pub struct ReclaimSuggestion {
     pub target_id: Option<i64>,
     pub revision: i64,

@@ -11,6 +11,7 @@ pub mod cv_exports;
 pub mod cv_imports;
 pub mod dashboard;
 pub mod knowledge;
+pub mod knowledge_archives;
 pub mod knowledge_categories;
 pub mod knowledge_chapters;
 pub mod knowledge_indexes;

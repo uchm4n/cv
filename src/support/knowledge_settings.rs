@@ -2,6 +2,7 @@ use laravel::db;
 use laravel::time::Timestamp;
 use serde::Serialize;
 
+use crate::actions::knowledge_archives::{self, ArchiveImpact, ArchiveKind};
 use crate::http::handlers::admin::requests::knowledge::{KnowledgeQuery, KnowledgeScope, SettingsQuery};
 use crate::services::knowledge::key;
 use crate::support::knowledge::{self, KnowledgeFilters, Navigation, PAGE_SIZE, Pagination};
@@ -36,6 +37,18 @@ pub struct SettingsSubjectTarget {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct SettingsArchiveRow {
+    pub kind: String,
+    pub id: i64,
+    pub name: String,
+    pub detail: String,
+    pub archived_at: Option<Timestamp>,
+    pub revision: i64,
+    pub parent_archived: bool,
+    pub impact: ArchiveImpact,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct SettingsPage {
     pub filters: KnowledgeFilters,
     pub pending_count: u64,
@@ -48,6 +61,8 @@ pub struct SettingsPage {
     pub subject_pagination: Pagination,
     pub selected_subject: Option<SettingsSubjectRow>,
     pub subject_targets: Vec<SettingsSubjectTarget>,
+    pub archive: Vec<SettingsArchiveRow>,
+    pub archive_pagination: Pagination,
 }
 
 #[derive(db::FromRow)]
@@ -83,12 +98,31 @@ struct SubjectTargetRow {
     name: String,
 }
 
+#[derive(db::FromRow)]
+struct ArchivedSubjectRow {
+    id: i64,
+    name: String,
+    category: String,
+    archived_at: Option<Timestamp>,
+}
+
+#[derive(db::FromRow)]
+struct ArchivedLessonRow {
+    id: i64,
+    subject: String,
+    title: Option<String>,
+    objective: String,
+    revision: i64,
+    archived_at: Option<Timestamp>,
+    parent_archived: i64,
+}
+
 pub async fn index(query: &SettingsQuery) -> laravel::Result<SettingsPage> {
     let section = query
         .section
         .as_deref()
         .map(str::trim)
-        .filter(|value| matches!(*value, "categories" | "subjects"))
+        .filter(|value| matches!(*value, "categories" | "subjects" | "archive"))
         .unwrap_or("categories")
         .to_string();
     let filters_query = KnowledgeQuery {
@@ -153,6 +187,13 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<SettingsPage> {
     };
     let mut selected_subject = None;
     let mut subject_targets = Vec::new();
+    let mut archive = Vec::new();
+    let mut archive_pagination = Pagination {
+        page: query.page.max(1),
+        per_page: PAGE_SIZE,
+        total: 0,
+        last_page: 1,
+    };
 
     if section == "subjects" {
         let raw_q = query.q.as_deref().unwrap_or_default().trim();
@@ -212,6 +253,88 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<SettingsPage> {
             .collect();
     }
 
+    if section == "archive" {
+        let archived_subjects: Vec<ArchivedSubjectRow> = db::table("knowledge_topics")
+            .join(
+                "knowledge_categories",
+                db::col("knowledge_categories.id").eq(db::col("knowledge_topics.category_id")),
+            )
+            .select((
+                "knowledge_topics.id",
+                "knowledge_topics.name",
+                db::raw!("knowledge_categories.name").alias("category"),
+                "knowledge_topics.archived_at",
+            ))
+            .filter(db::col("knowledge_topics.status").eq("accepted"))
+            .filter(db::col("knowledge_topics.archived_at").is_not_null())
+            .order_by(db::col("knowledge_topics.id").asc())
+            .get()
+            .await?;
+        let archived_lessons: Vec<ArchivedLessonRow> = db::table("knowledge_chapters")
+            .join(
+                "knowledge_topics",
+                db::col("knowledge_topics.id").eq(db::col("knowledge_chapters.topic_id")),
+            )
+            .select((
+                "knowledge_chapters.id",
+                db::raw!("knowledge_topics.name").alias("subject"),
+                "knowledge_chapters.title",
+                "knowledge_chapters.objective",
+                "knowledge_chapters.revision",
+                "knowledge_chapters.archived_at",
+                db::raw!("case when knowledge_topics.archived_at is not null then 1 else 0 end")
+                    .alias("parent_archived"),
+            ))
+            .filter(db::col("knowledge_chapters.kind").eq("lesson"))
+            .filter(db::col("knowledge_chapters.archived_at").is_not_null())
+            .filter(db::col("knowledge_topics.status").eq("accepted"))
+            .order_by(db::col("knowledge_chapters.id").asc())
+            .get()
+            .await?;
+        let total = (archived_subjects.len() + archived_lessons.len()) as u64;
+        let page = query.page.max(1);
+        archive_pagination = Pagination {
+            page,
+            per_page: PAGE_SIZE,
+            total,
+            last_page: total.div_ceil(PAGE_SIZE as u64).max(1),
+        };
+        let start = (page.saturating_sub(1) as usize).saturating_mul(PAGE_SIZE);
+        let subject_start = start.min(archived_subjects.len());
+        let subject_end = (start + PAGE_SIZE).min(archived_subjects.len());
+        for subject in &archived_subjects[subject_start..subject_end] {
+            archive.push(SettingsArchiveRow {
+                kind: "subject".to_string(),
+                id: subject.id,
+                name: subject.name.clone(),
+                detail: subject.category.clone(),
+                archived_at: subject.archived_at,
+                revision,
+                parent_archived: false,
+                impact: knowledge_archives::impact(ArchiveKind::Subject, subject.id).await?,
+            });
+        }
+        let remaining = PAGE_SIZE - archive.len();
+        if remaining > 0 {
+            let lesson_start = start
+                .saturating_sub(archived_subjects.len())
+                .min(archived_lessons.len());
+            let lesson_end = (lesson_start + remaining).min(archived_lessons.len());
+            for lesson in &archived_lessons[lesson_start..lesson_end] {
+                archive.push(SettingsArchiveRow {
+                    kind: "chapter".to_string(),
+                    id: lesson.id,
+                    name: lesson.title.clone().unwrap_or_else(|| lesson.objective.clone()),
+                    detail: lesson.subject.clone(),
+                    archived_at: lesson.archived_at,
+                    revision: lesson.revision,
+                    parent_archived: lesson.parent_archived != 0,
+                    impact: knowledge_archives::impact(ArchiveKind::Chapter, lesson.id).await?,
+                });
+            }
+        }
+    }
+
     Ok(SettingsPage {
         filters,
         pending_count,
@@ -224,6 +347,8 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<SettingsPage> {
         subject_pagination,
         selected_subject,
         subject_targets,
+        archive,
+        archive_pagination,
     })
 }
 

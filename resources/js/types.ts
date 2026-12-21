@@ -700,6 +700,26 @@ export interface SettingsSubjectTarget {
     name: string;
 }
 
+export interface ArchiveImpact {
+    aliases: number;
+    links: number;
+    relations: number;
+    resources: number;
+    outlines: number;
+    lessons: number;
+}
+
+export interface SettingsArchiveRow {
+    kind: 'subject' | 'chapter';
+    id: number;
+    name: string;
+    detail: string;
+    archived_at: string | null;
+    revision: number;
+    parent_archived: boolean;
+    impact: ArchiveImpact;
+}
+
 export interface SettingsPage {
     filters: KnowledgeFilters;
     pending_count: number;
@@ -712,6 +732,8 @@ export interface SettingsPage {
     subject_pagination: Pagination;
     selected_subject: SettingsSubjectRow | null;
     subject_targets: SettingsSubjectTarget[];
+    archive: SettingsArchiveRow[];
+    archive_pagination: Pagination;
 }
 
 export type KnowledgePageProps = IndexPage;

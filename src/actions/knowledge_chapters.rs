@@ -17,6 +17,7 @@ const MAX_TITLES: usize = 12;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChapterResult {
     Ready(i64),
+    Archived(i64),
     Busy,
     Unavailable,
     Failed,
@@ -55,6 +56,7 @@ pub async fn request(topic_id: i64, objective: Option<&str>) -> laravel::Result<
 
     let (id, attempt, topic_name) = match claim(topic_id, kind, objective_text, objective_key).await? {
         ClaimOutcome::Ready(id) => return Ok(ChapterResult::Ready(id)),
+        ClaimOutcome::Archived(id) => return Ok(ChapterResult::Archived(id)),
         ClaimOutcome::Busy => return Ok(ChapterResult::Busy),
         ClaimOutcome::Claimed {
             id,
@@ -90,6 +92,8 @@ pub async fn request(topic_id: i64, objective: Option<&str>) -> laravel::Result<
             let updated = finish_ready(id, attempt, &content, &model, generated_at).await?;
             if updated == 1 {
                 Ok(ChapterResult::Ready(id))
+            } else if chapter_is_archived(id).await? {
+                Ok(ChapterResult::Archived(id))
             } else {
                 Ok(ChapterResult::Failed)
             }
@@ -107,6 +111,7 @@ pub async fn request(topic_id: i64, objective: Option<&str>) -> laravel::Result<
 
 enum ClaimOutcome {
     Ready(i64),
+    Archived(i64),
     Busy,
     Claimed { id: i64, attempt: i64, topic_name: String },
 }
@@ -118,6 +123,7 @@ struct ClaimRow {
     attempt: i64,
     started_at: Option<Timestamp>,
     content: Option<String>,
+    archived_at: Option<Timestamp>,
 }
 
 #[derive(db::FromRow)]
@@ -140,6 +146,7 @@ async fn claim(
             .select(["name"])
             .filter(db::col("id").eq(topic_id))
             .filter(db::col("status").eq("accepted"))
+            .filter(db::col("archived_at").is_null())
             .first::<TopicNameRow>()
             .await?
         else {
@@ -151,13 +158,16 @@ async fn claim(
             let now_ts = now.timestamp();
             let cutoff = now.minus(CLAIM_EXPIRY_SECONDS.seconds()).timestamp();
             if let Some(row) = db::table("knowledge_chapters")
-                .select(["id", "state", "attempt", "started_at", "content"])
+                .select(["id", "state", "attempt", "started_at", "content", "archived_at"])
                 .filter(db::col("topic_id").eq(topic_id))
                 .filter(db::col("kind").eq(kind_value))
                 .filter(db::col("objective_key").eq(key_value))
                 .first::<ClaimRow>()
                 .await?
             {
+                if row.archived_at.is_some() {
+                    return Ok(ClaimOutcome::Archived(row.id));
+                }
                 match ChapterState::parse(&row.state) {
                     Some(ChapterState::Ready) => {
                         if row
@@ -228,7 +238,8 @@ async fn reclaim(
     let mut update = db::table("knowledge_chapters")
         .filter(db::col("id").eq(row.id))
         .filter(db::col("state").eq(&row.state))
-        .filter(db::col("attempt").eq(row.attempt));
+        .filter(db::col("attempt").eq(row.attempt))
+        .filter(db::col("archived_at").is_null());
     if row.state == "pending" {
         update = update.filter(db::any([
             db::col("started_at").is_null(),
@@ -268,6 +279,8 @@ async fn finish_ready(
         .filter(db::col("id").eq(id))
         .filter(db::col("attempt").eq(attempt))
         .filter(db::col("state").eq("pending"))
+        .filter(db::col("archived_at").is_null())
+        .filter(live_parent_exists())
         .update(values! {
             state: "ready",
             content: db::Json((*content).clone()),
@@ -283,6 +296,8 @@ async fn finish_failed(id: i64, attempt: i64) -> laravel::Result<u64> {
         .filter(db::col("id").eq(id))
         .filter(db::col("attempt").eq(attempt))
         .filter(db::col("state").eq("pending"))
+        .filter(db::col("archived_at").is_null())
+        .filter(live_parent_exists())
         .update(values! {
             state: "failed",
             content: None::<db::Json<Content>>,
@@ -291,6 +306,32 @@ async fn finish_failed(id: i64, attempt: i64) -> laravel::Result<u64> {
             updated_at: laravel::now().timestamp(),
         })
         .await
+}
+
+fn live_parent_exists() -> db::Condition {
+    db::exists(
+        db::table("knowledge_topics")
+            .select(["id"])
+            .filter(db::col("knowledge_topics.id").eq(db::col("knowledge_chapters.topic_id")))
+            .filter(db::col("knowledge_topics.status").eq("accepted"))
+            .filter(db::col("knowledge_topics.archived_at").is_null()),
+    )
+}
+
+async fn chapter_is_archived(id: i64) -> laravel::Result<bool> {
+    let flag: Option<i64> = db::table("knowledge_chapters")
+        .join(
+            "knowledge_topics",
+            db::col("knowledge_topics.id").eq(db::col("knowledge_chapters.topic_id")),
+        )
+        .filter(db::col("knowledge_chapters.id").eq(id))
+        .select([db::raw!(
+            "case when knowledge_chapters.archived_at is not null or knowledge_topics.archived_at is not null then 1 else 0 end"
+        )
+        .alias("archived")])
+        .value("archived")
+        .await?;
+    Ok(flag == Some(1))
 }
 
 #[derive(db::FromRow)]
@@ -305,6 +346,7 @@ async fn saved_titles(topic_id: i64) -> laravel::Result<Vec<String>> {
         .select(["kind", "objective", "content"])
         .filter(db::col("topic_id").eq(topic_id))
         .filter(db::col("state").eq("ready"))
+        .filter(db::col("archived_at").is_null())
         .order_by(db::col("id").asc())
         .get()
         .await?;

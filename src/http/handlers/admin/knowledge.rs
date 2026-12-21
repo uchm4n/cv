@@ -46,6 +46,9 @@ pub async fn show(
         EVIDENCE_PREVIEW_SIZE
     };
     if partial_evidence {
+        if !knowledge::topic_visible(topic_id).await? {
+            return Err(laravel::abort(404));
+        }
         let legacy_page = query.page.max(1);
         let evidence = if query.cursor.is_none() && legacy_page > 1 {
             let total = knowledge::evidence_total(topic_id, &query).await?;

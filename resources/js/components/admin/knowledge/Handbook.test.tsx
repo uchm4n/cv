@@ -3,7 +3,13 @@ import { describe, expect, it, vi } from 'vite-plus/test';
 
 import type { ChapterSummaryView, ChapterView, KnowledgeFilters, LessonContent, OutlineView } from '@/types';
 
-import Handbook, { busyReloadOptions, FollowUpForm, validateFollowUpObjective } from './Handbook';
+import Handbook, {
+    ActionError,
+    archivedGenerationConflict,
+    busyReloadOptions,
+    FollowUpForm,
+    validateFollowUpObjective,
+} from './Handbook';
 import { filterSummary, type HandbookProps } from './types';
 
 const filters: KnowledgeFilters = {
@@ -351,6 +357,33 @@ describe('Handbook', () => {
 
         expect(fetchSpy).not.toHaveBeenCalled();
         fetchSpy.mockRestore();
+    });
+});
+
+describe('Handbook archived objective messaging', () => {
+    it('turns an archived generation conflict into a restore link instead of a busy reload', () => {
+        const conflict = archivedGenerationConflict(409, {
+            archived: true,
+            message: 'This objective is archived. Restore it from Archive before generating it again.',
+            restore_url: '/admin/knowledge-vault/settings?section=archive#chapter-12',
+        });
+        expect(conflict?.restoreUrl).toBe('/admin/knowledge-vault/settings?section=archive#chapter-12');
+        expect(
+            archivedGenerationConflict(409, {
+                message: 'This chapter is already being generated. Refresh and try again.',
+            }),
+        ).toBeNull();
+        expect(archivedGenerationConflict(500, { restore_url: '/bad' })).toBeNull();
+
+        const html = renderToStaticMarkup(
+            <ActionError
+                id="handbook-outline-error"
+                message={conflict?.message ?? null}
+                restoreUrl={conflict?.restoreUrl}
+            />,
+        );
+        expect(html).toContain('Restore in Archive');
+        expect(html).toContain('href="/admin/knowledge-vault/settings?section=archive#chapter-12"');
     });
 });
 

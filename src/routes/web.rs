@@ -90,6 +90,18 @@ pub fn routes(route: &mut Router) {
             route.post("/knowledge-vault/subjects", admin::knowledge_subjects::store);
             route.patch("/knowledge-vault/subjects/{subject}", admin::knowledge_subjects::update);
             route.post("/knowledge-vault/reclaims/{topic}", admin::knowledge_reclaims::store);
+            route.post(
+                "/knowledge-vault/archives/{kind}/{id}",
+                admin::knowledge_archives::store,
+            );
+            route.patch(
+                "/knowledge-vault/archives/{kind}/{id}",
+                admin::knowledge_archives::update,
+            );
+            route.delete(
+                "/knowledge-vault/archives/{kind}/{id}",
+                admin::knowledge_archives::destroy,
+            );
             route.post("/knowledge-vault/categories", admin::knowledge_categories::store);
             route.patch(
                 "/knowledge-vault/categories/{category}",

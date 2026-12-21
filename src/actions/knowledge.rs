@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use laravel::Enum;
 use laravel::db::{self, values};
 use laravel::model::{create, joined};
+use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::knowledge_catalog::{advance_revision, category_id_for_name, invalid};
@@ -70,6 +71,18 @@ struct PipelineLink {
     pipeline_id: i64,
     passages: db::Json<Vec<serde_json::Value>>,
     decision: Option<String>,
+}
+
+#[derive(db::FromRow)]
+struct ReplacementLink {
+    topic_id: i64,
+    intent: String,
+    passages: db::Json<Vec<serde_json::Value>>,
+    decision: Option<String>,
+    matched: i64,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    archived: i64,
 }
 
 struct FindingPlan {
@@ -210,6 +223,9 @@ async fn accept_topic(topic_id: i64, category: Option<&str>) -> laravel::Result<
     let Some(topic) = KnowledgeTopic::find(topic_id).await? else {
         return Err(stale_review());
     };
+    if topic.archived_at.is_some() {
+        return Err(stale_review());
+    }
     match topic.status {
         TopicStatus::Accepted => Ok(()),
         TopicStatus::Dismissed => Err(stale_review()),
@@ -245,6 +261,9 @@ async fn dismiss_topic(topic_id: i64) -> laravel::Result<()> {
     let Some(topic) = KnowledgeTopic::find(topic_id).await? else {
         return Err(stale_review());
     };
+    if topic.archived_at.is_some() {
+        return Err(stale_review());
+    }
     match topic.status {
         TopicStatus::Accepted => Err(stale_review()),
         TopicStatus::Dismissed => {
@@ -378,6 +397,7 @@ pub(crate) async fn merge_topic_rows(topic_id: i64, target_id: i64, source_statu
                     intent: intent.as_str(),
                     passages: db::Json(stored),
                     decision: decision,
+                    matched: true,
                     updated_at: now.clone(),
                 })
                 .await?;
@@ -427,7 +447,7 @@ pub async fn resolve(topic_id: i64, pipeline_id: i64, extraction_id: i64, decisi
         let Some(topic) = KnowledgeTopic::find(topic_id).await? else {
             return Err(stale_review());
         };
-        if topic.status != TopicStatus::Accepted {
+        if topic.status != TopicStatus::Accepted || topic.archived_at.is_some() {
             return Err(stale_review());
         }
         let updated = db::table("knowledge_topic_pipeline")
@@ -436,6 +456,7 @@ pub async fn resolve(topic_id: i64, pipeline_id: i64, extraction_id: i64, decisi
             .filter(db::col("extraction_id").eq(extraction_id))
             .filter(db::col("decision").is_null())
             .filter(db::col("intent").eq("review"))
+            .filter(db::col("matched").eq(true))
             .update(values! {
                 decision: decision.as_str(),
                 updated_at: laravel::now(),
@@ -643,10 +664,16 @@ async fn write_replacement(
         };
 
         let old = KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(pipeline_id)).await?;
-        let decisions = match &old {
-            Some(old) if old.fingerprint == fingerprint => current_decisions(pipeline_id).await?,
-            _ => HashMap::new(),
+        let repeated = old.as_ref().is_some_and(|old| old.fingerprint == fingerprint);
+        let previous_links = if repeated {
+            load_replacement_links(pipeline_id).await?
+        } else {
+            Vec::new()
         };
+        let decisions: HashMap<i64, String> = previous_links
+            .iter()
+            .filter_map(|link| link.decision.as_ref().map(|decision| (link.topic_id, decision.clone())))
+            .collect();
         if let Some(old) = old {
             old.delete().await?;
         }
@@ -671,7 +698,7 @@ async fn write_replacement(
             let Some(topic) = resolve_topic(&plan.term, &plan.category, plan.intent).await? else {
                 continue;
             };
-            if topic.status == TopicStatus::Dismissed {
+            if topic.status == TopicStatus::Dismissed || topic.archived_at.is_some() {
                 continue;
             }
             if let Some(&index) = by_topic.get(&topic.id) {
@@ -687,6 +714,7 @@ async fn write_replacement(
             }
         }
 
+        let mut linked_topics = HashSet::new();
         for mut link in links {
             link.passages = select_passages(link.passages, link.intent);
             let passages = link
@@ -702,6 +730,31 @@ async fn write_replacement(
                 decision: link.decision,
             });
             pipeline.topics().attach((topic, evidence)).await?;
+            linked_topics.insert(link.topic_id);
+        }
+
+        for previous in previous_links {
+            if linked_topics.contains(&previous.topic_id) {
+                continue;
+            }
+            let archived = previous.archived != 0;
+            if !archived && previous.decision.is_none() {
+                continue;
+            }
+            let matched = archived && previous.matched != 0;
+            db::table("knowledge_topic_pipeline")
+                .insert(values! {
+                    topic_id: previous.topic_id,
+                    pipeline_id: pipeline_id,
+                    extraction_id: extraction.id,
+                    intent: previous.intent,
+                    passages: previous.passages,
+                    decision: previous.decision,
+                    matched: matched,
+                    created_at: previous.created_at,
+                    updated_at: previous.updated_at,
+                })
+                .await?;
         }
 
         Ok(())
@@ -719,21 +772,34 @@ fn normalized_identity(value: Option<&str>) -> (Option<String>, Option<String>) 
     (original, normalized)
 }
 
-async fn current_decisions(pipeline_id: i64) -> laravel::Result<HashMap<i64, String>> {
-    let rows: Vec<(i64, String)> = db::table("knowledge_topic_pipeline")
-        .select(["topic_id", "decision"])
-        .filter(db::col("pipeline_id").eq(pipeline_id))
-        .filter(db::col("decision").is_not_null())
+async fn load_replacement_links(pipeline_id: i64) -> laravel::Result<Vec<ReplacementLink>> {
+    db::table("knowledge_topic_pipeline")
+        .join(
+            "knowledge_topics",
+            db::col("knowledge_topics.id").eq(db::col("knowledge_topic_pipeline.topic_id")),
+        )
+        .select((
+            "knowledge_topic_pipeline.topic_id",
+            "knowledge_topic_pipeline.intent",
+            "knowledge_topic_pipeline.passages",
+            "knowledge_topic_pipeline.decision",
+            "knowledge_topic_pipeline.matched",
+            "knowledge_topic_pipeline.created_at",
+            "knowledge_topic_pipeline.updated_at",
+            db::raw!("case when knowledge_topics.archived_at is not null then 1 else 0 end").alias("archived"),
+        ))
+        .filter(db::col("knowledge_topic_pipeline.pipeline_id").eq(pipeline_id))
+        .order_by(db::col("knowledge_topic_pipeline.topic_id").asc())
         .get()
-        .await?;
-
-    Ok(rows.into_iter().collect())
+        .await
 }
 
 async fn resolve_topic(term: &str, category: &str, intent: Intent) -> laravel::Result<Option<KnowledgeTopic>> {
     let alias_key = key(term);
     if let Some(alias) = KnowledgeTopicAlias::first_where(KnowledgeTopicAlias::key.eq(&alias_key)).await? {
-        return KnowledgeTopic::find(alias.topic_id).await;
+        return Ok(KnowledgeTopic::find(alias.topic_id)
+            .await?
+            .filter(|topic| topic.archived_at.is_none()));
     }
     if intent == Intent::Mention {
         return Ok(None);
@@ -771,7 +837,9 @@ async fn resolve_topic(term: &str, category: &str, intent: Intent) -> laravel::R
     let Some(alias) = KnowledgeTopicAlias::first_where(KnowledgeTopicAlias::key.eq(&alias_key)).await? else {
         return Ok(None);
     };
-    KnowledgeTopic::find(alias.topic_id).await
+    Ok(KnowledgeTopic::find(alias.topic_id)
+        .await?
+        .filter(|topic| topic.archived_at.is_none()))
 }
 
 /// Resolve a default or provider category label through its original

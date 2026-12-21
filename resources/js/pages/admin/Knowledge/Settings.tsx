@@ -2,6 +2,7 @@ import { Head, Link, useForm } from '@inertiajs/react';
 import { Loader2 } from 'lucide-react';
 import type { FormEvent } from 'react';
 
+import { ArchiveButton, ArchiveSettings } from '@/components/admin/knowledge/Archive';
 import GuideLayout from '@/components/admin/knowledge/GuideLayout';
 import SubjectEditor, { type SubjectCategoryOption } from '@/components/admin/knowledge/SubjectEditor';
 import { Button } from '@/components/ui/button';
@@ -9,7 +10,7 @@ import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import type { Pagination, SettingsCategoryRow, SettingsPage, SettingsSubjectRow, SettingsSubjectTarget } from '@/types';
 
-export { SubjectEditor };
+export { ArchiveButton, ArchiveSettings, SubjectEditor };
 
 const selectClass =
     'flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50';
@@ -17,6 +18,7 @@ const selectClass =
 const SECTION_LINKS = [
     { key: 'categories', label: 'Categories', href: '/admin/knowledge-vault/settings?section=categories' },
     { key: 'subjects', label: 'Subjects', href: '/admin/knowledge-vault/settings?section=subjects' },
+    { key: 'archive', label: 'Archive', href: '/admin/knowledge-vault/settings?section=archive' },
 ];
 
 function messageFor(errors: unknown, field: string): string | null {
@@ -434,7 +436,14 @@ export function SubjectSettings({
                 </h2>
                 <p className="mt-2 text-base leading-7 text-muted-foreground">
                     Find subjects by name or alias, create or edit spellings, move categories and configure matching.
-                    Dismissed suggestions keep their reserved spellings until reclaimed or merged.
+                    Dismissed suggestions keep their reserved spellings until reclaimed or merged.{' '}
+                    <Link
+                        href="/admin/knowledge-vault/settings?section=archive"
+                        className="font-medium text-vault-link underline decoration-vault-rule/70 underline-offset-4"
+                    >
+                        Archived subjects and lessons
+                    </Link>
+                    .
                 </p>
             </div>
 
@@ -493,12 +502,20 @@ export function SubjectSettings({
                                 </p>
                             )}
                             {row.status === 'accepted' && !row.archived && (
-                                <Link
-                                    href={subjectSettingsHref(q, pagination?.page ?? 1, row.id)}
-                                    className="mt-2 inline-block text-sm leading-5 font-medium text-vault-link underline decoration-vault-rule/70 underline-offset-4"
-                                >
-                                    Edit
-                                </Link>
+                                <div className="mt-2 flex flex-wrap items-start gap-3">
+                                    <Link
+                                        href={subjectSettingsHref(q, pagination?.page ?? 1, row.id)}
+                                        className="text-sm leading-5 font-medium text-vault-link underline decoration-vault-rule/70 underline-offset-4"
+                                    >
+                                        Edit
+                                    </Link>
+                                    <ArchiveButton
+                                        key={`archive-${row.id}-${revision}`}
+                                        kind="subject"
+                                        id={row.id}
+                                        revision={revision}
+                                    />
+                                </div>
                             )}
                             {row.status === 'pending' && (
                                 <Link
@@ -563,6 +580,8 @@ export default function KnowledgeSettings({
     subject_pagination,
     selected_subject,
     subject_targets,
+    archive,
+    archive_pagination,
 }: SettingsPage) {
     return (
         <GuideLayout navigation={navigation} filters={filters} pending_count={pending_count}>
@@ -613,6 +632,7 @@ export default function KnowledgeSettings({
                     pagination={subject_pagination}
                 />
             )}
+            {section === 'archive' && <ArchiveSettings rows={archive} pagination={archive_pagination} />}
         </GuideLayout>
     );
 }

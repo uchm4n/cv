@@ -27,6 +27,8 @@ pub async fn index(
             subject_pagination => page.subject_pagination,
             selected_subject => page.selected_subject,
             subject_targets => page.subject_targets,
+            archive => page.archive,
+            archive_pagination => page.archive_pagination,
         },
     ))
 }

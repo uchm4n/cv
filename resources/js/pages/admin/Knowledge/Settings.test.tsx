@@ -1,9 +1,9 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vite-plus/test';
 
-import type { SettingsCategoryRow, SettingsSubjectRow } from '@/types';
+import type { SettingsArchiveRow, SettingsCategoryRow, SettingsSubjectRow } from '@/types';
 
-import { CategorySettings, reclaimFormKey, SubjectEditor, SubjectSettings } from './Settings';
+import { ArchiveSettings, CategorySettings, reclaimFormKey, SubjectEditor, SubjectSettings } from './Settings';
 
 function category(overrides: Partial<SettingsCategoryRow>): SettingsCategoryRow {
     return {
@@ -99,6 +99,66 @@ describe('Knowledge Settings', () => {
         expect(html).toContain('Dismissed');
         expect(html).toContain('Reclaim');
         expect(html).toContain('fresh matching');
+    });
+
+    it('lists archived subjects and lessons with restore, impact and permanent deletion controls', () => {
+        const rows: SettingsArchiveRow[] = [
+            {
+                kind: 'subject',
+                id: 1,
+                name: 'Artificial Intelligence',
+                detail: 'Other',
+                archived_at: '2026-12-21T10:00:00Z',
+                revision: 5,
+                parent_archived: false,
+                impact: { aliases: 2, links: 4, relations: 1, resources: 2, outlines: 1, lessons: 2 },
+            },
+            {
+                kind: 'chapter',
+                id: 9,
+                name: 'Vector embeddings',
+                detail: 'Artificial Intelligence',
+                archived_at: '2026-12-21T11:00:00Z',
+                revision: 3,
+                parent_archived: false,
+                impact: { aliases: 0, links: 0, relations: 0, resources: 0, outlines: 0, lessons: 1 },
+            },
+            {
+                kind: 'chapter',
+                id: 10,
+                name: 'Hidden child lesson',
+                detail: 'Archived Subject',
+                archived_at: '2026-12-21T12:00:00Z',
+                revision: 1,
+                parent_archived: true,
+                impact: { aliases: 0, links: 0, relations: 0, resources: 0, outlines: 0, lessons: 1 },
+            },
+        ];
+        const html = renderToStaticMarkup(<ArchiveSettings rows={rows} />);
+
+        expect(html).toContain('Restore');
+        expect(html).toContain('Permanently delete');
+        expect(html).toContain('Artificial Intelligence');
+        expect(html).toContain('Vector embeddings');
+        expect(html).toContain('4 links');
+        expect(html).toContain('2 lessons');
+        expect(html).toContain('Restore the parent subject first');
+    });
+
+    it('links Archive from Subjects and offers an archive control', () => {
+        const html = renderToStaticMarkup(
+            <SubjectSettings
+                subjects={[settingsSubject()]}
+                selectedSubject={null}
+                targets={[]}
+                categories={[{ id: 7, name: 'Other' }]}
+                revision={4}
+                q=""
+            />,
+        );
+
+        expect(html).toContain('/admin/knowledge-vault/settings?section=archive');
+        expect(html).toContain('Archive');
     });
 
     it('remounts dismissed reclaim forms when the catalog revision changes', () => {
