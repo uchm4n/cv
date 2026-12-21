@@ -6,8 +6,8 @@ use laravel::model::{create, joined};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    Finding, Intent, JobPayload, KnowledgeExtraction, KnowledgeTopic, KnowledgeTopicAlias, Observation, PageType,
-    Passage, Pipeline, PipelineStatus, Scan, TopicEvidence, TopicStatus,
+    Finding, Intent, JobPayload, KnowledgeCategory, KnowledgeExtraction, KnowledgeTopic, KnowledgeTopicAlias,
+    Observation, PageType, Passage, Pipeline, PipelineStatus, Scan, TopicEvidence, TopicStatus,
 };
 use crate::services::knowledge::extraction::{self, EXTRACTION_CONTRACT};
 use crate::services::knowledge::{
@@ -85,6 +85,11 @@ struct LinkPlan {
     decision: Option<String>,
 }
 
+enum Classification {
+    Hints(Option<Vec<Observation>>),
+    Anchors(Vec<Observation>),
+}
+
 pub async fn replace(
     catalog: &Catalog,
     pipeline: &Pipeline,
@@ -98,8 +103,18 @@ pub async fn replace(
     }
     let (observations, complete) = validate_observations(job, observations, complete)?;
     let plans = prepare_findings(classify(catalog, job, observations.as_deref().unwrap_or(&[])));
-    let stored_observations = observations.map(serde_json::to_value).transpose()?;
-    write_replacement(pipeline, scan, job, plans, stored_observations, complete).await
+    let stored_observations = observations.as_ref().map(serde_json::to_value).transpose()?;
+    Box::pin(write_replacement(
+        catalog.revision(),
+        pipeline,
+        scan,
+        job,
+        plans,
+        Classification::Hints(observations),
+        stored_observations,
+        complete,
+    ))
+    .await
 }
 
 fn validate_observations(
@@ -124,7 +139,17 @@ async fn replace_local(
     complete: bool,
 ) -> laravel::Result<()> {
     let plans = prepare_findings(classify_anchors(catalog, job, anchors));
-    write_replacement(pipeline, scan, job, plans, None, complete).await
+    Box::pin(write_replacement(
+        catalog.revision(),
+        pipeline,
+        scan,
+        job,
+        plans,
+        Classification::Anchors(anchors.to_vec()),
+        None,
+        complete,
+    ))
+    .await
 }
 
 pub(crate) async fn index_current(
@@ -534,11 +559,14 @@ fn index_retry_error() -> laravel::Error {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_replacement(
+    expected_revision: i64,
     pipeline: &Pipeline,
     scan: &Scan,
     job: &JobPayload,
     plans: Vec<FindingPlan>,
+    classification: Classification,
     stored_observations: Option<serde_json::Value>,
     complete: bool,
 ) -> laravel::Result<()> {
@@ -550,6 +578,7 @@ async fn write_replacement(
     let scan_pipeline_id = scan.pipeline_id;
     let job_title = job.title.clone();
     let job_description = job.description.clone();
+    let job = job.clone();
 
     db::transaction(async move |_| {
         let current = Pipeline::query()
@@ -574,6 +603,22 @@ async fn write_replacement(
         if saved.title != job_title || saved.description != job_description {
             return Err(invalid_state("saved job does not match the supplied inputs"));
         }
+
+        let current_revision: i64 = db::table("knowledge_catalog_state")
+            .filter(db::col("id").eq(1))
+            .value("revision")
+            .await?
+            .unwrap_or_default();
+        let plans = if current_revision == expected_revision {
+            plans
+        } else {
+            let catalog = Box::pin(Catalog::load()).await?;
+            let findings = match &classification {
+                Classification::Hints(observations) => classify(&catalog, &job, observations.as_deref().unwrap_or(&[])),
+                Classification::Anchors(anchors) => classify_anchors(&catalog, &job, anchors),
+            };
+            prepare_findings(findings)
+        };
 
         let old = KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(pipeline_id)).await?;
         let decisions = match &old {
@@ -677,7 +722,7 @@ async fn resolve_topic(term: &str, category: &str, intent: Intent) -> laravel::R
         return Ok(None);
     }
     let category = if category.trim().is_empty() { "Other" } else { category };
-    let category_id = resolve_category_id(category).await?;
+    let category_id = resolve_source_category_id(category).await?;
     let (recognize_versions, professional) = crate::services::knowledge::legacy_rules(category);
     let topic = create!(KnowledgeTopic {
         name: name.to_string(),
@@ -705,6 +750,31 @@ async fn resolve_topic(term: &str, category: &str, intent: Intent) -> laravel::R
         return Ok(None);
     };
     KnowledgeTopic::find(alias.topic_id).await
+}
+
+/// Resolve a default or provider category label through its original
+/// built-in label; unknown, Other and removed labels use the current
+/// fallback category.
+async fn resolve_source_category_id(label: &str) -> laravel::Result<i64> {
+    let normalized = key(label);
+    let fallback: i64 = db::table("knowledge_catalog_state")
+        .filter(db::col("id").eq(1))
+        .value("fallback_category_id")
+        .await?
+        .ok_or_else(|| laravel::abort(422))?;
+    if normalized.is_empty() || normalized == "other" {
+        return Ok(fallback);
+    }
+    let categories = KnowledgeCategory::all().await?;
+    Ok(categories
+        .into_iter()
+        .find(|category| {
+            category
+                .source_label
+                .as_deref()
+                .is_some_and(|source| key(source) == normalized)
+        })
+        .map_or(fallback, |category| category.id))
 }
 
 /// Resolve a category display name to its stored ID; unknown labels fall

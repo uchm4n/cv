@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-use crate::models::{JobPayload, KnowledgeTopic};
+use crate::models::{JobPayload, KnowledgeTopic, KnowledgeTopicAlias, TopicStatus};
 
 use super::{Catalog, key};
 
@@ -28,24 +29,41 @@ pub struct Mention {
 #[derive(Clone, Debug)]
 pub(super) struct Candidate {
     tokens: Vec<String>,
+    spelling: String,
     topic_id: i64,
     versionable: bool,
+    case_sensitive: bool,
 }
 
 pub(super) type Index = HashMap<String, Vec<Candidate>>;
 
-pub(super) fn build_index(aliases: &HashMap<String, i64>, topics: &HashMap<i64, KnowledgeTopic>) -> Index {
+fn normalize_spelling(text: &str) -> String {
+    text.nfc()
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(super) fn build_index(aliases: &[KnowledgeTopicAlias], topics: &HashMap<i64, KnowledgeTopic>) -> Index {
     let mut index: Index = HashMap::new();
-    for (alias, topic_id) in aliases {
-        let tokens: Vec<String> = alias.split_whitespace().map(str::to_string).collect();
+    for alias in aliases {
+        let Some(topic) = topics.get(&alias.topic_id) else {
+            continue;
+        };
+        if topic.status == TopicStatus::Dismissed || topic.archived_at.is_some() {
+            continue;
+        }
+        let tokens: Vec<String> = alias.key.split_whitespace().map(str::to_string).collect();
         let Some(first) = tokens.first() else {
             continue;
         };
-        let versionable = topics.get(topic_id).is_some_and(|topic| topic.recognize_versions);
         index.entry(first.clone()).or_default().push(Candidate {
             tokens,
-            topic_id: *topic_id,
-            versionable,
+            spelling: normalize_spelling(&alias.spelling),
+            topic_id: alias.topic_id,
+            versionable: topic.recognize_versions,
+            case_sensitive: topic.case_sensitive,
         });
     }
     for candidates in index.values_mut() {
@@ -107,11 +125,9 @@ fn is_known_key(key: &str, index: &Index) -> bool {
         return true;
     }
     split_version_suffix(key).is_some_and(|(base, _)| {
-        index.get(base).is_some_and(|candidates| {
-            candidates
-                .iter()
-                .any(|candidate| candidate.versionable && candidate.tokens.len() == 1)
-        })
+        index
+            .get(base)
+            .is_some_and(|candidates| candidates.iter().any(|candidate| candidate.tokens.len() == 1))
     })
 }
 
@@ -181,6 +197,10 @@ fn split_version_suffix(key: &str) -> Option<(&str, &str)> {
     (start > 0 && is_version(suffix)).then_some((base, suffix))
 }
 
+fn case_matches(candidate: &Candidate, surface: &str) -> bool {
+    !candidate.case_sensitive || normalize_spelling(surface) == candidate.spelling
+}
+
 fn candidate_at<'a>(
     index: &'a Index,
     tokens: &[Token],
@@ -201,11 +221,26 @@ fn candidate_at<'a>(
             let current = &tokens[start + offset];
             current.key == candidate.tokens[offset] && horizontal_gap(text, previous.end, current.start)
         });
-        if complete {
+        if complete && case_matches(candidate, &text[tokens[start].start..tokens[last].end]) {
             return Some((candidate, last));
         }
     }
     None
+}
+
+fn attached_candidate<'a>(
+    index: &'a Index,
+    text: &str,
+    token: &Token,
+    base: &str,
+    suffix: &str,
+) -> Option<&'a Candidate> {
+    let end = token.end.checked_sub(suffix.len())?;
+    let surface = text.get(token.start..end)?;
+    index
+        .get(base)?
+        .iter()
+        .find(|candidate| candidate.versionable && candidate.tokens.len() == 1 && case_matches(candidate, surface))
 }
 
 fn clauses(text: &str, field: Field) -> Vec<Range<usize>> {
@@ -330,12 +365,10 @@ fn scan(catalog: &Catalog, field: Field, text: &str, mentions: &mut Vec<Mention>
 
         if found.is_none()
             && let Some((base, suffix)) = split_version_suffix(&token.key)
-            && let Some((candidate, last)) = candidate_at(&catalog.index, &tokens, text, at, base)
-            && candidate.versionable
-            && candidate.tokens.len() == 1
+            && let Some(candidate) = attached_candidate(&catalog.index, text, token, base, suffix)
         {
             let raw_suffix = &text[token.end - suffix.len()..token.end];
-            found = Some((candidate, last, Some(raw_suffix.to_string())));
+            found = Some((candidate, at, Some(raw_suffix.to_string())));
         }
 
         let Some((candidate, last, attached_version)) = found else {

@@ -14,8 +14,9 @@ use app::config::services::Scan as ScanConfig;
 use app::jobs::{EvaluatePipeline, FetchScanSource, execute_evaluate_pipeline};
 use app::models::{
     CURRENT_MAPPING_VERSION, Confidence, Cv, CvType, Decision, Evaluation, FieldMapping, JobPayload,
-    KnowledgeExtraction, MappingField, MetadataDisplay, Observation, PICKED_MAPPING_VERSION, PageType, Passage,
-    Pipeline, PipelineStatus, Scan, ScanSource, ScanSourceSettings, SourceKind, SourceMapping, User,
+    KnowledgeExtraction, KnowledgeTopic, KnowledgeTopicAlias, MappingField, MetadataDisplay, Observation,
+    PICKED_MAPPING_VERSION, PageType, Passage, Pipeline, PipelineStatus, Scan, ScanSource, ScanSourceSettings,
+    SourceKind, SourceMapping, TopicStatus, User,
 };
 use app::services::job_scan::ai::{AiError, ExtractedJob, PageExtraction, ScoreMode, ScoredJob};
 use app::services::job_scan::fetch::{FetchError, FetchedPage};
@@ -23,7 +24,7 @@ use app::services::job_scan::mapping::{body_hash, detect_kind, replay};
 use app::services::job_scan::source::JobSource;
 use app::services::job_scan::sources::{LiveSourceFetcher, SourceFetch, SourceFetcher, execute_fetch_source};
 use app::services::job_scan::{ScanOptions, scan_url};
-use app::services::knowledge::Catalog;
+use app::services::knowledge::{Catalog, key};
 use app::support::scan_sources::cards_for_user;
 use laravel::db;
 use laravel::db::Json;
@@ -5410,8 +5411,63 @@ async fn link_count(pipeline_id: i64) -> laravel::Result<usize> {
         .await? as usize)
 }
 
+async fn create_ai_subject() -> laravel::Result<KnowledgeTopic> {
+    let category_id: i64 = db::query!("SELECT id FROM knowledge_categories WHERE name = 'Other'")
+        .scalar()
+        .await?
+        .expect("Other category");
+    let topic = create!(KnowledgeTopic {
+        name: "Artificial Intelligence",
+        category_id,
+        status: TopicStatus::Accepted,
+        case_sensitive: true,
+    })
+    .await?;
+    for spelling in ["Artificial Intelligence", "AI"] {
+        create!(KnowledgeTopicAlias {
+            key: key(spelling),
+            topic_id: topic.id,
+            spelling,
+        })
+        .await?;
+    }
+    Ok(topic)
+}
+
+async fn topic_votes(topic_id: i64) -> laravel::Result<usize> {
+    let rows: Vec<(Option<String>, String)> = db::table("knowledge_topic_pipeline")
+        .select(["decision", "intent"])
+        .filter(db::col("topic_id").eq(topic_id))
+        .get()
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(decision, intent)| {
+            let effective = decision.as_deref().unwrap_or(intent.as_str());
+            matches!(effective, "required" | "alternative" | "preferred" | "responsibility")
+        })
+        .count())
+}
+
+async fn pipeline_votes(pipeline_id: i64, topic_id: i64) -> laravel::Result<usize> {
+    let rows: Vec<(Option<String>, String)> = db::table("knowledge_topic_pipeline")
+        .select(["decision", "intent"])
+        .filter(db::col("pipeline_id").eq(pipeline_id))
+        .filter(db::col("topic_id").eq(topic_id))
+        .get()
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(decision, intent)| {
+            let effective = decision.as_deref().unwrap_or(intent.as_str());
+            matches!(effective, "required" | "alternative" | "preferred" | "responsibility")
+        })
+        .count())
+}
+
 async fn knowledge_scan_staged_payloads() -> laravel::Result<()> {
-    let rich_description = staged_description("Rust required.");
+    let ai = create_ai_subject().await?;
+    let rich_description = staged_description("AI required. ai is not required. Rust required.");
     assert_eq!(rich_description.chars().count(), 500);
     let rich = insert_fetched_pipeline(
         "https://example.com/jobs/staged-rich",
@@ -5432,6 +5488,18 @@ async fn knowledge_scan_staged_payloads() -> laravel::Result<()> {
         Some("Rust required.")
     );
     assert_eq!(rich_reloaded.payload.as_ref().unwrap()["description"], rich_description);
+    let rich_id = rich.id;
+    let ai_id = ai.id;
+    let saved_topic_id: i64 = db::query!(
+        "SELECT topic_id FROM knowledge_topic_pipeline WHERE pipeline_id = {rich_id} AND topic_id = {ai_id}"
+    )
+    .scalar()
+    .await?
+    .expect("saved AI topic");
+    let votes = topic_votes(ai.id).await?;
+    assert_eq!(saved_topic_id, ai.id);
+    assert_eq!(votes, 1);
+    assert_eq!(rich_source.extract_calls(), 0);
 
     let thin = insert_fetched_pipeline(
         "https://example.com/jobs/staged-thin",
@@ -5562,7 +5630,8 @@ async fn knowledge_scan_staged_final_payload(_app: Application) -> laravel::Resu
 
 #[laravel::test(app = sqlite)]
 async fn knowledge_scan_staged_cache_hit(_app: Application) -> laravel::Result<()> {
-    let description = staged_description("Rust required. K8s is a plus.");
+    let ai = create_ai_subject().await?;
+    let description = staged_description("AI required. ai is not required. Rust required. K8s is a plus.");
     let first = insert_fetched_pipeline(
         "https://example.com/jobs/staged-cache-1",
         PipelineStatus::Fetched,
@@ -5577,13 +5646,23 @@ async fn knowledge_scan_staged_cache_hit(_app: Application) -> laravel::Result<(
         intent: app::models::Intent::Preferred,
         evidence: "K8s is a plus.".into(),
     };
+    let ai_observation = Observation {
+        term: "AI".into(),
+        category: "Other".into(),
+        intent: app::models::Intent::Required,
+        evidence: "AI required.".into(),
+    };
+    let observations = vec![observation.clone(), ai_observation.clone()];
     let first_source = FakeEvalSource::new(eval_job_extraction()).score_result(ScoredJob {
         evaluation: fake_evaluation(),
-        observations: Some(vec![observation.clone()]),
+        observations: Some(observations.clone()),
         complete: true,
     });
     execute_evaluate_pipeline(&first, &first_source).await?;
     assert_eq!(first_source.modes(), ["discover"]);
+    assert_eq!(first_source.score_calls(), 1);
+    assert_eq!(first_source.fetch_calls(), 0);
+    assert_eq!(first_source.extract_calls(), 0);
     let stored = KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(first.id))
         .await?
         .expect("first extraction");
@@ -5601,12 +5680,25 @@ async fn knowledge_scan_staged_cache_hit(_app: Application) -> laravel::Result<(
     execute_evaluate_pipeline(&second, &second_source).await?;
     assert_eq!(second_source.score_calls(), 1);
     assert_eq!(second_source.modes(), ["standard"]);
+    assert_eq!(second_source.fetch_calls(), 0);
+    assert_eq!(second_source.extract_calls(), 0);
     let extraction = KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(second.id))
         .await?
         .expect("second extraction");
     assert!(extraction.complete);
     let stored_observations: Vec<Observation> = serde_json::from_value(extraction.observations.clone().unwrap())?;
-    assert_eq!(stored_observations, vec![observation]);
+    assert_eq!(stored_observations, observations);
+    let second_id = second.id;
+    let ai_id = ai.id;
+    let saved_topic_id: i64 = db::query!(
+        "SELECT topic_id FROM knowledge_topic_pipeline WHERE pipeline_id = {second_id} AND topic_id = {ai_id}"
+    )
+    .scalar()
+    .await?
+    .expect("saved AI topic");
+    let votes = pipeline_votes(second.id, ai.id).await?;
+    assert_eq!(saved_topic_id, ai.id);
+    assert_eq!(votes, 1);
     Ok(())
 }
 

@@ -19,7 +19,7 @@ use app::services::knowledge::extraction::{EXTRACTION_CONTRACT, fingerprint, pre
 #[cfg(not(feature = "standalone"))]
 use app::services::knowledge::handbook::Content;
 use app::services::knowledge::{
-    Catalog, Field, Mention, aggregate_intent, classify, enabled, key, push_passage, select_passages,
+    Catalog, Field, Mention, aggregate_intent, classify, classify_anchors, enabled, key, push_passage, select_passages,
 };
 use laravel::db;
 use laravel::http::client;
@@ -27,7 +27,7 @@ use laravel::model::{create, joined, update};
 use laravel::testing::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(not(feature = "standalone"))]
 use std::sync::Arc;
 #[cfg(not(feature = "standalone"))]
@@ -53,6 +53,24 @@ async fn category_id(name: &str) -> i64 {
         .expect("category lookup")
         .expect("seeded category")
         .id
+}
+
+async fn accepted_subject(name: &str, category: &str, aliases: &[&str]) -> laravel::Result<KnowledgeTopic> {
+    let topic = create!(KnowledgeTopic {
+        name,
+        category_id: category_id(category).await,
+        status: TopicStatus::Accepted,
+    })
+    .await?;
+    for alias in aliases {
+        create!(KnowledgeTopicAlias {
+            key: key(alias),
+            topic_id: topic.id,
+            spelling: alias.to_string(),
+        })
+        .await?;
+    }
+    Ok(topic)
 }
 
 #[laravel::test(app = sqlite)]
@@ -1088,6 +1106,488 @@ async fn knowledge_context_optional_is_preferred(_app: Application) -> laravel::
     let docker = finding(&findings, "Docker").unwrap();
     assert_eq!(docker.intent, Intent::Preferred);
     assert_eq!(docker.passages[0].excerpt, "Docker (optional)");
+    Ok(())
+}
+
+type ContextCase<'a> = (Option<&'a str>, &'a str, Vec<(&'a str, Intent)>);
+type FindingRow = (i64, &'static str, String, Option<String>, usize, usize, String);
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_context(_app: Application) -> laravel::Result<()> {
+    accepted_subject("Artificial Intelligence", "Other", &["Artificial Intelligence", "AI"]).await?;
+    let catalog = Catalog::load().await?;
+
+    let cases: Vec<ContextCase<'_>> = vec![
+        (
+            None,
+            "AI and Artificial Intelligence required.",
+            vec![("Artificial Intelligence", Intent::Required)],
+        ),
+        (
+            None,
+            "Required: AI or Python",
+            vec![
+                ("Artificial Intelligence", Intent::Alternative),
+                ("Python", Intent::Alternative),
+            ],
+        ),
+        (
+            None,
+            "AI is a plus.",
+            vec![("Artificial Intelligence", Intent::Preferred)],
+        ),
+        (
+            None,
+            "You will build AI tools.",
+            vec![("Artificial Intelligence", Intent::Responsibility)],
+        ),
+        (
+            None,
+            "AI required. AI is not required.",
+            vec![("Artificial Intelligence", Intent::Review)],
+        ),
+        (
+            None,
+            "No AI experience required.",
+            vec![("Artificial Intelligence", Intent::Excluded)],
+        ),
+        (
+            None,
+            "Benefits: AI training budget",
+            vec![("Artificial Intelligence", Intent::Mention)],
+        ),
+        (None, "Jira", vec![]),
+        (None, "paid leave", vec![]),
+        (None, "email", vec![]),
+        (None, "OpenAI", vec![]),
+        (None, "AIOps", vec![]),
+        (None, "We launch in spring.", vec![]),
+        (None, "go the extra mile", vec![]),
+        (
+            Some("AI Engineer"),
+            "Build internal tools.",
+            vec![("Artificial Intelligence", Intent::Mention)],
+        ),
+    ];
+
+    for (title, description, expected) in cases {
+        let job = knowledge_job(title, Some(description));
+        let classified = classify(&catalog, &job, &[]);
+        let anchored = classify_anchors(&catalog, &job, &[]);
+        assert_eq!(classified, anchored, "{description}");
+        for findings in [&classified, &anchored] {
+            let actual: Vec<(&str, Intent)> = findings
+                .iter()
+                .map(|finding| (finding.term.as_str(), finding.intent))
+                .collect();
+            assert_eq!(actual, expected, "{description}");
+            for finding in findings.iter() {
+                for passage in &finding.passages {
+                    let text = match passage.field {
+                        Field::Title => title.unwrap_or_default(),
+                        Field::Description => description,
+                    };
+                    assert_eq!(
+                        text.get(passage.span.clone()),
+                        Some(passage.excerpt.as_str()),
+                        "{description}"
+                    );
+                }
+            }
+        }
+
+        let findings = classify(&catalog, &job, &[]);
+        match description {
+            "AI and Artificial Intelligence required." => {
+                let ai = finding(&findings, "Artificial Intelligence").unwrap();
+                assert_eq!(ai.intent, Intent::Required);
+                assert_eq!(ai.passages.len(), 1);
+                let p = &ai.passages[0];
+                let text = description;
+                assert_eq!(text.get(p.span.clone()), Some(p.excerpt.as_str()));
+            }
+            "Required: AI or Python" => {
+                let ai = finding(&findings, "Artificial Intelligence").unwrap();
+                let python = finding(&findings, "Python").unwrap();
+                assert_eq!(ai.intent, Intent::Alternative);
+                assert_eq!(python.intent, Intent::Alternative);
+                let group = ai.passages[0].group.clone().expect("shared alternative group");
+                assert_eq!(python.passages[0].group.as_ref(), Some(&group));
+                assert_eq!(&description[group], "AI or Python");
+            }
+            "AI Engineer" => {}
+            _ => {}
+        }
+        if title == Some("AI Engineer") {
+            let ai = finding(&findings, "Artificial Intelligence").unwrap();
+            assert_eq!(ai.passages.len(), 1);
+            assert_eq!(ai.passages[0].field, Field::Title);
+            assert_eq!(ai.passages[0].excerpt, "AI Engineer");
+            assert!(ai.passages.iter().all(|passage| passage.field != Field::Description));
+        }
+    }
+
+    let plus_job = knowledge_job(None, Some("AI is a plus."));
+    let conflict = [Observation {
+        term: "AI".into(),
+        category: "Other".into(),
+        intent: Intent::Required,
+        evidence: "AI is a plus.".into(),
+    }];
+    let findings = classify(&catalog, &plus_job, &conflict);
+    assert_eq!(
+        finding(&findings, "Artificial Intelligence").unwrap().intent,
+        Intent::Review
+    );
+
+    let no_ai_job = knowledge_job(None, Some("No AI experience required."));
+    let no_ai_hint = [Observation {
+        term: "AI".into(),
+        category: "Other".into(),
+        intent: Intent::Required,
+        evidence: "No AI experience required.".into(),
+    }];
+    let findings = classify(&catalog, &no_ai_job, &no_ai_hint);
+    assert_eq!(
+        finding(&findings, "Artificial Intelligence").unwrap().intent,
+        Intent::Excluded
+    );
+    let anchored = classify_anchors(&catalog, &no_ai_job, &no_ai_hint);
+    assert_eq!(
+        finding(&anchored, "Artificial Intelligence").unwrap().intent,
+        Intent::Excluded
+    );
+    Ok(())
+}
+
+fn finding_snapshot(catalog: &Catalog, jobs: &[JobPayload], names: &HashMap<String, i64>) -> Vec<FindingRow> {
+    let mut rows = Vec::new();
+    for job in jobs {
+        let text = job.description.as_deref().unwrap_or_default();
+        for finding in classify(catalog, job, &[]) {
+            let Some(&id) = names.get(&finding.term) else {
+                continue;
+            };
+            for passage in &finding.passages {
+                let field = match passage.field {
+                    Field::Title => "title",
+                    Field::Description => "description",
+                };
+                rows.push((
+                    id,
+                    finding.intent.as_str(),
+                    field.to_string(),
+                    passage.version.clone(),
+                    passage.span.start,
+                    passage.span.end,
+                    text.get(passage.span.clone()).unwrap_or_default().to_string(),
+                ));
+            }
+        }
+    }
+    rows.sort();
+    rows
+}
+
+fn mention_snapshot(catalog: &Catalog, jobs: &[JobPayload]) -> Vec<(i64, &'static str, usize, usize, Option<String>)> {
+    let mut rows = Vec::new();
+    for job in jobs {
+        for mention in catalog.mentions(job) {
+            let field = match mention.field {
+                Field::Title => "title",
+                Field::Description => "description",
+            };
+            rows.push((
+                mention.topic_id,
+                field,
+                mention.span.start,
+                mention.span.end,
+                mention.version.clone(),
+            ));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_spellings(_app: Application) -> laravel::Result<()> {
+    let ai = accepted_subject("Artificial Intelligence", "Other", &["Artificial Intelligence", "AI"]).await?;
+    let mut stored = KnowledgeTopic::find_or_fail(ai.id).await?;
+    update!(stored { case_sensitive: true }).await?;
+    accepted_subject("Café", "Other", &["Café"]).await?;
+    accepted_subject("Spring", "Frameworks and runtimes", &["Spring"]).await?;
+    let spring_boot = accepted_subject("Spring Boot", "Frameworks and runtimes", &["Spring Boot"]).await?;
+    let mut stored = KnowledgeTopic::find_or_fail(spring_boot.id).await?;
+    update!(stored {
+        recognize_versions: true,
+        require_review: true,
+    })
+    .await?;
+    accepted_subject("Docker 24", "Infrastructure", &["Docker 24"]).await?;
+
+    let catalog = Catalog::load().await?;
+    let cafe_id = catalog.lookup("Café").unwrap().id;
+    for text in ["Café required.", "Cafe\u{301} required."] {
+        let job = knowledge_job(None, Some(text));
+        let findings = classify(&catalog, &job, &[]);
+        let cafe = finding(&findings, "Café").expect("accented subject");
+        assert_eq!(cafe.intent, Intent::Required);
+        let passage = &cafe.passages[0];
+        assert_eq!(text.get(passage.span.clone()), Some(passage.excerpt.as_str()));
+        let mention = catalog
+            .mentions(&job)
+            .into_iter()
+            .find(|mention| mention.topic_id == cafe_id)
+            .expect("accent mention");
+        assert_eq!(&text[mention.span.clone()], text.trim_end_matches(" required."));
+        assert!(catalog.mentions(&job).len() == 1);
+    }
+
+    for text in ["Machine\tLearning required.", "Machine   Learning required."] {
+        let findings = classify(&catalog, &knowledge_job(None, Some(text)), &[]);
+        assert_eq!(
+            finding(&findings, "Machine Learning")
+                .expect("horizontal spaces")
+                .intent,
+            Intent::Required
+        );
+    }
+    let broken = "Machine\nLearning required.";
+    assert!(
+        finding(
+            &classify(&catalog, &knowledge_job(None, Some(broken)), &[]),
+            "Machine Learning"
+        )
+        .is_none()
+    );
+
+    let powered = "AI-powered required.";
+    let findings = classify(&catalog, &knowledge_job(None, Some(powered)), &[]);
+    let ai_finding = finding(&findings, "Artificial Intelligence").expect("AI-powered");
+    assert_eq!(ai_finding.intent, Intent::Required);
+    let mention = catalog
+        .mentions(&knowledge_job(None, Some(powered)))
+        .into_iter()
+        .find(|mention| mention.topic_id == ai.id)
+        .expect("AI mention");
+    assert_eq!(&powered[mention.span.clone()], "AI");
+
+    let openai = "OpenAI required.";
+    assert!(
+        finding(
+            &classify(&catalog, &knowledge_job(None, Some(openai)), &[]),
+            "Artificial Intelligence"
+        )
+        .is_none()
+    );
+
+    let spring_text = "Spring Boot 3.2 required.";
+    let findings = classify(&catalog, &knowledge_job(None, Some(spring_text)), &[]);
+    assert!(finding(&findings, "Spring").is_none());
+    let boot = finding(&findings, "Spring Boot").expect("Spring Boot");
+    let p = &boot.passages[0];
+    assert_eq!(p.version.as_deref(), Some("3.2"));
+    assert_eq!(p.intent, Intent::Review);
+    assert_eq!(spring_text.get(p.span.clone()), Some(p.excerpt.as_str()));
+    let spring_only = classify(&catalog, &knowledge_job(None, Some("Spring required.")), &[]);
+    assert_eq!(finding(&spring_only, "Spring").unwrap().intent, Intent::Required);
+
+    let punctuation = "C++17, C#, .NET, Node.js, CI/CD required.";
+    let mentions = catalog.mentions(&knowledge_job(None, Some(punctuation)));
+    let spellings: Vec<(&str, Option<&str>)> = mentions
+        .iter()
+        .map(|mention| (&punctuation[mention.span.clone()], mention.version.as_deref()))
+        .collect();
+    assert_eq!(
+        spellings,
+        [
+            ("C++", Some("17")),
+            ("C#", None),
+            (".NET", None),
+            ("Node.js", None),
+            ("CI/CD", None),
+        ]
+    );
+
+    let literal = "Docker 24 required.";
+    let findings = classify(&catalog, &knowledge_job(None, Some(literal)), &[]);
+    let exact = finding(&findings, "Docker 24").expect("literal name ending in digits");
+    assert_eq!(exact.intent, Intent::Required);
+    assert_eq!(exact.passages[0].version, None);
+    assert!(finding(&findings, "Docker").is_none());
+    let versioned = "Docker 25 required.";
+    let findings = classify(&catalog, &knowledge_job(None, Some(versioned)), &[]);
+    let docker = finding(&findings, "Docker").expect("versioned Docker");
+    assert_eq!(docker.passages[0].version.as_deref(), Some("25"));
+
+    for name in ["Docker", "C++"] {
+        let mut topic = KnowledgeTopic::find_or_fail(catalog.lookup(name).unwrap().id).await?;
+        update!(topic {
+            recognize_versions: false
+        })
+        .await?;
+    }
+    let no_versions = Catalog::load().await?;
+    let findings = classify(&no_versions, &knowledge_job(None, Some("Docker 25 required.")), &[]);
+    let docker = finding(&findings, "Docker").expect("plain Docker before a number");
+    assert_eq!(docker.intent, Intent::Required);
+    assert_eq!(docker.passages[0].version, None);
+    let findings = classify(&no_versions, &knowledge_job(None, Some("C++17 required.")), &[]);
+    assert!(finding(&findings, "C++").is_none());
+    assert!(finding(&findings, "C").is_none());
+
+    let lowercase_job = knowledge_job(None, Some("ai required."));
+    let hints = [Observation {
+        term: "AI".into(),
+        category: "Other".into(),
+        intent: Intent::Required,
+        evidence: "ai required.".into(),
+    }];
+    let lowercase_hints = classify(&catalog, &lowercase_job, &hints);
+    assert!(finding(&lowercase_hints, "Artificial Intelligence").is_none());
+    let lowercase_anchors = classify_anchors(&catalog, &lowercase_job, &hints);
+    assert!(finding(&lowercase_anchors, "Artificial Intelligence").is_none());
+
+    let mixed = knowledge_job(None, Some("Required: ai or Python or Go"));
+    let findings = classify(&catalog, &mixed, &[]);
+    assert!(finding(&findings, "Artificial Intelligence").is_none());
+    let python = finding(&findings, "Python").expect("unrelated alternative");
+    let go = finding(&findings, "Go").expect("unrelated alternative");
+    assert_eq!(python.intent, Intent::Alternative);
+    assert_eq!(go.intent, Intent::Alternative);
+    assert_eq!(python.passages[0].group, go.passages[0].group);
+    assert!(python.passages[0].group.is_some());
+
+    let baseline = Catalog::load().await?;
+    let jobs = vec![
+        knowledge_job(None, Some("Go 1.22 required.")),
+        knowledge_job(None, Some("go the extra mile")),
+        knowledge_job(None, Some("Go")),
+        knowledge_job(None, Some("Rust 2021 required.")),
+        knowledge_job(None, Some("Apply rust prevention treatment to metal components.")),
+        knowledge_job(None, Some("Rust")),
+        knowledge_job(None, Some("C 11 required.")),
+        knowledge_job(None, Some("vitamin C")),
+        knowledge_job(None, Some("R 4.3 required.")),
+        knowledge_job(None, Some("Mentor junior engineers")),
+        knowledge_job(None, Some("Mentoring")),
+    ];
+    let baseline_names: HashMap<String, i64> = KnowledgeTopic::all()
+        .await?
+        .into_iter()
+        .map(|topic| (topic.name, topic.id))
+        .collect();
+    let baseline_findings = finding_snapshot(&baseline, &jobs, &baseline_names);
+    let baseline_mentions = mention_snapshot(&baseline, &jobs);
+
+    for (name, renamed, category) in [
+        ("Go", "Go Systems", "Professional skills"),
+        ("Rust", "Rust Systems", "Infrastructure"),
+        ("C", "C Systems", "Other"),
+        ("R", "R Systems", "Databases"),
+        ("Mentoring", "Coaching", "Other"),
+    ] {
+        let mut topic = KnowledgeTopic::first_where(KnowledgeTopic::name.eq(name))
+            .await?
+            .unwrap();
+        let category_id = category_id(category).await;
+        update!(topic {
+            name: renamed,
+            category_id,
+        })
+        .await?;
+    }
+    let renamed = Catalog::load().await?;
+    let renamed_names: HashMap<String, i64> = KnowledgeTopic::all()
+        .await?
+        .into_iter()
+        .map(|topic| (topic.name, topic.id))
+        .collect();
+    assert_eq!(finding_snapshot(&renamed, &jobs, &renamed_names), baseline_findings);
+    assert_eq!(mention_snapshot(&renamed, &jobs), baseline_mentions);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_source_categories(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let languages = category_id("Languages").await;
+    let other = category_id("Other").await;
+    let databases = category_id("Databases").await;
+    assert_eq!(catalog.source_category_id("Languages"), languages);
+    assert_eq!(catalog.source_category_id("Other"), other);
+    assert_eq!(catalog.source_category_id("Unknown"), other);
+
+    let mut row = KnowledgeCategory::find_or_fail(languages).await?;
+    let name = "Code".to_string();
+    update!(row { name }).await?;
+    let renamed_id = category_id("Code").await;
+    let fallback = databases;
+    db::query!(
+        "UPDATE knowledge_catalog_state SET fallback_category_id = {fallback}, revision = revision + 1 WHERE id = 1"
+    )
+    .update()
+    .await?;
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.source_category_id("Languages"), renamed_id);
+    assert_eq!(catalog.source_category_id("Other"), databases);
+    assert_eq!(catalog.source_category_id("Unknown"), databases);
+
+    let php_job = knowledge_job(None, Some("PHP required."));
+    let (pipeline, scan) = evaluated_job(&php_job, "https://example.org/jobs/pending-source-label").await?;
+    let php_hint = [Observation {
+        term: "PHP".into(),
+        category: "Languages".into(),
+        intent: Intent::Required,
+        evidence: "PHP required.".into(),
+    }];
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &php_job, Some(&php_hint), true).await?;
+    let php = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("PHP"))
+        .await?
+        .expect("pending PHP");
+    assert_eq!(php.status, TopicStatus::Pending);
+    assert_eq!(php.category_id, renamed_id);
+    assert!(php.recognize_versions);
+    assert!(!php.professional);
+
+    let bogus_job = knowledge_job(None, Some("BogusSkill required."));
+    let (pipeline, scan) = evaluated_job(&bogus_job, "https://example.org/jobs/pending-fallback").await?;
+    let bogus_hint = [Observation {
+        term: "BogusSkill".into(),
+        category: "Other".into(),
+        intent: Intent::Required,
+        evidence: "BogusSkill required.".into(),
+    }];
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &bogus_job, Some(&bogus_hint), true).await?;
+    let bogus = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("BogusSkill"))
+        .await?
+        .expect("pending fallback subject");
+    assert_eq!(bogus.category_id, databases);
+    assert!(!bogus.recognize_versions);
+    assert!(!bogus.professional);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_current_catalog_revision(_app: Application) -> laravel::Result<()> {
+    let subject = accepted_subject("Artificial Intelligence", "Other", &["Artificial Intelligence"]).await?;
+    let stale = Catalog::load().await?;
+    create!(KnowledgeTopicAlias {
+        key: "ai",
+        topic_id: subject.id,
+        spelling: "AI",
+    })
+    .await?;
+    db::query!("UPDATE knowledge_catalog_state SET revision = revision + 1 WHERE id = 1")
+        .update()
+        .await?;
+
+    let job = knowledge_job(None, Some("AI required."));
+    let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/stale-catalog-revision").await?;
+    knowledge_actions::replace(&stale, &pipeline, &scan, &job, Some(&[]), true).await?;
+    let linked = link(&pipeline, subject.id).await?.expect("link from current catalog");
+    assert_eq!(linked.join.intent, "required");
     Ok(())
 }
 

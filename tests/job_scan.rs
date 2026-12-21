@@ -9,7 +9,8 @@ use app::actions::knowledge as knowledge_actions;
 use app::config::services::{Ai, AiProvider};
 use app::models::{
     Confidence, Cv, CvType, Decision, DimensionEvaluation, Evaluation, Evidence, Importance, JobPayload,
-    KnowledgeExtraction, Match, Observation, PageType, Pipeline, PipelineStatus, Scan,
+    KnowledgeExtraction, KnowledgeTopic, KnowledgeTopicAlias, Match, Observation, PageType, Pipeline, PipelineStatus,
+    Scan, TopicStatus,
 };
 use app::services::job_scan::ai::{
     AiClient, AiEffort, AiError, ExtractedJob, PageExtraction, ScoreMode, ScoredJob, score_prompt, truncate_chars,
@@ -23,7 +24,7 @@ use app::services::job_scan::prepare_inputs;
 use app::services::job_scan::source::{JobSource, WebJobSource};
 use app::services::job_scan::url::{is_public_host, normalize_url};
 use app::services::job_scan::{Outcome, ScanOptions, scan_url};
-use app::services::knowledge::{Catalog, EXTRACTION_CONTRACT};
+use app::services::knowledge::{Catalog, EXTRACTION_CONTRACT, key};
 use laravel::db;
 use laravel::db::Json;
 use laravel::http::client;
@@ -2371,11 +2372,86 @@ async fn knowledge_scan_direct_stale_failure() -> laravel::Result<()> {
     Ok(())
 }
 
+async fn create_ai_subject() -> laravel::Result<KnowledgeTopic> {
+    let category_id: i64 = db::query!("SELECT id FROM knowledge_categories WHERE name = 'Other'")
+        .scalar()
+        .await?
+        .expect("Other category");
+    let topic = create!(KnowledgeTopic {
+        name: "Artificial Intelligence",
+        category_id,
+        status: TopicStatus::Accepted,
+        case_sensitive: true,
+    })
+    .await?;
+    for spelling in ["Artificial Intelligence", "AI"] {
+        create!(KnowledgeTopicAlias {
+            key: key(spelling),
+            topic_id: topic.id,
+            spelling,
+        })
+        .await?;
+    }
+    Ok(topic)
+}
+
+async fn topic_votes(topic_id: i64) -> laravel::Result<usize> {
+    let rows: Vec<(Option<String>, String)> = db::table("knowledge_topic_pipeline")
+        .select(["decision", "intent"])
+        .filter(db::col("topic_id").eq(topic_id))
+        .get()
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(decision, intent)| {
+            let effective = decision.as_deref().unwrap_or(intent.as_str());
+            matches!(effective, "required" | "alternative" | "preferred" | "responsibility")
+        })
+        .count())
+}
+
+async fn knowledge_scan_direct_alias() -> laravel::Result<()> {
+    let ai = create_ai_subject().await?;
+    let cv = cv().await;
+    let url = "https://example.com/jobs/knowledge-direct-ai";
+    let source = FakeSource::new(vec![(
+        url,
+        job_page_with("Platform Engineer", "AI required. ai is not required."),
+    )])
+    .score_result(scored(Decision::Apply, 4.2, Some(vec![]), true));
+    let report = scan_url(
+        &source,
+        &cv,
+        url,
+        &ScanOptions {
+            force: false,
+            max_jobs: 20,
+        },
+    )
+    .await?;
+    assert!(matches!(&report.outcomes[0], Outcome::Evaluated { .. }));
+    assert_eq!(source.modes(), ["discover"]);
+    assert_eq!(source.fetched(), vec![url.to_string()]);
+    let pipeline = Pipeline::first_where(Pipeline::url.eq(url)).await?.unwrap();
+    let pipeline_id = pipeline.id;
+    let saved_topic_id: i64 = db::query!(
+        "SELECT topic_id FROM knowledge_topic_pipeline WHERE pipeline_id = {pipeline_id} ORDER BY topic_id LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("saved topic");
+    let votes = topic_votes(ai.id).await?;
+    assert_eq!(saved_topic_id, ai.id);
+    assert_eq!(votes, 1);
+    Ok(())
+}
+
 #[laravel::test(app = sqlite)]
 async fn knowledge_scan_direct_and_rescore(_app: Application) -> laravel::Result<()> {
-    knowledge_scan_direct_basic().await?;
-    knowledge_scan_direct_stale_completion().await?;
-    knowledge_scan_direct_stale_failure().await?;
+    Box::pin(knowledge_scan_direct_basic()).await?;
+    Box::pin(knowledge_scan_direct_stale_completion()).await?;
+    Box::pin(knowledge_scan_direct_stale_failure()).await?;
+    Box::pin(knowledge_scan_direct_alias()).await?;
     Ok(())
 }
 
