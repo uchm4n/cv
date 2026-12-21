@@ -45,6 +45,7 @@ struct Occurrence {
     local_clear: bool,
     final_intent: Intent,
     group: Option<Range<usize>>,
+    professional: bool,
 }
 
 struct LineInfo {
@@ -286,6 +287,7 @@ fn classify_with(catalog: &Catalog, job: &JobPayload, hints: &[Observation], anc
             sentence,
             line,
             section,
+            topic.professional,
         ));
     }
 
@@ -297,17 +299,35 @@ fn classify_with(catalog: &Catalog, job: &JobPayload, hints: &[Observation], anc
         let Some((term, category, evidence)) = valid_observation(observation) else {
             continue;
         };
-        let resolved = catalog
-            .lookup(term)
-            .map(|topic| (topic.id, topic.name.clone(), topic_category(catalog, topic)));
-        let (unit_key, display_term, display_category, topic_name) = match resolved {
-            Some((id, name, topic_category)) => (UnitKey::Topic(id), name.clone(), topic_category, Some(name)),
-            None => (
-                UnitKey::Term(key(term)),
-                term.to_string(),
-                default_category(term).map_or_else(|| canonical_category(category), String::from),
-                None,
+        let resolved = catalog.lookup(term).map(|topic| {
+            (
+                topic.id,
+                topic.name.clone(),
+                topic_category(catalog, topic),
+                topic.professional,
+            )
+        });
+        let (unit_key, display_term, display_category, topic_name, professional) = match resolved {
+            Some((id, name, display_category, professional)) => (
+                UnitKey::Topic(id),
+                name.clone(),
+                display_category,
+                Some(name),
+                professional,
             ),
+            None => {
+                let display_category =
+                    default_category(term).map_or_else(|| canonical_category(category), String::from);
+                (
+                    UnitKey::Term(key(term)),
+                    term.to_string(),
+                    display_category.clone(),
+                    None,
+                    // A term with no stored subject keeps the observation's
+                    // category string as its only professional cue.
+                    display_category == "Professional skills",
+                )
+            }
         };
         let term_atoms = atoms(term);
         let evidence_atoms = atoms(evidence);
@@ -377,6 +397,7 @@ fn classify_with(catalog: &Catalog, job: &JobPayload, hints: &[Observation], anc
                         sentence,
                         line,
                         section,
+                        professional,
                     );
                     if let Some(intent) = claimed {
                         occurrence.hint_intents.push(intent);
@@ -540,6 +561,7 @@ fn new_occurrence(
     sentence: Range<usize>,
     line: Option<&LineInfo>,
     section: Option<SectionKind>,
+    professional: bool,
 ) -> Occurrence {
     Occurrence {
         key,
@@ -558,6 +580,7 @@ fn new_occurrence(
         local_clear: false,
         final_intent: Intent::Mention,
         group: None,
+        professional,
     }
 }
 
@@ -697,7 +720,7 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
     for (unit_index, unit) in units.iter().enumerate() {
         let first = unit.members[0];
         let term = occurrences[first].term.clone();
-        let category = occurrences[first].category.clone();
+        let professional = occurrences[first].professional;
         let section = occurrences[first].section;
         let is_heading_line = unit.members.iter().any(|&index| occurrences[index].is_heading_line);
         let unit_rel = &unit_rel_spans[unit_index];
@@ -740,7 +763,7 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
             (Intent::Responsibility, true)
         } else if is_heading_line {
             (Intent::Mention, true)
-        } else if category == "Professional skills" {
+        } else if professional {
             (Intent::Responsibility, false)
         } else if ambiguous_term(&term) {
             (Intent::Review, false)

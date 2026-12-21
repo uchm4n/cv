@@ -556,6 +556,43 @@ async fn knowledge_context_negation(_app: Application) -> laravel::Result<()> {
 }
 
 #[laravel::test(app = sqlite)]
+async fn knowledge_context_professional_comes_from_stored_flag(_app: Application) -> laravel::Result<()> {
+    let roadmapping = create!(KnowledgeTopic {
+        name: "Roadmapping",
+        category_id: category_id("Other").await,
+        status: TopicStatus::Accepted,
+        professional: true,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "roadmapping",
+        topic_id: roadmapping.id,
+        spelling: "Roadmapping",
+    })
+    .await?;
+
+    let catalog = Catalog::load().await?;
+    // The stored professional flag wins even when the category name says otherwise.
+    let findings = classify(&catalog, &knowledge_job(None, Some("Roadmapping")), &[]);
+    assert_eq!(
+        finding(&findings, "Roadmapping").unwrap().intent,
+        Intent::Responsibility
+    );
+
+    // The category name alone no longer implies the rule.
+    let stakeholder = catalog.lookup("Stakeholder communication").unwrap();
+    let mut stored = KnowledgeTopic::find_or_fail(stakeholder.id).await?;
+    update!(stored { professional: false }).await?;
+    let catalog = Catalog::load().await?;
+    let findings = classify(&catalog, &knowledge_job(None, Some("Stakeholder communication")), &[]);
+    assert_eq!(
+        finding(&findings, "Stakeholder communication").unwrap().intent,
+        Intent::Mention
+    );
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
 async fn knowledge_context_hints_and_consolidation(_app: Application) -> laravel::Result<()> {
     let catalog = Catalog::load().await?;
     let text = "Experience with OpenTofu is a plus. opentofu is a plus. K8s required. Kubernetes preferred.";
