@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import type { EvidenceRow, KnowledgeFilters } from '@/types';
 
-import EmployerEvidence from './EmployerEvidence';
+import EmployerEvidence, { TitleOnlyMatches } from './EmployerEvidence';
 
 const filters: KnowledgeFilters = {
     q: '',
@@ -57,5 +57,43 @@ describe('EmployerEvidence', () => {
 
         expect(html).toContain('Cedar');
         expect(html).not.toContain('View all');
+    });
+
+    it('shows title-only matches separately with an independent title page', () => {
+        const html = renderToStaticMarkup(
+            <TitleOnlyMatches
+                matches={{
+                    rows: [
+                        {
+                            pipeline_id: 7,
+                            company: 'Acme',
+                            title: 'Rust Engineer',
+                            evaluated_at: '2026-12-20T12:00:00Z',
+                        },
+                    ],
+                    pagination: { page: 1, per_page: 25, total: 26, last_page: 2 },
+                }}
+                filters={{
+                    ...filters,
+                    q: 'rust',
+                    category: 'Languages',
+                    company: 'Acme',
+                    role: 'Backend',
+                    scope: 'all',
+                }}
+                topicPath="/admin/knowledge-vault/topics/1"
+                onOpenJob={() => {}}
+                otherPages={{ page: 3 }}
+            />,
+        );
+
+        expect(html).toContain('Title-only matches');
+        expect(html).toContain('title_page=2');
+        expect(html).toContain('page=3');
+        expect(html).toContain('company=Acme');
+        expect(html).toContain('scope=all');
+        expect(html).toContain('Rust Engineer');
+        expect(html).toContain('Acme');
+        expect(html).toContain('View job');
     });
 });

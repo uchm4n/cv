@@ -4965,6 +4965,7 @@ async fn knowledge_workspace_legacy_and_tampering() -> Result<(), Box<dyn std::e
         scope: app::http::handlers::admin::requests::knowledge::KnowledgeScope::Demand,
         page: 1,
         dispute_page: 1,
+        title_page: 1,
         chapter: None,
         cursor: None,
     };

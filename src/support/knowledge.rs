@@ -103,6 +103,20 @@ pub struct EvidenceRow {
     pub passages: Vec<EvidencePassage>,
 }
 
+#[derive(Clone, Debug, Serialize, db::FromRow)]
+pub struct TitleMatchRow {
+    pub pipeline_id: i64,
+    pub company: Option<String>,
+    pub title: Option<String>,
+    pub evaluated_at: Timestamp,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TitleMatches {
+    pub rows: Vec<TitleMatchRow>,
+    pub pagination: Pagination,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct TopicLink {
     pub id: i64,
@@ -160,6 +174,7 @@ pub struct ShowPage {
     pub paths: Vec<Vec<TopicLink>>,
     pub resources: Vec<ResourceView>,
     pub pagination: Pagination,
+    pub title_matches: TitleMatches,
     pub ai_configured: bool,
     pub outline: Option<OutlineView>,
     pub chapters: Vec<ChapterSummaryView>,
@@ -225,7 +240,7 @@ pub struct SuggestionsPage {
     pub dispute_pagination: Pagination,
 }
 
-struct NormalizedFilters {
+pub(crate) struct NormalizedFilters {
     display: KnowledgeFilters,
     q_key: Option<String>,
     category: Option<String>,
@@ -409,12 +424,12 @@ fn live_links() -> db::Builder {
         .filter(db::col("knowledge_topic_pipeline.matched").eq(true))
 }
 
-fn demand_links(filters: &NormalizedFilters) -> db::Builder {
-    let mut query = live_links()
-        .filter(db::col("knowledge_topics.status").eq("accepted"))
-        .filter(db::raw!(
-            "coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) in ('required', 'alternative', 'preferred', 'responsibility')"
-        ));
+fn sqlite_json() -> bool {
+    db::default_connection().is_ok_and(|connection| connection.driver() == db::Driver::Sqlite)
+}
+
+fn source_links(filters: &NormalizedFilters) -> db::Builder {
+    let mut query = live_links();
     if let Some(company_key) = &filters.company_key {
         query = query.filter(db::col("knowledge_extractions.company_key").eq(company_key));
     }
@@ -422,6 +437,80 @@ fn demand_links(filters: &NormalizedFilters) -> db::Builder {
         query = query.filter(db::raw!("instr(knowledge_extractions.title_key, {role_key}) > 0"));
     }
     query
+}
+
+fn title_only_passages() -> db::Raw {
+    db::raw!(
+        "exists (select 1 from json_each(knowledge_topic_pipeline.passages) as passage \
+         where json_extract(passage.value, '$.field') = 'title' \
+         and json_extract(passage.value, '$.intent') = 'mention') \
+         and not exists (select 1 from json_each(knowledge_topic_pipeline.passages) as passage \
+         where json_extract(passage.value, '$.field') = 'description') \
+         and not exists (select 1 from json_each(knowledge_topic_pipeline.passages) as passage \
+         where json_extract(passage.value, '$.intent') in ('excluded', 'review'))"
+    )
+}
+
+fn title_only_evidence() -> db::Condition {
+    db::raw!("knowledge_topic_pipeline.intent = 'mention'") & title_only_passages()
+}
+
+fn demand_links(filters: &NormalizedFilters) -> db::Builder {
+    let mut query = source_links(filters)
+        .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::raw!(
+            "coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) in ('required', 'alternative', 'preferred', 'responsibility')"
+        ));
+    if sqlite_json() {
+        query = query.filter(!title_only_evidence());
+    }
+    query
+}
+
+fn title_only_links(filters: &NormalizedFilters, topic_id: Option<i64>) -> db::Builder {
+    let mut query = apply_topic_filters(source_links(filters), filters)
+        .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::col("knowledge_topic_pipeline.intent").eq("mention"))
+        .filter(db::raw!(
+            "coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) not in ('excluded', 'review')"
+        ))
+        .filter(title_only_passages());
+    if let Some(topic_id) = topic_id {
+        query = query.filter(db::col("knowledge_topic_pipeline.topic_id").eq(topic_id));
+    }
+    query
+}
+
+pub(crate) async fn title_matches(
+    topic_id: i64,
+    filters: &NormalizedFilters,
+    page: u32,
+) -> laravel::Result<TitleMatches> {
+    let page = page.max(1);
+    if !sqlite_json() {
+        return Ok(TitleMatches {
+            rows: Vec::new(),
+            pagination: pagination(page, 0),
+        });
+    }
+    let query = title_only_links(filters, Some(topic_id));
+    let total = query.count().await?;
+    let rows: Vec<TitleMatchRow> = query
+        .select((
+            "knowledge_topic_pipeline.pipeline_id",
+            "knowledge_extractions.company",
+            "knowledge_extractions.title",
+            "scans.evaluated_at",
+        ))
+        .order_by(db::col("scans.evaluated_at").desc())
+        .order_by(db::col("knowledge_topic_pipeline.pipeline_id").asc())
+        .for_page(page as u64, PAGE_SIZE as u64)
+        .get()
+        .await?;
+    Ok(TitleMatches {
+        rows,
+        pagination: pagination(page, total),
+    })
 }
 
 fn scoped_demand_links(filters: &NormalizedFilters, topic_id: Option<i64>) -> db::Builder {
@@ -875,6 +964,7 @@ pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Opti
     let navigation = navigation(&filters).await?;
     let counts = link_counts(&filters, topic_id).await?;
     let total = counts.postings;
+    let title_matches = title_matches(topic_id, &filters, query.title_page).await?;
     let paths = paths_for(topic_id).await?;
     let resources: Vec<ResourceView> = db::table("knowledge_resources")
         .select(["id", "kind", "title", "url"])
@@ -928,6 +1018,7 @@ pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Opti
         paths,
         resources,
         pagination: pagination(page, total),
+        title_matches,
         ai_configured,
         outline: views.outline,
         chapters: views.chapters,

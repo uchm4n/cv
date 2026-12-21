@@ -94,6 +94,7 @@ pub async fn show(
             paths => page.paths,
             resources => page.resources,
             pagination => page.pagination,
+            title_matches => page.title_matches,
             ai_configured => page.ai_configured,
             outline => page.outline,
             chapters => page.chapters,

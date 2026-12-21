@@ -2,7 +2,7 @@ import { Form, Head, Link, usePage } from '@inertiajs/react';
 import { useEffect, useRef, useState } from 'react';
 
 import CategorySelect from '@/components/admin/knowledge/CategorySelect';
-import EmployerEvidence from '@/components/admin/knowledge/EmployerEvidence';
+import EmployerEvidence, { TitleOnlyMatches } from '@/components/admin/knowledge/EmployerEvidence';
 import GuideLayout from '@/components/admin/knowledge/GuideLayout';
 import Handbook from '@/components/admin/knowledge/Handbook';
 import { companiesLabel, filterSummary, knowledgeHref, postingsLabel } from '@/components/admin/knowledge/types';
@@ -37,6 +37,8 @@ export default function KnowledgeShow({
     evidence,
     paths,
     resources,
+    pagination,
+    title_matches,
     ai_configured,
     outline,
     chapters,
@@ -96,6 +98,7 @@ export default function KnowledgeShow({
             pending_count={pending_count}
             chapters={chapters}
             activeChapterId={chapter?.id ?? null}
+            titlePage={title_matches.pagination.page}
         >
             <Head title={`${topic.name} · Knowledge Vault`} />
 
@@ -263,6 +266,16 @@ export default function KnowledgeShow({
                 )}
             </section>
 
+            {title_matches.pagination.total > 0 && (
+                <TitleOnlyMatches
+                    matches={title_matches}
+                    filters={filters}
+                    topicPath={topicPath}
+                    onOpenJob={openJob}
+                    otherPages={{ page: pagination.page }}
+                />
+            )}
+
             <section
                 id="learning-paths"
                 aria-labelledby="learning-paths-heading"
@@ -300,7 +313,10 @@ export default function KnowledgeShow({
                                                     href={knowledgeHref(
                                                         `/admin/knowledge-vault/topics/${node.id}`,
                                                         filters,
-                                                        { includeQ: false },
+                                                        {
+                                                            includeQ: false,
+                                                            title_page: title_matches.pagination.page,
+                                                        },
                                                     )}
                                                     className={inlineLinkClass}
                                                 >

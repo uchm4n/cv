@@ -143,6 +143,7 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<SettingsPage> {
         scope: KnowledgeScope::Demand,
         page: query.page.max(1),
         dispute_page: 1,
+        title_page: 1,
         chapter: None,
         cursor: None,
     };

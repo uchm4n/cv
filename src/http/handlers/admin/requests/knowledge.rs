@@ -26,6 +26,9 @@ pub struct KnowledgeQuery {
     #[default = 1]
     #[validate(min_value(1))]
     pub dispute_page: u32,
+    #[default = 1]
+    #[validate(min_value(1))]
+    pub title_page: u32,
     pub chapter: Option<i64>,
     pub cursor: Option<String>,
 }

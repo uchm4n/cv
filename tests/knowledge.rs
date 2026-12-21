@@ -6514,6 +6514,272 @@ async fn knowledge_management_reindex_races(app: Application) -> laravel::Result
 }
 
 #[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_title_only(app: Application) -> laravel::Result<()> {
+    let admin = User::factory().admin().create().await?;
+    let subject = create_vault_subject(&app, &admin, "Title Tech", &["Title Term"], false).await?;
+    let quiet = create_vault_subject(&app, &admin, "Quiet Tech", &["Quiet Term"], false).await?;
+    let catalog = Catalog::load().await?;
+    let base = 1_700_000_000_i64;
+
+    let mut title_pipelines = Vec::new();
+    for index in 0..26 {
+        let (company, title) = match index {
+            0 => (Some("Acme"), "Title Term Backend Role".to_string()),
+            1 => (Some("Cedar"), "Title Term Frontend Role".to_string()),
+            _ => (Some("Globex"), format!("Title Term Engineer {index:02}")),
+        };
+        let job = job_with_company(company, Some(&title), Some("Build internal tools."));
+        let (pipeline, scan) =
+            indexed_job(&catalog, &job, &format!("https://example.org/jobs/title-only-{index}")).await?;
+        // Pipelines 24 and 25 share the newest evaluation time so the pipeline ID tie-breaker applies.
+        let second = if index == 24 { base + 25 } else { base + index as i64 };
+        let evaluated_at = laravel::time::Timestamp::from_second(second).expect("valid timestamp");
+        let mut row = Scan::find_or_fail(scan.id).await?;
+        update!(row { evaluated_at }).await?;
+        title_pipelines.push((pipeline, title));
+    }
+
+    let demand_job = job_with_company(
+        Some("Demand Co"),
+        Some("Title Term Demand Engineer"),
+        Some("Title Term required."),
+    );
+    let (demand_pipeline, _) = indexed_job(&catalog, &demand_job, "https://example.org/jobs/title-demand").await?;
+    assert_eq!(
+        link(&demand_pipeline, subject.id)
+            .await?
+            .expect("demand link")
+            .join
+            .intent,
+        "required"
+    );
+
+    let neutral_job = job_with_company(
+        Some("Neutral Co"),
+        Some("Title Term Neutral Engineer"),
+        Some("Benefits: Title Term training budget"),
+    );
+    let (neutral_pipeline, _) = indexed_job(&catalog, &neutral_job, "https://example.org/jobs/title-neutral").await?;
+    let neutral_link = link(&neutral_pipeline, subject.id).await?.expect("neutral link");
+    assert_eq!(neutral_link.join.intent, "mention");
+    assert_eq!(neutral_link.join.passages.0.len(), 2);
+
+    let negated_job = job_with_company(
+        Some("Negated Co"),
+        Some("Title Term Negated Engineer"),
+        Some("No Title Term experience required."),
+    );
+    let (negated_pipeline, _) = indexed_job(&catalog, &negated_job, "https://example.org/jobs/title-negated").await?;
+    assert!(link(&negated_pipeline, subject.id).await?.is_none());
+
+    let disputed_job = job_with_company(
+        Some("Disputed Co"),
+        Some("Title Term Disputed Engineer"),
+        Some("Title Term required. Title Term is not required."),
+    );
+    let (disputed_pipeline, _) =
+        indexed_job(&catalog, &disputed_job, "https://example.org/jobs/title-disputed").await?;
+    assert_eq!(
+        link(&disputed_pipeline, subject.id)
+            .await?
+            .expect("disputed link")
+            .join
+            .intent,
+        "review"
+    );
+
+    let page = app
+        .get(format!("/admin/knowledge-vault/topics/{}", subject.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    page.has_count("title_matches.rows", 25)
+        .equals("title_matches.pagination.total", 26)
+        .equals("topic.counts.postings", 1)
+        .equals("pagination.total", 1);
+    page.equals("title_matches.pagination.page", 1)
+        .equals("title_matches.pagination.per_page", 25)
+        .equals("title_matches.pagination.last_page", 2)
+        .equals("title_matches.rows.0.pipeline_id", title_pipelines[24].0.id)
+        .equals("title_matches.rows.0.title", "Title Term Engineer 24")
+        .equals("title_matches.rows.0.company", "Globex")
+        .equals("title_matches.rows.1.pipeline_id", title_pipelines[25].0.id)
+        .equals("title_matches.rows.2.pipeline_id", title_pipelines[23].0.id)
+        .equals("title_matches.rows.24.pipeline_id", title_pipelines[1].0.id)
+        .has_count("evidence.data", 1)
+        .equals("evidence.data.0.pipeline_id", demand_pipeline.id);
+    let row_keys: HashSet<&str> = page.page().props["title_matches"]["rows"][0]
+        .as_object()
+        .expect("title row object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        row_keys,
+        HashSet::from(["pipeline_id", "company", "title", "evaluated_at"])
+    );
+
+    let page_two = app
+        .get(format!("/admin/knowledge-vault/topics/{}?title_page=2", subject.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    page_two
+        .has_count("title_matches.rows", 1)
+        .equals("title_matches.pagination.page", 2)
+        .equals("title_matches.pagination.total", 26)
+        .equals("title_matches.rows.0.pipeline_id", title_pipelines[0].0.id)
+        .equals("title_matches.rows.0.title", "Title Term Backend Role")
+        .equals("title_matches.rows.0.company", "Acme")
+        .equals("topic.counts.postings", 1)
+        .equals("pagination.total", 1);
+
+    let company_filtered = app
+        .get(format!("/admin/knowledge-vault/topics/{}?company=Cedar", subject.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    company_filtered
+        .equals("title_matches.pagination.total", 1)
+        .has_count("title_matches.rows", 1)
+        .equals("title_matches.rows.0.pipeline_id", title_pipelines[1].0.id)
+        .equals("title_matches.rows.0.title", "Title Term Frontend Role")
+        .equals("title_matches.rows.0.company", "Cedar")
+        .equals("topic.counts.postings", 0)
+        .equals("pagination.total", 0);
+    let role_filtered = app
+        .get(format!("/admin/knowledge-vault/topics/{}?role=engineer", subject.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    role_filtered
+        .equals("title_matches.pagination.total", 24)
+        .equals("title_matches.pagination.last_page", 1)
+        .equals("title_matches.rows.0.pipeline_id", title_pipelines[24].0.id)
+        .equals("topic.counts.postings", 1);
+    let combined_filtered = app
+        .get(format!(
+            "/admin/knowledge-vault/topics/{}?company=Cedar&role=frontend",
+            subject.id
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    combined_filtered
+        .equals("title_matches.pagination.total", 1)
+        .equals("title_matches.rows.0.pipeline_id", title_pipelines[1].0.id)
+        .equals("topic.counts.postings", 0);
+
+    let quiet_job = job_with_company(
+        Some("Quiet Co"),
+        Some("Quiet Term Engineer"),
+        Some("Build internal tools."),
+    );
+    let (quiet_pipeline, _) = indexed_job(&catalog, &quiet_job, "https://example.org/jobs/quiet-title").await?;
+    app.get("/admin/knowledge-vault?q=quiet")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .has_count("topics", 0);
+    let quiet_all = app
+        .get("/admin/knowledge-vault?scope=all&q=quiet")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    quiet_all
+        .has_count("topics", 1)
+        .equals("topics.0.name", "Quiet Tech")
+        .equals("topics.0.counts.postings", 0);
+    let quiet_show = app
+        .get(format!("/admin/knowledge-vault/topics/{}", quiet.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    quiet_show
+        .equals("topic.counts.postings", 0)
+        .equals("pagination.total", 0)
+        .equals("title_matches.pagination.total", 1)
+        .has_count("title_matches.rows", 1)
+        .equals("title_matches.rows.0.pipeline_id", quiet_pipeline.id)
+        .equals("title_matches.rows.0.title", "Quiet Term Engineer");
+
+    let retained_pipeline = title_pipelines[2].0.id;
+    let topic_id = subject.id;
+    let decision = "required";
+    db::query!("UPDATE knowledge_topic_pipeline SET decision = {decision} WHERE topic_id = {topic_id} AND pipeline_id = {retained_pipeline}")
+        .update()
+        .await?;
+    let retained = app
+        .get(format!("/admin/knowledge-vault/topics/{}", subject.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    retained
+        .equals("title_matches.pagination.total", 26)
+        .equals("topic.counts.postings", 1)
+        .equals("pagination.total", 1)
+        .has_count("evidence.data", 1)
+        .equals("evidence.data.0.pipeline_id", demand_pipeline.id);
+
+    let decision = "excluded";
+    db::query!("UPDATE knowledge_topic_pipeline SET decision = {decision} WHERE topic_id = {topic_id} AND pipeline_id = {retained_pipeline}")
+        .update()
+        .await?;
+    let excluded = app
+        .get(format!("/admin/knowledge-vault/topics/{}", subject.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    excluded
+        .equals("title_matches.pagination.total", 25)
+        .equals("topic.counts.postings", 1)
+        .equals("pagination.total", 1);
+
+    db::query!("UPDATE knowledge_topic_pipeline SET decision = NULL WHERE topic_id = {topic_id} AND pipeline_id = {retained_pipeline}")
+        .update()
+        .await?;
+    let dormant_pipeline = title_pipelines[3].0.id;
+    db::query!("UPDATE knowledge_topic_pipeline SET matched = 0 WHERE topic_id = {topic_id} AND pipeline_id = {dormant_pipeline}")
+        .update()
+        .await?;
+    let dormant = app
+        .get(format!("/admin/knowledge-vault/topics/{}", subject.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    dormant
+        .equals("title_matches.pagination.total", 25)
+        .equals("topic.counts.postings", 1)
+        .equals("pagination.total", 1);
+
+    let version = page.page().version.clone();
+    let partial = app
+        .get(format!("/admin/knowledge-vault/topics/{}", subject.id))
+        .header("x-inertia", "true")
+        .header("x-inertia-version", version)
+        .header("x-inertia-partial-component", "admin/Knowledge/Show")
+        .header("x-inertia-partial-data", "evidence")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    partial.missing("title_matches").has_count("evidence.data", 1);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
 async fn pending_topic_count() -> laravel::Result<usize> {
     Ok(KnowledgeTopic::query()
         .filter(KnowledgeTopic::status.eq(TopicStatus::Pending))

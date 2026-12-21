@@ -16,6 +16,7 @@ export interface GuideLayoutProps {
     pending_count: number;
     chapters?: ChapterSummaryView[];
     activeChapterId?: number | null;
+    titlePage?: number;
     children: ReactNode;
 }
 
@@ -35,6 +36,7 @@ interface HrefOptions {
     includeQ?: boolean;
     page?: number;
     dispute_page?: number;
+    title_page?: number;
     chapter?: number | null;
 }
 
@@ -62,6 +64,9 @@ export function knowledgeHref(path: string, filters: Partial<KnowledgeFilters>, 
     }
     if (options.dispute_page && options.dispute_page > 1) {
         params.set('dispute_page', String(options.dispute_page));
+    }
+    if (options.title_page && options.title_page > 1) {
+        params.set('title_page', String(options.title_page));
     }
     if (options.chapter && options.chapter > 0) {
         params.set('chapter', String(options.chapter));

@@ -43,7 +43,7 @@ const paginationLinkClass =
 const paginationDisabledClass =
     'inline-flex items-center rounded-md border border-border/60 px-3 py-1.5 text-sm leading-5 font-medium text-muted-foreground/60';
 
-type PaginationParam = 'page' | 'dispute_page';
+type PaginationParam = 'page' | 'dispute_page' | 'title_page';
 
 export function KnowledgePagination({
     pagination,
@@ -71,6 +71,7 @@ export function KnowledgePagination({
             includeQ,
             page: pageParam === 'page' ? targetPage : otherPages?.page,
             dispute_page: pageParam === 'dispute_page' ? targetPage : otherPages?.dispute_page,
+            title_page: pageParam === 'title_page' ? targetPage : otherPages?.title_page,
         });
     }
 
@@ -118,6 +119,7 @@ interface SubjectNavigationProps {
     activeTopicId: number | null;
     chapters: ChapterSummaryView[];
     activeChapterId: number | null;
+    titlePage?: number;
 }
 
 function subjectLinkClass(active: boolean) {
@@ -140,6 +142,7 @@ export function SubjectNavigation({
     activeTopicId,
     chapters,
     activeChapterId,
+    titlePage,
 }: SubjectNavigationProps) {
     const [search, setSearch] = useState(filters.q);
     const [openCategories, setOpenCategories] = useState<Record<string, boolean>>({});
@@ -250,6 +253,7 @@ export function SubjectNavigation({
                                         <Link
                                             href={knowledgeHref(`/admin/knowledge-vault/topics/${topic.id}`, filters, {
                                                 includeQ: false,
+                                                title_page: titlePage,
                                             })}
                                             aria-current={active ? 'page' : undefined}
                                             aria-label={`${topic.name} (${topic.postings} ${topic.postings === 1 ? 'posting' : 'postings'})`}
@@ -299,7 +303,7 @@ export function SubjectNavigation({
                                         href={`${knowledgeHref(
                                             `/admin/knowledge-vault/topics/${activeTopicId}`,
                                             filters,
-                                            { chapter: chapter.id },
+                                            { chapter: chapter.id, title_page: titlePage },
                                         )}#handbook`}
                                         aria-current={active ? 'page' : undefined}
                                         className={subjectLinkClass(active)}
@@ -322,6 +326,7 @@ export default function GuideLayout({
     pending_count,
     chapters = [],
     activeChapterId = null,
+    titlePage,
     children,
 }: GuideLayoutProps) {
     const { url } = usePage<SharedData>();
@@ -350,6 +355,7 @@ export default function GuideLayout({
                                 activeTopicId={activeTopicId}
                                 chapters={chapters}
                                 activeChapterId={activeChapterId}
+                                titlePage={titlePage}
                             />
                         </div>
                     </aside>
@@ -371,6 +377,7 @@ export default function GuideLayout({
                                     activeTopicId={activeTopicId}
                                     chapters={chapters}
                                     activeChapterId={activeChapterId}
+                                    titlePage={titlePage}
                                 />
                             </div>
                         </details>

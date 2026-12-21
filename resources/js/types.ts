@@ -540,6 +540,18 @@ export interface EvidenceRow {
     passages: EvidencePassage[];
 }
 
+export interface TitleMatchRow {
+    pipeline_id: number;
+    company: string | null;
+    title: string | null;
+    evaluated_at: string;
+}
+
+export interface TitleMatches {
+    rows: TitleMatchRow[];
+    pagination: Pagination;
+}
+
 export interface TopicLink {
     id: number;
     name: string;
@@ -613,6 +625,7 @@ export interface ShowPage {
     paths: TopicLink[][];
     resources: ResourceView[];
     pagination: Pagination;
+    title_matches: TitleMatches;
     ai_configured: boolean;
     outline: OutlineView | null;
     chapters: ChapterSummaryView[];
