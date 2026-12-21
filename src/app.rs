@@ -41,6 +41,10 @@ pub fn configure() -> ApplicationBuilder {
                 "uchm4n.ge",
                 "*.uchm4n.ge",
             ]);
+            middleware.replace(laravel::http::middleware::TrimStrings::except(["vault_lesson.*"]));
+            middleware.replace(laravel::http::middleware::ConvertEmptyStringsToNull::except([
+                "vault_lesson.*",
+            ]));
             middleware.web(|web| {
                 web.append(inertia::middleware(HandleInertiaRequests));
                 #[cfg(feature = "standalone")]

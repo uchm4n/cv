@@ -8112,6 +8112,301 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
         .assert_redirect();
     assert!(KnowledgeChapter::find(access_lesson.id).await?.is_none());
 
+    let lesson_active = accepted_subject("Lesson Access Subject", "Other", &["Lesson Access Subject"]).await?;
+    let lesson_pending = create!(KnowledgeTopic {
+        name: "Lesson Pending Subject",
+        category_id: other_id,
+        status: TopicStatus::Pending,
+    })
+    .await?;
+    let mut lesson_archived_subject =
+        accepted_subject("Lesson Archived Subject", "Other", &["Lesson Archived Subject"]).await?;
+    update!(lesson_archived_subject {
+        archived_at: Some(laravel::now()),
+    })
+    .await?;
+    let lesson_archived_subject = KnowledgeTopic::find_or_fail(lesson_archived_subject.id).await?;
+    let lesson_url = "/admin/knowledge-vault/lessons";
+    let lesson_source = ready_lesson(lesson_active.id, "Editable access objective", "ACCESS_EDIT_BODY").await?;
+    let lesson_source_row = chapter_row(&app, lesson_active.id, &key("Editable access objective")).await?;
+    let lesson_outline = create!(KnowledgeChapter {
+        topic_id: lesson_active.id,
+        kind: ChapterKind::Outline,
+        objective: "",
+        objective_key: "",
+        state: ChapterState::Ready,
+        attempt: 1,
+        started_at: None,
+        content: Some(db::Json(archive_outline_content(&["Editable access objective"]))),
+        model: Some("test-model".to_string()),
+        generated_at: Some(laravel::now()),
+        title: None::<String>,
+        edited_at: None,
+        archived_at: None,
+    })
+    .await?;
+    let archived_source_lesson = ready_lesson(
+        lesson_archived_subject.id,
+        "Archived source objective",
+        "ARCHIVED_SOURCE_BODY",
+    )
+    .await?;
+    let archived_source_before =
+        chapter_row(&app, lesson_archived_subject.id, &key("Archived source objective")).await?;
+    let lesson_edit_url = format!("/admin/knowledge-vault/lessons/{}", lesson_source.id);
+    let lesson_input =
+        |solution: &str| lesson_content_json("Explain.", vec![lesson_example("Example.", None)], "Try.", solution);
+
+    let rows_before_unauthorized = chapter_rows(&app, lesson_active.id).await?;
+    app.post(lesson_url)
+        .form(lesson_form(
+            lesson_active.id,
+            "Guest lesson",
+            Some("Guest lesson objective"),
+            None,
+            "GUEST",
+        ))
+        .await
+        .assert_redirect_to("/admin/login");
+    app.patch(&lesson_edit_url)
+        .form(lesson_form(
+            lesson_active.id,
+            "Guest edit",
+            Some("Editable access objective"),
+            Some(lesson_source_row.revision),
+            "GUEST_EDIT",
+        ))
+        .await
+        .assert_redirect_to("/admin/login");
+    app.post(lesson_url)
+        .acting_as(&member)
+        .json(lesson_body(
+            lesson_active.id,
+            "Member lesson",
+            Some("Member lesson objective"),
+            None,
+            lesson_input("MEMBER"),
+        ))
+        .await
+        .assert_status(404);
+    app.patch(&lesson_edit_url)
+        .acting_as(&member)
+        .json(lesson_body(
+            lesson_active.id,
+            "Member edit",
+            Some("Editable access objective"),
+            Some(lesson_source_row.revision),
+            lesson_input("MEMBER_EDIT"),
+        ))
+        .await
+        .assert_status(404);
+    let disabled_lessons = disabled_knowledge_app();
+    disabled_lessons
+        .post(lesson_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Disabled lesson",
+            Some("Disabled lesson objective"),
+            None,
+            lesson_input("DISABLED"),
+        ))
+        .await
+        .assert_status(404);
+    disabled_lessons
+        .patch(&lesson_edit_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Disabled edit",
+            Some("Editable access objective"),
+            Some(lesson_source_row.revision),
+            lesson_input("DISABLED_EDIT"),
+        ))
+        .await
+        .assert_status(404);
+    app.post(lesson_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_pending.id,
+            "Pending subject lesson",
+            Some("Pending subject objective"),
+            None,
+            lesson_input("PENDING"),
+        ))
+        .await
+        .assert_status(404);
+    app.post(lesson_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_archived_subject.id,
+            "Archived subject lesson",
+            Some("Archived subject objective"),
+            None,
+            lesson_input("ARCHIVED_SUBJECT"),
+        ))
+        .await
+        .assert_status(404);
+    app.patch(&lesson_edit_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_pending.id,
+            "Move to pending",
+            Some("Editable access objective"),
+            Some(lesson_source_row.revision),
+            lesson_input("MOVE_PENDING"),
+        ))
+        .await
+        .assert_status(404);
+    app.patch(&lesson_edit_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_archived_subject.id,
+            "Move to archived",
+            Some("Editable access objective"),
+            Some(lesson_source_row.revision),
+            lesson_input("MOVE_ARCHIVED"),
+        ))
+        .await
+        .assert_status(404);
+    assert_eq!(chapter_rows(&app, lesson_active.id).await?, rows_before_unauthorized);
+    assert_eq!(
+        db::table("knowledge_chapters")
+            .filter(db::col("topic_id").eq(lesson_pending.id))
+            .count()
+            .await?,
+        0
+    );
+    assert_eq!(
+        db::table("knowledge_chapters")
+            .filter(db::col("topic_id").eq(lesson_archived_subject.id))
+            .count()
+            .await?,
+        1
+    );
+
+    let mut unknown_lesson = lesson_body(
+        lesson_active.id,
+        "Unknown lesson",
+        Some("Unknown lesson objective"),
+        None,
+        lesson_input("UNKNOWN"),
+    );
+    unknown_lesson["unexpected"] = json!(true);
+    app.post(lesson_url)
+        .acting_as(&admin)
+        .json(unknown_lesson)
+        .await
+        .assert_status(422)
+        .assert_invalid(&["unexpected"]);
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", lesson_outline.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Outline edit",
+            Some("Editable access objective"),
+            Some(lesson_outline.revision),
+            lesson_input("OUTLINE"),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.patch("/admin/knowledge-vault/lessons/999999")
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Missing lesson",
+            Some("Missing lesson objective"),
+            Some(1),
+            lesson_input("MISSING"),
+        ))
+        .await
+        .assert_status(404);
+    app.patch(&lesson_edit_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Missing revision",
+            Some("Editable access objective"),
+            None,
+            lesson_input("MISSING_REVISION"),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.patch(&lesson_edit_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Stale revision",
+            Some("Editable access objective"),
+            Some(lesson_source_row.revision - 1),
+            lesson_input("STALE_REVISION"),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.patch(&lesson_edit_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Objective change",
+            Some("Different objective"),
+            Some(lesson_source_row.revision),
+            lesson_input("OBJECTIVE_CHANGE"),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", archived_source_lesson.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Archived source",
+            Some("Archived source objective"),
+            Some(archived_source_before.revision),
+            lesson_input("ARCHIVED_SOURCE_BODY"),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert_eq!(chapter_rows(&app, lesson_active.id).await?, rows_before_unauthorized);
+    assert_eq!(
+        chapter_row(&app, lesson_archived_subject.id, &key("Archived source objective")).await?,
+        archived_source_before
+    );
+    assert_eq!(KnowledgeChapter::find_or_fail(lesson_outline.id).await?.revision, 1);
+
+    app.post(lesson_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Access created lesson",
+            Some("Access created objective"),
+            None,
+            lesson_input("ACCESS_CREATED_BODY"),
+        ))
+        .await
+        .assert_redirect();
+    let created_access_lesson = chapter_row(&app, lesson_active.id, &key("Access created objective")).await?;
+    assert_eq!(created_access_lesson.authorship, "manual");
+    app.patch(&lesson_edit_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Edited access lesson",
+            Some("Editable access objective"),
+            Some(lesson_source_row.revision),
+            lesson_input("ACCESS_EDITED_BODY"),
+        ))
+        .await
+        .assert_redirect();
+    let edited_access_lesson = chapter_row(&app, lesson_active.id, &key("Editable access objective")).await?;
+    assert_eq!(edited_access_lesson.title.as_deref(), Some("Edited access lesson"));
+    assert_eq!(edited_access_lesson.authorship, "edited_generated");
+    assert_eq!(edited_access_lesson.revision, lesson_source_row.revision + 1);
+    assert_eq!(stored_lesson(&edited_access_lesson).solution, "ACCESS_EDITED_BODY");
+
     let provider_calls = http.sent().len();
     assert_eq!(provider_calls, 0);
     Ok(())
@@ -9516,7 +9811,7 @@ where
     (base, requests, calls)
 }
 
-#[derive(db::FromRow)]
+#[derive(db::FromRow, Debug, Clone, PartialEq, Eq)]
 #[cfg(not(feature = "standalone"))]
 struct ChapterRow {
     id: i64,
@@ -9529,6 +9824,13 @@ struct ChapterRow {
     content: Option<String>,
     model: Option<String>,
     generated_at: Option<laravel::time::Timestamp>,
+    title: Option<String>,
+    authorship: String,
+    edited_at: Option<laravel::time::Timestamp>,
+    archived_at: Option<laravel::time::Timestamp>,
+    revision: i64,
+    created_at: laravel::time::Timestamp,
+    updated_at: laravel::time::Timestamp,
 }
 
 #[cfg(not(feature = "standalone"))]
@@ -9546,6 +9848,13 @@ async fn chapter_rows(app: &Application, topic_id: i64) -> laravel::Result<Vec<C
                 "content",
                 "model",
                 "generated_at",
+                "title",
+                "authorship",
+                "edited_at",
+                "archived_at",
+                "revision",
+                "created_at",
+                "updated_at",
             ])
             .filter(db::col("topic_id").eq(topic_id))
             .order_by(db::col("id").asc())
@@ -9570,6 +9879,13 @@ async fn chapter_row(app: &Application, topic_id: i64, objective_key: &str) -> l
                 "content",
                 "model",
                 "generated_at",
+                "title",
+                "authorship",
+                "edited_at",
+                "archived_at",
+                "revision",
+                "created_at",
+                "updated_at",
             ])
             .filter(db::col("topic_id").eq(topic_id))
             .filter(db::col("kind").eq("lesson"))
@@ -9579,6 +9895,102 @@ async fn chapter_row(app: &Application, topic_id: i64, objective_key: &str) -> l
             .map(|row| row.expect("chapter row"))
     })
     .await
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn objective_rows(app: &Application, topic_id: i64, objective_key: &str) -> laravel::Result<u64> {
+    app.scope(async || {
+        db::table("knowledge_chapters")
+            .filter(db::col("topic_id").eq(topic_id))
+            .filter(db::col("kind").eq("lesson"))
+            .filter(db::col("objective_key").eq(objective_key))
+            .count()
+            .await
+    })
+    .await
+}
+
+#[cfg(not(feature = "standalone"))]
+fn stored_lesson(row: &ChapterRow) -> app::services::knowledge::handbook::Lesson {
+    match serde_json::from_str::<Content>(row.content.as_deref().expect("lesson content")) {
+        Ok(Content::Lesson(lesson)) => lesson,
+        other => panic!("stored chapter is not a lesson: {other:?}"),
+    }
+}
+
+#[cfg(not(feature = "standalone"))]
+fn lesson_example(explanation: &str, code: Option<&str>) -> serde_json::Value {
+    let mut example = serde_json::Map::new();
+    example.insert("explanation".into(), json!(explanation));
+    if let Some(code) = code {
+        example.insert("code".into(), json!(code));
+    }
+    serde_json::Value::Object(example)
+}
+
+#[cfg(not(feature = "standalone"))]
+fn lesson_content_json(
+    explanation: &str,
+    examples: Vec<serde_json::Value>,
+    exercise: &str,
+    solution: &str,
+) -> serde_json::Value {
+    json!({
+        "explanation": explanation,
+        "examples": examples,
+        "exercise": exercise,
+        "solution": solution
+    })
+}
+
+#[cfg(not(feature = "standalone"))]
+fn lesson_body(
+    topic_id: i64,
+    title: &str,
+    objective: Option<&str>,
+    revision: Option<i64>,
+    vault_lesson: serde_json::Value,
+) -> serde_json::Value {
+    let mut body = json!({
+        "topic_id": topic_id,
+        "title": title,
+        "vault_lesson": vault_lesson,
+    });
+    if let Some(objective) = objective {
+        body["objective"] = json!(objective);
+    }
+    if let Some(revision) = revision {
+        body["revision"] = json!(revision);
+    }
+    body
+}
+
+#[cfg(not(feature = "standalone"))]
+fn lesson_form(
+    topic_id: i64,
+    title: &str,
+    objective: Option<&str>,
+    revision: Option<i64>,
+    solution: &str,
+) -> std::collections::HashMap<String, String> {
+    let mut form = std::collections::HashMap::new();
+    form.insert("topic_id".to_string(), topic_id.to_string());
+    form.insert("title".to_string(), title.to_string());
+    if let Some(objective) = objective {
+        form.insert("objective".to_string(), objective.to_string());
+    }
+    if let Some(revision) = revision {
+        form.insert("revision".to_string(), revision.to_string());
+    }
+    form.insert("vault_lesson[explanation]".to_string(), "Explain.".to_string());
+    form.insert(
+        "vault_lesson[examples][0][explanation]".to_string(),
+        "Example.".to_string(),
+    );
+    form.insert("vault_lesson[examples][0][code]".to_string(), "let x = 1;".to_string());
+    form.insert("vault_lesson[exercise]".to_string(), "Try it.".to_string());
+    form.insert("vault_lesson[solution]".to_string(), solution.to_string());
+    form
 }
 
 #[cfg(not(feature = "standalone"))]
@@ -10507,6 +10919,1464 @@ fn knowledge_chapter_content_parser_shared() {
     let value: Content = serde_json::from_str(&lesson).unwrap();
     assert!(handbook::checked(value.clone(), "lesson").is_some());
     assert!(handbook::checked(value, "outline").is_none());
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_manual_lesson(_app: Application) -> laravel::Result<()> {
+    let (base, _requests, calls) = counted_chapter_server(|_, _| (500, "application/json", "{}".to_string()));
+    let (database, setup_app) = chapter_setup(&base).await?;
+    let manual_app = database.app(None);
+    let (admin, topic_id) = setup_app
+        .scope(async || -> laravel::Result<(User, i64)> {
+            let admin = User::factory().admin().create().await?;
+            let catalog = Catalog::load().await?;
+            Ok((admin, catalog.lookup("Rust").unwrap().id))
+        })
+        .await?;
+    let url = "/admin/knowledge-vault/lessons";
+    let manual_lesson = || {
+        lesson_content_json(
+            "Explain vector embeddings.",
+            vec![lesson_example("Embed a vector.", Some("    return x\n"))],
+            "Try embedding a word.",
+            "The vector is returned.",
+        )
+    };
+    let created = manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "  Vector embeddings  ",
+            None,
+            None,
+            manual_lesson(),
+        ))
+        .await;
+    created.assert_redirect();
+    let row = chapter_row(&setup_app, topic_id, &key("Vector embeddings")).await?;
+    created.assert_redirect_to(format!(
+        "/admin/knowledge-vault/topics/{topic_id}?chapter={}#handbook-chapter-heading",
+        row.id
+    ));
+    assert_eq!(row.objective, "Vector embeddings");
+    assert_eq!(row.title.as_deref(), Some("Vector embeddings"));
+    assert_eq!(row.authorship, "manual");
+    assert!(row.model.is_none() && row.generated_at.is_none());
+    assert!(row.started_at.is_none());
+    assert!(row.edited_at.is_none());
+    assert_eq!(row.revision, 1);
+    assert_eq!(stored_lesson(&row).examples[0].code.as_deref(), Some("    return x\n"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let lesson_id = row.id;
+    let renamed = manual_app
+        .patch(format!("/admin/knowledge-vault/lessons/{lesson_id}"))
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Vector spaces",
+            Some("Vector embeddings"),
+            Some(row.revision),
+            manual_lesson(),
+        ))
+        .await;
+    renamed.assert_redirect();
+    renamed.assert_redirect_to(format!(
+        "/admin/knowledge-vault/topics/{topic_id}?chapter={lesson_id}#handbook-chapter-heading"
+    ));
+    let saved = chapter_row(&setup_app, topic_id, &key("Vector embeddings")).await?;
+    let reopened = setup_app
+        .scope(async move || KnowledgeChapter::find_or_fail(lesson_id).await)
+        .await?;
+    let stored = match reopened.parsed_content() {
+        Some(Content::Lesson(lesson)) => lesson,
+        _ => panic!("manual lesson content must reopen"),
+    };
+    let example = &stored.examples[0];
+    assert_eq!(saved.objective_key, key("Vector embeddings"));
+    assert_eq!(saved.objective, "Vector embeddings");
+    assert_eq!(saved.title.as_deref(), Some("Vector spaces"));
+    assert_eq!(saved.authorship, "manual");
+    assert_eq!(example.code.as_deref(), Some("    return x\n"));
+    assert!(saved.model.is_none() && saved.generated_at.is_none());
+    assert!(saved.edited_at.is_none());
+    assert_eq!(saved.revision, row.revision + 1);
+    assert_eq!(saved.created_at, row.created_at);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let changed_objective = manual_app
+        .patch(format!("/admin/knowledge-vault/lessons/{lesson_id}"))
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Vector spaces",
+            Some("Another objective"),
+            Some(saved.revision),
+            manual_lesson(),
+        ))
+        .await;
+    changed_objective.assert_status(422).assert_invalid(&["objective"]);
+    assert_eq!(
+        chapter_row(&setup_app, topic_id, &key("Vector embeddings")).await?,
+        saved
+    );
+
+    let long_title = "é".repeat(160);
+    let long_title_body = lesson_body(topic_id, &long_title, None, None, manual_lesson());
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(long_title_body)
+        .await
+        .assert_redirect();
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(topic_id, &"é".repeat(161), None, None, manual_lesson()))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["title"]);
+    let long_objective = "ü".repeat(160);
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Objective boundary",
+            Some(long_objective.as_str()),
+            None,
+            manual_lesson(),
+        ))
+        .await
+        .assert_redirect();
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Objective boundary over",
+            Some(&"é".repeat(161)),
+            None,
+            manual_lesson(),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+
+    let one_example = lesson_content_json(
+        "One example.",
+        vec![lesson_example("Only example.", None)],
+        "Try.",
+        "Done.",
+    );
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(topic_id, "One example objective", None, None, one_example))
+        .await
+        .assert_redirect();
+    let three_examples = lesson_content_json(
+        "Three examples.",
+        vec![
+            lesson_example("First example.", None),
+            lesson_example("Second example.", Some("code();")),
+            lesson_example("Third example.", None),
+        ],
+        "Try.",
+        "Done.",
+    );
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Three examples objective",
+            None,
+            None,
+            three_examples,
+        ))
+        .await
+        .assert_redirect();
+    let four_examples = lesson_content_json(
+        "Four examples.",
+        vec![
+            lesson_example("First.", None),
+            lesson_example("Second.", None),
+            lesson_example("Third.", None),
+            lesson_example("Fourth.", None),
+        ],
+        "Try.",
+        "Done.",
+    );
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Four examples objective",
+            None,
+            None,
+            four_examples,
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["vault_lesson.examples"]);
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "No examples objective",
+            None,
+            None,
+            lesson_content_json("No examples.", vec![], "Try.", "Done."),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["vault_lesson.examples"]);
+
+    for (field, body) in [
+        ("title", lesson_body(topic_id, "   ", None, None, manual_lesson())),
+        (
+            "vault_lesson.explanation",
+            lesson_body(
+                topic_id,
+                "Blank explanation",
+                None,
+                None,
+                lesson_content_json("   ", vec![lesson_example("Example.", None)], "Try.", "Done."),
+            ),
+        ),
+        (
+            "vault_lesson.exercise",
+            lesson_body(
+                topic_id,
+                "Blank exercise",
+                None,
+                None,
+                lesson_content_json("Explain.", vec![lesson_example("Example.", None)], "\n", "Done."),
+            ),
+        ),
+        (
+            "vault_lesson.solution",
+            lesson_body(
+                topic_id,
+                "Blank solution",
+                None,
+                None,
+                lesson_content_json("Explain.", vec![lesson_example("Example.", None)], "Try.", "  "),
+            ),
+        ),
+        (
+            "vault_lesson.examples.0.explanation",
+            lesson_body(
+                topic_id,
+                "Blank example explanation",
+                None,
+                None,
+                lesson_content_json("Explain.", vec![lesson_example("   ", None)], "Try.", "Done."),
+            ),
+        ),
+    ] {
+        manual_app
+            .post(url)
+            .acting_as(&admin)
+            .json(body)
+            .await
+            .assert_status(422)
+            .assert_invalid(&[field]);
+    }
+    for code in ["", "   ", "\n"] {
+        manual_app
+            .post(url)
+            .acting_as(&admin)
+            .json(lesson_body(
+                topic_id,
+                "Blank code",
+                None,
+                None,
+                lesson_content_json(
+                    "Explain.",
+                    vec![lesson_example("Example.", Some(code))],
+                    "Try.",
+                    "Done.",
+                ),
+            ))
+            .await
+            .assert_status(422)
+            .assert_invalid(&["vault_lesson.examples.0.code"]);
+    }
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Omitted code objective",
+            None,
+            None,
+            lesson_content_json("Explain.", vec![lesson_example("Example.", None)], "Try.", "Done."),
+        ))
+        .await
+        .assert_redirect();
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Padded prose objective",
+            None,
+            None,
+            lesson_content_json(
+                "  Padded explanation.\n",
+                vec![lesson_example("  Padded example.  ", Some("    return x\n"))],
+                "  Padded exercise.  ",
+                "  Padded solution.  ",
+            ),
+        ))
+        .await
+        .assert_redirect();
+    let padded = chapter_row(&setup_app, topic_id, &key("Padded prose objective")).await?;
+    let padded_lesson = stored_lesson(&padded);
+    assert_eq!(padded_lesson.explanation, "  Padded explanation.\n");
+    assert_eq!(padded_lesson.examples[0].explanation, "  Padded example.  ");
+    assert_eq!(padded_lesson.examples[0].code.as_deref(), Some("    return x\n"));
+    assert_eq!(padded_lesson.exercise, "  Padded exercise.  ");
+    assert_eq!(padded_lesson.solution, "  Padded solution.  ");
+    let mut form = lesson_form(topic_id, "Form lesson objective", None, None, "Form solution.");
+    form.insert(
+        "vault_lesson[examples][0][code]".to_string(),
+        "    return x\n".to_string(),
+    );
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .form(form)
+        .await
+        .assert_redirect();
+    let form_row = chapter_row(&setup_app, topic_id, &key("Form lesson objective")).await?;
+    assert_eq!(
+        stored_lesson(&form_row).examples[0].code.as_deref(),
+        Some("    return x\n")
+    );
+
+    for (label, field) in [
+        ("explanation", "vault_lesson.explanation"),
+        ("exercise", "vault_lesson.exercise"),
+        ("solution", "vault_lesson.solution"),
+        ("example explanation", "vault_lesson.examples.0.explanation"),
+        ("code", "vault_lesson.examples.0.code"),
+    ] {
+        for (length, accepted) in [(8_000usize, true), (8_001usize, false)] {
+            let big = "é".repeat(length);
+            let examples = |code: Option<&str>| vec![lesson_example("Example.", code)];
+            let content = match label {
+                "explanation" => lesson_content_json(&big, examples(Some("x")), "Try.", "Done."),
+                "exercise" => lesson_content_json("Explain.", examples(Some("x")), &big, "Done."),
+                "solution" => lesson_content_json("Explain.", examples(Some("x")), "Try.", &big),
+                "example explanation" => {
+                    lesson_content_json("Explain.", vec![lesson_example(&big, None)], "Try.", "Done.")
+                }
+                "code" => lesson_content_json("Explain.", examples(Some(&big)), "Try.", "Done."),
+                _ => unreachable!(),
+            };
+            let title = format!("Boundary {label} {length}");
+            let response = manual_app
+                .post(url)
+                .acting_as(&admin)
+                .json(lesson_body(topic_id, &title, None, None, content))
+                .await;
+            if accepted {
+                response.assert_redirect();
+            } else {
+                response.assert_status(422).assert_invalid(&[field]);
+            }
+        }
+    }
+
+    let forged = lesson_body(topic_id, "Forged fields", None, None, manual_lesson());
+    for field in ["authorship", "model", "generated_at", "edited_at", "attempt", "state"] {
+        let mut body = forged.clone();
+        body[field] = json!("forged");
+        manual_app
+            .post(url)
+            .acting_as(&admin)
+            .json(body)
+            .await
+            .assert_status(422)
+            .assert_invalid(&[field]);
+    }
+    let mut nested_model = forged.clone();
+    nested_model["vault_lesson"]["model"] = json!("forged-model");
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(nested_model)
+        .await
+        .assert_status(422)
+        .assert_invalid(&["vault_lesson.model"]);
+    let mut nested_author = forged;
+    nested_author["vault_lesson"]["examples"][0]["authorship"] = json!("generated");
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(nested_author)
+        .await
+        .assert_status(422)
+        .assert_invalid(&["vault_lesson.examples.0.authorship"]);
+    let forged_rows: u64 = setup_app
+        .scope(async || {
+            db::table("knowledge_chapters")
+                .filter(db::col("title").eq("Forged fields"))
+                .count()
+                .await
+        })
+        .await?;
+    assert_eq!(forged_rows, 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_lesson_conflicts(_app: Application) -> laravel::Result<()> {
+    use laravel::time::ToSpan;
+
+    struct Gate {
+        arrived: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Gate {
+        fn new() -> (Arc<Gate>, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            (
+                Arc::new(Self {
+                    arrived: std::sync::Mutex::new(Some(arrived_tx)),
+                    release: std::sync::Mutex::new(Some(release_rx)),
+                }),
+                arrived_rx,
+                release_tx,
+            )
+        }
+
+        fn wait(&self) {
+            self.arrived.lock().unwrap().take().unwrap().send(()).unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }
+    }
+
+    let (gate0, arrived0, release0) = Gate::new();
+    let (gate1, arrived1, release1) = Gate::new();
+    let (gate2, arrived2, release2) = Gate::new();
+    let (gate3, arrived3, release3) = Gate::new();
+    let (base, requests, calls) = counted_chapter_server(move |call, _body| match call {
+        0 => {
+            gate0.wait();
+            (
+                200,
+                "application/json",
+                chapter_chat_body(&chapter_lesson_json("LATE_SUCCESS_BODY")),
+            )
+        }
+        1 => {
+            gate1.wait();
+            (500, "application/json", "{}".to_string())
+        }
+        2 => {
+            gate2.wait();
+            (
+                200,
+                "application/json",
+                chapter_chat_body(&chapter_lesson_json("LATE_ARCHIVED_SUCCESS_BODY")),
+            )
+        }
+        3 => {
+            gate3.wait();
+            (500, "application/json", "{}".to_string())
+        }
+        _ => (
+            200,
+            "application/json",
+            chapter_chat_body(&chapter_lesson_json("PROMPT_LESSON_BODY")),
+        ),
+    });
+    let (database, app) = chapter_setup(&base).await?;
+    let retry_app = database.app(Some(&base));
+    let no_key_app = database.app(None);
+    let (admin, topic_id) = app
+        .scope(async || -> laravel::Result<(User, i64)> {
+            let admin = User::factory().admin().create().await?;
+            let catalog = Catalog::load().await?;
+            Ok((admin, catalog.lookup("Rust").unwrap().id))
+        })
+        .await?;
+    app.freeze_time();
+    let frozen_now = app.scope(async || laravel::now().timestamp()).await;
+    retry_app.travel_to(frozen_now);
+    let lessons_url = "/admin/knowledge-vault/lessons";
+    let chapters_url = format!("/admin/knowledge-vault/topics/{topic_id}/chapters");
+    let manual_payload = |title: &str, solution: &str| {
+        lesson_body(
+            topic_id,
+            title,
+            Some(title),
+            None,
+            lesson_content_json("Explain.", vec![lesson_example("Example.", None)], "Try.", solution),
+        )
+    };
+
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Duplicate objective", "FIRST_MANUAL_BODY"))
+        .await
+        .assert_redirect();
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Duplicate objective", "SECOND_MANUAL_BODY"))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    let rows_for_objective = objective_rows(&app, topic_id, &key("Duplicate objective")).await?;
+    assert_eq!(rows_for_objective, 1);
+    let duplicate = chapter_row(&app, topic_id, &key("Duplicate objective")).await?;
+    assert_eq!(stored_lesson(&duplicate).solution, "FIRST_MANUAL_BODY");
+
+    no_key_app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Missing key objective" }))
+        .await
+        .assert_status(503);
+    let failed = chapter_row(&app, topic_id, &key("Missing key objective")).await?;
+    assert_eq!(failed.state, "failed");
+    assert_eq!(failed.attempt, 1);
+    assert!(failed.content.is_none() && failed.model.is_none() && failed.generated_at.is_none());
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Missing key objective", "MANUAL_TAKEOVER_BODY"))
+        .await
+        .assert_redirect();
+    let recovered = chapter_row(&app, topic_id, &key("Missing key objective")).await?;
+    assert_eq!(recovered.id, failed.id);
+    assert_eq!(recovered.state, "ready");
+    assert_eq!(recovered.attempt, 2);
+    assert_eq!(recovered.authorship, "manual");
+    assert_eq!(recovered.objective, "Missing key objective");
+    assert!(recovered.model.is_none() && recovered.generated_at.is_none());
+    assert!(recovered.started_at.is_none());
+    assert_eq!(recovered.revision, failed.revision + 1);
+    assert_eq!(stored_lesson(&recovered).solution, "MANUAL_TAKEOVER_BODY");
+    assert_eq!(objective_rows(&app, topic_id, &key("Missing key objective")).await?, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let late_success_request = retry_app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Late success objective" }));
+    let late_success_task = tokio::spawn(async move { late_success_request.await });
+    tokio::task::spawn_blocking(move || arrived0.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("late success request reached provider");
+    let pending = chapter_row(&app, topic_id, &key("Late success objective")).await?;
+    assert_eq!(pending.state, "pending");
+    assert_eq!(pending.attempt, 1);
+    let initial_revision = pending.revision;
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Late success objective", "LIVE_BLOCKED_MANUAL"))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    assert_eq!(
+        chapter_row(&app, topic_id, &key("Late success objective")).await?,
+        pending
+    );
+    app.travel(239.seconds());
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Late success objective", "BOUNDARY_BLOCKED_MANUAL"))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    assert_eq!(
+        chapter_row(&app, topic_id, &key("Late success objective")).await?,
+        pending
+    );
+    app.travel(1.seconds());
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Late success objective", "MANUAL_WINNER_BODY"))
+        .await
+        .assert_redirect();
+    let winner = chapter_row(&app, topic_id, &key("Late success objective")).await?;
+    assert_eq!(winner.id, pending.id);
+    assert_eq!(winner.state, "ready");
+    assert_eq!(winner.attempt, 2);
+    assert_eq!(winner.authorship, "manual");
+    assert_eq!(winner.revision, initial_revision + 1);
+    assert!(winner.model.is_none() && winner.generated_at.is_none());
+    assert!(winner.started_at.is_none());
+    release0.send(()).unwrap();
+    let late_success_response = late_success_task.await.unwrap();
+    assert_eq!(
+        late_success_response.status().as_u16(),
+        502,
+        "{}",
+        late_success_response.text()
+    );
+    let after_late_completion = chapter_row(&app, topic_id, &key("Late success objective")).await?;
+    assert_eq!(after_late_completion, winner);
+    let rows_for_objective = objective_rows(&app, topic_id, &key("Late success objective")).await?;
+    assert_eq!(rows_for_objective, 1);
+
+    let late_failure_request = retry_app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Late failure objective" }));
+    let late_failure_task = tokio::spawn(async move { late_failure_request.await });
+    tokio::task::spawn_blocking(move || arrived1.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("late failure request reached provider");
+    let pending = chapter_row(&app, topic_id, &key("Late failure objective")).await?;
+    assert_eq!(pending.state, "pending");
+    assert_eq!(pending.attempt, 1);
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Late failure objective", "MANUAL_FAILURE_WINNER_BODY"))
+        .await
+        .assert_redirect();
+    let failure_winner = chapter_row(&app, topic_id, &key("Late failure objective")).await?;
+    assert_eq!(failure_winner.id, pending.id);
+    assert_eq!(failure_winner.state, "ready");
+    assert_eq!(failure_winner.attempt, 2);
+    assert_eq!(failure_winner.authorship, "manual");
+    assert!(failure_winner.model.is_none() && failure_winner.generated_at.is_none());
+    release1.send(()).unwrap();
+    let late_failure_response = late_failure_task.await.unwrap();
+    assert_eq!(
+        late_failure_response.status().as_u16(),
+        502,
+        "{}",
+        late_failure_response.text()
+    );
+    assert_eq!(
+        chapter_row(&app, topic_id, &key("Late failure objective")).await?,
+        failure_winner
+    );
+    assert_eq!(objective_rows(&app, topic_id, &key("Late failure objective")).await?, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let archived_success_request = retry_app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Archived late success" }));
+    let archived_success_task = tokio::spawn(async move { archived_success_request.await });
+    tokio::task::spawn_blocking(move || arrived2.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("archived late success request reached provider");
+    let pending = chapter_row(&app, topic_id, &key("Archived late success")).await?;
+    assert_eq!(pending.state, "pending");
+    app.scope(async move || -> laravel::Result<()> {
+        db::table("knowledge_chapters")
+            .filter(db::col("id").eq(pending.id))
+            .update(db::values! { archived_at: Some(laravel::now()) })
+            .await?;
+        Ok(())
+    })
+    .await?;
+    let archived_pending = chapter_row(&app, topic_id, &key("Archived late success")).await?;
+    release2.send(()).unwrap();
+    let archived_success_response = archived_success_task.await.unwrap();
+    assert_eq!(
+        archived_success_response.status().as_u16(),
+        409,
+        "{}",
+        archived_success_response.text()
+    );
+    assert_eq!(
+        chapter_row(&app, topic_id, &key("Archived late success")).await?,
+        archived_pending
+    );
+    assert!(archived_pending.archived_at.is_some());
+    assert!(archived_pending.content.is_none() && archived_pending.model.is_none());
+    assert!(archived_pending.generated_at.is_none());
+
+    let archived_failure_request = retry_app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Archived late failure" }));
+    let archived_failure_task = tokio::spawn(async move { archived_failure_request.await });
+    tokio::task::spawn_blocking(move || arrived3.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("archived late failure request reached provider");
+    let pending = chapter_row(&app, topic_id, &key("Archived late failure")).await?;
+    assert_eq!(pending.state, "pending");
+    app.scope(async move || -> laravel::Result<()> {
+        db::table("knowledge_chapters")
+            .filter(db::col("id").eq(pending.id))
+            .update(db::values! { archived_at: Some(laravel::now()) })
+            .await?;
+        Ok(())
+    })
+    .await?;
+    let archived_pending = chapter_row(&app, topic_id, &key("Archived late failure")).await?;
+    release3.send(()).unwrap();
+    let archived_failure_response = archived_failure_task.await.unwrap();
+    assert_eq!(
+        archived_failure_response.status().as_u16(),
+        502,
+        "{}",
+        archived_failure_response.text()
+    );
+    assert_eq!(
+        chapter_row(&app, topic_id, &key("Archived late failure")).await?,
+        archived_pending
+    );
+    assert!(archived_pending.archived_at.is_some());
+
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Same second objective", "SAME_SECOND_INITIAL"))
+        .await
+        .assert_redirect();
+    let initial = chapter_row(&app, topic_id, &key("Same second objective")).await?;
+    let initial_revision = initial.revision;
+    app.freeze_time();
+    let lesson_url = format!("/admin/knowledge-vault/lessons/{}", initial.id);
+    let edit_input =
+        |solution: &str| lesson_content_json("Explain.", vec![lesson_example("Example.", None)], "Try.", solution);
+    let first_edit = app.patch(&lesson_url).acting_as(&admin).json(lesson_body(
+        topic_id,
+        "Same second title A",
+        Some("Same second objective"),
+        Some(initial.revision),
+        edit_input("SAME_SECOND_INITIAL"),
+    ));
+    let second_edit = app.patch(&lesson_url).acting_as(&admin).json(lesson_body(
+        topic_id,
+        "Same second title B",
+        Some("Same second objective"),
+        Some(initial.revision),
+        edit_input("SAME_SECOND_INITIAL"),
+    ));
+    let (first_response, second_response) = tokio::join!(first_edit, second_edit);
+    let mut redirects = 0;
+    let mut conflicts = 0;
+    for response in [&first_response, &second_response] {
+        if response.status().is_redirection() {
+            redirects += 1;
+        } else {
+            response.assert_status(422).assert_invalid(&["revision"]);
+            conflicts += 1;
+        }
+    }
+    assert_eq!((redirects, conflicts), (1, 1));
+    let edit_winner = chapter_row(&app, topic_id, &key("Same second objective")).await?;
+    assert_eq!(edit_winner.revision, initial_revision + 1);
+    assert_eq!(edit_winner.authorship, "manual");
+    assert!(
+        matches!(
+            edit_winner.title.as_deref(),
+            Some("Same second title A") | Some("Same second title B")
+        ),
+        "unexpected winner title {:?}",
+        edit_winner.title
+    );
+
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Archived prompt objective", "PROMPT_BODY_CANARY"))
+        .await
+        .assert_redirect();
+    let archived_prompt = chapter_row(&app, topic_id, &key("Archived prompt objective")).await?;
+    app.post(format!(
+        "/admin/knowledge-vault/archives/chapter/{}",
+        archived_prompt.id
+    ))
+    .acting_as(&admin)
+    .json(json!({ "revision": archived_prompt.revision }))
+    .await
+    .assert_redirect();
+    let generated = retry_app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Prompt check objective" }))
+        .await;
+    assert_eq!(generated.status().as_u16(), 200, "{}", generated.text());
+    let captured: Vec<CapturedRequest> = requests.try_iter().collect();
+    assert_eq!(captured.len(), 5);
+    let prompt_request = captured.last().expect("prompt request");
+    let prompt_data = chapter_prompt_data(&prompt_request.body);
+    let titles: Vec<&str> = prompt_data["titles"]
+        .as_array()
+        .expect("prompt titles")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        !titles.contains(&"Archived prompt title") && !titles.contains(&"Archived prompt objective"),
+        "archived objective leaked into prompt titles: {titles:?}"
+    );
+    let display_title = edit_winner.title.as_deref().expect("edited title");
+    assert!(
+        titles.contains(&display_title),
+        "renamed title missing from prompt titles: {titles:?}"
+    );
+    let prompt_text = prompt_request.body.to_string();
+    assert!(!prompt_text.contains("PROMPT_BODY_CANARY"));
+    assert!(!prompt_text.contains("LATE_SUCCESS_BODY"));
+    assert!(!prompt_text.contains("MANUAL_WINNER_BODY"));
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Protected manual objective", "PROTECTED_MANUAL_BODY"))
+        .await
+        .assert_redirect();
+    let protected_manual = chapter_row(&app, topic_id, &key("Protected manual objective")).await?;
+    let corrupt_manual = "not json MANUAL_CORRUPT".to_string();
+    let manual_id = protected_manual.id;
+    app.scope(async move || -> laravel::Result<()> {
+        db::query!("UPDATE knowledge_chapters SET content = {corrupt_manual} WHERE id = {manual_id}")
+            .update()
+            .await?;
+        Ok(())
+    })
+    .await?;
+    let corrupted_manual = chapter_row(&app, topic_id, &key("Protected manual objective")).await?;
+    assert_eq!(corrupted_manual.content.as_deref(), Some("not json MANUAL_CORRUPT"));
+    let generation = app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Protected manual objective" }))
+        .await;
+    assert_eq!(generation.status().as_u16(), 200, "{}", generation.text());
+    assert_eq!(generation.json()["id"].as_i64(), Some(protected_manual.id));
+    assert_eq!(
+        chapter_row(&app, topic_id, &key("Protected manual objective")).await?,
+        corrupted_manual
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+    let protected_edited = app
+        .scope(async || ready_lesson(topic_id, "Protected edited objective", "EDIT_BODY").await)
+        .await?;
+    let protected_edited_row = chapter_row(&app, topic_id, &key("Protected edited objective")).await?;
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", protected_edited.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Protected edited title",
+            Some("Protected edited objective"),
+            Some(protected_edited_row.revision),
+            lesson_content_json(
+                "Explain the objective.",
+                vec![lesson_example("Worked example.", None)],
+                "Practice.",
+                "EDIT_BODY",
+            ),
+        ))
+        .await
+        .assert_redirect();
+    let edited_ready = chapter_row(&app, topic_id, &key("Protected edited objective")).await?;
+    assert_eq!(edited_ready.authorship, "edited_generated");
+    assert!(edited_ready.edited_at.is_some());
+    let corrupt_edited = "not json EDITED_CORRUPT".to_string();
+    let edited_id = edited_ready.id;
+    app.scope(async move || -> laravel::Result<()> {
+        db::query!("UPDATE knowledge_chapters SET content = {corrupt_edited} WHERE id = {edited_id}")
+            .update()
+            .await?;
+        Ok(())
+    })
+    .await?;
+    let corrupted_edited = chapter_row(&app, topic_id, &key("Protected edited objective")).await?;
+    assert_eq!(corrupted_edited.content.as_deref(), Some("not json EDITED_CORRUPT"));
+    let generation = app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Protected edited objective" }))
+        .await;
+    assert_eq!(generation.status().as_u16(), 200, "{}", generation.text());
+    assert_eq!(generation.json()["id"].as_i64(), Some(edited_ready.id));
+    assert_eq!(
+        chapter_row(&app, topic_id, &key("Protected edited objective")).await?,
+        corrupted_edited
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_lesson_move(_app: Application) -> laravel::Result<()> {
+    use laravel::time::{Dates, ToSpan};
+
+    let (base, _requests, calls) = counted_chapter_server(|_, _| (500, "application/json", "{}".to_string()));
+    let (_database, app) = chapter_setup(&base).await?;
+    let (admin, source_id, dest_id, go_id) = app
+        .scope(async || -> laravel::Result<(User, i64, i64, i64)> {
+            let admin = User::factory().admin().create().await?;
+            let catalog = Catalog::load().await?;
+            Ok((
+                admin,
+                catalog.lookup("Rust").unwrap().id,
+                catalog.lookup("PostgreSQL").unwrap().id,
+                catalog.lookup("Go").unwrap().id,
+            ))
+        })
+        .await?;
+    let original = app
+        .scope(async || -> laravel::Result<KnowledgeChapter> {
+            create!(KnowledgeChapter {
+                topic_id: source_id,
+                kind: ChapterKind::Outline,
+                objective: "",
+                objective_key: "",
+                state: ChapterState::Ready,
+                attempt: 1,
+                started_at: None,
+                content: Some(db::Json(archive_outline_content(&["Borrow shared data"]))),
+                model: Some("test-model".to_string()),
+                generated_at: Some(laravel::now()),
+                title: None::<String>,
+                edited_at: None,
+                archived_at: None,
+            })
+            .await?;
+            create!(KnowledgeChapter {
+                topic_id: dest_id,
+                kind: ChapterKind::Outline,
+                objective: "",
+                objective_key: "",
+                state: ChapterState::Ready,
+                attempt: 1,
+                started_at: None,
+                content: Some(db::Json(archive_outline_content(&[
+                    "Borrow shared data",
+                    "Other objective"
+                ]))),
+                model: Some("test-model".to_string()),
+                generated_at: Some(laravel::now()),
+                title: None::<String>,
+                edited_at: None,
+                archived_at: None,
+            })
+            .await?;
+            ready_lesson(source_id, "Borrow shared data", "ORIGINAL_BODY_CANARY").await
+        })
+        .await?;
+    let original_row = chapter_row(&app, source_id, &key("Borrow shared data")).await?;
+    let input_lesson = lesson_content_json(
+        "Explain the objective.",
+        vec![lesson_example("Worked example.", None)],
+        "Practice.",
+        "ORIGINAL_BODY_CANARY",
+    );
+    let move_url = format!("/admin/knowledge-vault/lessons/{}", original.id);
+    let moved_response = app
+        .patch(&move_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Borrow shared data",
+            Some("Borrow shared data"),
+            Some(original_row.revision),
+            input_lesson.clone(),
+        ))
+        .await;
+    moved_response.assert_redirect();
+    moved_response.assert_redirect_to(format!(
+        "/admin/knowledge-vault/topics/{dest_id}?chapter={}#handbook-chapter-heading",
+        original.id
+    ));
+    let moved = chapter_row(&app, dest_id, &key("Borrow shared data")).await?;
+    assert_eq!(moved.id, original.id);
+    assert_eq!(moved.content, original_row.content);
+    assert_eq!(moved.authorship, "generated");
+    assert!(moved.edited_at.is_none());
+    assert_eq!(moved.model, original_row.model);
+    assert_eq!(moved.generated_at, original_row.generated_at);
+    assert_eq!(moved.objective, "Borrow shared data");
+    assert_eq!(moved.revision, original_row.revision + 1);
+    assert_eq!(moved.created_at, original_row.created_at);
+    assert_eq!(moved.title.as_deref(), Some("Borrow shared data"));
+    assert!(
+        chapter_rows(&app, source_id)
+            .await?
+            .iter()
+            .all(|row| row.id != original.id)
+    );
+
+    let source_page = app
+        .get(format!("/admin/knowledge-vault/topics/{source_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    source_page.equals("outline.objectives.0.chapter_id", serde_json::Value::Null);
+    let dest_page = app
+        .get(format!("/admin/knowledge-vault/topics/{dest_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    dest_page
+        .equals("outline.objectives.0.chapter_id", moved.id)
+        .equals("outline.objectives.1.chapter_id", serde_json::Value::Null);
+
+    app.post("/admin/knowledge-vault/lessons")
+        .acting_as(&admin)
+        .json(lesson_body(
+            source_id,
+            "Borrow shared data",
+            Some("Borrow shared data"),
+            None,
+            lesson_content_json(
+                "Replacement explanation.",
+                vec![lesson_example("Replacement example.", Some("    let x = 1;\n"))],
+                "Replacement practice.",
+                "REPLACEMENT_BODY",
+            ),
+        ))
+        .await
+        .assert_redirect();
+    let replacement = chapter_row(&app, source_id, &key("Borrow shared data")).await?;
+    assert_ne!(replacement.id, original.id);
+    assert_eq!(replacement.authorship, "manual");
+    let source_page_after = app
+        .get(format!("/admin/knowledge-vault/topics/{source_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    source_page_after.equals("outline.objectives.0.chapter_id", replacement.id);
+
+    app.patch(&move_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Borrow shared data",
+            Some("Borrow shared data"),
+            Some(moved.revision),
+            input_lesson.clone(),
+        ))
+        .await
+        .assert_redirect();
+    let unchanged = chapter_row(&app, dest_id, &key("Borrow shared data")).await?;
+    assert_eq!(unchanged.authorship, "generated");
+    assert!(unchanged.edited_at.is_none());
+    assert_eq!(unchanged.content, original_row.content);
+    assert_eq!(unchanged.revision, moved.revision + 1);
+
+    app.patch(&move_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Lifetimes in practice",
+            Some("Borrow shared data"),
+            Some(unchanged.revision),
+            lesson_content_json(
+                "Updated explanation.",
+                vec![lesson_example("Updated example.", Some("let y = 2;\n"))],
+                "Updated practice.",
+                "UPDATED_BODY_CANARY",
+            ),
+        ))
+        .await
+        .assert_redirect();
+    let edited = chapter_row(&app, dest_id, &key("Borrow shared data")).await?;
+    assert_eq!(edited.id, original.id);
+    assert_eq!(edited.authorship, "edited_generated");
+    assert_eq!(edited.generated_at, original_row.generated_at);
+    assert_eq!(edited.model, original_row.model);
+    assert!(edited.edited_at.is_some());
+    assert_eq!(edited.title.as_deref(), Some("Lifetimes in practice"));
+    assert_eq!(edited.objective, "Borrow shared data");
+    assert_eq!(edited.objective_key, key("Borrow shared data"));
+    assert_eq!(edited.revision, unchanged.revision + 1);
+    assert_eq!(edited.created_at, original_row.created_at);
+    assert_eq!(stored_lesson(&edited).solution, "UPDATED_BODY_CANARY");
+    let edited_page = app
+        .get(format!("/admin/knowledge-vault/topics/{dest_id}?chapter={}", edited.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    edited_page.equals("outline.objectives.0.chapter_id", edited.id);
+    assert_eq!(
+        chapter_row(&app, source_id, &key("Borrow shared data")).await?.id,
+        replacement.id
+    );
+
+    let title_only = app
+        .scope(async || ready_lesson(dest_id, "Title only generated", "TITLE_ONLY_BODY").await)
+        .await?;
+    let title_only_row = chapter_row(&app, dest_id, &key("Title only generated")).await?;
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", title_only.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Renamed generated lesson",
+            Some("Title only generated"),
+            Some(title_only_row.revision),
+            lesson_content_json(
+                "Explain the objective.",
+                vec![lesson_example("Worked example.", None)],
+                "Practice.",
+                "TITLE_ONLY_BODY",
+            ),
+        ))
+        .await
+        .assert_redirect();
+    let renamed_generated = chapter_row(&app, dest_id, &key("Title only generated")).await?;
+    assert_eq!(renamed_generated.authorship, "edited_generated");
+    assert!(renamed_generated.edited_at.is_some());
+    assert_eq!(renamed_generated.content, title_only_row.content);
+    assert_eq!(renamed_generated.title.as_deref(), Some("Renamed generated lesson"));
+
+    let standalone = app
+        .scope(async || ready_lesson(dest_id, "Standalone move objective", "STANDALONE_BODY").await)
+        .await?;
+    let standalone_row = chapter_row(&app, dest_id, &key("Standalone move objective")).await?;
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", standalone.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            go_id,
+            "Standalone move objective",
+            Some("Standalone move objective"),
+            Some(standalone_row.revision),
+            lesson_content_json(
+                "Explain the objective.",
+                vec![lesson_example("Worked example.", None)],
+                "Practice.",
+                "STANDALONE_BODY",
+            ),
+        ))
+        .await
+        .assert_redirect();
+    let standalone_moved = chapter_row(&app, go_id, &key("Standalone move objective")).await?;
+    assert_eq!(standalone_moved.id, standalone.id);
+    assert_eq!(standalone_moved.content, standalone_row.content);
+    assert_eq!(standalone_moved.authorship, "generated");
+    let go_page = app
+        .get(format!("/admin/knowledge-vault/topics/{go_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert!(go_page.page().props["outline"].is_null());
+    let go_chapters = go_page.page().props["chapters"].as_array().expect("chapters");
+    assert!(go_chapters.iter().any(|chapter| {
+        chapter["id"] == json!(standalone.id)
+            && chapter["objective"] == json!("Standalone move objective")
+            && chapter["state"] == json!("ready")
+    }));
+
+    let conflicting_content = |solution: &str| {
+        lesson_content_json(
+            "Explain the objective.",
+            vec![lesson_example("Worked example.", None)],
+            "Practice.",
+            solution,
+        )
+    };
+
+    let (ready_source, ready_dest) = app
+        .scope(async || -> laravel::Result<(KnowledgeChapter, KnowledgeChapter)> {
+            Ok((
+                ready_lesson(source_id, "Ready conflict objective", "READY_SOURCE_BODY").await?,
+                ready_lesson(dest_id, "Ready conflict objective", "READY_DEST_BODY").await?,
+            ))
+        })
+        .await?;
+    let ready_source_before = chapter_row(&app, source_id, &key("Ready conflict objective")).await?;
+    let ready_dest_before = chapter_row(&app, dest_id, &key("Ready conflict objective")).await?;
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", ready_source.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Ready conflict objective",
+            Some("Ready conflict objective"),
+            Some(ready_source_before.revision),
+            conflicting_content("READY_SOURCE_BODY"),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    assert_eq!(
+        chapter_row(&app, source_id, &key("Ready conflict objective")).await?,
+        ready_source_before
+    );
+    assert_eq!(
+        chapter_row(&app, dest_id, &key("Ready conflict objective")).await?,
+        ready_dest_before
+    );
+    assert_eq!(ready_dest.id, ready_dest_before.id);
+
+    let archived_source = app
+        .scope(async || ready_lesson(source_id, "Archived conflict objective", "ARCHIVED_SOURCE_BODY").await)
+        .await?;
+    app.scope(async || -> laravel::Result<()> {
+        let mut archived = ready_lesson(dest_id, "Archived conflict objective", "ARCHIVED_DEST_BODY").await?;
+        update!(archived {
+            archived_at: Some(laravel::now()),
+        })
+        .await?;
+        Ok(())
+    })
+    .await?;
+    let archived_source_before = chapter_row(&app, source_id, &key("Archived conflict objective")).await?;
+    let archived_dest_before = chapter_row(&app, dest_id, &key("Archived conflict objective")).await?;
+    assert!(archived_dest_before.archived_at.is_some());
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", archived_source.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Archived conflict objective",
+            Some("Archived conflict objective"),
+            Some(archived_source_before.revision),
+            conflicting_content("ARCHIVED_SOURCE_BODY"),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    assert_eq!(
+        chapter_row(&app, source_id, &key("Archived conflict objective")).await?,
+        archived_source_before
+    );
+    assert_eq!(
+        chapter_row(&app, dest_id, &key("Archived conflict objective")).await?,
+        archived_dest_before
+    );
+
+    let live_source = app
+        .scope(async || ready_lesson(source_id, "Live conflict objective", "LIVE_SOURCE_BODY").await)
+        .await?;
+    app.scope(async || -> laravel::Result<()> {
+        create!(KnowledgeChapter {
+            topic_id: dest_id,
+            kind: ChapterKind::Lesson,
+            objective: "Live conflict objective",
+            objective_key: key("Live conflict objective"),
+            state: ChapterState::Pending,
+            attempt: 1,
+            started_at: Some(laravel::now()),
+            content: None,
+            model: None,
+            generated_at: None,
+            title: Some("Live conflict objective".to_string()),
+            edited_at: None,
+            archived_at: None,
+        })
+        .await?;
+        Ok(())
+    })
+    .await?;
+    let live_source_before = chapter_row(&app, source_id, &key("Live conflict objective")).await?;
+    let live_dest_before = chapter_row(&app, dest_id, &key("Live conflict objective")).await?;
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", live_source.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Live conflict objective",
+            Some("Live conflict objective"),
+            Some(live_source_before.revision),
+            conflicting_content("LIVE_SOURCE_BODY"),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    assert_eq!(
+        chapter_row(&app, source_id, &key("Live conflict objective")).await?,
+        live_source_before
+    );
+    assert_eq!(
+        chapter_row(&app, dest_id, &key("Live conflict objective")).await?,
+        live_dest_before
+    );
+
+    let failed_source = app
+        .scope(async || ready_lesson(source_id, "Failed conflict objective", "FAILED_SOURCE_BODY").await)
+        .await?;
+    let failed_dest = app
+        .scope(async || -> laravel::Result<KnowledgeChapter> {
+            create!(KnowledgeChapter {
+                topic_id: dest_id,
+                kind: ChapterKind::Lesson,
+                objective: "Failed conflict objective",
+                objective_key: key("Failed conflict objective"),
+                state: ChapterState::Failed,
+                attempt: 2,
+                started_at: Some(laravel::now()),
+                content: None,
+                model: None,
+                generated_at: None,
+                title: Some("Failed conflict objective".to_string()),
+                edited_at: None,
+                archived_at: None,
+            })
+            .await
+        })
+        .await?;
+    let failed_source_before = chapter_row(&app, source_id, &key("Failed conflict objective")).await?;
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", failed_source.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Failed conflict objective",
+            Some("Failed conflict objective"),
+            Some(failed_source_before.revision),
+            conflicting_content("FAILED_SOURCE_BODY"),
+        ))
+        .await
+        .assert_redirect();
+    let moved_failed = chapter_row(&app, dest_id, &key("Failed conflict objective")).await?;
+    assert_eq!(moved_failed.id, failed_source.id);
+    assert_eq!(moved_failed.content, failed_source_before.content);
+    assert_eq!(moved_failed.authorship, "generated");
+    assert_eq!(moved_failed.model, failed_source_before.model);
+    assert_eq!(moved_failed.generated_at, failed_source_before.generated_at);
+    assert_eq!(moved_failed.revision, failed_source_before.revision + 1);
+    assert_ne!(moved_failed.id, failed_dest.id);
+    assert!(
+        chapter_rows(&app, source_id)
+            .await?
+            .iter()
+            .all(|row| row.id != failed_source_before.id)
+    );
+    assert_eq!(
+        chapter_rows(&app, dest_id)
+            .await?
+            .iter()
+            .filter(|row| row.objective_key == key("Failed conflict objective"))
+            .count(),
+        1
+    );
+
+    let expired_started_at = laravel::now().minus(300.seconds()).timestamp();
+    let expired_source = app
+        .scope(async || ready_lesson(source_id, "Expired conflict objective", "EXPIRED_SOURCE_BODY").await)
+        .await?;
+    let expired_dest = app
+        .scope(async move || -> laravel::Result<KnowledgeChapter> {
+            create!(KnowledgeChapter {
+                topic_id: dest_id,
+                kind: ChapterKind::Lesson,
+                objective: "Expired conflict objective",
+                objective_key: key("Expired conflict objective"),
+                state: ChapterState::Pending,
+                attempt: 4,
+                started_at: Some(expired_started_at),
+                content: None,
+                model: None,
+                generated_at: None,
+                title: Some("Expired conflict objective".to_string()),
+                edited_at: None,
+                archived_at: None,
+            })
+            .await
+        })
+        .await?;
+    let expired_source_before = chapter_row(&app, source_id, &key("Expired conflict objective")).await?;
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", expired_source.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Expired conflict objective",
+            Some("Expired conflict objective"),
+            Some(expired_source_before.revision),
+            conflicting_content("EXPIRED_SOURCE_BODY"),
+        ))
+        .await
+        .assert_redirect();
+    let moved_expired = chapter_row(&app, dest_id, &key("Expired conflict objective")).await?;
+    assert_eq!(moved_expired.id, expired_source.id);
+    assert_eq!(moved_expired.content, expired_source_before.content);
+    assert_eq!(moved_expired.authorship, "generated");
+    assert_ne!(moved_expired.id, expired_dest.id);
+    assert!(
+        chapter_rows(&app, dest_id)
+            .await?
+            .iter()
+            .all(|row| row.id != expired_dest.id)
+    );
+
+    let forced_source = app
+        .scope(async || ready_lesson(source_id, "Forced failure objective", "FORCED_SOURCE_BODY").await)
+        .await?;
+    let forced_dest = app
+        .scope(async move || -> laravel::Result<KnowledgeChapter> {
+            create!(KnowledgeChapter {
+                topic_id: dest_id,
+                kind: ChapterKind::Lesson,
+                objective: "Forced failure objective",
+                objective_key: key("Forced failure objective"),
+                state: ChapterState::Pending,
+                attempt: 3,
+                started_at: Some(expired_started_at),
+                content: None,
+                model: None,
+                generated_at: None,
+                title: Some("Forced failure objective".to_string()),
+                edited_at: None,
+                archived_at: None,
+            })
+            .await
+        })
+        .await?;
+    let forced_source_before = chapter_row(&app, source_id, &key("Forced failure objective")).await?;
+    let forced_dest_before = chapter_row(&app, dest_id, &key("Forced failure objective")).await?;
+    app.scope(async || -> laravel::Result<()> {
+        db::query!(
+            "CREATE TRIGGER force_lesson_move_failure BEFORE UPDATE OF topic_id ON knowledge_chapters BEGIN SELECT RAISE(ABORT, 'forced move failure'); END"
+        )
+        .statement()
+        .await?;
+        Ok(())
+    })
+    .await?;
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", forced_source.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Forced failure objective",
+            Some("Forced failure objective"),
+            Some(forced_source_before.revision),
+            conflicting_content("FORCED_SOURCE_BODY"),
+        ))
+        .await
+        .assert_server_error();
+    app.scope(async || -> laravel::Result<()> {
+        db::query!("DROP TRIGGER force_lesson_move_failure").statement().await?;
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        chapter_row(&app, source_id, &key("Forced failure objective")).await?,
+        forced_source_before
+    );
+    assert_eq!(
+        chapter_row(&app, dest_id, &key("Forced failure objective")).await?,
+        forced_dest_before
+    );
+    assert_eq!(forced_source.id, forced_source_before.id);
+    assert_eq!(forced_dest.id, forced_dest_before.id);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    Ok(())
 }
 
 #[cfg(not(feature = "standalone"))]

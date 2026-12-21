@@ -411,7 +411,7 @@ fn validate_vault(
                         require(chapter.model.is_none() && chapter.generated_at.is_none())?;
                         require(chapter.edited_at.is_none())?;
                     }
-                    ("lesson", ChapterAuthorship::Edited) => {
+                    ("lesson", ChapterAuthorship::EditedGenerated | ChapterAuthorship::Edited) => {
                         require_lesson_title(&chapter.title)?;
                         require_generated_attribution(&chapter.model, &chapter.generated_at)?;
                         let edited_at = chapter.edited_at.as_deref().ok_or(StandaloneError::InvalidArchive)?;
@@ -875,7 +875,7 @@ pub fn export(conn: &Connection) -> Result<KnowledgeRecords, StandaloneError> {
                     return Err(StandaloneError::ExportFailed);
                 }
             }
-            ChapterAuthorship::Edited => {
+            ChapterAuthorship::EditedGenerated | ChapterAuthorship::Edited => {
                 if model.is_none() || generated_at.is_none() || edited_at.is_none() {
                     return Err(StandaloneError::ExportFailed);
                 }

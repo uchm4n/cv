@@ -15,6 +15,7 @@ pub mod knowledge_archives;
 pub mod knowledge_categories;
 pub mod knowledge_chapters;
 pub mod knowledge_indexes;
+pub mod knowledge_lessons;
 pub mod knowledge_matches;
 pub mod knowledge_reclaims;
 pub mod knowledge_reindexes;

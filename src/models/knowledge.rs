@@ -114,6 +114,8 @@ pub struct KnowledgeChapter {
 pub enum ChapterAuthorship {
     Generated,
     Manual,
+    EditedGenerated,
+    #[serde(rename = "edited")]
     Edited,
 }
 
@@ -122,6 +124,7 @@ impl ChapterAuthorship {
         match self {
             Self::Generated => "generated",
             Self::Manual => "manual",
+            Self::EditedGenerated => "edited_generated",
             Self::Edited => "edited",
         }
     }
@@ -130,6 +133,7 @@ impl ChapterAuthorship {
         match value {
             "generated" => Some(Self::Generated),
             "manual" => Some(Self::Manual),
+            "edited_generated" => Some(Self::EditedGenerated),
             "edited" => Some(Self::Edited),
             _ => None,
         }

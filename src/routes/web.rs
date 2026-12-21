@@ -75,6 +75,8 @@ pub fn routes(route: &mut Router) {
             route.get("/knowledge-vault", admin::knowledge::index);
             route.get("/knowledge-vault/topics/{topic}", admin::knowledge::show);
             route.patch("/knowledge-vault/topics/{topic}", admin::knowledge::update);
+            route.post("/knowledge-vault/lessons", admin::knowledge_lessons::store);
+            route.patch("/knowledge-vault/lessons/{chapter}", admin::knowledge_lessons::update);
             route
                 .post(
                     "/knowledge-vault/topics/{topic}/chapters",

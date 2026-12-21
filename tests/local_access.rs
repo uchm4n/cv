@@ -833,6 +833,39 @@ fn local_lesson_content(solution: &str) -> app::services::knowledge::handbook::C
     })
 }
 
+fn local_lesson_form(
+    topic_id: i64,
+    title: &str,
+    objective: Option<&str>,
+    revision: Option<i64>,
+    solution: &str,
+) -> std::collections::HashMap<String, String> {
+    let mut form = std::collections::HashMap::new();
+    form.insert("topic_id".to_string(), topic_id.to_string());
+    form.insert("title".to_string(), title.to_string());
+    if let Some(objective) = objective {
+        form.insert("objective".to_string(), objective.to_string());
+    }
+    if let Some(revision) = revision {
+        form.insert("revision".to_string(), revision.to_string());
+    }
+    form.insert(
+        "vault_lesson[explanation]".to_string(),
+        "Local explanation.".to_string(),
+    );
+    form.insert(
+        "vault_lesson[examples][0][explanation]".to_string(),
+        "Local example.".to_string(),
+    );
+    form.insert(
+        "vault_lesson[examples][0][code]".to_string(),
+        "    let x = 1;\n".to_string(),
+    );
+    form.insert("vault_lesson[exercise]".to_string(), "Local exercise.".to_string());
+    form.insert("vault_lesson[solution]".to_string(), solution.to_string());
+    form
+}
+
 #[laravel::test(app = local_app)]
 async fn knowledge_review_locked_workspace(app: Application) -> laravel::Result<()> {
     let _owner = owner(false).await?;
@@ -1156,6 +1189,62 @@ async fn knowledge_review_locked_workspace(app: Application) -> laravel::Result<
         .assert_status(403);
     assert!(KnowledgeChapter::find(archived_lesson.id).await?.is_some());
 
+    let lesson_create_url = "/admin/knowledge-vault/lessons";
+    let lesson_update_url = format!("/admin/knowledge-vault/lessons/{}", local_lesson.id);
+    let local_lesson_before = KnowledgeChapter::find_or_fail(local_lesson.id).await?;
+    let local_lesson_payload = |title: &str, objective: &str, revision: Option<i64>, solution: &str| {
+        let mut payload = json!({
+            "topic_id": local_subject.id,
+            "title": title,
+            "objective": objective,
+            "vault_lesson": {
+                "explanation": "Local explanation.",
+                "examples": [{"explanation": "Local example.", "code": "    let x = 1;\n"}],
+                "exercise": "Local exercise.",
+                "solution": solution,
+            },
+        });
+        if let Some(revision) = revision {
+            payload["revision"] = json!(revision);
+        }
+        payload
+    };
+    app.post(lesson_create_url)
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(local_lesson_payload(
+            "Local wrong origin",
+            "Local wrong origin objective",
+            None,
+            "WRONG_ORIGIN",
+        ))
+        .await
+        .assert_status(403);
+    app.patch(&lesson_update_url)
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(local_lesson_payload(
+            "Local wrong origin edit",
+            "Local active lesson",
+            Some(local_lesson_before.revision),
+            "WRONG_ORIGIN_EDIT",
+        ))
+        .await
+        .assert_status(403);
+    assert!(
+        KnowledgeChapter::first_where(KnowledgeChapter::objective.eq("Local wrong origin objective"))
+            .await?
+            .is_none()
+    );
+    let local_lesson_after = KnowledgeChapter::find_or_fail(local_lesson.id).await?;
+    assert_eq!(local_lesson_after.title, local_lesson_before.title);
+    assert_eq!(local_lesson_after.authorship, local_lesson_before.authorship);
+    assert_eq!(local_lesson_after.revision, local_lesson_before.revision);
+    assert_eq!(
+        local_lesson_after.content.as_ref().map(|content| content.0.clone()),
+        local_lesson_before.content.as_ref().map(|content| content.0.clone())
+    );
+
     let epoch = current_epoch().await + 1;
     db::query!("UPDATE local_workspaces SET session_epoch = {epoch} WHERE id = 1")
         .update()
@@ -1336,6 +1425,42 @@ async fn knowledge_review_locked_workspace(app: Application) -> laravel::Result<
         .await
         .assert_redirect_to("/admin/login");
     assert!(KnowledgeChapter::find(archived_lesson.id).await?.is_some());
+    app.post(lesson_create_url)
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form(local_lesson_form(
+            local_subject.id,
+            "Locked lesson",
+            Some("Locked lesson objective"),
+            None,
+            "LOCKED_CREATE",
+        ))
+        .await
+        .assert_redirect_to("/admin/login");
+    app.patch(&lesson_update_url)
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form(local_lesson_form(
+            local_subject.id,
+            "Locked lesson edit",
+            Some("Local active lesson"),
+            Some(local_lesson_before.revision),
+            "LOCKED_EDIT",
+        ))
+        .await
+        .assert_redirect_to("/admin/login");
+    assert!(
+        KnowledgeChapter::first_where(KnowledgeChapter::objective.eq("Locked lesson objective"))
+            .await?
+            .is_none()
+    );
+    let locked_lesson = KnowledgeChapter::find_or_fail(local_lesson.id).await?;
+    assert_eq!(locked_lesson.title, local_lesson_before.title);
+    assert_eq!(locked_lesson.revision, local_lesson_before.revision);
+    assert_eq!(
+        locked_lesson.content.as_ref().map(|content| content.0.clone()),
+        local_lesson_before.content.as_ref().map(|content| content.0.clone())
+    );
 
     app.patch(format!("/admin/knowledge-vault/suggestions/{}", suggestion.id))
         .header("origin", ORIGIN)
