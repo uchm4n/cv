@@ -49,6 +49,15 @@ pub struct SettingsArchiveRow {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct SettingsReindex {
+    pub run_id: i64,
+    pub after_id: i64,
+    pub through_id: Option<i64>,
+    pub remaining: u64,
+    pub stale: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct SettingsPage {
     pub filters: KnowledgeFilters,
     pub pending_count: u64,
@@ -63,6 +72,7 @@ pub struct SettingsPage {
     pub subject_targets: Vec<SettingsSubjectTarget>,
     pub archive: Vec<SettingsArchiveRow>,
     pub archive_pagination: Pagination,
+    pub reindex: SettingsReindex,
 }
 
 #[derive(db::FromRow)]
@@ -143,6 +153,7 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<SettingsPage> {
         .value("revision")
         .await?
         .unwrap_or_default();
+    let reindex = crate::actions::knowledge::reindex_status().await?;
     let fallback_id: Option<i64> = db::table("knowledge_catalog_state")
         .filter(db::col("id").eq(1))
         .value("fallback_category_id")
@@ -349,6 +360,13 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<SettingsPage> {
         subject_targets,
         archive,
         archive_pagination,
+        reindex: SettingsReindex {
+            run_id: reindex.run_id,
+            after_id: reindex.after_id,
+            through_id: reindex.through_id,
+            remaining: reindex.remaining,
+            stale: reindex.stale,
+        },
     })
 }
 

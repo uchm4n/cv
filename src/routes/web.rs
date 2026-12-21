@@ -116,6 +116,8 @@ pub fn routes(route: &mut Router) {
                 admin::knowledge_matches::update,
             );
             route.post("/knowledge-vault/indexes", admin::knowledge_indexes::store);
+            route.post("/knowledge-vault/reindexes", admin::knowledge_reindexes::store);
+            route.patch("/knowledge-vault/reindexes/{run}", admin::knowledge_reindexes::update);
             route.get("/scheduled-scans", admin::scan_sources::index);
             route.post("/scheduled-scans", admin::scan_sources::store);
             route.delete("/scheduled-scans/{scan_source}", admin::scan_sources::destroy);

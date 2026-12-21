@@ -3,7 +3,14 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import type { SettingsArchiveRow, SettingsCategoryRow, SettingsSubjectRow } from '@/types';
 
-import { ArchiveSettings, CategorySettings, reclaimFormKey, SubjectEditor, SubjectSettings } from './Settings';
+import {
+    ArchiveSettings,
+    CategorySettings,
+    ReindexSettings,
+    reclaimFormKey,
+    SubjectEditor,
+    SubjectSettings,
+} from './Settings';
 
 function category(overrides: Partial<SettingsCategoryRow>): SettingsCategoryRow {
     return {
@@ -165,6 +172,25 @@ describe('Knowledge Settings', () => {
         expect(reclaimFormKey(9, 4)).toBe('reclaim-9-4');
         expect(reclaimFormKey(9, 5)).not.toBe(reclaimFormKey(9, 4));
         expect(reclaimFormKey(10, 5)).not.toBe(reclaimFormKey(9, 5));
+    });
+
+    it('offers local reindexing after catalog saves and shows paused progress', () => {
+        const html = renderToStaticMarkup(
+            <CategorySettings
+                rows={[category({ id: 1, name: 'Languages', member_count: 2 })]}
+                categories={['Languages', 'Other']}
+                revision={4}
+            />,
+        );
+        expect(html).toContain('Reindex saved jobs');
+
+        const paused = renderToStaticMarkup(
+            <ReindexSettings
+                revision={4}
+                reindex={{ run_id: 3, after_id: 50, through_id: 120, remaining: 12, stale: false }}
+            />,
+        );
+        expect(paused).toContain('Resume');
     });
 });
 

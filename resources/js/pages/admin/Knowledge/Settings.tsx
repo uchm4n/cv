@@ -1,6 +1,7 @@
-import { Head, Link, useForm } from '@inertiajs/react';
+import { Head, Link, router, useForm } from '@inertiajs/react';
 import { Loader2 } from 'lucide-react';
 import type { FormEvent } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { ArchiveButton, ArchiveSettings } from '@/components/admin/knowledge/Archive';
 import GuideLayout from '@/components/admin/knowledge/GuideLayout';
@@ -8,12 +9,354 @@ import SubjectEditor, { type SubjectCategoryOption } from '@/components/admin/kn
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
-import type { Pagination, SettingsCategoryRow, SettingsPage, SettingsSubjectRow, SettingsSubjectTarget } from '@/types';
+import type {
+    Pagination,
+    SettingsCategoryRow,
+    SettingsPage,
+    SettingsReindex,
+    SettingsSubjectRow,
+    SettingsSubjectTarget,
+} from '@/types';
 
 export { ArchiveButton, ArchiveSettings, SubjectEditor };
 
 const selectClass =
     'flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50';
+
+const IDLE_REINDEX: SettingsReindex = {
+    run_id: 0,
+    after_id: 0,
+    through_id: null,
+    remaining: 0,
+    stale: false,
+};
+
+type ReindexResult =
+    | { kind: 'success'; reindex: SettingsReindex; component: string }
+    | { kind: 'validation' }
+    | { kind: 'http'; status: number }
+    | { kind: 'network'; message: string }
+    | { kind: 'cancelled' };
+
+function parseReindexProps(props: unknown): SettingsReindex | null {
+    if (typeof props !== 'object' || props === null) {
+        return null;
+    }
+    const raw = (props as { reindex?: unknown }).reindex;
+    if (typeof raw !== 'object' || raw === null) {
+        return null;
+    }
+    const value = raw as Record<string, unknown>;
+    if (
+        typeof value.run_id !== 'number' ||
+        typeof value.after_id !== 'number' ||
+        typeof value.remaining !== 'number' ||
+        typeof value.stale !== 'boolean' ||
+        (value.through_id !== null && typeof value.through_id !== 'number')
+    ) {
+        return null;
+    }
+    return {
+        run_id: value.run_id,
+        after_id: value.after_id,
+        through_id: value.through_id as number | null,
+        remaining: value.remaining,
+        stale: value.stale,
+    };
+}
+
+function requestReindex(
+    method: 'post' | 'patch',
+    url: string,
+    body: { revision: number } | { after_id: number },
+): Promise<ReindexResult> {
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = (result: ReindexResult) => {
+            if (!settled) {
+                settled = true;
+                resolve(result);
+            }
+        };
+        const options = {
+            preserveScroll: true,
+            preserveState: true,
+            onSuccess: (page: { props: unknown; component: string }) => {
+                const reindex = parseReindexProps(page.props);
+                if (reindex === null) {
+                    finish({ kind: 'validation' });
+                    return;
+                }
+                finish({ kind: 'success', reindex, component: page.component });
+            },
+            onError: () => finish({ kind: 'validation' }),
+            onHttpException: (response: { status: number }) => finish({ kind: 'http', status: response.status }),
+            onNetworkError: (error: { message: string }) => finish({ kind: 'network', message: error.message }),
+            onCancel: () => finish({ kind: 'cancelled' }),
+        };
+        if (method === 'post') {
+            router.post(url, body, options);
+        } else {
+            router.patch(url, body, options);
+        }
+    });
+}
+
+function reindexIsActive(reindex: SettingsReindex): boolean {
+    return reindex.through_id !== null && reindex.after_id < reindex.through_id && reindex.remaining > 0;
+}
+
+export function ReindexSettings({ revision, reindex = IDLE_REINDEX }: { revision: number; reindex?: SettingsReindex }) {
+    const [running, setRunning] = useState(false);
+    const [progress, setProgress] = useState<SettingsReindex>(reindex);
+    const [message, setMessage] = useState<string | null>(null);
+    const [error, setError] = useState<string | null>(null);
+    const [failed, setFailed] = useState(false);
+    const mountedRef = useRef(true);
+    const runningRef = useRef(false);
+    const cancelledRef = useRef(false);
+    const progressRef = useRef(reindex);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            cancelledRef.current = true;
+        };
+    }, []);
+
+    useEffect(() => {
+        if (!runningRef.current) {
+            progressRef.current = reindex;
+            setProgress(reindex);
+        }
+    }, [reindex]);
+
+    useEffect(() => {
+        if (!running) {
+            return;
+        }
+
+        const stopOnNavigation = (event: { detail: { visit: { method: string; url: URL } } }) => {
+            const visit = event.detail.visit;
+            const method = visit.method.toLowerCase();
+            const path = visit.url.pathname;
+            const isOwnBatch =
+                (method === 'post' && path === '/admin/knowledge-vault/reindexes') ||
+                (method === 'patch' && path.startsWith('/admin/knowledge-vault/reindexes/'));
+            if (!isOwnBatch) {
+                cancelledRef.current = true;
+            }
+        };
+        const stopOnPopState = () => {
+            cancelledRef.current = true;
+        };
+
+        const removeListener = router.on('before', stopOnNavigation);
+        window.addEventListener('popstate', stopOnPopState);
+
+        return () => {
+            removeListener();
+            window.removeEventListener('popstate', stopOnPopState);
+        };
+    }, [running]);
+
+    function fail(result: Exclude<ReindexResult, { kind: 'success' }>) {
+        if (result.kind === 'http') {
+            setError(`Reindex paused (${result.status}). Retry to continue from the last saved position.`);
+        } else if (result.kind === 'network') {
+            setError(
+                `Reindex paused${result.message ? `: ${result.message}` : ''}. Retry to continue from the last saved position.`,
+            );
+        } else {
+            setError('Reindex could not be saved. Retry to continue from the last saved position.');
+        }
+        setFailed(true);
+    }
+
+    async function runReindex(kind: 'start' | 'resume') {
+        if (runningRef.current) {
+            return;
+        }
+        runningRef.current = true;
+        cancelledRef.current = false;
+        setRunning(true);
+        setError(null);
+        setFailed(false);
+        let current = progressRef.current;
+        let started = kind === 'resume';
+        setMessage(
+            started && reindexIsActive(current)
+                ? `Reindexing saved jobs… ${current.remaining} remaining.`
+                : 'Starting reindex…',
+        );
+
+        try {
+            while (mountedRef.current) {
+                if (cancelledRef.current) {
+                    setMessage('Reindex paused.');
+                    return;
+                }
+                if (!started) {
+                    const result = await requestReindex('post', '/admin/knowledge-vault/reindexes', { revision });
+                    if (!mountedRef.current) {
+                        return;
+                    }
+                    if (cancelledRef.current || result.kind === 'cancelled') {
+                        setMessage('Reindex paused.');
+                        return;
+                    }
+                    if (result.kind !== 'success') {
+                        fail(result);
+                        return;
+                    }
+                    if (result.component !== 'admin/Knowledge/Settings') {
+                        setError('Reindex stopped because the page state changed. Refresh and retry.');
+                        setFailed(true);
+                        return;
+                    }
+                    started = true;
+                    current = result.reindex;
+                    progressRef.current = current;
+                    setProgress(current);
+                    if (!reindexIsActive(current)) {
+                        setMessage('Reindex complete. No eligible saved jobs remain to revisit.');
+                        return;
+                    }
+                    setMessage(`Reindexing saved jobs… ${current.remaining} remaining.`);
+                    continue;
+                }
+                if (!reindexIsActive(current)) {
+                    setMessage('Reindex complete. Saved jobs were revisited against the current catalog.');
+                    return;
+                }
+                if (current.stale) {
+                    setError('The catalog changed during reindex. Reload and restart against the current catalog.');
+                    setFailed(true);
+                    return;
+                }
+                const result = await requestReindex('patch', `/admin/knowledge-vault/reindexes/${current.run_id}`, {
+                    after_id: current.after_id,
+                });
+                if (!mountedRef.current) {
+                    return;
+                }
+                if (cancelledRef.current || result.kind === 'cancelled') {
+                    setMessage('Reindex paused.');
+                    return;
+                }
+                if (result.kind !== 'success') {
+                    fail(result);
+                    return;
+                }
+                if (result.component !== 'admin/Knowledge/Settings') {
+                    setError('Reindex stopped because the page state changed. Reload to continue.');
+                    setFailed(true);
+                    return;
+                }
+                const next = result.reindex;
+                if (next.run_id !== current.run_id) {
+                    setError('A newer reindex run replaced this one. Reload to see its progress.');
+                    setFailed(true);
+                    return;
+                }
+                if (next.stale) {
+                    progressRef.current = next;
+                    setProgress(next);
+                    setError('The catalog changed during reindex. Reload and restart against the current catalog.');
+                    setFailed(true);
+                    return;
+                }
+                if (!reindexIsActive(next)) {
+                    progressRef.current = next;
+                    setProgress(next);
+                    setMessage('Reindex complete. Saved jobs were revisited against the current catalog.');
+                    return;
+                }
+                if (next.after_id <= current.after_id && next.remaining >= current.remaining) {
+                    setError(`Reindex made no progress with ${next.remaining} saved jobs remaining.`);
+                    setFailed(true);
+                    return;
+                }
+                current = next;
+                progressRef.current = current;
+                setProgress(current);
+                setMessage(`Reindexing saved jobs… ${current.remaining} remaining.`);
+            }
+        } finally {
+            runningRef.current = false;
+            if (mountedRef.current) {
+                setRunning(false);
+            }
+        }
+    }
+
+    const active = reindexIsActive(progress);
+    const stale = progress.stale;
+    const resumeLabel = failed ? 'Retry' : 'Resume';
+
+    return (
+        <section
+            aria-labelledby="reindex-heading"
+            className="rounded-lg border border-vault-rule/50 bg-vault-callout px-4 py-3 text-vault-callout-foreground"
+        >
+            <h2 id="reindex-heading" className="text-base leading-7 font-semibold">
+                Reindex saved jobs
+            </h2>
+            <p className="mt-1 text-sm leading-5">
+                Revisits all eligible saved evaluations against the current catalog, including already indexed jobs.
+                Uses saved job text and local parsing only; it never fetches jobs, calls AI or changes scores.
+            </p>
+            {stale && (
+                <p
+                    role="alert"
+                    className="mt-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm leading-5 text-destructive"
+                >
+                    The catalog changed after this reindex started. Restart to revisit saved jobs against the current
+                    catalog.
+                </p>
+            )}
+            {active && !stale && (
+                <p role="status" aria-live="polite" className="mt-2 text-sm leading-5">
+                    {progress.remaining} saved {progress.remaining === 1 ? 'job remains' : 'jobs remain'} to revisit.
+                </p>
+            )}
+            <div className="mt-3">
+                {running ? (
+                    <Button type="button" size="sm" disabled aria-busy="true">
+                        <Loader2 className="animate-spin" aria-hidden="true" />
+                        Reindexing…
+                    </Button>
+                ) : stale ? (
+                    <Button type="button" size="sm" onClick={() => void runReindex('start')}>
+                        Restart reindex
+                    </Button>
+                ) : active ? (
+                    <Button type="button" size="sm" onClick={() => void runReindex('resume')}>
+                        {resumeLabel}
+                    </Button>
+                ) : (
+                    <Button type="button" size="sm" onClick={() => void runReindex('start')}>
+                        {failed ? 'Retry' : 'Reindex saved jobs'}
+                    </Button>
+                )}
+            </div>
+            {message && (
+                <p role="status" aria-live="polite" className="mt-2 text-sm leading-5">
+                    {message}
+                </p>
+            )}
+            {error && (
+                <p
+                    role="alert"
+                    className="mt-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm leading-5 text-destructive"
+                >
+                    {error}
+                </p>
+            )}
+        </section>
+    );
+}
 
 const SECTION_LINKS = [
     { key: 'categories', label: 'Categories', href: '/admin/knowledge-vault/settings?section=categories' },
@@ -258,10 +601,12 @@ export function CategorySettings({
     rows,
     categories,
     revision,
+    reindex = IDLE_REINDEX,
 }: {
     rows: SettingsCategoryRow[];
     categories: string[];
     revision: number;
+    reindex?: SettingsReindex;
 }) {
     return (
         <section aria-labelledby="categories-heading" className="mt-6 space-y-6">
@@ -277,6 +622,8 @@ export function CategorySettings({
                     {categories.length} {categories.length === 1 ? 'category' : 'categories'} in the current catalog.
                 </p>
             </div>
+
+            <ReindexSettings revision={revision} reindex={reindex} />
 
             <CreateCategoryForm key={`create-${revision}`} revision={revision} />
 
@@ -419,6 +766,7 @@ export function SubjectSettings({
     revision,
     q = '',
     pagination,
+    reindex = IDLE_REINDEX,
 }: {
     subjects: SettingsSubjectRow[];
     selectedSubject: SettingsSubjectRow | null;
@@ -427,6 +775,7 @@ export function SubjectSettings({
     revision: number;
     q?: string;
     pagination?: Pagination;
+    reindex?: SettingsReindex;
 }) {
     return (
         <section aria-labelledby="subjects-heading" className="mt-6 space-y-6">
@@ -446,6 +795,8 @@ export function SubjectSettings({
                     .
                 </p>
             </div>
+
+            <ReindexSettings revision={revision} reindex={reindex} />
 
             <form role="search" method="get" action="/admin/knowledge-vault/settings" className="flex flex-wrap gap-2">
                 <input type="hidden" name="section" value="subjects" />
@@ -582,6 +933,7 @@ export default function KnowledgeSettings({
     subject_targets,
     archive,
     archive_pagination,
+    reindex,
 }: SettingsPage) {
     return (
         <GuideLayout navigation={navigation} filters={filters} pending_count={pending_count}>
@@ -620,7 +972,9 @@ export default function KnowledgeSettings({
                 </ul>
             </nav>
 
-            {section === 'categories' && <CategorySettings rows={rows} categories={categories} revision={revision} />}
+            {section === 'categories' && (
+                <CategorySettings rows={rows} categories={categories} revision={revision} reindex={reindex} />
+            )}
             {section === 'subjects' && (
                 <SubjectSettings
                     subjects={subjects}
@@ -630,6 +984,7 @@ export default function KnowledgeSettings({
                     revision={revision}
                     q={filters.q}
                     pagination={subject_pagination}
+                    reindex={reindex}
                 />
             )}
             {section === 'archive' && <ArchiveSettings rows={archive} pagination={archive_pagination} />}

@@ -952,6 +952,73 @@ async fn knowledge_review_locked_workspace(app: Application) -> laravel::Result<
         .expect("local category");
     let revision = revision + 1;
 
+    let reindex_before: (i64, i64, Option<i64>, Option<i64>, i64) = db::table("knowledge_catalog_state")
+        .filter(db::col("id").eq(1))
+        .select(["run_id", "after_id", "through_id", "run_revision", "revision"])
+        .first()
+        .await?
+        .expect("catalog state");
+    app.post("/admin/knowledge-vault/reindexes")
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_status(403);
+    assert_eq!(
+        db::table("knowledge_catalog_state")
+            .filter(db::col("id").eq(1))
+            .select(["run_id", "after_id", "through_id", "run_revision", "revision"])
+            .first::<(i64, i64, Option<i64>, Option<i64>, i64)>()
+            .await?,
+        Some(reindex_before)
+    );
+    app.patch("/admin/knowledge-vault/reindexes/1")
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({"after_id": 0}))
+        .await
+        .assert_status(403);
+    assert_eq!(
+        db::table("knowledge_catalog_state")
+            .filter(db::col("id").eq(1))
+            .select(["run_id", "after_id", "through_id", "run_revision", "revision"])
+            .first::<(i64, i64, Option<i64>, Option<i64>, i64)>()
+            .await?,
+        Some(reindex_before)
+    );
+    app.post("/admin/knowledge-vault/reindexes")
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_redirect();
+    let reindex_started: (i64, i64, Option<i64>, Option<i64>, i64) = db::table("knowledge_catalog_state")
+        .filter(db::col("id").eq(1))
+        .select(["run_id", "after_id", "through_id", "run_revision", "revision"])
+        .first()
+        .await?
+        .expect("catalog state");
+    let reindex_run = reindex_started.0;
+    assert_eq!(reindex_started.0, reindex_before.0 + 1);
+    assert_eq!(reindex_started.1, 0);
+    assert_eq!(reindex_started.2, None);
+    assert_eq!(reindex_started.3, Some(revision));
+    assert_eq!(reindex_started.4, revision);
+    app.patch(format!("/admin/knowledge-vault/reindexes/{reindex_run}"))
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({"after_id": 0}))
+        .await
+        .assert_status(403);
+    assert_eq!(
+        db::table("knowledge_catalog_state")
+            .filter(db::col("id").eq(1))
+            .select(["run_id", "after_id", "through_id", "run_revision", "revision"])
+            .first::<(i64, i64, Option<i64>, Option<i64>, i64)>()
+            .await?,
+        Some(reindex_started)
+    );
+
     app.post("/admin/knowledge-vault/categories")
         .header("origin", "https://evil.example")
         .with_cookies_from(&entered)
@@ -1099,6 +1166,34 @@ async fn knowledge_review_locked_workspace(app: Application) -> laravel::Result<
         .await
         .assert_redirect_to("/admin/login");
     let revision_value = revision.to_string();
+    app.post("/admin/knowledge-vault/reindexes")
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([("revision", revision_value.as_str())])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert_eq!(
+        db::table("knowledge_catalog_state")
+            .filter(db::col("id").eq(1))
+            .select(["run_id", "after_id", "through_id", "run_revision", "revision"])
+            .first::<(i64, i64, Option<i64>, Option<i64>, i64)>()
+            .await?,
+        Some(reindex_started)
+    );
+    app.patch(format!("/admin/knowledge-vault/reindexes/{reindex_run}"))
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([("after_id", "0")])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert_eq!(
+        db::table("knowledge_catalog_state")
+            .filter(db::col("id").eq(1))
+            .select(["run_id", "after_id", "through_id", "run_revision", "revision"])
+            .first::<(i64, i64, Option<i64>, Option<i64>, i64)>()
+            .await?,
+        Some(reindex_started)
+    );
     app.post("/admin/knowledge-vault/categories")
         .header("origin", ORIGIN)
         .with_cookies_from(&entered)

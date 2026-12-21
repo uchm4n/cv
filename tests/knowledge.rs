@@ -5919,6 +5919,601 @@ async fn knowledge_scan_history_indexes_null_payloads_once(_app: Application) ->
 }
 
 #[cfg(not(feature = "standalone"))]
+async fn reindex_state() -> laravel::Result<(i64, i64, Option<i64>, Option<i64>, i64)> {
+    db::table("knowledge_catalog_state")
+        .filter(db::col("id").eq(1))
+        .select(["run_id", "after_id", "through_id", "run_revision", "revision"])
+        .first::<(i64, i64, Option<i64>, Option<i64>, i64)>()
+        .await?
+        .ok_or_else(|| laravel::Error::new(500, std::io::Error::other("missing catalog state")))
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn logical_links() -> laravel::Result<Vec<(i64, i64, String, String, Option<String>, i64)>> {
+    db::table("knowledge_topic_pipeline")
+        .select(["pipeline_id", "topic_id", "intent", "passages", "decision", "matched"])
+        .order_by(db::col("pipeline_id").asc())
+        .order_by(db::col("topic_id").asc())
+        .get()
+        .await
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn scan_scores() -> laravel::Result<Vec<(i64, i64, f64, String, String)>> {
+    db::table("scans")
+        .select(["id", "pipeline_id", "score", "decision", "summary"])
+        .order_by(db::col("id").asc())
+        .get()
+        .await
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn create_vault_subject(
+    app: &Application,
+    admin: &User,
+    name: &str,
+    aliases: &[&str],
+    require_review: bool,
+) -> laravel::Result<KnowledgeTopic> {
+    let revision = archive_catalog_revision().await?;
+    let category_id = category_id("Other").await;
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(admin)
+        .json(json!({
+            "name": name,
+            "category_id": category_id,
+            "aliases": aliases,
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": require_review,
+            "revision": revision,
+        }))
+        .await
+        .assert_redirect();
+    KnowledgeTopic::first_where(KnowledgeTopic::name.eq(name))
+        .await?
+        .ok_or_else(|| laravel::Error::new(500, std::io::Error::other("created subject missing")))
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn save_vault_subject(
+    app: &Application,
+    admin: &User,
+    subject: &KnowledgeTopic,
+    aliases: &[&str],
+    require_review: bool,
+) -> laravel::Result<()> {
+    let revision = archive_catalog_revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{}", subject.id))
+        .acting_as(admin)
+        .json(json!({
+            "name": subject.name,
+            "category_id": subject.category_id,
+            "aliases": aliases,
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": require_review,
+            "revision": revision,
+        }))
+        .await
+        .assert_redirect();
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn resolve_vault_decision(
+    app: &Application,
+    admin: &User,
+    topic_id: i64,
+    pipeline_id: i64,
+    decision: &str,
+) -> laravel::Result<()> {
+    let extraction = extraction_for(pipeline_id)
+        .await?
+        .ok_or_else(|| laravel::Error::new(500, std::io::Error::other("missing extraction")))?;
+    app.patch(format!(
+        "/admin/knowledge-vault/topics/{topic_id}/matches/{pipeline_id}"
+    ))
+    .acting_as(admin)
+    .json(json!({"extraction_id": extraction.id, "decision": decision}))
+    .await
+    .assert_redirect();
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn finish_reindex_run(run_id: i64) -> laravel::Result<usize> {
+    let mut total = 0;
+    for _ in 0..16 {
+        let (_, after_id, through_id, _, _) = reindex_state().await?;
+        let Some(through_id) = through_id else {
+            return Ok(total);
+        };
+        if after_id >= through_id {
+            return Ok(total);
+        }
+        total += knowledge_actions::reindex_batch(run_id, after_id).await?;
+    }
+    Err(laravel::Error::new(
+        500,
+        std::io::Error::other("reindex did not finish in bounded batches"),
+    ))
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn new_test_scan(
+    pipeline: &Pipeline,
+    requirements: Vec<RequirementMatch>,
+    score: f64,
+    decision: Decision,
+) -> laravel::Result<Scan> {
+    let cv = Cv::query().first_or_fail().await?;
+    let evaluation = Evaluation {
+        score,
+        decision,
+        archetype: "ai".into(),
+        confidence: Confidence::High,
+        summary: "Replaced fit".into(),
+        dimensions: vec![],
+        strengths: vec![],
+        gaps: vec![],
+        red_flags: vec![],
+        requirements,
+        next_action: "Apply.".into(),
+    };
+    create!(Scan {
+        pipeline_id: pipeline.id,
+        cv_id: cv.id,
+        score,
+        decision,
+        archetype: "ai",
+        confidence: Confidence::High,
+        summary: "Replaced fit",
+        evaluation: db::Json(evaluation),
+        model: "test/model",
+        evaluated_at: laravel::now(),
+    })
+    .await
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_reindex(app: Application) -> laravel::Result<()> {
+    let http = client::fake();
+    let admin = User::factory().admin().create().await?;
+    let initial_revision = archive_catalog_revision().await?;
+
+    // An empty eligible range completes immediately and allows a new start.
+    knowledge_actions::start_reindex(initial_revision).await?;
+    assert_eq!(
+        reindex_state().await?,
+        (1, 0, None, Some(initial_revision), initial_revision)
+    );
+    knowledge_actions::start_reindex(initial_revision).await?;
+    assert_eq!(reindex_state().await?.0, 2);
+
+    let ai = create_vault_subject(&app, &admin, "Artificial Intelligence", &["AI"], true).await?;
+    let data_tools = create_vault_subject(&app, &admin, "Data Tools", &[], false).await?;
+    let dormant = create_vault_subject(&app, &admin, "Dormant Tech", &["Dormant Term"], true).await?;
+    let title_subject = create_vault_subject(&app, &admin, "Title Tech", &["Title Term"], true).await?;
+    let archived = create_vault_subject(&app, &admin, "Archived Subject", &["Archived Term"], true).await?;
+
+    let mut pipelines = Vec::new();
+    for index in 0..101 {
+        let url = format!("https://example.org/jobs/reindex-{index}");
+        let (job, requirements) = match index {
+            0 => (
+                knowledge_job(Some("Platform Engineer"), Some("AI and Machine Intelligence required.")),
+                vec![],
+            ),
+            1 => (
+                knowledge_job(Some("Platform Engineer"), Some("Dormant Term required.")),
+                vec![],
+            ),
+            2 => (knowledge_job(Some("Engineer"), Some("Title Term required.")), vec![]),
+            3 | 4 => (
+                knowledge_job(Some("Platform Engineer"), Some("Archived Term required.")),
+                vec![],
+            ),
+            5 => (
+                knowledge_job(Some("Platform Engineer"), Some("Terraform is a plus. Rust required.")),
+                vec![RequirementMatch {
+                    requirement: "Terraform".into(),
+                    importance: Importance::Critical,
+                    matched: Match::Strong,
+                    evidence: "Terraform is a plus.".into(),
+                }],
+            ),
+            6 => (
+                knowledge_job(Some("Platform Engineer"), Some("OpenTofu is a plus.")),
+                vec![RequirementMatch {
+                    requirement: "OpenTofu".into(),
+                    importance: Importance::Critical,
+                    matched: Match::Strong,
+                    evidence: "OpenTofu is a plus.".into(),
+                }],
+            ),
+            7 => (
+                knowledge_job(Some("Platform Engineer"), Some("Spark required.")),
+                vec![],
+            ),
+            _ => (knowledge_job(Some("Platform Engineer"), Some("Rust required.")), vec![]),
+        };
+        let (pipeline, scan) = evaluated_job_with_requirements(&job, &url, requirements).await?;
+        match index {
+            5 => {
+                let catalog = Catalog::load().await?;
+                knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&[]), true).await?;
+            }
+            6 => {
+                let catalog = Catalog::load().await?;
+                knowledge_actions::replace(&catalog, &pipeline, &scan, &job, None, false).await?;
+            }
+            _ => {}
+        }
+        pipelines.push(pipeline);
+    }
+
+    let initial_indexed = knowledge_actions::index_batch().await?;
+    assert_eq!(initial_indexed, 99);
+
+    resolve_vault_decision(&app, &admin, ai.id, pipelines[0].id, "excluded").await?;
+    resolve_vault_decision(&app, &admin, dormant.id, pipelines[1].id, "excluded").await?;
+    resolve_vault_decision(&app, &admin, title_subject.id, pipelines[2].id, "excluded").await?;
+    resolve_vault_decision(&app, &admin, archived.id, pipelines[3].id, "excluded").await?;
+
+    // Catalog edits require an explicit reindex; the exclusions follow their subject IDs.
+    save_vault_subject(&app, &admin, &ai, &["AI", "Machine Intelligence"], true).await?;
+    save_vault_subject(&app, &admin, &dormant, &[], true).await?;
+    save_vault_subject(&app, &admin, &data_tools, &["Spark"], false).await?;
+
+    let changed_title_job = knowledge_job(Some("Title Term Engineer"), Some("Title Term required."));
+    let title_id = pipelines[2].id;
+    db::table("pipelines")
+        .filter(db::col("id").eq(title_id))
+        .update(laravel::db::values! {
+            payload: Some(serde_json::to_value(&changed_title_job)?),
+        })
+        .await?;
+
+    let revision = archive_catalog_revision().await?;
+    app.post(format!("/admin/knowledge-vault/archives/subject/{}", archived.id))
+        .acting_as(&admin)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_redirect();
+    let archived_second_id = pipelines[4].id;
+    db::table("knowledge_topic_pipeline")
+        .filter(db::col("pipeline_id").eq(archived_second_id))
+        .delete()
+        .await?;
+
+    let ineligible_job = knowledge_job(Some("Platform Engineer"), Some("Rust required."));
+    let mut ineligible_ids = Vec::new();
+    for (index, status) in [PipelineStatus::Fetched, PipelineStatus::Skipped, PipelineStatus::Failed]
+        .into_iter()
+        .enumerate()
+    {
+        let url = format!("https://example.org/jobs/reindex-ineligible-{index}");
+        let (pipeline, _) = evaluated_job(&ineligible_job, &url).await?;
+        let mut row = Pipeline::find_or_fail(pipeline.id).await?;
+        update!(row { status }).await?;
+        ineligible_ids.push(pipeline.id);
+    }
+    let missing_scan_url = "https://example.org/jobs/reindex-missing-scan";
+    let missing_scan = create!(Pipeline {
+        url: missing_scan_url,
+        original_url: missing_scan_url,
+        status: PipelineStatus::Evaluated,
+        payload: Some(serde_json::to_value(&ineligible_job)?),
+    })
+    .await?;
+
+    assert_eq!(knowledge_actions::index_batch().await?, 0);
+
+    let revision = archive_catalog_revision().await?;
+    knowledge_actions::start_reindex(revision).await?;
+    let (run_id, started_after, through_id, run_revision, state_revision) = reindex_state().await?;
+    assert_eq!(started_after, 0);
+    assert_eq!(run_revision, Some(revision));
+    assert_eq!(state_revision, revision);
+    let through_id = through_id.expect("captured upper ID");
+    assert_eq!(through_id, pipelines[100].id);
+    assert!(knowledge_actions::start_reindex(revision).await.is_err());
+    assert_eq!(reindex_state().await?.0, run_id);
+
+    let settings = app
+        .get("/admin/knowledge-vault/settings?section=categories")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let reindex_prop = &settings.page().props["reindex"];
+    assert_eq!(reindex_prop["run_id"], json!(run_id));
+    assert_eq!(reindex_prop["after_id"], json!(0));
+    assert_eq!(reindex_prop["through_id"], json!(through_id));
+    assert_eq!(reindex_prop["remaining"], json!(101));
+    assert_eq!(reindex_prop["stale"], json!(false));
+
+    let above_job = knowledge_job(Some("Above Engineer"), Some("Rust required."));
+    let (above_pipeline, _) = evaluated_job(&above_job, "https://example.org/jobs/reindex-above").await?;
+    assert!(above_pipeline.id > through_id);
+    let scores_before = scan_scores().await?;
+
+    let first = knowledge_actions::reindex_batch(run_id, started_after).await?;
+    let (_, first_cursor, _, _, _) = reindex_state().await?;
+    assert_eq!(first_cursor, pipelines[99].id);
+    let resumed = knowledge_actions::reindex_batch(run_id, first_cursor).await?;
+    assert_eq!((first, resumed), (100, 1));
+    let finished_state = reindex_state().await?;
+    assert_eq!(finished_state.1, through_id);
+    assert_eq!(finished_state.2, Some(through_id));
+
+    let ai_link = link(&pipelines[0], ai.id).await?.expect("AI link after alias change");
+    assert_eq!(ai_link.join.decision.as_deref(), Some("excluded"));
+    let dormant_link = link(&pipelines[1], dormant.id)
+        .await?
+        .expect("retained dormant decision");
+    assert!(!dormant_link.join.matched);
+    assert_eq!(dormant_link.join.decision.as_deref(), Some("excluded"));
+    let title_extraction = extraction_for(pipelines[2].id).await?.expect("title extraction");
+    assert_eq!(title_extraction.title.as_deref(), Some("Title Term Engineer"));
+    assert_eq!(title_extraction.title_key.as_deref(), Some("title term engineer"));
+    let title_link = link(&pipelines[2], title_subject.id).await?.expect("title link");
+    assert_eq!(title_link.join.decision, None);
+    let archived_link = link(&pipelines[3], archived.id).await?.expect("archived link carried");
+    assert_eq!(archived_link.join.decision.as_deref(), Some("excluded"));
+    assert_eq!(pipeline_link_count(archived_second_id).await?, 0);
+
+    let empty_observations = extraction_for(pipelines[5].id)
+        .await?
+        .expect("empty observation extraction");
+    assert_eq!(empty_observations.observations, Some(json!([])));
+    assert!(empty_observations.complete);
+    assert!(
+        KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Terraform"))
+            .await?
+            .is_none()
+    );
+    let local_hint_pipeline = Pipeline::find_or_fail(pipelines[6].id).await?;
+    let open_tofu = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("OpenTofu"))
+        .await?
+        .expect("OpenTofu suggestion from local hints");
+    let open_link = link(&local_hint_pipeline, open_tofu.id)
+        .await?
+        .expect("OpenTofu link from local hints");
+    assert_eq!(open_link.join.intent, "preferred");
+    assert!(
+        link(&pipelines[7], data_tools.id)
+            .await?
+            .expect("new alias link")
+            .join
+            .decision
+            .is_none()
+    );
+    for id in ineligible_ids {
+        assert!(extraction_for(id).await?.is_none());
+        assert_eq!(pipeline_link_count(id).await?, 0);
+    }
+    assert!(extraction_for(missing_scan.id).await?.is_none());
+    assert_eq!(pipeline_link_count(missing_scan.id).await?, 0);
+    assert!(extraction_for(above_pipeline.id).await?.is_none());
+    assert_eq!(pipeline_link_count(above_pipeline.id).await?, 0);
+
+    let scores_after = scan_scores().await?;
+    assert_eq!(scores_after, scores_before);
+    http.assert_sent_count(0);
+
+    // A dormant decision becomes live again when the alias returns.
+    save_vault_subject(&app, &admin, &dormant, &["Dormant Term"], true).await?;
+    let revision = archive_catalog_revision().await?;
+    knowledge_actions::start_reindex(revision).await?;
+    let (restored_run, _, _, _, _) = reindex_state().await?;
+    assert!(restored_run > run_id);
+    let _ = finish_reindex_run(restored_run).await?;
+    let restored_dormant = link(&pipelines[1], dormant.id).await?.expect("restored dormant link");
+    assert!(restored_dormant.join.matched);
+    assert_eq!(restored_dormant.join.decision.as_deref(), Some("excluded"));
+    assert!(extraction_for(above_pipeline.id).await?.is_some());
+
+    let first_run_links = logical_links().await?;
+    let revision = archive_catalog_revision().await?;
+    knowledge_actions::start_reindex(revision).await?;
+    let (second_run, _, _, _, _) = reindex_state().await?;
+    let _ = finish_reindex_run(second_run).await?;
+    let second_run_links = logical_links().await?;
+    assert_eq!(second_run_links, first_run_links);
+    let scores_after = scan_scores().await?;
+    assert_eq!(scores_after, scores_before);
+
+    // Gaps from deletion and newly ineligible pipelines still finish the bounded range.
+    knowledge_actions::start_reindex(revision).await?;
+    let (gap_run, _, gap_through, _, _) = reindex_state().await?;
+    let gap_through = gap_through.expect("captured upper ID");
+    assert_eq!(knowledge_actions::reindex_batch(gap_run, 0).await?, 100);
+    let (_, gap_cursor, _, _, _) = reindex_state().await?;
+    let mut last_original = Pipeline::find_or_fail(pipelines[100].id).await?;
+    update!(last_original {
+        status: PipelineStatus::Failed
+    })
+    .await?;
+    Pipeline::find_or_fail(above_pipeline.id).await?.delete().await?;
+    assert_eq!(knowledge_actions::reindex_batch(gap_run, gap_cursor).await?, 0);
+    let gap_state = reindex_state().await?;
+    assert_eq!(gap_state.1, gap_through);
+    assert_eq!(gap_state.2, Some(gap_through));
+    http.assert_sent_count(0);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_reindex_races(app: Application) -> laravel::Result<()> {
+    let http = client::fake();
+    let admin = User::factory().admin().create().await?;
+    let subject = create_vault_subject(&app, &admin, "Race Subject", &["Race Term"], true).await?;
+    let mut pipelines = Vec::new();
+    for index in 0..155 {
+        let job = if index == 151 {
+            knowledge_job(Some("Platform Engineer"), Some("OpenTofu is a plus."))
+        } else {
+            knowledge_job(Some("Platform Engineer"), Some("Race Term required."))
+        };
+        let url = format!("https://example.org/jobs/reindex-race-{index}");
+        let (pipeline, _) = evaluated_job(&job, &url).await?;
+        pipelines.push(pipeline);
+    }
+    let mut indexed = 0;
+    loop {
+        let count = knowledge_actions::index_batch().await?;
+        if count == 0 {
+            break;
+        }
+        indexed += count;
+    }
+    assert_eq!(indexed, 155);
+
+    let malformed = &pipelines[49];
+    let last_committed_id = pipelines[48].id;
+    let malformed_payload =
+        serde_json::to_value(knowledge_job(Some("Platform Engineer"), Some("Race Term required.")))?;
+    let malformed_links_before = pipeline_link_count(malformed.id).await?;
+    let malformed_extraction_before = extraction_for(malformed.id).await?.expect("malformed extraction").id;
+    let corrupt = r#"{"title":"SECRET_REINDEX_TEXT""#;
+    let malformed_id = malformed.id;
+    db::query!("UPDATE pipelines SET payload = {corrupt} WHERE id = {malformed_id}")
+        .update()
+        .await?;
+
+    let revision = archive_catalog_revision().await?;
+    app.post("/admin/knowledge-vault/reindexes")
+        .acting_as(&admin)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_redirect();
+    let (run_id, started_after, through_id, _, _) = reindex_state().await?;
+    assert_eq!(started_after, 0);
+    assert_eq!(through_id, Some(pipelines[154].id));
+
+    let error = knowledge_actions::reindex_batch(run_id, 0).await.unwrap_err();
+    let message = error.to_string();
+    assert!(message.to_lowercase().contains("retry"), "message: {message}");
+    assert!(!message.contains("SECRET_REINDEX_TEXT"));
+    let (_, cursor_after_error, _, _, _) = reindex_state().await?;
+    assert_eq!(cursor_after_error, last_committed_id);
+    assert_eq!(
+        extraction_for(malformed_id).await?.expect("old extraction kept").id,
+        malformed_extraction_before
+    );
+    assert_eq!(pipeline_link_count(malformed_id).await?, malformed_links_before);
+
+    db::table("pipelines")
+        .filter(db::col("id").eq(malformed_id))
+        .update(laravel::db::values! { payload: Some(malformed_payload) })
+        .await?;
+    app.patch(format!("/admin/knowledge-vault/reindexes/{run_id}"))
+        .acting_as(&admin)
+        .json(json!({"after_id": cursor_after_error}))
+        .await
+        .assert_redirect();
+    let (_, current_cursor, _, _, _) = reindex_state().await?;
+    assert_eq!(current_cursor, pipelines[148].id);
+
+    // Replaying an older cursor cannot advance or overwrite newer progress.
+    app.patch(format!("/admin/knowledge-vault/reindexes/{run_id}"))
+        .acting_as(&admin)
+        .json(json!({"after_id": cursor_after_error}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["after_id"]);
+    assert_eq!(reindex_state().await?.1, current_cursor);
+
+    // A review submitted between requests follows the subject through later replacement.
+    resolve_vault_decision(&app, &admin, subject.id, pipelines[150].id, "excluded").await?;
+    let reviewed_decision = link(&pipelines[150], subject.id)
+        .await?
+        .expect("reviewed link")
+        .join
+        .decision
+        .clone();
+    assert_eq!(reviewed_decision.as_deref(), Some("excluded"));
+
+    // Replacing the scan drops the old extraction; reindex reads the current scan.
+    let replaced = &pipelines[151];
+    let replaced_id = replaced.id;
+    let old_scan = Scan::first_where(Scan::pipeline_id.eq(replaced_id))
+        .await?
+        .expect("old scan");
+    old_scan.delete().await?;
+    assert!(extraction_for(replaced_id).await?.is_none());
+    let new_scan = new_test_scan(
+        replaced,
+        vec![RequirementMatch {
+            requirement: "OpenTofu".into(),
+            importance: Importance::Critical,
+            matched: Match::Strong,
+            evidence: "OpenTofu is a plus.".into(),
+        }],
+        4.5,
+        Decision::Apply,
+    )
+    .await?;
+    let new_scan_id = new_scan.id;
+
+    // Editing matching rules invalidates the active run and offers a restart.
+    save_vault_subject(&app, &admin, &subject, &["Race Term"], false).await?;
+    let current_revision = archive_catalog_revision().await?;
+    let stale_error = knowledge_actions::reindex_batch(run_id, current_cursor)
+        .await
+        .unwrap_err();
+    assert_eq!(stale_error.status().as_u16(), 422);
+    assert_eq!(reindex_state().await?.1, current_cursor);
+    app.patch(format!("/admin/knowledge-vault/reindexes/{run_id}"))
+        .acting_as(&admin)
+        .json(json!({"after_id": current_cursor}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert_eq!(reindex_state().await?.1, current_cursor);
+    let settings = app
+        .get("/admin/knowledge-vault/settings?section=categories")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let stale = settings.page().props["reindex"]["stale"].as_bool().unwrap_or(false);
+    assert!(stale);
+
+    knowledge_actions::start_reindex(current_revision).await?;
+    let (restarted_run, restarted_after, restarted_through, restarted_revision, _) = reindex_state().await?;
+    assert!(restarted_run > run_id);
+    assert_eq!(restarted_after, 0);
+    assert_eq!(restarted_through, Some(pipelines[154].id));
+    assert_eq!(restarted_revision, Some(current_revision));
+    assert_eq!(finish_reindex_run(restarted_run).await?, 155);
+
+    let later_link = link(&pipelines[150], subject.id).await?.expect("later link");
+    let decision = later_link.join.decision.as_deref();
+    assert_eq!(decision, Some("excluded"));
+    let replaced_extraction = extraction_for(replaced_id).await?.expect("replaced scan extraction");
+    assert_eq!(replaced_extraction.scan_id, new_scan_id);
+    let open_tofu = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("OpenTofu"))
+        .await?
+        .expect("OpenTofu suggestion");
+    let replaced_pipeline = Pipeline::find_or_fail(replaced_id).await?;
+    let scan_link = link(&replaced_pipeline, open_tofu.id)
+        .await?
+        .expect("link from replaced scan hints");
+    assert_eq!(scan_link.join.intent, "preferred");
+    let updated_rule = link(&pipelines[0], subject.id).await?.expect("rule link");
+    assert_eq!(updated_rule.join.intent, "required");
+    http.assert_sent_count(0);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
 async fn pending_topic_count() -> laravel::Result<usize> {
     Ok(KnowledgeTopic::query()
         .filter(KnowledgeTopic::status.eq(TopicStatus::Pending))
@@ -6629,6 +7224,7 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
             .is_none()
     );
 
+    let reindex_state_before_unauthorized = reindex_state().await?;
     app.patch(&suggestion_url)
         .form([("action", "accept")])
         .await
@@ -6639,6 +7235,14 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
         .assert_redirect_to("/admin/login");
     app.post("/admin/knowledge-vault/indexes")
         .form(std::collections::HashMap::<String, String>::new())
+        .await
+        .assert_redirect_to("/admin/login");
+    app.post("/admin/knowledge-vault/reindexes")
+        .form([("revision", "1")])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.patch("/admin/knowledge-vault/reindexes/1")
+        .form([("after_id", "0")])
         .await
         .assert_redirect_to("/admin/login");
 
@@ -6655,6 +7259,16 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
     app.post("/admin/knowledge-vault/indexes")
         .acting_as(&member)
         .form(std::collections::HashMap::<String, String>::new())
+        .await
+        .assert_status(404);
+    app.post("/admin/knowledge-vault/reindexes")
+        .acting_as(&member)
+        .json(json!({"revision": 1}))
+        .await
+        .assert_status(404);
+    app.patch("/admin/knowledge-vault/reindexes/1")
+        .acting_as(&member)
+        .json(json!({"after_id": 0}))
         .await
         .assert_status(404);
 
@@ -6677,6 +7291,19 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
         .form(std::collections::HashMap::<String, String>::new())
         .await
         .assert_status(404);
+    disabled
+        .post("/admin/knowledge-vault/reindexes")
+        .acting_as(&admin)
+        .json(json!({"revision": 1}))
+        .await
+        .assert_status(404);
+    disabled
+        .patch("/admin/knowledge-vault/reindexes/1")
+        .acting_as(&admin)
+        .json(json!({"after_id": 0}))
+        .await
+        .assert_status(404);
+    assert_eq!(reindex_state().await?, reindex_state_before_unauthorized);
 
     app.patch(&suggestion_url)
         .acting_as(&admin)
@@ -6727,6 +7354,57 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
         .await
         .assert_redirect()
         .assert_session_has("status", "Indexed 0 saved jobs.");
+
+    let reindex_before_admin = reindex_state().await?;
+    app.post("/admin/knowledge-vault/reindexes")
+        .acting_as(&admin)
+        .json(json!({"unexpected": true}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["unexpected"]);
+    app.post("/admin/knowledge-vault/reindexes")
+        .acting_as(&admin)
+        .json(json!({"revision": reindex_before_admin.4 - 1}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.patch("/admin/knowledge-vault/reindexes/999")
+        .acting_as(&admin)
+        .json(json!({"after_id": 0}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["after_id"]);
+    assert_eq!(reindex_state().await?, reindex_before_admin);
+    let reindex_revision = reindex_before_admin.4;
+    app.post("/admin/knowledge-vault/reindexes")
+        .acting_as(&admin)
+        .json(json!({"revision": reindex_revision}))
+        .await
+        .assert_redirect();
+    let (reindex_run, reindex_after, reindex_through, reindex_run_revision, reindex_revision_after) =
+        reindex_state().await?;
+    assert_eq!(reindex_after, 0);
+    assert_eq!(reindex_through, Some(go_pipeline.id));
+    assert_eq!(reindex_run_revision, Some(reindex_revision));
+    assert_eq!(reindex_revision_after, reindex_revision);
+    app.patch(format!("/admin/knowledge-vault/reindexes/{reindex_run}"))
+        .acting_as(&admin)
+        .json(json!({"after_id": 0}))
+        .await
+        .assert_redirect();
+    let reindex_after_admin = reindex_state().await?;
+    assert_eq!(reindex_after_admin.1, reindex_through.unwrap());
+    assert_eq!(
+        link(&go_pipeline, go_id).await?.unwrap().join.decision.as_deref(),
+        Some("excluded")
+    );
+    app.patch(format!("/admin/knowledge-vault/reindexes/{reindex_run}"))
+        .acting_as(&admin)
+        .json(json!({"after_id": 0}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["after_id"]);
+    assert_eq!(reindex_state().await?, reindex_after_admin);
 
     let settings = app
         .get(settings_url)

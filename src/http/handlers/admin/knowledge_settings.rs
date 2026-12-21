@@ -29,6 +29,7 @@ pub async fn index(
             subject_targets => page.subject_targets,
             archive => page.archive,
             archive_pagination => page.archive_pagination,
+            reindex => page.reindex,
         },
     ))
 }

@@ -18,6 +18,38 @@ use crate::services::knowledge::{
 
 const INDEX_BATCH_LIMIT: u64 = 100;
 
+#[derive(db::FromRow)]
+struct CatalogStateRow {
+    revision: i64,
+    run_id: i64,
+    after_id: i64,
+    through_id: Option<i64>,
+    run_revision: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReindexStatus {
+    pub run_id: i64,
+    pub after_id: i64,
+    pub through_id: Option<i64>,
+    pub remaining: u64,
+    pub stale: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ReindexGuard {
+    run_id: i64,
+    after_id: i64,
+    through_id: i64,
+    catalog_revision: i64,
+}
+
+#[derive(Clone, Copy)]
+enum IndexMode {
+    Missing,
+    Reindex(ReindexGuard),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Review<'a> {
     Accept(Option<&'a str>),
@@ -203,11 +235,177 @@ pub async fn index_batch() -> laravel::Result<usize> {
     let ids = eligible_for_indexing(INDEX_BATCH_LIMIT).await?;
     let mut indexed = 0;
     for pipeline_id in ids {
-        if index_saved_job(&catalog, pipeline_id).await? {
+        if index_saved_job(&catalog, pipeline_id, IndexMode::Missing).await? {
             indexed += 1;
         }
     }
     Ok(indexed)
+}
+
+async fn load_catalog_state() -> laravel::Result<CatalogStateRow> {
+    db::table("knowledge_catalog_state")
+        .select(["revision", "run_id", "after_id", "through_id", "run_revision"])
+        .filter(db::col("id").eq(1))
+        .first::<CatalogStateRow>()
+        .await?
+        .ok_or_else(|| laravel::Error::new(500, std::io::Error::other("knowledge catalog state is missing")))
+}
+
+fn reindex_cursor_stale() -> laravel::Error {
+    invalid("after_id", "This reindex progress is out of date. Reload and continue.")
+}
+
+fn reindex_revision_stale() -> laravel::Error {
+    invalid(
+        "revision",
+        "The catalog changed. Restart reindexing against the new revision.",
+    )
+}
+
+pub(crate) async fn reindex_status() -> laravel::Result<ReindexStatus> {
+    if !crate::services::knowledge::enabled()? {
+        return Ok(ReindexStatus {
+            run_id: 0,
+            after_id: 0,
+            through_id: None,
+            remaining: 0,
+            stale: false,
+        });
+    }
+    let state = load_catalog_state().await?;
+    let has_range = state.through_id.is_some_and(|through| state.after_id < through);
+    let remaining = match state.through_id {
+        Some(through) if has_range => reindex_pipelines_between(state.after_id, through).count().await?,
+        _ => 0,
+    };
+    let active = has_range && remaining > 0;
+    Ok(ReindexStatus {
+        run_id: state.run_id,
+        after_id: state.after_id,
+        through_id: state.through_id,
+        remaining,
+        stale: active && state.run_revision != Some(state.revision),
+    })
+}
+
+pub async fn start_reindex(revision: i64) -> laravel::Result<()> {
+    if !crate::services::knowledge::enabled()? {
+        return Ok(());
+    }
+    db::transaction_with_attempts(3, async move |_| {
+        let state = load_catalog_state().await?;
+        if state.revision != revision {
+            return Err(invalid("revision", "The catalog changed. Refresh and try again."));
+        }
+        let active = match state.through_id {
+            Some(through) if state.after_id < through => {
+                reindex_pipelines_between(state.after_id, through).exists().await?
+            }
+            _ => false,
+        };
+        if active && state.run_revision == Some(revision) {
+            return Err(invalid(
+                "revision",
+                "A reindex is already in progress. Resume it from Vault Settings.",
+            ));
+        }
+        let through_id: Option<i64> = evaluated_pipelines()
+            .order_by(db::col("pipelines.id").desc())
+            .limit(1)
+            .pluck(Pipeline::id)
+            .await?
+            .into_iter()
+            .next();
+        let next_run_id = state.run_id + 1;
+        let updated = db::table("knowledge_catalog_state")
+            .filter(db::col("id").eq(1))
+            .filter(db::col("revision").eq(revision))
+            .filter(db::col("run_id").eq(state.run_id))
+            .filter(db::col("after_id").eq(state.after_id))
+            .update(values! {
+                run_id: next_run_id,
+                after_id: 0,
+                through_id: through_id,
+                run_revision: Some(revision),
+            })
+            .await?;
+        if updated != 1 {
+            return Err(invalid("revision", "The catalog changed. Refresh and try again."));
+        }
+        Ok(())
+    })
+    .await
+}
+
+pub async fn reindex_batch(run_id: i64, after_id: i64) -> laravel::Result<usize> {
+    if !crate::services::knowledge::enabled()? {
+        return Ok(0);
+    }
+    let state = load_catalog_state().await?;
+    if state.run_id != run_id || state.after_id != after_id {
+        return Err(reindex_cursor_stale());
+    }
+    let Some(through_id) = state.through_id else {
+        return Ok(0);
+    };
+    if after_id >= through_id {
+        return Ok(0);
+    }
+    if state.run_revision != Some(state.revision) {
+        return Err(reindex_revision_stale());
+    }
+    let catalog = Catalog::load().await?;
+    if catalog.revision() != state.revision {
+        return Err(reindex_revision_stale());
+    }
+    let ids: Vec<i64> = reindex_pipelines_between(after_id, through_id)
+        .order_by(db::col("pipelines.id").asc())
+        .limit(INDEX_BATCH_LIMIT)
+        .pluck(Pipeline::id)
+        .await?;
+    if ids.is_empty() {
+        finish_reindex(run_id, after_id, through_id, state.revision).await?;
+        return Ok(0);
+    }
+    let mut indexed = 0;
+    let mut cursor = after_id;
+    for pipeline_id in ids {
+        let guard = ReindexGuard {
+            run_id,
+            after_id: cursor,
+            through_id,
+            catalog_revision: state.revision,
+        };
+        if index_saved_job(&catalog, pipeline_id, IndexMode::Reindex(guard)).await? {
+            indexed += 1;
+        }
+        cursor = pipeline_id;
+    }
+    if !reindex_pipelines_between(cursor, through_id).exists().await? {
+        finish_reindex(run_id, cursor, through_id, state.revision).await?;
+    }
+    Ok(indexed)
+}
+
+async fn finish_reindex(
+    run_id: i64,
+    expected_after: i64,
+    through_id: i64,
+    catalog_revision: i64,
+) -> laravel::Result<()> {
+    let updated = db::table("knowledge_catalog_state")
+        .filter(db::col("id").eq(1))
+        .filter(db::col("run_id").eq(run_id))
+        .filter(db::col("after_id").eq(expected_after))
+        .filter(db::col("through_id").eq(through_id))
+        .filter(db::col("revision").eq(catalog_revision))
+        .filter(db::col("run_revision").eq(catalog_revision))
+        .update(values! { after_id: through_id })
+        .await?;
+    if updated != 1 {
+        return Err(reindex_cursor_stale());
+    }
+    Ok(())
 }
 
 pub async fn review(topic_id: i64, decision: Review<'_>) -> laravel::Result<()> {
@@ -470,18 +668,27 @@ pub async fn resolve(topic_id: i64, pipeline_id: i64, extraction_id: i64, decisi
     .await
 }
 
-pub(crate) fn indexable_pipelines() -> db::Builder<Pipeline> {
+pub(crate) fn evaluated_pipelines() -> db::Builder<Pipeline> {
     let scan = db::table("scans")
         .select(["id"])
         .filter(db::col("scans.pipeline_id").eq(db::col("pipelines.id")));
+    Pipeline::query()
+        .filter(Pipeline::status.eq(PipelineStatus::Evaluated))
+        .filter(db::exists(scan))
+}
+
+pub(crate) fn indexable_pipelines() -> db::Builder<Pipeline> {
     let extraction = db::table("knowledge_extractions")
         .select(["id"])
         .filter(db::col("knowledge_extractions.pipeline_id").eq(db::col("pipelines.id")))
         .filter(db::col("knowledge_extractions.contract").eq(EXTRACTION_CONTRACT));
-    Pipeline::query()
-        .filter(Pipeline::status.eq(PipelineStatus::Evaluated))
-        .filter(db::exists(scan))
-        .filter(!db::exists(extraction))
+    evaluated_pipelines().filter(!db::exists(extraction))
+}
+
+fn reindex_pipelines_between(after_id: i64, through_id: i64) -> db::Builder<Pipeline> {
+    evaluated_pipelines()
+        .filter(db::col("pipelines.id").gt(after_id))
+        .filter(db::col("pipelines.id").le(through_id))
 }
 
 async fn eligible_for_indexing(limit: u64) -> laravel::Result<Vec<i64>> {
@@ -492,21 +699,71 @@ async fn eligible_for_indexing(limit: u64) -> laravel::Result<Vec<i64>> {
         .await
 }
 
-async fn index_saved_job(catalog: &Catalog, pipeline_id: i64) -> laravel::Result<bool> {
+async fn check_reindex_guard(guard: ReindexGuard, pipeline_id: i64) -> laravel::Result<()> {
+    let state = load_catalog_state().await?;
+    if state.revision != guard.catalog_revision || state.run_revision != Some(guard.catalog_revision) {
+        return Err(reindex_revision_stale());
+    }
+    if state.run_id != guard.run_id
+        || state.after_id != guard.after_id
+        || state.through_id != Some(guard.through_id)
+        || pipeline_id <= guard.after_id
+        || pipeline_id > guard.through_id
+    {
+        return Err(reindex_cursor_stale());
+    }
+    Ok(())
+}
+
+async fn advance_reindex_cursor(guard: ReindexGuard, pipeline_id: i64) -> laravel::Result<()> {
+    let updated = db::table("knowledge_catalog_state")
+        .filter(db::col("id").eq(1))
+        .filter(db::col("run_id").eq(guard.run_id))
+        .filter(db::col("after_id").eq(guard.after_id))
+        .filter(db::col("through_id").eq(guard.through_id))
+        .filter(db::col("revision").eq(guard.catalog_revision))
+        .filter(db::col("run_revision").eq(guard.catalog_revision))
+        .update(values! { after_id: pipeline_id })
+        .await?;
+    if updated != 1 {
+        return Err(reindex_cursor_stale());
+    }
+    Ok(())
+}
+
+async fn index_saved_job(catalog: &Catalog, pipeline_id: i64, mode: IndexMode) -> laravel::Result<bool> {
+    let reindex_request = matches!(mode, IndexMode::Reindex(_));
     let result = db::transaction(async |_| {
+        let guard = match mode {
+            IndexMode::Missing => None,
+            IndexMode::Reindex(guard) => {
+                check_reindex_guard(guard, pipeline_id).await?;
+                Some(guard)
+            }
+        };
         let Some(pipeline) = Pipeline::find(pipeline_id).await? else {
+            if let Some(guard) = guard {
+                advance_reindex_cursor(guard, pipeline_id).await?;
+            }
             return Ok(false);
         };
         if pipeline.status != PipelineStatus::Evaluated {
+            if let Some(guard) = guard {
+                advance_reindex_cursor(guard, pipeline_id).await?;
+            }
             return Ok(false);
         }
         let Some(scan) = Scan::first_where(Scan::pipeline_id.eq(pipeline_id)).await? else {
+            if let Some(guard) = guard {
+                advance_reindex_cursor(guard, pipeline_id).await?;
+            }
             return Ok(false);
         };
         let existing = KnowledgeExtraction::first_where(KnowledgeExtraction::pipeline_id.eq(pipeline_id)).await?;
-        if existing
-            .as_ref()
-            .is_some_and(|extraction| extraction.contract == EXTRACTION_CONTRACT)
+        if guard.is_none()
+            && existing
+                .as_ref()
+                .is_some_and(|extraction| extraction.contract == EXTRACTION_CONTRACT)
         {
             return Ok(false);
         }
@@ -527,6 +784,9 @@ async fn index_saved_job(catalog: &Catalog, pipeline_id: i64) -> laravel::Result
             let anchors = local_anchors(&scan, &job);
             replace_local(catalog, &pipeline, &scan, &job, &anchors, false).await?;
         }
+        if let Some(guard) = guard {
+            advance_reindex_cursor(guard, pipeline_id).await?;
+        }
         Ok(true)
     })
     .await;
@@ -534,6 +794,9 @@ async fn index_saved_job(catalog: &Catalog, pipeline_id: i64) -> laravel::Result
     match result {
         Ok(indexed) => Ok(indexed),
         Err(error) => {
+            if reindex_request && error.status().as_u16() == 422 {
+                return Err(error);
+            }
             tracing::warn!(
                 pipeline_id,
                 status = error.status().as_u16(),

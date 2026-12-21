@@ -151,3 +151,17 @@ pub struct ResolveKnowledgeMatch {
 #[validate(authenticated)]
 #[serde(deny_unknown_fields)]
 pub struct IndexSavedJobs {}
+
+#[laravel::input]
+#[validate(authenticated)]
+#[serde(deny_unknown_fields)]
+pub struct StartKnowledgeReindex {
+    pub revision: i64,
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+#[serde(deny_unknown_fields)]
+pub struct AdvanceKnowledgeReindex {
+    pub after_id: i64,
+}

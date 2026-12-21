@@ -720,6 +720,14 @@ export interface SettingsArchiveRow {
     impact: ArchiveImpact;
 }
 
+export interface SettingsReindex {
+    run_id: number;
+    after_id: number;
+    through_id: number | null;
+    remaining: number;
+    stale: boolean;
+}
+
 export interface SettingsPage {
     filters: KnowledgeFilters;
     pending_count: number;
@@ -734,6 +742,7 @@ export interface SettingsPage {
     subject_targets: SettingsSubjectTarget[];
     archive: SettingsArchiveRow[];
     archive_pagination: Pagination;
+    reindex: SettingsReindex;
 }
 
 export type KnowledgePageProps = IndexPage;
