@@ -336,6 +336,10 @@ function statusLabel(row: SettingsSubjectRow): string {
     return `${row.status.charAt(0).toUpperCase()}${row.status.slice(1)}`;
 }
 
+export function reclaimFormKey(rowId: number, revision: number): string {
+    return `reclaim-${rowId}-${revision}`;
+}
+
 function DismissedReclaimForm({
     row,
     targets,
@@ -505,7 +509,12 @@ export function SubjectSettings({
                                 </Link>
                             )}
                             {row.status === 'dismissed' && (
-                                <DismissedReclaimForm row={row} targets={targets} revision={revision} />
+                                <DismissedReclaimForm
+                                    key={reclaimFormKey(row.id, revision)}
+                                    row={row}
+                                    targets={targets}
+                                    revision={revision}
+                                />
                             )}
                             {row.archived && (
                                 <p className="mt-2 text-sm leading-5 text-muted-foreground">

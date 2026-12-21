@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import type { SettingsCategoryRow, SettingsSubjectRow } from '@/types';
 
-import { CategorySettings, SubjectEditor, SubjectSettings } from './Settings';
+import { CategorySettings, reclaimFormKey, SubjectEditor, SubjectSettings } from './Settings';
 
 function category(overrides: Partial<SettingsCategoryRow>): SettingsCategoryRow {
     return {
@@ -99,6 +99,12 @@ describe('Knowledge Settings', () => {
         expect(html).toContain('Dismissed');
         expect(html).toContain('Reclaim');
         expect(html).toContain('fresh matching');
+    });
+
+    it('remounts dismissed reclaim forms when the catalog revision changes', () => {
+        expect(reclaimFormKey(9, 4)).toBe('reclaim-9-4');
+        expect(reclaimFormKey(9, 5)).not.toBe(reclaimFormKey(9, 4));
+        expect(reclaimFormKey(10, 5)).not.toBe(reclaimFormKey(9, 5));
     });
 });
 
