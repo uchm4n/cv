@@ -289,7 +289,6 @@
         display: grid;
         grid-template-columns: minmax(0, 1fr);
         gap: 1rem;
-        align-items: start;
         min-width: 0;
     }
 
@@ -304,6 +303,7 @@
     .knowledge-vault .vault-subjects,
     .knowledge-vault .vault-chapters {
         display: none;
+        align-self: stretch;
     }
 
     .knowledge-vault .vault-menu-scroll {
