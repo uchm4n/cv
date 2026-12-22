@@ -44,17 +44,14 @@ platform, including the macOS “Open Anyway” and terminal options.
 
 ## What CV does
 
-- Keep your CV in one place
-
-- Scan job listing sites on a schedule
-
-- See which jobs are worth your time
-
-- Tailor your CV and cover letter for a job
-
-- Let AI fill out the application. It always stops before the final Submit button
-
-- Track everything, privately
+- Manage multiple CVs, choose one for your public profile, and download PDF copies.
+- Group job sites and set a scan schedule for each group.
+- Get an AI match score for each job and see where your experience fits or falls short.
+- See which skills employers ask for most and read the exact wording in saved job descriptions.
+- Build a personal handbook in the **Knowledge Vault**. Organize it by skill and write chapters yourself or with AI.
+- Tailor your CV and cover letter to each role.
+- Let AI fill out application forms in Chrome. It always stops before **Submit** so you can review the answers.
+- Track where you’ve applied and back up your workspace on your own computer.
 
 ## Why it's useful
 
