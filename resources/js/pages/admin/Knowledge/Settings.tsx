@@ -526,7 +526,10 @@ function CreateCategoryForm({ revision }: { revision: number }) {
         if (form.processing) {
             return;
         }
-        form.post('/admin/knowledge-vault/categories', { preserveScroll: true });
+        form.post('/admin/knowledge-vault/categories', {
+            preserveScroll: true,
+            onSuccess: () => form.reset('name', 'make_fallback'),
+        });
     }
 
     const nameError = messageFor(form.errors, 'name');

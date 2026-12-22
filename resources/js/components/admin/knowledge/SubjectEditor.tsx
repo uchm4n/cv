@@ -156,7 +156,22 @@ export function SubjectEditor({
         if (mode === 'edit' && subject) {
             form.patch(`/admin/knowledge-vault/subjects/${subject.id}`, { preserveScroll: true });
         } else {
-            form.post('/admin/knowledge-vault/subjects', { preserveScroll: true });
+            form.post('/admin/knowledge-vault/subjects', {
+                preserveScroll: true,
+                onSuccess: () => {
+                    if (mode === 'create') {
+                        form.reset(
+                            'name',
+                            'category_id',
+                            'aliases',
+                            'keep_old_name',
+                            'recognize_versions',
+                            'case_sensitive',
+                            'require_review',
+                        );
+                    }
+                },
+            });
         }
     }
 
