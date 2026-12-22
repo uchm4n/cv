@@ -20,20 +20,32 @@ pub fn user_prompt(cv: &Cv, pipeline: &Pipeline, scan: &Scan) -> String {
 pub async fn generate(ai: &AiClient, cv: &Cv, pipeline: &Pipeline, scan: &Scan) -> Result<CoverLetterContent, AiError> {
     let deadline = tokio::time::Instant::now() + AI_TIMEOUT;
     let mut system = system_prompt();
-    let mut result = ai.generate(&system, user_prompt(cv, pipeline, scan)).await;
-    if ai.provider() == AiProvider::DeepSeek && matches!(result, Err(AiError::InvalidResponse(_))) {
+    let mut result = ai
+        .generate(&system, user_prompt(cv, pipeline, scan))
+        .await
+        .map(sanitize);
+    let invalid = match &result {
+        Ok(content) => is_empty(content),
+        Err(error) => matches!(error, AiError::InvalidResponse(_)),
+    };
+    if ai.provider() == AiProvider::DeepSeek && invalid {
         system.push_str(
-            "\nThe previous response was invalid. Return all five fields, with highlights and body as arrays of strings.",
+            "\nWrite a nonempty letter. Include all five fields, with highlights and body as arrays of strings.",
         );
         result = tokio::time::timeout_at(deadline, ai.generate_once(&system, user_prompt(cv, pipeline, scan)))
             .await
-            .map_err(|_| AiError::Request("timed out".into()))?;
+            .map_err(|_| AiError::Request("timed out".into()))?
+            .map(sanitize);
     }
 
     result.map_err(|error| match error {
         AiError::InvalidResponse(reason) => AiError::InvalidResponse(format!("cover letter ({reason})")),
         other => other,
     })
+}
+
+pub(crate) fn is_empty(content: &CoverLetterContent) -> bool {
+    content.opening.is_empty() && content.body.is_empty() && content.closing.is_empty()
 }
 
 pub fn sanitize(content: CoverLetterContent) -> CoverLetterContent {

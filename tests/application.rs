@@ -2992,6 +2992,9 @@ fn letter_app(provider: &str, base_url: &str, apply_dir: &std::path::Path) -> Ap
         .create()
 }
 
+const EMPTY_LETTER: &str =
+    r#"{"greeting":"Hello","opening":" ","highlights":[],"body":["<script>private draft</script>"],"closing":""}"#;
+
 #[laravel::test]
 async fn apply_retries_only_invalid_deepseek_letters_and_reuses_the_saved_result() -> laravel::Result<()> {
     use app::services::application::documents::ensure_cover_letter;
@@ -3001,7 +3004,12 @@ async fn apply_retries_only_invalid_deepseek_letters_and_reuses_the_saved_result
         "body": ["One paragraph."], "closing": "Thank you."
     })
     .to_string();
-    for (first_reply, attempts) in [(valid.as_str(), 1), ("   ", 2), (r#"{"body":"private draft"}"#, 2)] {
+    for (first_reply, attempts) in [
+        (valid.as_str(), 1),
+        ("   ", 2),
+        (r#"{"body":"private draft"}"#, 2),
+        (EMPTY_LETTER, 2),
+    ] {
         let (base_url, requests) = serve_responses(vec![
             (200, "application/json", chat_completion_body(first_reply)),
             (200, "application/json", chat_completion_body(&valid)),
@@ -3037,9 +3045,13 @@ async fn apply_retries_only_invalid_deepseek_letters_and_reuses_the_saved_result
 async fn apply_limits_invalid_letter_retries_to_deepseek_and_saves_nothing() -> laravel::Result<()> {
     use app::services::application::documents::ensure_cover_letter;
 
-    for (provider, attempts) in [("deepseek", 2), ("custom", 1)] {
-        let invalid = chat_completion_body(r#"{"body":"private draft"}"#);
-        let (base_url, requests) = serve_responses(vec![(200, "application/json", invalid); 2]);
+    let invalid = r#"{"body":"private draft"}"#;
+    for (provider, reply, attempts) in [
+        ("deepseek", invalid, 2),
+        ("deepseek", EMPTY_LETTER, 2),
+        ("custom", invalid, 1),
+    ] {
+        let (base_url, requests) = serve_responses(vec![(200, "application/json", chat_completion_body(reply)); 2]);
         let dir = tempfile::tempdir()?;
         let app = letter_app(provider, &base_url, dir.path());
         app.scope(async || -> laravel::Result<()> {
@@ -3054,6 +3066,28 @@ async fn apply_limits_invalid_letter_retries_to_deepseek_and_saves_nothing() -> 
         .await?;
     }
     Ok(())
+}
+
+#[laravel::test]
+async fn a_rate_limited_cover_letter_retry_stops_without_another_request() -> laravel::Result<()> {
+    use app::services::application::documents::ensure_cover_letter;
+
+    let (base_url, requests) = serve_responses(vec![
+        (200, "application/json", chat_completion_body(" ")),
+        (429, "application/json", r#"{"error":"private draft"}"#.into()),
+    ]);
+    let dir = tempfile::tempdir()?;
+    let app = letter_app("deepseek", &base_url, dir.path());
+    app.scope(async || -> laravel::Result<()> {
+        let job = evaluated_pipeline("https://example.com/jobs/rate-limited-letter").await?;
+        let error = ensure_cover_letter(&job, base_cv().await?.id).await.unwrap_err();
+        assert_eq!(requests.try_iter().count(), 2);
+        assert!(error.to_string().contains("429"), "{error}");
+        assert!(!error.to_string().contains("private draft"));
+        app.assert_database_count("cover_letters", 0).await;
+        Ok(())
+    })
+    .await
 }
 
 #[laravel::test]
