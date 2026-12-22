@@ -28,6 +28,22 @@ fn test_listener() -> std::net::TcpListener {
     }
 }
 
+pub fn chat_completion_body(content: &str) -> String {
+    serde_json::json!({
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "test-model",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": content },
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+    })
+    .to_string()
+}
+
 pub fn serve_ok(body: String) -> (String, Receiver<CapturedRequest>) {
     serve_json(200, body)
 }

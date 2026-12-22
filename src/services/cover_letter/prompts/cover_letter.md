@@ -16,7 +16,9 @@ The candidate CV and the scan evaluation are the only evidence about the candida
 
 ## Shape
 
-Return these fields in this order:
+Return all five fields in this order. `highlights` and `body` are arrays of strings, even for one item. Use `[]` for no highlights. Example JSON structure:
+
+{"greeting":"Dear Hiring Team,","opening":"Opening paragraph.","highlights":[],"body":["One paragraph."],"closing":"Closing paragraph."}
 
 - `greeting`: "Dear Hiring Team," unless the company name is known, then "Dear <Company> team,". Never invent a person's name.
 - `opening`: one short paragraph, 2–3 sentences. Name the role and lead with the strongest concrete evidence from the CV for this job. Do not open with "I am writing to apply".

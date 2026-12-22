@@ -1,5 +1,6 @@
+use crate::config::services::AiProvider;
 use crate::models::{CoverLetterContent, Cv, Pipeline, Scan};
-use crate::services::job_scan::ai::{AiClient, AiError};
+use crate::services::ai::{AI_TIMEOUT, AiClient, AiError};
 use crate::support::rich_text::sanitize_rich_text;
 
 pub const SYSTEM_PROMPT: &str = include_str!("prompts/cover_letter.md");
@@ -17,8 +18,22 @@ pub fn user_prompt(cv: &Cv, pipeline: &Pipeline, scan: &Scan) -> String {
 }
 
 pub async fn generate(ai: &AiClient, cv: &Cv, pipeline: &Pipeline, scan: &Scan) -> Result<CoverLetterContent, AiError> {
-    ai.generate(system_prompt().as_str(), user_prompt(cv, pipeline, scan))
-        .await
+    let deadline = tokio::time::Instant::now() + AI_TIMEOUT;
+    let mut system = system_prompt();
+    let mut result = ai.generate(&system, user_prompt(cv, pipeline, scan)).await;
+    if ai.provider() == AiProvider::DeepSeek && matches!(result, Err(AiError::InvalidResponse(_))) {
+        system.push_str(
+            "\nThe previous response was invalid. Return all five fields, with highlights and body as arrays of strings.",
+        );
+        result = tokio::time::timeout_at(deadline, ai.generate_once(&system, user_prompt(cv, pipeline, scan)))
+            .await
+            .map_err(|_| AiError::Request("timed out".into()))?;
+    }
+
+    result.map_err(|error| match error {
+        AiError::InvalidResponse(reason) => AiError::InvalidResponse(format!("cover letter ({reason})")),
+        other => other,
+    })
 }
 
 pub fn sanitize(content: CoverLetterContent) -> CoverLetterContent {

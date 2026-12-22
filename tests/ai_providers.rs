@@ -18,7 +18,7 @@ use url::Url;
 mod support;
 
 use support::ai_http::{
-    CapturedRequest, serve_hang, serve_json, serve_ok, serve_redirect, serve_responses,
+    CapturedRequest, chat_completion_body, serve_hang, serve_json, serve_ok, serve_redirect, serve_responses,
     serve_responses_with_retry_after, serve_sse_sequence,
 };
 
@@ -453,22 +453,6 @@ fn anthropic_body(content: &str) -> String {
             "server_tool_use": { "web_search_requests": 0 },
             "service_tier": "standard"
         }
-    })
-    .to_string()
-}
-
-fn chat_completion_body(content: &str) -> String {
-    json!({
-        "id": "chatcmpl-test",
-        "object": "chat.completion",
-        "created": 0,
-        "model": "test-model",
-        "choices": [{
-            "index": 0,
-            "message": { "role": "assistant", "content": content },
-            "finish_reason": "stop"
-        }],
-        "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
     })
     .to_string()
 }
@@ -1484,8 +1468,34 @@ async fn compatible_presets_use_configured_model(_app: Application) {
             "{provider:?}"
         );
         assert!(!request.headers.contains_key("x-opencode-session"), "{provider:?}");
-        assert!(request.body.get("response_format").is_none(), "{provider:?}");
+        if provider == AiProvider::DeepSeek {
+            assert_eq!(request.body["response_format"], json!({ "type": "json_object" }));
+        } else {
+            assert!(request.body.get("response_format").is_none(), "{provider:?}");
+        }
         assert!(request.body.to_string().contains("page_type"), "{provider:?}");
+    }
+}
+
+#[laravel::test]
+async fn deepseek_single_attempt_classifies_invalid_json_without_exposing_content(_app: Application) {
+    for (content, reason) in [
+        ("", "empty"),
+        ("   ", "empty"),
+        (r#"{"opening":"private"#, "incomplete"),
+        ("private prose", "malformed"),
+        (r#"{"body":"private"}"#, "field"),
+    ] {
+        let (base_url, requests) = serve_responses(vec![(200, "application/json", chat_completion_body(content))]);
+        let ai = AiClient::new(&wire_config(AiProvider::DeepSeek, base_url, "deepseek-flash")).unwrap();
+        let error = ai
+            .generate_once::<app::models::CoverLetterContent>("Write a cover letter", "private prompt".into())
+            .await
+            .unwrap_err();
+        assert_eq!(requests.try_iter().count(), 1);
+        assert!(matches!(error, AiError::InvalidResponse(_)));
+        assert!(error.to_string().contains(reason), "{error}");
+        assert!(!error.to_string().contains("private"));
     }
 }
 
@@ -1917,6 +1927,11 @@ async fn streamed_multiple_tool_rounds_preserve_each_response(_app: Application)
 
     let captured = drain_requests(&requests);
     assert_eq!(captured.len(), 3);
+    assert!(
+        captured
+            .iter()
+            .all(|request| request.body.get("response_format").is_none())
+    );
     let second = captured[1].body["messages"]
         .as_array()
         .expect("second request messages");
