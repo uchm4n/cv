@@ -2,7 +2,10 @@
 
 use std::path::PathBuf;
 
-use app::models::{KnowledgeTopic, TopicStatus, User};
+use app::models::{
+    ChapterKind, ChapterState, KnowledgeCategory, KnowledgeChapter, KnowledgeTopic, KnowledgeTopicAlias, TopicStatus,
+    User,
+};
 use app::standalone::handoff::{Destination, issue_at};
 use laravel::db;
 use laravel::model::create;
@@ -818,24 +821,646 @@ async fn logout_revokes_all_tabs_and_tickets(app: Application) -> laravel::Resul
     Ok(())
 }
 
+fn local_lesson_content(solution: &str) -> app::services::knowledge::handbook::Content {
+    app::services::knowledge::handbook::Content::Lesson(app::services::knowledge::handbook::Lesson {
+        explanation: "Local lesson explanation.".into(),
+        examples: vec![app::services::knowledge::handbook::Example {
+            explanation: "Local example.".into(),
+            code: None,
+        }],
+        exercise: "Local exercise.".into(),
+        solution: solution.into(),
+    })
+}
+
+fn local_lesson_form(
+    topic_id: i64,
+    title: &str,
+    objective: Option<&str>,
+    revision: Option<i64>,
+    solution: &str,
+) -> std::collections::HashMap<String, String> {
+    let mut form = std::collections::HashMap::new();
+    form.insert("topic_id".to_string(), topic_id.to_string());
+    form.insert("title".to_string(), title.to_string());
+    if let Some(objective) = objective {
+        form.insert("objective".to_string(), objective.to_string());
+    }
+    if let Some(revision) = revision {
+        form.insert("revision".to_string(), revision.to_string());
+    }
+    form.insert(
+        "vault_lesson[explanation]".to_string(),
+        "Local explanation.".to_string(),
+    );
+    form.insert(
+        "vault_lesson[examples][0][explanation]".to_string(),
+        "Local example.".to_string(),
+    );
+    form.insert(
+        "vault_lesson[examples][0][code]".to_string(),
+        "    let x = 1;\n".to_string(),
+    );
+    form.insert("vault_lesson[exercise]".to_string(), "Local exercise.".to_string());
+    form.insert("vault_lesson[solution]".to_string(), solution.to_string());
+    form
+}
+
 #[laravel::test(app = local_app)]
 async fn knowledge_review_locked_workspace(app: Application) -> laravel::Result<()> {
     let _owner = owner(false).await?;
+    let infrastructure = KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Infrastructure"))
+        .await?
+        .expect("seeded Infrastructure category");
     let suggestion = create!(KnowledgeTopic {
         name: "Kube",
-        category: "Infrastructure",
+        category_id: infrastructure.id,
         status: TopicStatus::Pending,
     })
     .await?;
     let before_status = suggestion.status;
+    let local_subject = create!(KnowledgeTopic {
+        name: "Local Locked Subject",
+        category_id: infrastructure.id,
+        status: TopicStatus::Accepted,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "local locked subject",
+        topic_id: local_subject.id,
+        spelling: "Local Locked Subject",
+    })
+    .await?;
+    let dismissed = create!(KnowledgeTopic {
+        name: "Local Dismissed",
+        category_id: infrastructure.id,
+        status: TopicStatus::Dismissed,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "local dismissed",
+        topic_id: dismissed.id,
+        spelling: "Local Dismissed",
+    })
+    .await?;
+    let archived_subject = create!(KnowledgeTopic {
+        name: "Local Archived Subject",
+        category_id: infrastructure.id,
+        status: TopicStatus::Accepted,
+        archived_at: Some(laravel::now()),
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "local archived subject",
+        topic_id: archived_subject.id,
+        spelling: "Local Archived Subject",
+    })
+    .await?;
+    let local_lesson = create!(KnowledgeChapter {
+        topic_id: local_subject.id,
+        kind: ChapterKind::Lesson,
+        objective: "Local active lesson",
+        objective_key: app::services::knowledge::key("Local active lesson"),
+        state: ChapterState::Ready,
+        attempt: 1,
+        started_at: None,
+        content: Some(db::Json(local_lesson_content("LOCAL_ACTIVE_CANARY"))),
+        model: Some("test-model".to_string()),
+        generated_at: Some(laravel::now()),
+        title: Some("Local active lesson".to_string()),
+        edited_at: None,
+        archived_at: None,
+    })
+    .await?;
+    let archived_lesson = create!(KnowledgeChapter {
+        topic_id: local_subject.id,
+        kind: ChapterKind::Lesson,
+        objective: "Local archived lesson",
+        objective_key: app::services::knowledge::key("Local archived lesson"),
+        state: ChapterState::Ready,
+        attempt: 1,
+        started_at: None,
+        content: Some(db::Json(local_lesson_content("LOCAL_ARCHIVED_CANARY"))),
+        model: Some("test-model".to_string()),
+        generated_at: Some(laravel::now()),
+        title: Some("Local archived lesson".to_string()),
+        edited_at: None,
+        archived_at: Some(laravel::now()),
+    })
+    .await?;
 
     let entered = redeem(&app, &ticket_for(Destination::Dashboard)).await;
     entered.assert_ok();
+    app.get("/admin/knowledge-vault/settings?section=categories")
+        .with_cookies_from(&entered)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("section", "categories");
+    app.get("/admin/knowledge-vault/settings?section=subjects")
+        .with_cookies_from(&entered)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("section", "subjects");
+    app.get("/admin/knowledge-vault/settings?section=archive")
+        .with_cookies_from(&entered)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("section", "archive");
+
+    let revision: i64 = db::query!("SELECT revision FROM knowledge_catalog_state WHERE id = 1")
+        .scalar()
+        .await?
+        .unwrap_or_default();
+    app.post("/admin/knowledge-vault/categories")
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .json(json!({"name": "Local Empty", "make_fallback": false, "revision": revision}))
+        .await
+        .assert_redirect();
+    let local_category = KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Local Empty"))
+        .await?
+        .expect("local category");
+    let revision = revision + 1;
+
+    let reindex_before: (i64, i64, Option<i64>, Option<i64>, i64) = db::table("knowledge_catalog_state")
+        .filter(db::col("id").eq(1))
+        .select(["run_id", "after_id", "through_id", "run_revision", "revision"])
+        .first()
+        .await?
+        .expect("catalog state");
+    app.post("/admin/knowledge-vault/reindexes")
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_status(403);
+    assert_eq!(
+        db::table("knowledge_catalog_state")
+            .filter(db::col("id").eq(1))
+            .select(["run_id", "after_id", "through_id", "run_revision", "revision"])
+            .first::<(i64, i64, Option<i64>, Option<i64>, i64)>()
+            .await?,
+        Some(reindex_before)
+    );
+    app.patch("/admin/knowledge-vault/reindexes/1")
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({"after_id": 0}))
+        .await
+        .assert_status(403);
+    assert_eq!(
+        db::table("knowledge_catalog_state")
+            .filter(db::col("id").eq(1))
+            .select(["run_id", "after_id", "through_id", "run_revision", "revision"])
+            .first::<(i64, i64, Option<i64>, Option<i64>, i64)>()
+            .await?,
+        Some(reindex_before)
+    );
+    app.post("/admin/knowledge-vault/reindexes")
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_redirect();
+    let reindex_started: (i64, i64, Option<i64>, Option<i64>, i64) = db::table("knowledge_catalog_state")
+        .filter(db::col("id").eq(1))
+        .select(["run_id", "after_id", "through_id", "run_revision", "revision"])
+        .first()
+        .await?
+        .expect("catalog state");
+    let reindex_run = reindex_started.0;
+    assert_eq!(reindex_started.0, reindex_before.0 + 1);
+    assert_eq!(reindex_started.1, 0);
+    assert_eq!(reindex_started.2, None);
+    assert_eq!(reindex_started.3, Some(revision));
+    assert_eq!(reindex_started.4, revision);
+    app.patch(format!("/admin/knowledge-vault/reindexes/{reindex_run}"))
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({"after_id": 0}))
+        .await
+        .assert_status(403);
+    assert_eq!(
+        db::table("knowledge_catalog_state")
+            .filter(db::col("id").eq(1))
+            .select(["run_id", "after_id", "through_id", "run_revision", "revision"])
+            .first::<(i64, i64, Option<i64>, Option<i64>, i64)>()
+            .await?,
+        Some(reindex_started)
+    );
+
+    app.post("/admin/knowledge-vault/categories")
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({"name": "Evil Origin", "make_fallback": false, "revision": revision}))
+        .await
+        .assert_status(403);
+    assert!(
+        KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Evil Origin"))
+            .await?
+            .is_none()
+    );
+    let subject_url = format!("/admin/knowledge-vault/subjects/{}", local_subject.id);
+    let reclaim_url = format!("/admin/knowledge-vault/reclaims/{}", dismissed.id);
+    app.post("/admin/knowledge-vault/subjects")
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({
+            "name": "Evil Subject",
+            "category_id": infrastructure.id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": revision,
+        }))
+        .await
+        .assert_status(403);
+    assert!(
+        KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Evil Subject"))
+            .await?
+            .is_none()
+    );
+    app.patch(&subject_url)
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({
+            "name": "Evil Rename",
+            "category_id": infrastructure.id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": revision,
+        }))
+        .await
+        .assert_status(403);
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(local_subject.id).await?.name,
+        "Local Locked Subject"
+    );
+    app.post(&reclaim_url)
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({"target_id": null, "revision": revision}))
+        .await
+        .assert_status(403);
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(dismissed.id).await?.status,
+        TopicStatus::Dismissed
+    );
+    let archive_subject_url = format!("/admin/knowledge-vault/archives/subject/{}", local_subject.id);
+    let restore_subject_url = format!("/admin/knowledge-vault/archives/subject/{}", archived_subject.id);
+    let archive_chapter_url = format!("/admin/knowledge-vault/archives/chapter/{}", local_lesson.id);
+    let restore_chapter_url = format!("/admin/knowledge-vault/archives/chapter/{}", archived_lesson.id);
+    app.post(&archive_subject_url)
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_status(403);
+    assert!(
+        KnowledgeTopic::find_or_fail(local_subject.id)
+            .await?
+            .archived_at
+            .is_none()
+    );
+    app.patch(&restore_subject_url)
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_status(403);
+    assert!(
+        KnowledgeTopic::find_or_fail(archived_subject.id)
+            .await?
+            .archived_at
+            .is_some()
+    );
+    app.delete(&restore_subject_url)
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({
+            "revision": revision,
+            "confirmed": true,
+            "impact": {"aliases": 1, "links": 0, "relations": 0, "resources": 0, "outlines": 0, "lessons": 0},
+        }))
+        .await
+        .assert_status(403);
+    assert!(KnowledgeTopic::find(archived_subject.id).await?.is_some());
+    app.post(&archive_chapter_url)
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({"revision": 1}))
+        .await
+        .assert_status(403);
+    assert!(
+        KnowledgeChapter::find_or_fail(local_lesson.id)
+            .await?
+            .archived_at
+            .is_none()
+    );
+    app.patch(&restore_chapter_url)
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({"revision": 1}))
+        .await
+        .assert_status(403);
+    assert!(
+        KnowledgeChapter::find_or_fail(archived_lesson.id)
+            .await?
+            .archived_at
+            .is_some()
+    );
+    app.delete(&restore_chapter_url)
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({
+            "revision": 1,
+            "confirmed": true,
+            "impact": {"aliases": 0, "links": 0, "relations": 0, "resources": 0, "outlines": 0, "lessons": 1},
+        }))
+        .await
+        .assert_status(403);
+    assert!(KnowledgeChapter::find(archived_lesson.id).await?.is_some());
+
+    let lesson_create_url = "/admin/knowledge-vault/lessons";
+    let lesson_update_url = format!("/admin/knowledge-vault/lessons/{}", local_lesson.id);
+    let local_lesson_before = KnowledgeChapter::find_or_fail(local_lesson.id).await?;
+    let local_lesson_payload = |title: &str, objective: &str, revision: Option<i64>, solution: &str| {
+        let mut payload = json!({
+            "topic_id": local_subject.id,
+            "title": title,
+            "objective": objective,
+            "vault_lesson": {
+                "explanation": "Local explanation.",
+                "examples": [{"explanation": "Local example.", "code": "    let x = 1;\n"}],
+                "exercise": "Local exercise.",
+                "solution": solution,
+            },
+        });
+        if let Some(revision) = revision {
+            payload["revision"] = json!(revision);
+        }
+        payload
+    };
+    app.post(lesson_create_url)
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(local_lesson_payload(
+            "Local wrong origin",
+            "Local wrong origin objective",
+            None,
+            "WRONG_ORIGIN",
+        ))
+        .await
+        .assert_status(403);
+    app.patch(&lesson_update_url)
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(local_lesson_payload(
+            "Local wrong origin edit",
+            "Local active lesson",
+            Some(local_lesson_before.revision),
+            "WRONG_ORIGIN_EDIT",
+        ))
+        .await
+        .assert_status(403);
+    assert!(
+        KnowledgeChapter::first_where(KnowledgeChapter::objective.eq("Local wrong origin objective"))
+            .await?
+            .is_none()
+    );
+    let local_lesson_after = KnowledgeChapter::find_or_fail(local_lesson.id).await?;
+    assert_eq!(local_lesson_after.title, local_lesson_before.title);
+    assert_eq!(local_lesson_after.authorship, local_lesson_before.authorship);
+    assert_eq!(local_lesson_after.revision, local_lesson_before.revision);
+    assert_eq!(
+        local_lesson_after.content.as_ref().map(|content| content.0.clone()),
+        local_lesson_before.content.as_ref().map(|content| content.0.clone())
+    );
 
     let epoch = current_epoch().await + 1;
     db::query!("UPDATE local_workspaces SET session_epoch = {epoch} WHERE id = 1")
         .update()
         .await?;
+
+    app.get("/admin/knowledge-vault/settings?section=categories")
+        .with_cookies_from(&entered)
+        .await
+        .assert_redirect_to("/admin/login");
+    let revision_value = revision.to_string();
+    app.post("/admin/knowledge-vault/reindexes")
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([("revision", revision_value.as_str())])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert_eq!(
+        db::table("knowledge_catalog_state")
+            .filter(db::col("id").eq(1))
+            .select(["run_id", "after_id", "through_id", "run_revision", "revision"])
+            .first::<(i64, i64, Option<i64>, Option<i64>, i64)>()
+            .await?,
+        Some(reindex_started)
+    );
+    app.patch(format!("/admin/knowledge-vault/reindexes/{reindex_run}"))
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([("after_id", "0")])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert_eq!(
+        db::table("knowledge_catalog_state")
+            .filter(db::col("id").eq(1))
+            .select(["run_id", "after_id", "through_id", "run_revision", "revision"])
+            .first::<(i64, i64, Option<i64>, Option<i64>, i64)>()
+            .await?,
+        Some(reindex_started)
+    );
+    app.post("/admin/knowledge-vault/categories")
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([
+            ("name", "Locked Category"),
+            ("make_fallback", "false"),
+            ("revision", revision_value.as_str()),
+        ])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert!(
+        KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Locked Category"))
+            .await?
+            .is_none()
+    );
+    app.patch(format!("/admin/knowledge-vault/categories/{}", local_category.id))
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([
+            ("name", "Locked Rename"),
+            ("make_fallback", "false"),
+            ("revision", revision_value.as_str()),
+        ])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert_eq!(
+        KnowledgeCategory::find_or_fail(local_category.id).await?.name,
+        "Local Empty"
+    );
+    app.delete(format!("/admin/knowledge-vault/categories/{}", local_category.id))
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([("revision", revision_value.as_str()), ("confirmed", "true")])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert!(KnowledgeCategory::find(local_category.id).await?.is_some());
+    let infrastructure_value = infrastructure.id.to_string();
+    app.post("/admin/knowledge-vault/subjects")
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([
+            ("name", "Locked Subject"),
+            ("category_id", infrastructure_value.as_str()),
+            ("revision", revision_value.as_str()),
+        ])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert!(
+        KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Locked Subject"))
+            .await?
+            .is_none()
+    );
+    app.patch(&subject_url)
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([
+            ("name", "Locked Rename"),
+            ("category_id", infrastructure_value.as_str()),
+            ("revision", revision_value.as_str()),
+        ])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(local_subject.id).await?.name,
+        "Local Locked Subject"
+    );
+    app.post(&reclaim_url)
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([("target_id", ""), ("revision", revision_value.as_str())])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(dismissed.id).await?.status,
+        TopicStatus::Dismissed
+    );
+    app.get("/admin/knowledge-vault/settings?section=archive")
+        .with_cookies_from(&entered)
+        .await
+        .assert_redirect_to("/admin/login");
+    app.post(&archive_subject_url)
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([("revision", revision_value.as_str())])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert!(
+        KnowledgeTopic::find_or_fail(local_subject.id)
+            .await?
+            .archived_at
+            .is_none()
+    );
+    app.patch(&restore_subject_url)
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([("revision", revision_value.as_str())])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert!(
+        KnowledgeTopic::find_or_fail(archived_subject.id)
+            .await?
+            .archived_at
+            .is_some()
+    );
+    app.delete(&restore_subject_url)
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([("revision", revision_value.as_str()), ("confirmed", "true")])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert!(KnowledgeTopic::find(archived_subject.id).await?.is_some());
+    app.post(&archive_chapter_url)
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([("revision", "1")])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert!(
+        KnowledgeChapter::find_or_fail(local_lesson.id)
+            .await?
+            .archived_at
+            .is_none()
+    );
+    app.patch(&restore_chapter_url)
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([("revision", "1")])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert!(
+        KnowledgeChapter::find_or_fail(archived_lesson.id)
+            .await?
+            .archived_at
+            .is_some()
+    );
+    app.delete(&restore_chapter_url)
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([("revision", "1"), ("confirmed", "true")])
+        .await
+        .assert_redirect_to("/admin/login");
+    assert!(KnowledgeChapter::find(archived_lesson.id).await?.is_some());
+    app.post(lesson_create_url)
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form(local_lesson_form(
+            local_subject.id,
+            "Locked lesson",
+            Some("Locked lesson objective"),
+            None,
+            "LOCKED_CREATE",
+        ))
+        .await
+        .assert_redirect_to("/admin/login");
+    app.patch(&lesson_update_url)
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form(local_lesson_form(
+            local_subject.id,
+            "Locked lesson edit",
+            Some("Local active lesson"),
+            Some(local_lesson_before.revision),
+            "LOCKED_EDIT",
+        ))
+        .await
+        .assert_redirect_to("/admin/login");
+    assert!(
+        KnowledgeChapter::first_where(KnowledgeChapter::objective.eq("Locked lesson objective"))
+            .await?
+            .is_none()
+    );
+    let locked_lesson = KnowledgeChapter::find_or_fail(local_lesson.id).await?;
+    assert_eq!(locked_lesson.title, local_lesson_before.title);
+    assert_eq!(locked_lesson.revision, local_lesson_before.revision);
+    assert_eq!(
+        locked_lesson.content.as_ref().map(|content| content.0.clone()),
+        local_lesson_before.content.as_ref().map(|content| content.0.clone())
+    );
 
     app.patch(format!("/admin/knowledge-vault/suggestions/{}", suggestion.id))
         .header("origin", ORIGIN)

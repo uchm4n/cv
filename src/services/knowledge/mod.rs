@@ -4,7 +4,7 @@ use std::hash::Hash;
 use laravel::db;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::models::{JobPayload, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation};
+use crate::models::{JobPayload, KnowledgeCategory, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation};
 
 mod context;
 pub mod extraction;
@@ -17,6 +17,7 @@ pub use context::{
 };
 pub use extraction::{EXTRACTION_CONTRACT, Prepared, fingerprint, prepare};
 pub use observations::ground;
+pub(crate) use tokens::tokenizable_spelling;
 pub use tokens::{Field, Mention};
 
 pub fn enabled() -> laravel::Result<bool> {
@@ -34,11 +35,27 @@ pub fn key(text: &str) -> String {
         .collect()
 }
 
+/// The matching rules every legacy category label implied before the
+/// managed catalog: technical categories recognized versions, and
+/// Professional skills carried an implicit responsibility rule. Frozen in
+/// the migration and reused for v2 import and newly discovered subjects.
+pub(crate) fn legacy_rules(category: &str) -> (bool, bool) {
+    let recognize_versions = matches!(
+        category,
+        "Languages" | "Frameworks and runtimes" | "Databases" | "Infrastructure"
+    );
+    let professional = category == "Professional skills";
+    (recognize_versions, professional)
+}
+
 #[derive(Default)]
 pub struct Catalog {
     topics: HashMap<i64, KnowledgeTopic>,
     aliases: HashMap<String, i64>,
     index: tokens::Index,
+    categories: HashMap<i64, KnowledgeCategory>,
+    fallback_category_id: Option<i64>,
+    revision: i64,
 }
 
 impl Catalog {
@@ -46,6 +63,14 @@ impl Catalog {
         if !enabled()? {
             return Ok(Self::default());
         }
+        let categories = KnowledgeCategory::all().await?;
+        let revision = db::table("knowledge_catalog_state")
+            .value("revision")
+            .await?
+            .unwrap_or_default();
+        let fallback_category_id = db::table("knowledge_catalog_state")
+            .value("fallback_category_id")
+            .await?;
         let topics = KnowledgeTopic::all().await?;
         let relations = KnowledgeTopicRelation::all().await?;
         validate_paths(
@@ -53,13 +78,21 @@ impl Catalog {
             relations.iter().map(|edge| (edge.parent_id, edge.child_id)),
         )?;
         let topics = topics.into_iter().map(|topic| (topic.id, topic)).collect();
-        let aliases = KnowledgeTopicAlias::all()
-            .await?
+        let alias_rows = KnowledgeTopicAlias::all().await?;
+        let index = tokens::build_index(&alias_rows, &topics);
+        let aliases = alias_rows
             .into_iter()
             .map(|alias| (alias.key, alias.topic_id))
             .collect();
-        let index = tokens::build_index(&aliases, &topics);
-        Ok(Self { topics, aliases, index })
+        let categories = categories.into_iter().map(|category| (category.id, category)).collect();
+        Ok(Self {
+            topics,
+            aliases,
+            index,
+            categories,
+            fallback_category_id,
+            revision,
+        })
     }
 
     pub fn lookup(&self, spelling: &str) -> Option<&KnowledgeTopic> {
@@ -68,6 +101,31 @@ impl Catalog {
 
     pub fn mentions(&self, job: &JobPayload) -> Vec<Mention> {
         tokens::mentions(self, job)
+    }
+
+    pub fn category_name(&self, id: i64) -> Option<&str> {
+        self.categories.get(&id).map(|category| category.name.as_str())
+    }
+
+    pub fn source_category_id(&self, label: &str) -> i64 {
+        let normalized = key(label);
+        let fallback = self.fallback_category_id.unwrap_or_default();
+        if normalized.is_empty() || normalized == "other" {
+            return fallback;
+        }
+        self.categories
+            .values()
+            .find(|category| {
+                category
+                    .source_label
+                    .as_deref()
+                    .is_some_and(|source| key(source) == normalized)
+            })
+            .map_or(fallback, |category| category.id)
+    }
+
+    pub fn revision(&self) -> i64 {
+        self.revision
     }
 }
 

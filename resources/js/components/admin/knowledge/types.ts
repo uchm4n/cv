@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 
 import type {
+    ChapterAuthorship,
     ChapterSummaryView,
     ChapterView,
     KnowledgeFilters,
@@ -15,7 +16,9 @@ export interface GuideLayoutProps {
     filters: KnowledgeFilters;
     pending_count: number;
     chapters?: ChapterSummaryView[];
+    outline?: OutlineView | null;
     activeChapterId?: number | null;
+    titlePage?: number;
     children: ReactNode;
 }
 
@@ -35,6 +38,7 @@ interface HrefOptions {
     includeQ?: boolean;
     page?: number;
     dispute_page?: number;
+    title_page?: number;
     chapter?: number | null;
 }
 
@@ -63,6 +67,9 @@ export function knowledgeHref(path: string, filters: Partial<KnowledgeFilters>, 
     if (options.dispute_page && options.dispute_page > 1) {
         params.set('dispute_page', String(options.dispute_page));
     }
+    if (options.title_page && options.title_page > 1) {
+        params.set('title_page', String(options.title_page));
+    }
     if (options.chapter && options.chapter > 0) {
         params.set('chapter', String(options.chapter));
     }
@@ -81,6 +88,34 @@ const dateFormatter = new Intl.DateTimeFormat('en-US', {
 export function formatKnowledgeDate(value: string): string {
     const date = new Date(value);
     return Number.isNaN(date.getTime()) ? value : dateFormatter.format(date);
+}
+
+export function chapterSourceLabel(authorship: ChapterAuthorship): string {
+    if (authorship === 'manual') {
+        return 'Manually authored';
+    }
+    if (authorship === 'edited_generated') {
+        return 'AI-generated with manual edits';
+    }
+    return 'AI-generated';
+}
+
+export function chapterEditorHref(options: {
+    topicId?: number;
+    chapterId?: number;
+    objective?: string | null;
+}): string {
+    const params = new URLSearchParams({ section: 'chapters' });
+    if (options.topicId !== undefined) {
+        params.set('topic_id', String(options.topicId));
+    }
+    if (options.chapterId !== undefined) {
+        params.set('chapter_id', String(options.chapterId));
+    }
+    if (options.objective) {
+        params.set('objective', options.objective);
+    }
+    return `/admin/knowledge-vault/settings?${params.toString()}#chapter-editor-heading`;
 }
 
 export function postingsLabel(count: number): string {

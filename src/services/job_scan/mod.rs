@@ -512,20 +512,8 @@ async fn save_job<S: JobSource>(
 
     match extraction::evaluate(source, cv, &payload, &prepared).await {
         Ok(scored) => {
-            let catalog = if knowledge::enabled()? {
-                Some(Catalog::load().await?)
-            } else {
-                None
-            };
-            let Some((scan_id, evaluation)) = Box::pin(complete_direct(
-                &attempt,
-                &payload,
-                cv,
-                source.model_id(),
-                scored,
-                catalog.as_ref(),
-            ))
-            .await?
+            let Some((scan_id, evaluation)) =
+                Box::pin(complete_direct(&attempt, &payload, cv, source.model_id(), scored)).await?
             else {
                 return Ok(Outcome::Skipped {
                     url: url.into(),
@@ -568,7 +556,6 @@ async fn complete_direct(
     cv: &Cv,
     model: &str,
     scored: ScoredJob,
-    catalog: Option<&Catalog>,
 ) -> laravel::Result<Option<(i64, Evaluation)>> {
     let pipeline_id = attempt.pipeline_id;
     let attempt_fetched_at = attempt.fetched_at;
@@ -592,6 +579,11 @@ async fn complete_direct(
         {
             return Ok(None);
         }
+        let catalog = if knowledge::enabled()? {
+            Some(Box::pin(Catalog::load()).await?)
+        } else {
+            None
+        };
         let scan = save_scan(&row, &cv, &model, &evaluation).await?;
         let status = PipelineStatus::Evaluated;
         let evaluated_at: Option<laravel::time::Timestamp> = Some(laravel::now().into());
@@ -606,7 +598,7 @@ async fn complete_direct(
         })
         .await?;
         let refreshed = Pipeline::query().with(Pipeline::scan).find_or_fail(pipeline_id).await?;
-        if let Some(catalog) = catalog {
+        if let Some(catalog) = catalog.as_ref() {
             knowledge_actions::index_current(catalog, &refreshed, &scan, &job, observations.as_deref(), complete)
                 .await?;
         }

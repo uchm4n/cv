@@ -34,6 +34,16 @@ pub async fn store(
 
     let (status, body) = match knowledge_chapters::request(topic_id, objective.as_deref()).await? {
         ChapterResult::Ready(id) => (StatusCode::OK, serde_json::json!({ "id": id })),
+        ChapterResult::Archived(id) => (
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "archived": true,
+                "message": "This objective is archived. Restore it from Archive before generating it again.",
+                "restore_url": format!(
+                    "/admin/knowledge-vault/settings?section=archive&chapter_id={id}#chapter-{id}"
+                ),
+            }),
+        ),
         ChapterResult::Busy => (
             StatusCode::CONFLICT,
             serde_json::json!({ "message": "This chapter is already being generated. Refresh and try again." }),

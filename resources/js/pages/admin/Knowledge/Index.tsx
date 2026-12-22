@@ -220,6 +220,7 @@ export default function KnowledgeIndex({
     remaining,
     pending_count,
     navigation,
+    categories,
     topics,
     pagination,
 }: IndexPage) {
@@ -235,13 +236,6 @@ export default function KnowledgeIndex({
         setRole(filters.role);
     }, [filters.q, filters.category, filters.company, filters.role]);
 
-    const categories = Array.from(
-        new Set([
-            ...navigation.categories.map((item) => item.name),
-            ...topics.map((topic) => topic.category),
-            ...(filters.category ? [filters.category] : []),
-        ]),
-    );
     const activeFilters = hasActiveFilters(filters);
     const clearFiltersHref = knowledgeHref('/admin/knowledge-vault', {
         q: '',

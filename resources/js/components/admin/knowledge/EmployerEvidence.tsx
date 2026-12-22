@@ -5,9 +5,9 @@ import { useEffect, useRef, useState } from 'react';
 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import type { EvidenceRow, KnowledgeFilters } from '@/types';
+import type { EvidenceRow, KnowledgeFilters, TitleMatchRow, TitleMatches } from '@/types';
 
-import { SavedPassage } from './GuideLayout';
+import { KnowledgePagination, SavedPassage } from './GuideLayout';
 import { formatKnowledgeDate, intentLabel, postingsLabel } from './types';
 
 const PREVIEW_COUNT = 3;
@@ -66,6 +66,88 @@ function EvidenceArticle({
                 </Button>
             </div>
         </article>
+    );
+}
+
+function TitleOnlyArticle({
+    row,
+    onOpenJob,
+}: {
+    row: TitleMatchRow;
+    onOpenJob: (button: HTMLButtonElement, pipelineId: number) => void;
+}) {
+    return (
+        <article className="border-t border-border/70 py-6 first:border-t-0 first:pt-0">
+            <header className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <h3 className="text-base leading-7 font-semibold">
+                    {row.company || 'Unknown company'}
+                    <span className="font-normal text-muted-foreground"> · {row.title || 'Unknown role'}</span>
+                </h3>
+                <time
+                    dateTime={row.evaluated_at}
+                    title={row.evaluated_at}
+                    className="text-sm leading-5 text-muted-foreground"
+                >
+                    {formatKnowledgeDate(row.evaluated_at)}
+                </time>
+            </header>
+            <div className="mt-3">
+                <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={(event: MouseEvent<HTMLButtonElement>) => onOpenJob(event.currentTarget, row.pipeline_id)}
+                >
+                    View job
+                </Button>
+            </div>
+        </article>
+    );
+}
+
+export function TitleOnlyMatches({
+    matches,
+    filters,
+    topicPath,
+    onOpenJob,
+    otherPages,
+}: {
+    matches: TitleMatches;
+    filters: KnowledgeFilters;
+    topicPath: string;
+    onOpenJob: (button: HTMLButtonElement, pipelineId: number) => void;
+    otherPages?: { page?: number; dispute_page?: number };
+}) {
+    return (
+        <section
+            id="title-only-matches"
+            aria-labelledby="title-only-matches-heading"
+            className="mt-10 scroll-mt-6 border-t border-border/70 pt-6"
+        >
+            <h2 id="title-only-matches-heading" className="text-2xl leading-8 font-semibold tracking-tight">
+                Title-only matches
+            </h2>
+            <p className="mt-2 text-base leading-7 text-muted-foreground">
+                Saved postings that mention this subject only in the job title, without description evidence.
+            </p>
+            {matches.rows.length > 0 ? (
+                <div className="mt-4">
+                    {matches.rows.map((row) => (
+                        <TitleOnlyArticle key={row.pipeline_id} row={row} onOpenJob={onOpenJob} />
+                    ))}
+                </div>
+            ) : (
+                <p className="mt-4 text-base leading-7 text-muted-foreground">No title-only matches on this page.</p>
+            )}
+            <KnowledgePagination
+                pagination={matches.pagination}
+                path={topicPath}
+                filters={filters}
+                label="Title-only matches pages"
+                pageParam="title_page"
+                otherPages={otherPages}
+            />
+        </section>
     );
 }
 

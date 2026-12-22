@@ -35,6 +35,9 @@ impl inertia::Middleware for HandleInertiaRequests {
         Ok(props! {
             name => laravel::config().app.name.clone(),
             status => request.session().ok().and_then(|session| session.get::<String>("status")),
+            knowledge_conflict => request.session().ok().and_then(|session| {
+                session.get::<crate::actions::knowledge_catalog::SpellingConflict>("knowledge_conflict")
+            }),
             auth => json!({ "user": user }),
             local_password => local_password,
             local_standalone => local_standalone,

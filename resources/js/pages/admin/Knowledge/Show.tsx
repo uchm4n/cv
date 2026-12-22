@@ -2,10 +2,16 @@ import { Form, Head, Link, usePage } from '@inertiajs/react';
 import { useEffect, useRef, useState } from 'react';
 
 import CategorySelect from '@/components/admin/knowledge/CategorySelect';
-import EmployerEvidence from '@/components/admin/knowledge/EmployerEvidence';
+import EmployerEvidence, { TitleOnlyMatches } from '@/components/admin/knowledge/EmployerEvidence';
 import GuideLayout from '@/components/admin/knowledge/GuideLayout';
 import Handbook from '@/components/admin/knowledge/Handbook';
-import { companiesLabel, filterSummary, knowledgeHref, postingsLabel } from '@/components/admin/knowledge/types';
+import {
+    chapterEditorHref,
+    companiesLabel,
+    filterSummary,
+    knowledgeHref,
+    postingsLabel,
+} from '@/components/admin/knowledge/types';
 import PipelineDetailSheet from '@/components/admin/scan-map/PipelineDetailSheet';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
@@ -37,6 +43,8 @@ export default function KnowledgeShow({
     evidence,
     paths,
     resources,
+    pagination,
+    title_matches,
     ai_configured,
     outline,
     chapters,
@@ -95,7 +103,9 @@ export default function KnowledgeShow({
             filters={filters}
             pending_count={pending_count}
             chapters={chapters}
+            outline={outline}
             activeChapterId={chapter?.id ?? null}
+            titlePage={title_matches.pagination.page}
         >
             <Head title={`${topic.name} · Knowledge Vault`} />
 
@@ -160,6 +170,14 @@ export default function KnowledgeShow({
                         </>
                     )}
                 </Form>
+                <p className="mt-3 text-sm leading-5">
+                    <Link
+                        href={chapterEditorHref({ topicId: topic.id })}
+                        className={cn(inlineLinkClass, 'text-sm leading-5')}
+                    >
+                        Write chapter
+                    </Link>
+                </p>
                 <p className="mt-3 text-base leading-7 text-muted-foreground">
                     {postingsLabel(topic.counts.postings)} · {companiesLabel(topic.counts.companies)}
                 </p>
@@ -263,6 +281,16 @@ export default function KnowledgeShow({
                 )}
             </section>
 
+            {title_matches.pagination.total > 0 && (
+                <TitleOnlyMatches
+                    matches={title_matches}
+                    filters={filters}
+                    topicPath={topicPath}
+                    onOpenJob={openJob}
+                    otherPages={{ page: pagination.page }}
+                />
+            )}
+
             <section
                 id="learning-paths"
                 aria-labelledby="learning-paths-heading"
@@ -300,7 +328,10 @@ export default function KnowledgeShow({
                                                     href={knowledgeHref(
                                                         `/admin/knowledge-vault/topics/${node.id}`,
                                                         filters,
-                                                        { includeQ: false },
+                                                        {
+                                                            includeQ: false,
+                                                            title_page: title_matches.pagination.page,
+                                                        },
                                                     )}
                                                     className={inlineLinkClass}
                                                 >
@@ -329,8 +360,8 @@ export default function KnowledgeShow({
                     Handbook
                 </h2>
                 <p className="mt-2 text-base leading-7 text-muted-foreground">
-                    On-request outlines and saved lessons for {topic.name}. AI-generated material is marked with its
-                    model and date, and saved chapters remain readable without an AI key.
+                    On-request outlines and saved lessons for {topic.name}. Each chapter shows its source, AI-generated
+                    work keeps its original model and date, and saved chapters remain readable without an AI key.
                 </p>
                 <Handbook
                     topicId={topic.id}

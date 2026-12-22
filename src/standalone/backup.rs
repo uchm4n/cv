@@ -17,7 +17,7 @@ use crate::models::{ApplyRunStep, CoverLetterContent, Evaluation, SourceMapping}
 use crate::services::cv_import::ProfileDraft;
 
 pub const FORMAT: &str = "cv.workspace";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Archive size ceilings, enforced on export here and on inspect in
 /// `restore` (declared and actually-read bytes alike).

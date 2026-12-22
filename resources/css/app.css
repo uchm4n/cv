@@ -285,6 +285,208 @@
         scroll-margin-top: 1.5rem;
     }
 
+    .knowledge-vault .vault-layout {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: 1rem;
+        min-width: 0;
+    }
+
+    .knowledge-vault .vault-main,
+    .knowledge-vault .vault-reader,
+    .knowledge-vault .vault-subjects,
+    .knowledge-vault .vault-chapters {
+        min-width: 0;
+        max-width: 100%;
+    }
+
+    .knowledge-vault .vault-subjects,
+    .knowledge-vault .vault-chapters {
+        display: none;
+        align-self: stretch;
+    }
+
+    .knowledge-vault .vault-menu-scroll {
+        position: sticky;
+        top: 1.5rem;
+        max-height: calc(100vh - 3rem);
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        padding-right: 0.25rem;
+    }
+
+    .knowledge-vault .vault-chapter-nav {
+        min-width: 0;
+        font-size: 0.875rem;
+        line-height: 1.25rem;
+    }
+
+    .knowledge-vault .vault-chapter-nav-title {
+        padding: 0 0.45rem 0.25rem;
+        font-size: 0.75rem;
+        line-height: 1.25rem;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: var(--muted-foreground);
+    }
+
+    .knowledge-vault .vault-chapter-list {
+        margin: 0.25rem 0 0;
+        padding: 0;
+        list-style: none;
+    }
+
+    .knowledge-vault .vault-chapter-item {
+        min-width: 0;
+    }
+
+    .knowledge-vault .vault-chapter-row {
+        display: flex;
+        align-items: flex-start;
+        gap: 0.125rem;
+        min-width: 0;
+    }
+
+    .knowledge-vault .vault-chapter-link {
+        display: block;
+        flex: 1 1 auto;
+        min-width: 0;
+        padding: 0.3rem 0.45rem;
+        border-left: 2px solid transparent;
+        border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+        color: color-mix(in oklab, var(--foreground) 82%, transparent);
+        text-decoration: none;
+        transition:
+            color 120ms ease,
+            background-color 120ms ease,
+            border-color 120ms ease;
+    }
+
+    .knowledge-vault .vault-chapter-overview {
+        display: block;
+        flex: none;
+    }
+
+    .knowledge-vault .vault-chapter-link:hover {
+        color: var(--vault-link);
+    }
+
+    .knowledge-vault .vault-chapter-link.is-active {
+        border-left-color: var(--vault-rule);
+        background: color-mix(in oklab, var(--vault-callout) 70%, transparent);
+        color: var(--vault-link);
+        font-weight: 600;
+    }
+
+    .knowledge-vault .vault-chapter-title {
+        display: block;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .knowledge-vault .vault-chapter-link:focus-visible .vault-chapter-title {
+        overflow: visible;
+        white-space: normal;
+        text-overflow: clip;
+        overflow-wrap: anywhere;
+    }
+
+    .knowledge-vault .vault-chapter-disclosure {
+        display: inline-flex;
+        flex: none;
+        align-items: center;
+        justify-content: center;
+        width: 1.75rem;
+        height: 1.75rem;
+        margin-top: 0.1rem;
+        border-radius: var(--radius-sm);
+        color: var(--muted-foreground);
+        background: transparent;
+        cursor: pointer;
+        transition:
+            color 120ms ease,
+            background-color 120ms ease;
+    }
+
+    .knowledge-vault .vault-chapter-disclosure:hover {
+        background: var(--muted);
+        color: var(--vault-link);
+    }
+
+    .knowledge-vault .vault-chapter-disclosure svg {
+        transition: transform 120ms ease;
+    }
+
+    .knowledge-vault .vault-chapter-disclosure.is-open svg {
+        transform: rotate(90deg);
+    }
+
+    .knowledge-vault .vault-chapter-sections {
+        margin: 0.125rem 0 0.375rem 0.75rem;
+        padding: 0 0 0 0.5rem;
+        border-left: 1px solid color-mix(in oklab, var(--border) 80%, transparent);
+        list-style: none;
+    }
+
+    .knowledge-vault .vault-chapter-sections[hidden] {
+        display: none;
+    }
+
+    .knowledge-vault .vault-chapter-section-link {
+        display: block;
+        padding: 0.2rem 0.4rem;
+        border-radius: var(--radius-sm);
+        font-size: 0.8125rem;
+        line-height: 1.25rem;
+        color: var(--muted-foreground);
+        text-decoration: none;
+        transition:
+            color 120ms ease,
+            background-color 120ms ease;
+    }
+
+    .knowledge-vault .vault-chapter-section-link:hover {
+        color: var(--vault-link);
+    }
+
+    .knowledge-vault .vault-chapter-section-link.is-active {
+        background: color-mix(in oklab, var(--vault-callout) 60%, transparent);
+        color: var(--vault-link);
+        font-weight: 600;
+    }
+
+    @media (min-width: 1280px) {
+        .knowledge-vault .vault-layout {
+            grid-template-columns: 14rem minmax(0, 1fr);
+            gap: 1rem;
+        }
+
+        .knowledge-vault .vault-subjects {
+            display: block;
+        }
+
+        .knowledge-vault .vault-subject-demand {
+            display: none;
+        }
+    }
+
+    @media (min-width: 1512px) {
+        .knowledge-vault .vault-layout.has-chapters {
+            grid-template-columns: 14rem minmax(0, 1fr) 13rem;
+            gap: 1.25rem;
+        }
+
+        .knowledge-vault .vault-chapters {
+            display: block;
+        }
+
+        .knowledge-vault .vault-chapter-demand {
+            display: none;
+        }
+    }
+
     @media (max-width: 640px) {
         .knowledge-vault .handbook {
             width: 100%;

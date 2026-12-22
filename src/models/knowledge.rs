@@ -11,11 +11,31 @@ use crate::services::knowledge::Field;
 use crate::services::knowledge::handbook::{self, Content};
 
 #[model]
+pub struct KnowledgeCategory {
+    pub id: i64,
+    pub name: String,
+    pub key: String,
+    pub source_label: Option<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+#[model]
 pub struct KnowledgeTopic {
     pub id: i64,
     pub name: String,
-    pub category: String,
+    pub category_id: i64,
     pub status: TopicStatus,
+    pub seed_key: Option<String>,
+    pub archived_at: Option<Timestamp>,
+    #[default]
+    pub recognize_versions: bool,
+    #[default]
+    pub professional: bool,
+    #[default]
+    pub case_sensitive: bool,
+    #[default]
+    pub require_review: bool,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 
@@ -75,11 +95,49 @@ pub struct KnowledgeChapter {
     pub content: Option<db::Json<Content>>,
     pub model: Option<String>,
     pub generated_at: Option<Timestamp>,
+    pub title: Option<String>,
+    pub edited_at: Option<Timestamp>,
+    pub archived_at: Option<Timestamp>,
+    #[default]
+    pub authorship: ChapterAuthorship,
+    #[default]
+    pub revision: i64,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 
     #[belongs_to]
     pub topic: BelongsTo<KnowledgeTopic>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum ChapterAuthorship {
+    Generated,
+    Manual,
+    EditedGenerated,
+    #[serde(rename = "edited")]
+    Edited,
+}
+
+impl ChapterAuthorship {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generated => "generated",
+            Self::Manual => "manual",
+            Self::EditedGenerated => "edited_generated",
+            Self::Edited => "edited",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "generated" => Some(Self::Generated),
+            "manual" => Some(Self::Manual),
+            "edited_generated" => Some(Self::EditedGenerated),
+            "edited" => Some(Self::Edited),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
@@ -167,6 +225,8 @@ pub struct TopicEvidence {
     pub intent: String,
     pub passages: db::Json<Vec<serde_json::Value>>,
     pub decision: Option<String>,
+    #[default]
+    pub matched: bool,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

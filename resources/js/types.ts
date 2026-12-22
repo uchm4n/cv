@@ -519,6 +519,7 @@ export interface IndexPage {
     remaining: number;
     pending_count: number;
     navigation: Navigation;
+    categories: string[];
     topics: TopicSummary[];
     pagination: Pagination;
 }
@@ -539,6 +540,18 @@ export interface EvidenceRow {
     passages: EvidencePassage[];
 }
 
+export interface TitleMatchRow {
+    pipeline_id: number;
+    company: string | null;
+    title: string | null;
+    evaluated_at: string;
+}
+
+export interface TitleMatches {
+    rows: TitleMatchRow[];
+    pagination: Pagination;
+}
+
 export interface TopicLink {
     id: number;
     name: string;
@@ -554,6 +567,8 @@ export interface ResourceView {
 export type ChapterKind = 'outline' | 'lesson';
 
 export type ChapterDisplayState = 'ready' | 'pending' | 'failed' | 'retryable';
+
+export type ChapterAuthorship = 'manual' | 'generated' | 'edited_generated';
 
 export interface OutlineObjectiveView {
     objective: string;
@@ -573,6 +588,8 @@ export interface ChapterSummaryView {
     kind: ChapterKind;
     objective: string | null;
     state: ChapterDisplayState;
+    title: string | null;
+    revision: number;
 }
 
 export interface LessonExample {
@@ -592,9 +609,13 @@ export interface ChapterView {
     id: number;
     kind: 'lesson';
     objective: string;
+    title: string;
     content: LessonContent;
-    model: string;
-    generated_at: string;
+    authorship: ChapterAuthorship;
+    model: string | null;
+    generated_at: string | null;
+    edited_at: string | null;
+    revision: number;
 }
 
 export interface EvidenceScroll {
@@ -612,6 +633,7 @@ export interface ShowPage {
     paths: TopicLink[][];
     resources: ResourceView[];
     pagination: Pagination;
+    title_matches: TitleMatches;
     ai_configured: boolean;
     outline: OutlineView | null;
     chapters: ChapterSummaryView[];
@@ -673,6 +695,107 @@ export interface SuggestionsPage {
     dispute_pagination: Pagination;
 }
 
+export interface SettingsCategoryRow {
+    id: number;
+    name: string;
+    source_label: string | null;
+    is_fallback: boolean;
+    member_count: number;
+}
+
+export interface SettingsSubjectRow {
+    id: number;
+    name: string;
+    category_id: number;
+    category: string;
+    status: 'accepted' | 'pending' | 'dismissed';
+    archived: boolean;
+    aliases: string[];
+    recognize_versions: boolean;
+    case_sensitive: boolean;
+    require_review: boolean;
+}
+
+export interface SettingsSubjectTarget {
+    id: number;
+    name: string;
+}
+
+export interface ArchiveImpact {
+    aliases: number;
+    links: number;
+    relations: number;
+    resources: number;
+    outlines: number;
+    lessons: number;
+}
+
+export interface SettingsArchiveRow {
+    kind: 'subject' | 'chapter';
+    id: number;
+    name: string;
+    detail: string;
+    archived_at: string | null;
+    revision: number;
+    parent_archived: boolean;
+    impact: ArchiveImpact;
+}
+
+export interface SettingsChapterRow {
+    id: number;
+    topic_id: number;
+    subject: string;
+    title: string;
+    objective: string;
+    source: ChapterAuthorship;
+    state: ChapterDisplayState | 'archived';
+    revision: number;
+}
+
+export interface SettingsReindex {
+    run_id: number;
+    after_id: number;
+    through_id: number | null;
+    remaining: number;
+    stale: boolean;
+}
+
+export interface KnowledgeConflictOwner {
+    id: number;
+    name: string;
+    state: 'accepted' | 'pending' | 'dismissed' | 'archived';
+    action: 'edit' | 'review' | 'reclaim' | 'restore';
+}
+
+export interface KnowledgeConflict {
+    field: string;
+    message: string;
+    owner: KnowledgeConflictOwner;
+}
+
+export interface SettingsPage {
+    filters: KnowledgeFilters;
+    pending_count: number;
+    navigation: Navigation;
+    section: string;
+    revision: number;
+    categories: string[];
+    rows: SettingsCategoryRow[];
+    subjects: SettingsSubjectRow[];
+    subject_pagination: Pagination;
+    selected_subject: SettingsSubjectRow | null;
+    subject_targets: SettingsSubjectTarget[];
+    chapters: SettingsChapterRow[];
+    chapter_pagination: Pagination;
+    selected_chapter: ChapterView | null;
+    chapter_objective: string | null;
+    archive: SettingsArchiveRow[];
+    archive_pagination: Pagination;
+    reindex: SettingsReindex;
+    knowledge_conflict?: KnowledgeConflict | null;
+}
+
 export type KnowledgePageProps = IndexPage;
 export type KnowledgeShowProps = ShowPage;
 export type KnowledgeSuggestionsProps = SuggestionsPage;
+export type KnowledgeSettingsProps = SettingsPage;

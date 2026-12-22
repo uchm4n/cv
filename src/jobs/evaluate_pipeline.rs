@@ -211,11 +211,6 @@ async fn execute_attempt<S: JobSource>(attempt: EvaluationAttempt, row: Pipeline
         Ok(scored) => scored,
         Err(error) => return record_attempt_failure(&attempt, &error.to_string()).await,
     };
-    let catalog = if knowledge::enabled()? {
-        Some(Catalog::load().await?)
-    } else {
-        None
-    };
     db::transaction(async move |_| {
         let Some(current) = Pipeline::find(attempt.pipeline_id).await? else {
             return Ok(());
@@ -223,6 +218,11 @@ async fn execute_attempt<S: JobSource>(attempt: EvaluationAttempt, row: Pipeline
         if !attempt.matches(&current) {
             return Ok(());
         }
+        let catalog = if knowledge::enabled()? {
+            Some(Box::pin(Catalog::load()).await?)
+        } else {
+            None
+        };
         let scan = save_scan(&current, &cv, source.model_id(), &scored.evaluation).await?;
         mark_evaluated(&current, persisted_payload).await?;
         let refreshed = Pipeline::query()

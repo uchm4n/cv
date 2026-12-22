@@ -9,7 +9,7 @@ use serde::Serialize;
 use crate::actions::knowledge_chapters::CLAIM_EXPIRY_SECONDS;
 use crate::config::services::Ai;
 use crate::http::handlers::admin::requests::knowledge::{KnowledgeQuery, KnowledgeScope};
-use crate::models::{ChapterKind, Passage};
+use crate::models::{ChapterAuthorship, ChapterKind, KnowledgeCategory, Passage};
 use crate::services::ai::AiClient;
 use crate::services::knowledge::handbook::{self, Content};
 use crate::services::knowledge::{EXTRACTION_CONTRACT, Field, key};
@@ -80,6 +80,7 @@ pub struct IndexPage {
     pub remaining: u64,
     pub pending_count: u64,
     pub navigation: Navigation,
+    pub categories: Vec<String>,
     pub topics: Vec<TopicSummary>,
     pub pagination: Pagination,
 }
@@ -100,6 +101,20 @@ pub struct EvidenceRow {
     pub evaluated_at: Timestamp,
     pub intent: String,
     pub passages: Vec<EvidencePassage>,
+}
+
+#[derive(Clone, Debug, Serialize, db::FromRow)]
+pub struct TitleMatchRow {
+    pub pipeline_id: i64,
+    pub company: Option<String>,
+    pub title: Option<String>,
+    pub evaluated_at: Timestamp,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TitleMatches {
+    pub rows: Vec<TitleMatchRow>,
+    pub pagination: Pagination,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -137,6 +152,8 @@ pub struct ChapterSummaryView {
     pub kind: String,
     pub objective: Option<String>,
     pub state: String,
+    pub title: Option<String>,
+    pub revision: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -144,9 +161,13 @@ pub struct ChapterView {
     pub id: i64,
     pub kind: String,
     pub objective: String,
+    pub title: String,
     pub content: Content,
-    pub model: String,
-    pub generated_at: Timestamp,
+    pub authorship: String,
+    pub model: Option<String>,
+    pub generated_at: Option<Timestamp>,
+    pub edited_at: Option<Timestamp>,
+    pub revision: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -159,6 +180,7 @@ pub struct ShowPage {
     pub paths: Vec<Vec<TopicLink>>,
     pub resources: Vec<ResourceView>,
     pub pagination: Pagination,
+    pub title_matches: TitleMatches,
     pub ai_configured: bool,
     pub outline: Option<OutlineView>,
     pub chapters: Vec<ChapterSummaryView>,
@@ -224,7 +246,7 @@ pub struct SuggestionsPage {
     pub dispute_pagination: Pagination,
 }
 
-struct NormalizedFilters {
+pub(crate) struct NormalizedFilters {
     display: KnowledgeFilters,
     q_key: Option<String>,
     category: Option<String>,
@@ -326,6 +348,7 @@ struct TopicBasicRow {
 struct NavigationRow {
     id: i64,
     name: String,
+    category_id: i64,
     category: String,
     postings: i64,
 }
@@ -345,21 +368,89 @@ struct ResourceRow {
 }
 
 #[derive(db::FromRow)]
-struct ChapterReadRow {
-    id: i64,
-    kind: String,
-    objective: String,
-    objective_key: String,
-    state: String,
-    started_at: Option<Timestamp>,
-    content: Option<String>,
-    model: Option<String>,
-    generated_at: Option<Timestamp>,
+pub(crate) struct ChapterReadRow {
+    pub(crate) id: i64,
+    pub(crate) topic_id: i64,
+    pub(crate) kind: String,
+    pub(crate) objective: String,
+    pub(crate) objective_key: String,
+    pub(crate) state: String,
+    pub(crate) started_at: Option<Timestamp>,
+    pub(crate) content: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) generated_at: Option<Timestamp>,
+    pub(crate) title: Option<String>,
+    pub(crate) authorship: String,
+    pub(crate) edited_at: Option<Timestamp>,
+    pub(crate) revision: i64,
+}
+
+pub(crate) const CHAPTER_READ_COLUMNS: [&str; 14] = [
+    "id",
+    "topic_id",
+    "kind",
+    "objective",
+    "objective_key",
+    "state",
+    "started_at",
+    "content",
+    "model",
+    "generated_at",
+    "title",
+    "authorship",
+    "edited_at",
+    "revision",
+];
+
+pub(crate) fn canonical_authorship(value: &str) -> Option<&'static str> {
+    match ChapterAuthorship::parse(value)? {
+        ChapterAuthorship::Manual => Some("manual"),
+        ChapterAuthorship::Generated => Some("generated"),
+        ChapterAuthorship::EditedGenerated | ChapterAuthorship::Edited => Some("edited_generated"),
+    }
+}
+
+pub(crate) fn lesson_metadata_valid(row: &ChapterReadRow) -> bool {
+    let Some(title) = row.title.as_deref() else {
+        return false;
+    };
+    if title.trim().is_empty() || row.revision < 1 {
+        return false;
+    }
+    let Some(authorship) = canonical_authorship(&row.authorship) else {
+        return false;
+    };
+    let model_valid = row.model.as_deref().is_some_and(|model| !model.trim().is_empty());
+    match authorship {
+        "manual" => row.model.is_none() && row.generated_at.is_none() && row.edited_at.is_none(),
+        "generated" => model_valid && row.generated_at.is_some() && row.edited_at.is_none(),
+        "edited_generated" => model_valid && row.generated_at.is_some() && row.edited_at.is_some(),
+        _ => false,
+    }
+}
+
+pub(crate) fn chapter_row_state(row: &ChapterReadRow, cutoff: Timestamp) -> &'static str {
+    let kind = ChapterKind::parse(&row.kind);
+    let content_valid = row
+        .content
+        .as_deref()
+        .and_then(|content| handbook::parse_stored(content, &row.kind))
+        .is_some();
+    let metadata_valid = match kind {
+        Some(ChapterKind::Lesson) => lesson_metadata_valid(row),
+        Some(ChapterKind::Outline) => row.revision >= 1,
+        None => false,
+    };
+    display_chapter_state(row, content_valid && metadata_valid, cutoff, kind)
 }
 
 fn apply_topic_filters(mut query: db::Builder, filters: &NormalizedFilters) -> db::Builder {
     if let Some(category) = &filters.category {
-        query = query.filter(db::col("knowledge_topics.category").eq(category));
+        let category_id = db::table("knowledge_categories")
+            .select(["id"])
+            .filter(db::col("knowledge_categories.id").eq(db::col("knowledge_topics.category_id")))
+            .filter(db::col("knowledge_categories.name").eq(category));
+        query = query.filter(db::exists(category_id));
     }
     if let Some(q_key) = &filters.q_key {
         let aliases = db::table("knowledge_topic_aliases")
@@ -379,6 +470,10 @@ fn live_links() -> db::Builder {
             db::col("knowledge_topics.id").eq(db::col("knowledge_topic_pipeline.topic_id")),
         )
         .join(
+            "knowledge_categories",
+            db::col("knowledge_categories.id").eq(db::col("knowledge_topics.category_id")),
+        )
+        .join(
             "knowledge_extractions",
             db::col("knowledge_extractions.id").eq(db::col("knowledge_topic_pipeline.extraction_id")),
         )
@@ -395,14 +490,16 @@ fn live_links() -> db::Builder {
         .filter(db::col("knowledge_extractions.scan_id").eq(db::col("scans.id")))
         .filter(db::col("scans.pipeline_id").eq(db::col("knowledge_topic_pipeline.pipeline_id")))
         .filter(db::col("knowledge_extractions.contract").eq(EXTRACTION_CONTRACT))
+        .filter(db::col("knowledge_topics.archived_at").is_null())
+        .filter(db::col("knowledge_topic_pipeline.matched").eq(true))
 }
 
-fn demand_links(filters: &NormalizedFilters) -> db::Builder {
-    let mut query = live_links()
-        .filter(db::col("knowledge_topics.status").eq("accepted"))
-        .filter(db::raw!(
-            "coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) in ('required', 'alternative', 'preferred', 'responsibility')"
-        ));
+fn sqlite_json() -> bool {
+    db::default_connection().is_ok_and(|connection| connection.driver() == db::Driver::Sqlite)
+}
+
+fn source_links(filters: &NormalizedFilters) -> db::Builder {
+    let mut query = live_links();
     if let Some(company_key) = &filters.company_key {
         query = query.filter(db::col("knowledge_extractions.company_key").eq(company_key));
     }
@@ -410,6 +507,80 @@ fn demand_links(filters: &NormalizedFilters) -> db::Builder {
         query = query.filter(db::raw!("instr(knowledge_extractions.title_key, {role_key}) > 0"));
     }
     query
+}
+
+fn title_only_passages() -> db::Raw {
+    db::raw!(
+        "exists (select 1 from json_each(knowledge_topic_pipeline.passages) as passage \
+         where json_extract(passage.value, '$.field') = 'title' \
+         and json_extract(passage.value, '$.intent') = 'mention') \
+         and not exists (select 1 from json_each(knowledge_topic_pipeline.passages) as passage \
+         where json_extract(passage.value, '$.field') = 'description') \
+         and not exists (select 1 from json_each(knowledge_topic_pipeline.passages) as passage \
+         where json_extract(passage.value, '$.intent') in ('excluded', 'review'))"
+    )
+}
+
+fn title_only_evidence() -> db::Condition {
+    db::raw!("knowledge_topic_pipeline.intent = 'mention'") & title_only_passages()
+}
+
+fn demand_links(filters: &NormalizedFilters) -> db::Builder {
+    let mut query = source_links(filters)
+        .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::raw!(
+            "coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) in ('required', 'alternative', 'preferred', 'responsibility')"
+        ));
+    if sqlite_json() {
+        query = query.filter(!title_only_evidence());
+    }
+    query
+}
+
+fn title_only_links(filters: &NormalizedFilters, topic_id: Option<i64>) -> db::Builder {
+    let mut query = apply_topic_filters(source_links(filters), filters)
+        .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::col("knowledge_topic_pipeline.intent").eq("mention"))
+        .filter(db::raw!(
+            "coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) not in ('excluded', 'review')"
+        ))
+        .filter(title_only_passages());
+    if let Some(topic_id) = topic_id {
+        query = query.filter(db::col("knowledge_topic_pipeline.topic_id").eq(topic_id));
+    }
+    query
+}
+
+pub(crate) async fn title_matches(
+    topic_id: i64,
+    filters: &NormalizedFilters,
+    page: u32,
+) -> laravel::Result<TitleMatches> {
+    let page = page.max(1);
+    if !sqlite_json() {
+        return Ok(TitleMatches {
+            rows: Vec::new(),
+            pagination: pagination(page, 0),
+        });
+    }
+    let query = title_only_links(filters, Some(topic_id));
+    let total = query.count().await?;
+    let rows: Vec<TitleMatchRow> = query
+        .select((
+            "knowledge_topic_pipeline.pipeline_id",
+            "knowledge_extractions.company",
+            "knowledge_extractions.title",
+            "scans.evaluated_at",
+        ))
+        .order_by(db::col("scans.evaluated_at").desc())
+        .order_by(db::col("knowledge_topic_pipeline.pipeline_id").asc())
+        .for_page(page as u64, PAGE_SIZE as u64)
+        .get()
+        .await?;
+    Ok(TitleMatches {
+        rows,
+        pagination: pagination(page, total),
+    })
 }
 
 fn scoped_demand_links(filters: &NormalizedFilters, topic_id: Option<i64>) -> db::Builder {
@@ -441,7 +612,7 @@ fn current_source_links() -> db::Builder {
         .select((
             "knowledge_topics.id as topic_id",
             "knowledge_topics.name as topic_name",
-            "knowledge_topics.category as topic_category",
+            "knowledge_categories.name as topic_category",
             "knowledge_topic_pipeline.pipeline_id",
             "knowledge_topic_pipeline.extraction_id",
             "knowledge_topic_pipeline.passages",
@@ -479,7 +650,7 @@ async fn remaining() -> laravel::Result<u64> {
     crate::actions::knowledge::indexable_pipelines().count().await
 }
 
-async fn pending_count() -> laravel::Result<u64> {
+pub(crate) async fn pending_count() -> laravel::Result<u64> {
     let pending = current_source_links()
         .filter(db::col("knowledge_topics.status").eq("pending"))
         .select(["knowledge_topics.id"])
@@ -496,6 +667,10 @@ async fn navigation(filters: &NormalizedFilters) -> laravel::Result<Navigation> 
         "knowledge_topic_pipeline.pipeline_id",
     ));
     let rows: Vec<NavigationRow> = db::table("knowledge_topics")
+        .join(
+            "knowledge_categories",
+            db::col("knowledge_categories.id").eq(db::col("knowledge_topics.category_id")),
+        )
         .left_join(
             db::sub(eligible, "e"),
             db::col("e.topic_id").eq(db::col("knowledge_topics.id")),
@@ -503,38 +678,67 @@ async fn navigation(filters: &NormalizedFilters) -> laravel::Result<Navigation> 
         .select((
             "knowledge_topics.id",
             "knowledge_topics.name",
-            "knowledge_topics.category",
+            db::raw!("knowledge_categories.id").alias("category_id"),
+            db::raw!("knowledge_categories.name").alias("category"),
             db::raw!("count(e.pipeline_id)").alias("postings"),
         ))
         .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::col("knowledge_topics.archived_at").is_null())
         .group_by([
             "knowledge_topics.id",
             "knowledge_topics.name",
-            "knowledge_topics.category",
+            "knowledge_categories.id",
+            "knowledge_categories.name",
         ])
         .order_by(db::raw!("count(e.pipeline_id)").desc())
         .order_by(db::raw!("lower(knowledge_topics.name)").asc())
         .order_by(db::col("knowledge_topics.id").asc())
         .get()
         .await?;
-    let mut categories: Vec<NavigationCategory> = Vec::new();
+    let mut categories: Vec<(i64, NavigationCategory)> = Vec::new();
     for row in rows {
         let topic = NavigationTopic {
             id: row.id,
             name: row.name,
             postings: row.postings.max(0) as u64,
         };
-        if let Some(category) = categories.iter_mut().find(|category| category.name == row.category) {
+        if let Some((_, category)) = categories.iter_mut().find(|(id, _)| *id == row.category_id) {
             category.topics.push(topic);
         } else {
-            categories.push(NavigationCategory {
-                name: row.category,
-                topics: vec![topic],
-            });
+            categories.push((
+                row.category_id,
+                NavigationCategory {
+                    name: row.category,
+                    topics: vec![topic],
+                },
+            ));
         }
     }
-    categories.sort_by_key(|category| category.topics.iter().map(|topic| topic.id).min());
+    categories.sort_by_key(|(id, _)| *id);
+    let categories = categories.into_iter().map(|(_, category)| category).collect();
     Ok(Navigation { categories })
+}
+
+pub(crate) async fn navigation_for(query: &KnowledgeQuery) -> laravel::Result<(KnowledgeFilters, Navigation)> {
+    let filters = NormalizedFilters::from_query(query);
+    let navigation = navigation(&filters).await?;
+    Ok((filters.display, navigation))
+}
+
+pub async fn category_names() -> laravel::Result<Vec<String>> {
+    KnowledgeCategory::query()
+        .order_by(KnowledgeCategory::id.asc())
+        .pluck(KnowledgeCategory::name)
+        .await
+}
+
+pub async fn topic_visible(topic_id: i64) -> laravel::Result<bool> {
+    db::table("knowledge_topics")
+        .filter(db::col("id").eq(topic_id))
+        .filter(db::col("status").eq("accepted"))
+        .filter(db::col("archived_at").is_null())
+        .exists()
+        .await
 }
 
 fn pagination(page: u32, total: u64) -> Pagination {
@@ -558,14 +762,20 @@ pub async fn index(query: &KnowledgeQuery) -> laravel::Result<IndexPage> {
     let remaining = remaining().await?;
     let pending_count = pending_count().await?;
     let navigation = navigation(&filters).await?;
+    let categories = category_names().await?;
 
     let eligible = eligible_links(&filters, None);
     let mut index = db::table("knowledge_topics")
+        .join(
+            "knowledge_categories",
+            db::col("knowledge_categories.id").eq(db::col("knowledge_topics.category_id")),
+        )
         .left_join(
             db::sub(eligible, "e"),
             db::col("e.topic_id").eq(db::col("knowledge_topics.id")),
         )
-        .filter(db::col("knowledge_topics.status").eq("accepted"));
+        .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::col("knowledge_topics.archived_at").is_null());
     index = apply_topic_filters(index, &filters);
     let include_empty =
         filters.scope == KnowledgeScope::All && filters.company_key.is_none() && filters.role_key.is_none();
@@ -573,7 +783,7 @@ pub async fn index(query: &KnowledgeQuery) -> laravel::Result<IndexPage> {
         .select((
             "knowledge_topics.id",
             "knowledge_topics.name",
-            "knowledge_topics.category",
+            db::raw!("knowledge_categories.name").alias("category"),
             db::raw!("count(e.pipeline_id)").alias("postings"),
             db::raw!(
                 "count(distinct case when e.company_key is not null and e.company_key <> '' then e.company_key end)"
@@ -590,7 +800,7 @@ pub async fn index(query: &KnowledgeQuery) -> laravel::Result<IndexPage> {
         .group_by([
             "knowledge_topics.id",
             "knowledge_topics.name",
-            "knowledge_topics.category",
+            "knowledge_categories.name",
         ])
         .order_by(db::raw!("count(e.pipeline_id)").desc())
         .order_by(db::col("knowledge_topics.name").asc())
@@ -622,6 +832,7 @@ pub async fn index(query: &KnowledgeQuery) -> laravel::Result<IndexPage> {
         remaining,
         pending_count,
         navigation,
+        categories,
         topics,
         pagination: pagination(page, total),
     })
@@ -801,9 +1012,18 @@ pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Opti
     let filters = NormalizedFilters::from_query(query);
     let page = query.page.max(1);
     let Some(topic) = db::table("knowledge_topics")
-        .select(["id", "name", "category"])
-        .filter(db::col("id").eq(topic_id))
-        .filter(db::col("status").eq("accepted"))
+        .join(
+            "knowledge_categories",
+            db::col("knowledge_categories.id").eq(db::col("knowledge_topics.category_id")),
+        )
+        .select((
+            "knowledge_topics.id",
+            "knowledge_topics.name",
+            db::raw!("knowledge_categories.name").alias("category"),
+        ))
+        .filter(db::col("knowledge_topics.id").eq(topic_id))
+        .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::col("knowledge_topics.archived_at").is_null())
         .first::<TopicBasicRow>()
         .await?
     else {
@@ -814,6 +1034,7 @@ pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Opti
     let navigation = navigation(&filters).await?;
     let counts = link_counts(&filters, topic_id).await?;
     let total = counts.postings;
+    let title_matches = title_matches(topic_id, &filters, query.title_page).await?;
     let paths = paths_for(topic_id).await?;
     let resources: Vec<ResourceView> = db::table("knowledge_resources")
         .select(["id", "kind", "title", "url"])
@@ -831,18 +1052,9 @@ pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Opti
         .collect();
 
     let rows: Vec<ChapterReadRow> = db::table("knowledge_chapters")
-        .select([
-            "id",
-            "kind",
-            "objective",
-            "objective_key",
-            "state",
-            "started_at",
-            "content",
-            "model",
-            "generated_at",
-        ])
+        .select(CHAPTER_READ_COLUMNS)
         .filter(db::col("topic_id").eq(topic_id))
+        .filter(db::col("archived_at").is_null())
         .order_by(db::col("id").asc())
         .get()
         .await?;
@@ -866,6 +1078,7 @@ pub async fn show(topic_id: i64, query: &KnowledgeQuery) -> laravel::Result<Opti
         paths,
         resources,
         pagination: pagination(page, total),
+        title_matches,
         ai_configured,
         outline: views.outline,
         chapters: views.chapters,
@@ -877,6 +1090,10 @@ struct ChapterViews {
     outline: Option<OutlineView>,
     chapters: Vec<ChapterSummaryView>,
     chapter: Option<ChapterView>,
+}
+
+pub(crate) fn chapter_view(requested: i64, rows: Vec<ChapterReadRow>) -> laravel::Result<Option<ChapterView>> {
+    Ok(chapter_views(Some(requested), rows)?.and_then(|views| views.chapter))
 }
 
 fn chapter_views(requested: Option<i64>, rows: Vec<ChapterReadRow>) -> laravel::Result<Option<ChapterViews>> {
@@ -895,6 +1112,7 @@ fn chapter_views(requested: Option<i64>, rows: Vec<ChapterReadRow>) -> laravel::
         if row.kind == ChapterKind::Lesson.as_str()
             && row.state == "ready"
             && matches!(content, Some(Content::Lesson(_)))
+            && lesson_metadata_valid(row)
         {
             ready_lessons.insert(row.objective_key.clone(), row.id);
         }
@@ -905,7 +1123,12 @@ fn chapter_views(requested: Option<i64>, rows: Vec<ChapterReadRow>) -> laravel::
     let mut selected: Option<ChapterView> = None;
     for (index, row) in rows.iter().enumerate() {
         let kind = ChapterKind::parse(&row.kind);
-        let valid = parsed[index].is_some();
+        let metadata_valid = match kind {
+            Some(ChapterKind::Lesson) => lesson_metadata_valid(row),
+            Some(ChapterKind::Outline) => row.revision >= 1,
+            None => false,
+        };
+        let valid = parsed[index].is_some() && metadata_valid;
         let state = display_chapter_state(row, valid, cutoff, kind);
         if let Some(kind) = kind {
             chapters.push(ChapterSummaryView {
@@ -913,6 +1136,13 @@ fn chapter_views(requested: Option<i64>, rows: Vec<ChapterReadRow>) -> laravel::
                 kind: kind.as_str().to_string(),
                 objective: (kind == ChapterKind::Lesson).then(|| row.objective.clone()),
                 state: state.to_string(),
+                title: (kind == ChapterKind::Lesson).then(|| {
+                    row.title
+                        .clone()
+                        .filter(|title| !title.trim().is_empty())
+                        .unwrap_or_else(|| row.objective.clone())
+                }),
+                revision: row.revision,
             });
         }
 
@@ -947,16 +1177,23 @@ fn chapter_views(requested: Option<i64>, rows: Vec<ChapterReadRow>) -> laravel::
             let Some(content @ Content::Lesson(_)) = parsed[index].clone() else {
                 return Ok(None);
             };
-            let (Some(model), Some(generated_at)) = (row.model.clone(), row.generated_at) else {
+            let Some(title) = row.title.clone() else {
+                return Ok(None);
+            };
+            let Some(authorship) = canonical_authorship(&row.authorship) else {
                 return Ok(None);
             };
             selected = Some(ChapterView {
                 id: row.id,
                 kind: ChapterKind::Lesson.as_str().to_string(),
                 objective: row.objective.clone(),
+                title,
                 content,
-                model,
-                generated_at,
+                authorship: authorship.to_string(),
+                model: row.model.clone(),
+                generated_at: row.generated_at,
+                edited_at: row.edited_at,
+                revision: row.revision,
             });
         }
     }
@@ -992,8 +1229,17 @@ fn display_chapter_state(
 
 async fn paths_for(topic_id: i64) -> laravel::Result<Vec<Vec<TopicLink>>> {
     let topics: Vec<TopicBasicRow> = db::table("knowledge_topics")
-        .select(["id", "name", "category"])
-        .filter(db::col("status").eq("accepted"))
+        .join(
+            "knowledge_categories",
+            db::col("knowledge_categories.id").eq(db::col("knowledge_topics.category_id")),
+        )
+        .select((
+            "knowledge_topics.id",
+            "knowledge_topics.name",
+            db::raw!("knowledge_categories.name").alias("category"),
+        ))
+        .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::col("knowledge_topics.archived_at").is_null())
         .get()
         .await?;
     let names: HashMap<i64, String> = topics.into_iter().map(|topic| (topic.id, topic.name)).collect();
@@ -1147,8 +1393,17 @@ pub async fn suggestions(query: &KnowledgeQuery) -> laravel::Result<SuggestionsP
     let pending_count = suggestions_total + disputes_total;
 
     let mut targets = db::table("knowledge_topics")
-        .select(["id", "name", "category"])
-        .filter(db::col("knowledge_topics.status").eq("accepted"));
+        .join(
+            "knowledge_categories",
+            db::col("knowledge_categories.id").eq(db::col("knowledge_topics.category_id")),
+        )
+        .select((
+            "knowledge_topics.id",
+            "knowledge_topics.name",
+            db::raw!("knowledge_categories.name").alias("category"),
+        ))
+        .filter(db::col("knowledge_topics.status").eq("accepted"))
+        .filter(db::col("knowledge_topics.archived_at").is_null());
     targets = apply_topic_filters(targets, &filters);
     let merge_targets: Vec<MergeTarget> = targets
         .order_by(db::col("knowledge_topics.name").asc())

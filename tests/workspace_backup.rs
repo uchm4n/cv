@@ -117,13 +117,15 @@ fn fixture() -> Fixture {
          CREATE TABLE jobs (id INTEGER PRIMARY KEY, queue TEXT, payload TEXT);
          CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id INTEGER, ip_address TEXT, user_agent TEXT, payload TEXT, last_activity TEXT);
          CREATE TABLE cache (key TEXT PRIMARY KEY, value TEXT);
-         CREATE TABLE knowledge_topics (id INTEGER PRIMARY KEY, name TEXT, category TEXT, status TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE knowledge_categories (id INTEGER PRIMARY KEY, name TEXT, key TEXT, source_label TEXT, created_at TEXT, updated_at TEXT);
+         CREATE TABLE knowledge_catalog_state (id INTEGER PRIMARY KEY, fallback_category_id INTEGER, revision INTEGER, run_id INTEGER, after_id INTEGER, through_id INTEGER, run_revision INTEGER);
+         CREATE TABLE knowledge_topics (id INTEGER PRIMARY KEY, name TEXT, category_id INTEGER, status TEXT, created_at TEXT, updated_at TEXT, seed_key TEXT, archived_at TEXT, recognize_versions INTEGER NOT NULL DEFAULT 0, professional INTEGER NOT NULL DEFAULT 0, case_sensitive INTEGER NOT NULL DEFAULT 0, require_review INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE knowledge_topic_aliases (id INTEGER PRIMARY KEY, key TEXT, topic_id INTEGER, spelling TEXT, created_at TEXT, updated_at TEXT);
          CREATE TABLE knowledge_topic_relations (id INTEGER PRIMARY KEY, parent_id INTEGER, child_id INTEGER, position INTEGER, created_at TEXT, updated_at TEXT);
          CREATE TABLE knowledge_resources (id INTEGER PRIMARY KEY, topic_id INTEGER, kind TEXT, title TEXT, url TEXT, created_at TEXT, updated_at TEXT);
          CREATE TABLE knowledge_extractions (id INTEGER PRIMARY KEY, pipeline_id INTEGER, scan_id INTEGER, fingerprint TEXT, contract INTEGER, observations TEXT, complete INTEGER, company TEXT, company_key TEXT, title TEXT, title_key TEXT, created_at TEXT, updated_at TEXT);
-         CREATE TABLE knowledge_topic_pipeline (topic_id INTEGER, pipeline_id INTEGER, extraction_id INTEGER, intent TEXT, passages TEXT, decision TEXT, created_at TEXT, updated_at TEXT);
-         CREATE TABLE knowledge_chapters (id INTEGER PRIMARY KEY, topic_id INTEGER, kind TEXT, objective TEXT, objective_key TEXT, state TEXT, attempt INTEGER, started_at TEXT, content TEXT, model TEXT, generated_at TEXT, created_at TEXT, updated_at TEXT);",
+         CREATE TABLE knowledge_topic_pipeline (topic_id INTEGER, pipeline_id INTEGER, extraction_id INTEGER, intent TEXT, passages TEXT, decision TEXT, created_at TEXT, updated_at TEXT, matched INTEGER NOT NULL DEFAULT 1);
+         CREATE TABLE knowledge_chapters (id INTEGER PRIMARY KEY, topic_id INTEGER, kind TEXT, objective TEXT, objective_key TEXT, state TEXT, attempt INTEGER, started_at TEXT, content TEXT, model TEXT, generated_at TEXT, created_at TEXT, updated_at TEXT, title TEXT, edited_at TEXT, archived_at TEXT, authorship TEXT NOT NULL DEFAULT 'generated', revision INTEGER NOT NULL DEFAULT 1);",
     )
     .expect("schema");
 
@@ -221,6 +223,23 @@ fn fixture() -> Fixture {
     .expect("session");
     conn.execute("INSERT INTO cache VALUES ('k', 'cache-canary')", [])
         .expect("cache");
+    conn.execute(
+        "INSERT INTO knowledge_categories (id, name, key, source_label, created_at, updated_at) VALUES \
+         (1, 'Languages', 'languages', 'Languages', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+         (2, 'Frameworks and runtimes', 'frameworks and runtimes', 'Frameworks and runtimes', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+         (3, 'Databases', 'databases', 'Databases', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+         (4, 'Infrastructure', 'infrastructure', 'Infrastructure', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+         (5, 'Engineering practices', 'engineering practices', 'Engineering practices', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+         (6, 'Professional skills', 'professional skills', 'Professional skills', '2026-01-01 00:00:00', '2026-01-01 00:00:00'), \
+         (7, 'Other', 'other', 'Other', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [],
+    )
+    .expect("categories");
+    conn.execute(
+        "INSERT INTO knowledge_catalog_state VALUES (1, 7, 1, 0, 0, NULL, NULL)",
+        [],
+    )
+    .expect("catalog state");
     drop(conn);
 
     // ---- user files ----
@@ -312,7 +331,9 @@ fn seed_valid_vault(fixture: &Fixture) {
     )
     .expect("evaluated pipeline");
     conn.execute(
-        "INSERT INTO knowledge_topics VALUES (1, 'Rust', 'Languages', 'accepted', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        "INSERT INTO knowledge_topics \
+         (id, name, category_id, status, created_at, updated_at, seed_key, recognize_versions) \
+         VALUES (1, 'Rust', 1, 'accepted', '2026-01-01 00:00:00', '2026-01-01 00:00:00', 'rust', 1)",
         [],
     )
     .expect("topic");
@@ -330,15 +351,17 @@ fn seed_valid_vault(fixture: &Fixture) {
     .expect("extraction");
     conn.execute(
         "INSERT INTO knowledge_topic_pipeline \
-         (topic_id, pipeline_id, extraction_id, intent, passages, decision, created_at, updated_at) \
-         VALUES (1, 10, 1, 'required', ?1, NULL, '2026-01-07 00:00:00', '2026-01-07 00:00:00')",
+         (topic_id, pipeline_id, extraction_id, intent, passages, decision, created_at, updated_at, matched) \
+         VALUES (1, 10, 1, 'required', ?1, NULL, '2026-01-07 00:00:00', '2026-01-07 00:00:00', 1)",
         [serde_json::to_string(&vec![passage]).expect("passages")],
     )
     .expect("link");
     conn.execute(
         "INSERT INTO knowledge_chapters \
-         (id, topic_id, kind, objective, objective_key, state, attempt, started_at, content, model, generated_at, created_at, updated_at) \
-         VALUES (1, 1, 'lesson', 'Learn Rust', ?1, 'ready', 1, NULL, ?2, 'fixture-model', '2026-01-08 00:00:00', '2026-01-08 00:00:00', '2026-01-08 00:00:00')",
+         (id, topic_id, kind, objective, objective_key, state, attempt, started_at, content, model, generated_at, \
+          created_at, updated_at, title, authorship, revision) \
+         VALUES (1, 1, 'lesson', 'Learn Rust', ?1, 'ready', 1, NULL, ?2, 'fixture-model', '2026-01-08 00:00:00', \
+                 '2026-01-08 00:00:00', '2026-01-08 00:00:00', 'Learn Rust', 'generated', 1)",
         rusqlite::params![key("Learn Rust"), serde_json::to_string(&lesson).expect("lesson")],
     )
     .expect("chapter");
@@ -439,6 +462,81 @@ fn knowledge_export_rejects_corrupt_current_rows() {
         drop(conn);
         assert_export_fails_without_artifacts(&fixture);
     }
+    {
+        let fixture = fixture();
+        seed_valid_vault(&fixture);
+        let conn = rusqlite::Connection::open(&fixture.paths.database).expect("open");
+        conn.execute("UPDATE knowledge_chapters SET model = NULL WHERE id = 1", [])
+            .expect("missing generated model");
+        drop(conn);
+        assert_export_fails_without_artifacts(&fixture);
+    }
+    {
+        let fixture = fixture();
+        seed_valid_vault(&fixture);
+        let conn = rusqlite::Connection::open(&fixture.paths.database).expect("open");
+        conn.execute("UPDATE knowledge_chapters SET authorship = 'robot' WHERE id = 1", [])
+            .expect("invalid authorship");
+        drop(conn);
+        assert_export_fails_without_artifacts(&fixture);
+    }
+    {
+        let fixture = fixture();
+        seed_valid_vault(&fixture);
+        let conn = rusqlite::Connection::open(&fixture.paths.database).expect("open");
+        conn.execute("UPDATE knowledge_chapters SET authorship = 'manual' WHERE id = 1", [])
+            .expect("manual lesson claiming model");
+        drop(conn);
+        assert_export_fails_without_artifacts(&fixture);
+    }
+    {
+        let fixture = fixture();
+        seed_valid_vault(&fixture);
+        let conn = rusqlite::Connection::open(&fixture.paths.database).expect("open");
+        conn.execute(
+            "UPDATE knowledge_topic_pipeline SET matched = 0, decision = NULL WHERE pipeline_id = 10",
+            [],
+        )
+        .expect("dormant link without decision");
+        drop(conn);
+        assert_export_fails_without_artifacts(&fixture);
+    }
+    {
+        let fixture = fixture();
+        seed_valid_vault(&fixture);
+        let conn = rusqlite::Connection::open(&fixture.paths.database).expect("open");
+        conn.execute(
+            "UPDATE knowledge_topics SET status = 'pending', archived_at = '2026-01-08 00:00:00' WHERE id = 1",
+            [],
+        )
+        .expect("archived pending subject");
+        drop(conn);
+        assert_export_fails_without_artifacts(&fixture);
+    }
+    {
+        let fixture = fixture();
+        seed_valid_vault(&fixture);
+        let conn = rusqlite::Connection::open(&fixture.paths.database).expect("open");
+        conn.execute(
+            "UPDATE knowledge_topics SET seed_key = 'not-a-built-in' WHERE id = 1",
+            [],
+        )
+        .expect("unknown built-in seed");
+        drop(conn);
+        assert_export_fails_without_artifacts(&fixture);
+    }
+    {
+        let fixture = fixture();
+        seed_valid_vault(&fixture);
+        let conn = rusqlite::Connection::open(&fixture.paths.database).expect("open");
+        conn.execute(
+            "UPDATE knowledge_catalog_state SET fallback_category_id = 999 WHERE id = 1",
+            [],
+        )
+        .expect("invalid fallback");
+        drop(conn);
+        assert_export_fails_without_artifacts(&fixture);
+    }
 }
 
 #[test]
@@ -473,16 +571,28 @@ fn knowledge_export_excludes_stale_and_pending_rows() {
 
     backup::export(&fixture.paths, &fixture.destination).expect("stale rows export cleanly");
     let (_entries, _all, manifest, exported) = read_archive(&fixture.destination);
-    assert_eq!(manifest.version, 2);
+    assert_eq!(manifest.version, 3);
     let vault = exported.knowledge.expect("vault block");
     assert_eq!(vault.topics.len(), 1);
+    assert_eq!(
+        vault.topics[0]
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.seed_key.as_deref()),
+        Some("rust")
+    );
+    assert_eq!(vault.categories.as_ref().map(Vec::len), Some(7));
+    assert_eq!(vault.fallback_category_id, Some(7));
     assert_eq!(vault.aliases.len(), 1);
     assert_eq!(vault.extractions.len(), 1);
     assert_eq!(vault.extractions[0].id, 1);
     assert_eq!(vault.links.len(), 1);
     assert_eq!(vault.links[0].extraction_id, 1);
+    assert_eq!(vault.links[0].matched, Some(true));
     assert_eq!(vault.chapters.len(), 1);
     assert_eq!(vault.chapters[0].objective, "Learn Rust");
+    assert_eq!(vault.chapters[0].authorship.as_deref(), Some("generated"));
+    assert_eq!(vault.chapters[0].title.as_deref(), Some("Learn Rust"));
 }
 
 #[test]
@@ -507,8 +617,14 @@ fn workspace_archive_is_logical_and_secret_free() {
 
     let (entries, all_bytes, manifest, exported) = read_archive(&fixture.destination);
     assert_eq!(manifest.format, "cv.workspace");
-    assert_eq!(manifest.version, 2);
-    assert_eq!(manifest.counts.knowledge, Some(KnowledgeCounts::default()));
+    assert_eq!(manifest.version, 3);
+    assert_eq!(
+        manifest.counts.knowledge,
+        Some(KnowledgeCounts {
+            categories: Some(7),
+            ..KnowledgeCounts::default()
+        })
+    );
     assert_eq!(
         exported.knowledge.as_ref().map(|vault| (
             vault.topics.len(),
@@ -516,9 +632,11 @@ fn workspace_archive_is_logical_and_secret_free() {
             vault.relations.len(),
             vault.extractions.len(),
             vault.links.len(),
-            vault.chapters.len()
+            vault.chapters.len(),
+            vault.categories.as_ref().map(Vec::len),
+            vault.fallback_category_id,
         )),
-        Some((0, 0, 0, 0, 0, 0))
+        Some((0, 0, 0, 0, 0, 0, Some(7), Some(7)))
     );
     assert!(entries.contains(&"records.json".to_string()));
     assert!(!entries.contains(&"database.sqlite".to_string()));

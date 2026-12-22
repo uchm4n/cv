@@ -2,9 +2,9 @@ use app::actions::knowledge as knowledge_actions;
 #[cfg(not(feature = "standalone"))]
 use app::models::{ChapterKind, ChapterState, KnowledgeChapter, User};
 use app::models::{
-    Confidence, Cv, Decision, Evaluation, Finding, Importance, Intent, JobPayload, KnowledgeExtraction,
-    KnowledgeResource, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation, Match, Observation, PageType,
-    Passage, Pipeline, PipelineStatus, RequirementMatch, Scan, TopicEvidence, TopicStatus,
+    Confidence, Cv, Decision, Evaluation, Finding, Importance, Intent, JobPayload, KnowledgeCategory,
+    KnowledgeExtraction, KnowledgeResource, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation, Match,
+    Observation, PageType, Passage, Pipeline, PipelineStatus, RequirementMatch, Scan, TopicEvidence, TopicStatus,
 };
 use app::services::job_scan::ai::ScoreMode;
 #[cfg(not(feature = "standalone"))]
@@ -19,7 +19,7 @@ use app::services::knowledge::extraction::{EXTRACTION_CONTRACT, fingerprint, pre
 #[cfg(not(feature = "standalone"))]
 use app::services::knowledge::handbook::Content;
 use app::services::knowledge::{
-    Catalog, Field, Mention, aggregate_intent, classify, enabled, key, push_passage, select_passages,
+    Catalog, Field, Mention, aggregate_intent, classify, classify_anchors, enabled, key, push_passage, select_passages,
 };
 use laravel::db;
 use laravel::http::client;
@@ -27,11 +27,11 @@ use laravel::model::{create, joined, update};
 use laravel::testing::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(not(feature = "standalone"))]
 use std::sync::Arc;
 #[cfg(not(feature = "standalone"))]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(not(feature = "standalone"))]
 use std::time::Duration;
 use std::time::Instant;
@@ -47,6 +47,32 @@ fn sqlite() -> Application {
         .create()
 }
 
+async fn category_id(name: &str) -> i64 {
+    KnowledgeCategory::first_where(KnowledgeCategory::name.eq(name))
+        .await
+        .expect("category lookup")
+        .expect("seeded category")
+        .id
+}
+
+async fn accepted_subject(name: &str, category: &str, aliases: &[&str]) -> laravel::Result<KnowledgeTopic> {
+    let topic = create!(KnowledgeTopic {
+        name,
+        category_id: category_id(category).await,
+        status: TopicStatus::Accepted,
+    })
+    .await?;
+    for alias in aliases {
+        create!(KnowledgeTopicAlias {
+            key: key(alias),
+            topic_id: topic.id,
+            spelling: alias.to_string(),
+        })
+        .await?;
+    }
+    Ok(topic)
+}
+
 #[laravel::test(app = sqlite)]
 async fn knowledge_catalog_migrates_on_sqlite(_app: Application) -> laravel::Result<()> {
     assert!(enabled()?);
@@ -60,6 +86,78 @@ async fn knowledge_catalog_migrates_on_sqlite(_app: Application) -> laravel::Res
     .await?
     .unwrap();
     assert_eq!(vault_table_count, 6);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_schema(_app: Application) -> laravel::Result<()> {
+    use app::models::KnowledgeCategory;
+    let categories = KnowledgeCategory::all().await?;
+    assert_eq!(categories.len(), 7);
+    let names: Vec<&str> = categories.iter().map(|category| category.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "Languages",
+            "Frameworks and runtimes",
+            "Databases",
+            "Infrastructure",
+            "Engineering practices",
+            "Professional skills",
+            "Other",
+        ]
+    );
+    let fallback_id: i64 = db::query!("SELECT fallback_category_id FROM knowledge_catalog_state WHERE id = 1")
+        .scalar()
+        .await?
+        .unwrap();
+    let fallback = KnowledgeCategory::find(fallback_id).await?.unwrap();
+    assert_eq!(fallback.name, "Other");
+    assert_eq!(fallback.source_label.as_deref(), Some("Other"));
+
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.revision(), 1);
+    let rust = catalog.lookup("Rust").unwrap();
+    assert!(rust.recognize_versions);
+    assert!(!rust.professional);
+    assert_eq!(rust.seed_key.as_deref(), Some("rust"));
+    assert_eq!(catalog.category_name(rust.category_id), Some("Languages"));
+    let mentoring = catalog.lookup("Mentoring").unwrap();
+    assert!(mentoring.professional);
+    assert!(!mentoring.recognize_versions);
+    assert_eq!(mentoring.seed_key.as_deref(), Some("mentoring"));
+    assert_eq!(
+        catalog.category_name(mentoring.category_id),
+        Some("Professional skills")
+    );
+    let go = catalog.lookup("Go").unwrap();
+    assert_eq!(go.seed_key.as_deref(), Some("go"));
+
+    // Null and unknown category references are rejected at the database.
+    let null_reference = db::query!(
+        "INSERT INTO knowledge_topics (name, category_id, status, created_at, updated_at) \
+         VALUES ('Missing category', NULL, 'accepted', 1, 1)"
+    )
+    .insert()
+    .await;
+    assert!(null_reference.is_err(), "null category_id must be rejected");
+    let unknown_reference = db::query!(
+        "INSERT INTO knowledge_topics (name, category_id, status, created_at, updated_at) \
+         VALUES ('Unknown category', 99999, 'accepted', 1, 1)"
+    )
+    .insert()
+    .await;
+    assert!(unknown_reference.is_err(), "unknown category_id must be rejected");
+    let mut updated = KnowledgeTopic::find_or_fail(rust.id).await?;
+    update!(updated {
+        case_sensitive: true,
+        require_review: true,
+    })
+    .await?;
+    let stored = KnowledgeTopic::find_or_fail(rust.id).await?;
+    assert!(stored.case_sensitive);
+    assert!(stored.require_review);
+    assert!(stored.archived_at.is_none());
     Ok(())
 }
 
@@ -472,6 +570,43 @@ async fn knowledge_context_negation(_app: Application) -> laravel::Result<()> {
         &no_docker_hint,
     );
     assert_eq!(finding(&findings, "Docker").unwrap().intent, Intent::Excluded);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_context_professional_comes_from_stored_flag(_app: Application) -> laravel::Result<()> {
+    let roadmapping = create!(KnowledgeTopic {
+        name: "Roadmapping",
+        category_id: category_id("Other").await,
+        status: TopicStatus::Accepted,
+        professional: true,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "roadmapping",
+        topic_id: roadmapping.id,
+        spelling: "Roadmapping",
+    })
+    .await?;
+
+    let catalog = Catalog::load().await?;
+    // The stored professional flag wins even when the category name says otherwise.
+    let findings = classify(&catalog, &knowledge_job(None, Some("Roadmapping")), &[]);
+    assert_eq!(
+        finding(&findings, "Roadmapping").unwrap().intent,
+        Intent::Responsibility
+    );
+
+    // The category name alone no longer implies the rule.
+    let stakeholder = catalog.lookup("Stakeholder communication").unwrap();
+    let mut stored = KnowledgeTopic::find_or_fail(stakeholder.id).await?;
+    update!(stored { professional: false }).await?;
+    let catalog = Catalog::load().await?;
+    let findings = classify(&catalog, &knowledge_job(None, Some("Stakeholder communication")), &[]);
+    assert_eq!(
+        finding(&findings, "Stakeholder communication").unwrap().intent,
+        Intent::Mention
+    );
     Ok(())
 }
 
@@ -974,6 +1109,3485 @@ async fn knowledge_context_optional_is_preferred(_app: Application) -> laravel::
     Ok(())
 }
 
+type ContextCase<'a> = (Option<&'a str>, &'a str, Vec<(&'a str, Intent)>);
+type FindingRow = (i64, &'static str, String, Option<String>, usize, usize, String);
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_context(_app: Application) -> laravel::Result<()> {
+    accepted_subject("Artificial Intelligence", "Other", &["Artificial Intelligence", "AI"]).await?;
+    let catalog = Catalog::load().await?;
+
+    let cases: Vec<ContextCase<'_>> = vec![
+        (
+            None,
+            "AI and Artificial Intelligence required.",
+            vec![("Artificial Intelligence", Intent::Required)],
+        ),
+        (
+            None,
+            "Required: AI or Python",
+            vec![
+                ("Artificial Intelligence", Intent::Alternative),
+                ("Python", Intent::Alternative),
+            ],
+        ),
+        (
+            None,
+            "AI is a plus.",
+            vec![("Artificial Intelligence", Intent::Preferred)],
+        ),
+        (
+            None,
+            "You will build AI tools.",
+            vec![("Artificial Intelligence", Intent::Responsibility)],
+        ),
+        (
+            None,
+            "AI required. AI is not required.",
+            vec![("Artificial Intelligence", Intent::Review)],
+        ),
+        (
+            None,
+            "No AI experience required.",
+            vec![("Artificial Intelligence", Intent::Excluded)],
+        ),
+        (
+            None,
+            "Benefits: AI training budget",
+            vec![("Artificial Intelligence", Intent::Mention)],
+        ),
+        (None, "Jira", vec![]),
+        (None, "paid leave", vec![]),
+        (None, "email", vec![]),
+        (None, "OpenAI", vec![]),
+        (None, "AIOps", vec![]),
+        (None, "We launch in spring.", vec![]),
+        (None, "go the extra mile", vec![]),
+        (
+            Some("AI Engineer"),
+            "Build internal tools.",
+            vec![("Artificial Intelligence", Intent::Mention)],
+        ),
+    ];
+
+    for (title, description, expected) in cases {
+        let job = knowledge_job(title, Some(description));
+        let classified = classify(&catalog, &job, &[]);
+        let anchored = classify_anchors(&catalog, &job, &[]);
+        assert_eq!(classified, anchored, "{description}");
+        for findings in [&classified, &anchored] {
+            let actual: Vec<(&str, Intent)> = findings
+                .iter()
+                .map(|finding| (finding.term.as_str(), finding.intent))
+                .collect();
+            assert_eq!(actual, expected, "{description}");
+            for finding in findings.iter() {
+                for passage in &finding.passages {
+                    let text = match passage.field {
+                        Field::Title => title.unwrap_or_default(),
+                        Field::Description => description,
+                    };
+                    assert_eq!(
+                        text.get(passage.span.clone()),
+                        Some(passage.excerpt.as_str()),
+                        "{description}"
+                    );
+                }
+            }
+        }
+
+        let findings = classify(&catalog, &job, &[]);
+        match description {
+            "AI and Artificial Intelligence required." => {
+                let ai = finding(&findings, "Artificial Intelligence").unwrap();
+                assert_eq!(ai.intent, Intent::Required);
+                assert_eq!(ai.passages.len(), 1);
+                let p = &ai.passages[0];
+                let text = description;
+                assert_eq!(text.get(p.span.clone()), Some(p.excerpt.as_str()));
+            }
+            "Required: AI or Python" => {
+                let ai = finding(&findings, "Artificial Intelligence").unwrap();
+                let python = finding(&findings, "Python").unwrap();
+                assert_eq!(ai.intent, Intent::Alternative);
+                assert_eq!(python.intent, Intent::Alternative);
+                let group = ai.passages[0].group.clone().expect("shared alternative group");
+                assert_eq!(python.passages[0].group.as_ref(), Some(&group));
+                assert_eq!(&description[group], "AI or Python");
+            }
+            "AI Engineer" => {}
+            _ => {}
+        }
+        if title == Some("AI Engineer") {
+            let ai = finding(&findings, "Artificial Intelligence").unwrap();
+            assert_eq!(ai.passages.len(), 1);
+            assert_eq!(ai.passages[0].field, Field::Title);
+            assert_eq!(ai.passages[0].excerpt, "AI Engineer");
+            assert!(ai.passages.iter().all(|passage| passage.field != Field::Description));
+        }
+    }
+
+    let plus_job = knowledge_job(None, Some("AI is a plus."));
+    let conflict = [Observation {
+        term: "AI".into(),
+        category: "Other".into(),
+        intent: Intent::Required,
+        evidence: "AI is a plus.".into(),
+    }];
+    let findings = classify(&catalog, &plus_job, &conflict);
+    assert_eq!(
+        finding(&findings, "Artificial Intelligence").unwrap().intent,
+        Intent::Review
+    );
+
+    let no_ai_job = knowledge_job(None, Some("No AI experience required."));
+    let no_ai_hint = [Observation {
+        term: "AI".into(),
+        category: "Other".into(),
+        intent: Intent::Required,
+        evidence: "No AI experience required.".into(),
+    }];
+    let findings = classify(&catalog, &no_ai_job, &no_ai_hint);
+    assert_eq!(
+        finding(&findings, "Artificial Intelligence").unwrap().intent,
+        Intent::Excluded
+    );
+    let anchored = classify_anchors(&catalog, &no_ai_job, &no_ai_hint);
+    assert_eq!(
+        finding(&anchored, "Artificial Intelligence").unwrap().intent,
+        Intent::Excluded
+    );
+    Ok(())
+}
+
+fn finding_snapshot(catalog: &Catalog, jobs: &[JobPayload], names: &HashMap<String, i64>) -> Vec<FindingRow> {
+    let mut rows = Vec::new();
+    for job in jobs {
+        let text = job.description.as_deref().unwrap_or_default();
+        for finding in classify(catalog, job, &[]) {
+            let Some(&id) = names.get(&finding.term) else {
+                continue;
+            };
+            for passage in &finding.passages {
+                let field = match passage.field {
+                    Field::Title => "title",
+                    Field::Description => "description",
+                };
+                rows.push((
+                    id,
+                    finding.intent.as_str(),
+                    field.to_string(),
+                    passage.version.clone(),
+                    passage.span.start,
+                    passage.span.end,
+                    text.get(passage.span.clone()).unwrap_or_default().to_string(),
+                ));
+            }
+        }
+    }
+    rows.sort();
+    rows
+}
+
+fn mention_snapshot(catalog: &Catalog, jobs: &[JobPayload]) -> Vec<(i64, &'static str, usize, usize, Option<String>)> {
+    let mut rows = Vec::new();
+    for job in jobs {
+        for mention in catalog.mentions(job) {
+            let field = match mention.field {
+                Field::Title => "title",
+                Field::Description => "description",
+            };
+            rows.push((
+                mention.topic_id,
+                field,
+                mention.span.start,
+                mention.span.end,
+                mention.version.clone(),
+            ));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_spellings(_app: Application) -> laravel::Result<()> {
+    let ai = accepted_subject("Artificial Intelligence", "Other", &["Artificial Intelligence", "AI"]).await?;
+    let mut stored = KnowledgeTopic::find_or_fail(ai.id).await?;
+    update!(stored { case_sensitive: true }).await?;
+    accepted_subject("Café", "Other", &["Café"]).await?;
+    accepted_subject("Spring", "Frameworks and runtimes", &["Spring"]).await?;
+    let spring_boot = accepted_subject("Spring Boot", "Frameworks and runtimes", &["Spring Boot"]).await?;
+    let mut stored = KnowledgeTopic::find_or_fail(spring_boot.id).await?;
+    update!(stored {
+        recognize_versions: true,
+        require_review: true,
+    })
+    .await?;
+    accepted_subject("Docker 24", "Infrastructure", &["Docker 24"]).await?;
+
+    let catalog = Catalog::load().await?;
+    let cafe_id = catalog.lookup("Café").unwrap().id;
+    for text in ["Café required.", "Cafe\u{301} required."] {
+        let job = knowledge_job(None, Some(text));
+        let findings = classify(&catalog, &job, &[]);
+        let cafe = finding(&findings, "Café").expect("accented subject");
+        assert_eq!(cafe.intent, Intent::Required);
+        let passage = &cafe.passages[0];
+        assert_eq!(text.get(passage.span.clone()), Some(passage.excerpt.as_str()));
+        let mention = catalog
+            .mentions(&job)
+            .into_iter()
+            .find(|mention| mention.topic_id == cafe_id)
+            .expect("accent mention");
+        assert_eq!(&text[mention.span.clone()], text.trim_end_matches(" required."));
+        assert!(catalog.mentions(&job).len() == 1);
+    }
+
+    for text in ["Machine\tLearning required.", "Machine   Learning required."] {
+        let findings = classify(&catalog, &knowledge_job(None, Some(text)), &[]);
+        assert_eq!(
+            finding(&findings, "Machine Learning")
+                .expect("horizontal spaces")
+                .intent,
+            Intent::Required
+        );
+    }
+    let broken = "Machine\nLearning required.";
+    assert!(
+        finding(
+            &classify(&catalog, &knowledge_job(None, Some(broken)), &[]),
+            "Machine Learning"
+        )
+        .is_none()
+    );
+
+    let powered = "AI-powered required.";
+    let findings = classify(&catalog, &knowledge_job(None, Some(powered)), &[]);
+    let ai_finding = finding(&findings, "Artificial Intelligence").expect("AI-powered");
+    assert_eq!(ai_finding.intent, Intent::Required);
+    let mention = catalog
+        .mentions(&knowledge_job(None, Some(powered)))
+        .into_iter()
+        .find(|mention| mention.topic_id == ai.id)
+        .expect("AI mention");
+    assert_eq!(&powered[mention.span.clone()], "AI");
+
+    let openai = "OpenAI required.";
+    assert!(
+        finding(
+            &classify(&catalog, &knowledge_job(None, Some(openai)), &[]),
+            "Artificial Intelligence"
+        )
+        .is_none()
+    );
+
+    let spring_text = "Spring Boot 3.2 required.";
+    let findings = classify(&catalog, &knowledge_job(None, Some(spring_text)), &[]);
+    assert!(finding(&findings, "Spring").is_none());
+    let boot = finding(&findings, "Spring Boot").expect("Spring Boot");
+    let p = &boot.passages[0];
+    assert_eq!(p.version.as_deref(), Some("3.2"));
+    assert_eq!(p.intent, Intent::Review);
+    assert_eq!(spring_text.get(p.span.clone()), Some(p.excerpt.as_str()));
+    let spring_only = classify(&catalog, &knowledge_job(None, Some("Spring required.")), &[]);
+    assert_eq!(finding(&spring_only, "Spring").unwrap().intent, Intent::Required);
+
+    let punctuation = "C++17, C#, .NET, Node.js, CI/CD required.";
+    let mentions = catalog.mentions(&knowledge_job(None, Some(punctuation)));
+    let spellings: Vec<(&str, Option<&str>)> = mentions
+        .iter()
+        .map(|mention| (&punctuation[mention.span.clone()], mention.version.as_deref()))
+        .collect();
+    assert_eq!(
+        spellings,
+        [
+            ("C++", Some("17")),
+            ("C#", None),
+            (".NET", None),
+            ("Node.js", None),
+            ("CI/CD", None),
+        ]
+    );
+
+    let literal = "Docker 24 required.";
+    let findings = classify(&catalog, &knowledge_job(None, Some(literal)), &[]);
+    let exact = finding(&findings, "Docker 24").expect("literal name ending in digits");
+    assert_eq!(exact.intent, Intent::Required);
+    assert_eq!(exact.passages[0].version, None);
+    assert!(finding(&findings, "Docker").is_none());
+    let versioned = "Docker 25 required.";
+    let findings = classify(&catalog, &knowledge_job(None, Some(versioned)), &[]);
+    let docker = finding(&findings, "Docker").expect("versioned Docker");
+    assert_eq!(docker.passages[0].version.as_deref(), Some("25"));
+
+    for name in ["Docker", "C++"] {
+        let mut topic = KnowledgeTopic::find_or_fail(catalog.lookup(name).unwrap().id).await?;
+        update!(topic {
+            recognize_versions: false
+        })
+        .await?;
+    }
+    let no_versions = Catalog::load().await?;
+    let findings = classify(&no_versions, &knowledge_job(None, Some("Docker 25 required.")), &[]);
+    let docker = finding(&findings, "Docker").expect("plain Docker before a number");
+    assert_eq!(docker.intent, Intent::Required);
+    assert_eq!(docker.passages[0].version, None);
+    let findings = classify(&no_versions, &knowledge_job(None, Some("C++17 required.")), &[]);
+    assert!(finding(&findings, "C++").is_none());
+    assert!(finding(&findings, "C").is_none());
+
+    let lowercase_job = knowledge_job(None, Some("ai required."));
+    let hints = [Observation {
+        term: "AI".into(),
+        category: "Other".into(),
+        intent: Intent::Required,
+        evidence: "ai required.".into(),
+    }];
+    let lowercase_hints = classify(&catalog, &lowercase_job, &hints);
+    assert!(finding(&lowercase_hints, "Artificial Intelligence").is_none());
+    let lowercase_anchors = classify_anchors(&catalog, &lowercase_job, &hints);
+    assert!(finding(&lowercase_anchors, "Artificial Intelligence").is_none());
+
+    let mixed = knowledge_job(None, Some("Required: ai or Python or Go"));
+    let findings = classify(&catalog, &mixed, &[]);
+    assert!(finding(&findings, "Artificial Intelligence").is_none());
+    let python = finding(&findings, "Python").expect("unrelated alternative");
+    let go = finding(&findings, "Go").expect("unrelated alternative");
+    assert_eq!(python.intent, Intent::Alternative);
+    assert_eq!(go.intent, Intent::Alternative);
+    assert_eq!(python.passages[0].group, go.passages[0].group);
+    assert!(python.passages[0].group.is_some());
+
+    let baseline = Catalog::load().await?;
+    let jobs = vec![
+        knowledge_job(None, Some("Go 1.22 required.")),
+        knowledge_job(None, Some("go the extra mile")),
+        knowledge_job(None, Some("Go")),
+        knowledge_job(None, Some("Rust 2021 required.")),
+        knowledge_job(None, Some("Apply rust prevention treatment to metal components.")),
+        knowledge_job(None, Some("Rust")),
+        knowledge_job(None, Some("C 11 required.")),
+        knowledge_job(None, Some("vitamin C")),
+        knowledge_job(None, Some("R 4.3 required.")),
+        knowledge_job(None, Some("Mentor junior engineers")),
+        knowledge_job(None, Some("Mentoring")),
+    ];
+    let baseline_names: HashMap<String, i64> = KnowledgeTopic::all()
+        .await?
+        .into_iter()
+        .map(|topic| (topic.name, topic.id))
+        .collect();
+    let baseline_findings = finding_snapshot(&baseline, &jobs, &baseline_names);
+    let baseline_mentions = mention_snapshot(&baseline, &jobs);
+
+    for (name, renamed, category) in [
+        ("Go", "Go Systems", "Professional skills"),
+        ("Rust", "Rust Systems", "Infrastructure"),
+        ("C", "C Systems", "Other"),
+        ("R", "R Systems", "Databases"),
+        ("Mentoring", "Coaching", "Other"),
+    ] {
+        let mut topic = KnowledgeTopic::first_where(KnowledgeTopic::name.eq(name))
+            .await?
+            .unwrap();
+        let category_id = category_id(category).await;
+        update!(topic {
+            name: renamed,
+            category_id,
+        })
+        .await?;
+    }
+    let renamed = Catalog::load().await?;
+    let renamed_names: HashMap<String, i64> = KnowledgeTopic::all()
+        .await?
+        .into_iter()
+        .map(|topic| (topic.name, topic.id))
+        .collect();
+    assert_eq!(finding_snapshot(&renamed, &jobs, &renamed_names), baseline_findings);
+    assert_eq!(mention_snapshot(&renamed, &jobs), baseline_mentions);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_source_categories(_app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let languages = category_id("Languages").await;
+    let other = category_id("Other").await;
+    let databases = category_id("Databases").await;
+    assert_eq!(catalog.source_category_id("Languages"), languages);
+    assert_eq!(catalog.source_category_id("Other"), other);
+    assert_eq!(catalog.source_category_id("Unknown"), other);
+
+    let mut row = KnowledgeCategory::find_or_fail(languages).await?;
+    let name = "Code".to_string();
+    update!(row { name }).await?;
+    let renamed_id = category_id("Code").await;
+    let fallback = databases;
+    db::query!(
+        "UPDATE knowledge_catalog_state SET fallback_category_id = {fallback}, revision = revision + 1 WHERE id = 1"
+    )
+    .update()
+    .await?;
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.source_category_id("Languages"), renamed_id);
+    assert_eq!(catalog.source_category_id("Other"), databases);
+    assert_eq!(catalog.source_category_id("Unknown"), databases);
+
+    let php_job = knowledge_job(None, Some("PHP required."));
+    let (pipeline, scan) = evaluated_job(&php_job, "https://example.org/jobs/pending-source-label").await?;
+    let php_hint = [Observation {
+        term: "PHP".into(),
+        category: "Languages".into(),
+        intent: Intent::Required,
+        evidence: "PHP required.".into(),
+    }];
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &php_job, Some(&php_hint), true).await?;
+    let php = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("PHP"))
+        .await?
+        .expect("pending PHP");
+    assert_eq!(php.status, TopicStatus::Pending);
+    assert_eq!(php.category_id, renamed_id);
+    assert!(php.recognize_versions);
+    assert!(!php.professional);
+
+    let bogus_job = knowledge_job(None, Some("BogusSkill required."));
+    let (pipeline, scan) = evaluated_job(&bogus_job, "https://example.org/jobs/pending-fallback").await?;
+    let bogus_hint = [Observation {
+        term: "BogusSkill".into(),
+        category: "Other".into(),
+        intent: Intent::Required,
+        evidence: "BogusSkill required.".into(),
+    }];
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &bogus_job, Some(&bogus_hint), true).await?;
+    let bogus = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("BogusSkill"))
+        .await?
+        .expect("pending fallback subject");
+    assert_eq!(bogus.category_id, databases);
+    assert!(!bogus.recognize_versions);
+    assert!(!bogus.professional);
+    Ok(())
+}
+
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_current_catalog_revision(_app: Application) -> laravel::Result<()> {
+    let subject = accepted_subject("Artificial Intelligence", "Other", &["Artificial Intelligence"]).await?;
+    let stale = Catalog::load().await?;
+    create!(KnowledgeTopicAlias {
+        key: "ai",
+        topic_id: subject.id,
+        spelling: "AI",
+    })
+    .await?;
+    db::query!("UPDATE knowledge_catalog_state SET revision = revision + 1 WHERE id = 1")
+        .update()
+        .await?;
+
+    let job = knowledge_job(None, Some("AI required."));
+    let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/stale-catalog-revision").await?;
+    knowledge_actions::replace(&stale, &pipeline, &scan, &job, Some(&[]), true).await?;
+    let linked = link(&pipeline, subject.id).await?.expect("link from current catalog");
+    assert_eq!(linked.join.intent, "required");
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_categories(app: Application) -> laravel::Result<()> {
+    async fn revision() -> laravel::Result<i64> {
+        Ok(db::query!("SELECT revision FROM knowledge_catalog_state WHERE id = 1")
+            .scalar()
+            .await?
+            .unwrap_or_default())
+    }
+
+    let admin = User::factory().admin().create().await?;
+    let languages_id = category_id("Languages").await;
+    let databases_id = category_id("Databases").await;
+    let other_id = category_id("Other").await;
+
+    let page = app
+        .get("/admin/knowledge-vault/settings?section=categories")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(page.page().component.as_str(), "admin/Knowledge/Settings");
+    page.has("revision").equals("section", "categories");
+    page.equals(
+        "categories",
+        json!([
+            "Languages",
+            "Frameworks and runtimes",
+            "Databases",
+            "Infrastructure",
+            "Engineering practices",
+            "Professional skills",
+            "Other"
+        ]),
+    );
+
+    assert_eq!(revision().await?, 1);
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "Data and AI", "make_fallback": false, "revision": 1}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 2);
+    let custom = KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Data and AI"))
+        .await?
+        .expect("custom category");
+    assert_eq!(custom.source_label, None);
+    let after_create = app
+        .get("/admin/knowledge-vault/settings?section=categories")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    after_create
+        .equals("rows.7.name", "Data and AI")
+        .equals("rows.7.member_count", 0);
+
+    app.patch(format!("/admin/knowledge-vault/categories/{languages_id}"))
+        .acting_as(&admin)
+        .json(json!({"name": "Code", "make_fallback": false, "revision": 2}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 3);
+    let renamed = KnowledgeCategory::find_or_fail(languages_id).await?;
+    assert_eq!(renamed.name, "Code");
+    assert_eq!(renamed.source_label.as_deref(), Some("Languages"));
+    let index_categories = app
+        .get("/admin/knowledge-vault")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    index_categories
+        .equals("categories.0", "Code")
+        .equals("categories.7", "Data and AI");
+    let suggestion_categories = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    suggestion_categories
+        .equals("categories.0", "Code")
+        .equals("categories.7", "Data and AI");
+
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.source_category_id("Languages"), languages_id);
+    let php_job = knowledge_job(None, Some("PHP required."));
+    let (php_pipeline, php_scan) = evaluated_job(&php_job, "https://example.org/jobs/managed-category-php").await?;
+    let php_hints = [Observation {
+        term: "PHP".into(),
+        category: "Languages".into(),
+        intent: Intent::Required,
+        evidence: "PHP required.".into(),
+    }];
+    knowledge_actions::replace(&catalog, &php_pipeline, &php_scan, &php_job, Some(&php_hints), true).await?;
+    let php = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("PHP"))
+        .await?
+        .expect("pending PHP");
+    assert_eq!(php.status, TopicStatus::Pending);
+    assert_eq!(php.category_id, languages_id);
+
+    app.patch(format!("/admin/knowledge-vault/suggestions/{}", php.id))
+        .acting_as(&admin)
+        .json(json!({"action": "accept", "category": "Data and AI"}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 4);
+    let saved_php = KnowledgeTopic::find_or_fail(php.id).await?;
+    assert_eq!(saved_php.status, TopicStatus::Accepted);
+    assert_eq!(saved_php.category_id, custom.id);
+    let php_show = app
+        .get(format!("/admin/knowledge-vault/topics/{}", php.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    php_show
+        .equals("topic.category", "Data and AI")
+        .equals("categories.7", "Data and AI");
+    let filtered_by_category = app
+        .get("/admin/knowledge-vault?category=Data%20and%20AI")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    filtered_by_category
+        .has_count("topics", 1)
+        .equals("topics.0.name", "PHP");
+
+    app.patch(format!("/admin/knowledge-vault/suggestions/{}", php.id))
+        .acting_as(&admin)
+        .json(json!({"action": "accept", "category": "Code"}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 4);
+    assert_eq!(KnowledgeTopic::find_or_fail(php.id).await?.category_id, custom.id);
+
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "  data   and ai  ", "make_fallback": false, "revision": 4}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["name"]);
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "x".repeat(65), "make_fallback": false, "revision": 4}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["name"]);
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "Stale", "make_fallback": false, "revision": 3}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert!(
+        KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Stale"))
+            .await?
+            .is_none()
+    );
+
+    app.delete(format!("/admin/knowledge-vault/categories/{}", custom.id))
+        .acting_as(&admin)
+        .json(json!({"destination_id": other_id, "revision": 4, "confirmed": false}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["confirmed"]);
+    app.delete(format!("/admin/knowledge-vault/categories/{}", custom.id))
+        .acting_as(&admin)
+        .json(json!({"destination_id": null, "revision": 4, "confirmed": true}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["destination_id"]);
+    app.delete(format!("/admin/knowledge-vault/categories/{}", custom.id))
+        .acting_as(&admin)
+        .json(json!({"destination_id": custom.id, "revision": 4, "confirmed": true}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["destination_id"]);
+    app.delete(format!("/admin/knowledge-vault/categories/{other_id}"))
+        .acting_as(&admin)
+        .json(json!({"destination_id": custom.id, "revision": 4, "confirmed": true}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["fallback"]);
+    assert_eq!(revision().await?, 4);
+    assert_eq!(KnowledgeTopic::find_or_fail(php.id).await?.category_id, custom.id);
+    assert!(KnowledgeCategory::find(other_id).await?.is_some());
+
+    app.patch(format!("/admin/knowledge-vault/categories/{databases_id}"))
+        .acting_as(&admin)
+        .json(json!({"name": "Databases", "make_fallback": true, "revision": 4}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 5);
+    let fallback: i64 = db::query!("SELECT fallback_category_id FROM knowledge_catalog_state WHERE id = 1")
+        .scalar()
+        .await?
+        .expect("fallback category");
+    assert_eq!(fallback, databases_id);
+    app.patch(format!("/admin/knowledge-vault/categories/{databases_id}"))
+        .acting_as(&admin)
+        .json(json!({"name": "Storage", "make_fallback": false, "revision": 5}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 6);
+    let fallback_row = KnowledgeCategory::find_or_fail(databases_id).await?;
+    assert_eq!(fallback_row.name, "Storage");
+    assert_eq!(fallback_row.source_label.as_deref(), Some("Databases"));
+    let fallback_after_rename: i64 =
+        db::query!("SELECT fallback_category_id FROM knowledge_catalog_state WHERE id = 1")
+            .scalar()
+            .await?
+            .expect("fallback category");
+    assert_eq!(fallback_after_rename, databases_id);
+
+    let member_ids_before: Vec<i64> = KnowledgeTopic::query()
+        .filter(KnowledgeTopic::category_id.eq(languages_id))
+        .order_by(KnowledgeTopic::id.asc())
+        .pluck(KnowledgeTopic::id)
+        .await?;
+    assert!(!member_ids_before.is_empty());
+    app.delete(format!("/admin/knowledge-vault/categories/{languages_id}"))
+        .acting_as(&admin)
+        .json(json!({"destination_id": custom.id, "revision": 6, "confirmed": true}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 7);
+    assert!(KnowledgeCategory::find(languages_id).await?.is_none());
+    let custom_members: Vec<i64> = KnowledgeTopic::query()
+        .filter(KnowledgeTopic::category_id.eq(custom.id))
+        .order_by(KnowledgeTopic::id.asc())
+        .pluck(KnowledgeTopic::id)
+        .await?;
+    for id in &member_ids_before {
+        assert!(custom_members.contains(id), "subject {id} must survive reassignment");
+    }
+    assert_eq!(custom_members.len(), member_ids_before.len() + 1);
+
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "Languages", "make_fallback": false, "revision": 7}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 8);
+    let new_languages = KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Languages"))
+        .await?
+        .expect("new Languages category");
+    assert_ne!(new_languages.id, languages_id);
+    assert_eq!(new_languages.source_label, None);
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.source_category_id("Languages"), fallback);
+
+    let kotlin_job = knowledge_job(None, Some("Kotlin required."));
+    let (kotlin_pipeline, kotlin_scan) =
+        evaluated_job(&kotlin_job, "https://example.org/jobs/managed-category-kotlin").await?;
+    let kotlin_hints = [Observation {
+        term: "Kotlin".into(),
+        category: "Other".into(),
+        intent: Intent::Required,
+        evidence: "Kotlin required.".into(),
+    }];
+    knowledge_actions::replace(
+        &catalog,
+        &kotlin_pipeline,
+        &kotlin_scan,
+        &kotlin_job,
+        Some(&kotlin_hints),
+        true,
+    )
+    .await?;
+    let kotlin = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Kotlin"))
+        .await?
+        .expect("pending Kotlin");
+    assert_eq!(kotlin.category_id, fallback);
+
+    let unknown_job = knowledge_job(None, Some("MysteryTool required."));
+    let (unknown_pipeline, unknown_scan) =
+        evaluated_job(&unknown_job, "https://example.org/jobs/managed-category-unknown").await?;
+    let unknown_hints = [Observation {
+        term: "MysteryTool".into(),
+        category: "Unknown Provider Label".into(),
+        intent: Intent::Required,
+        evidence: "MysteryTool required.".into(),
+    }];
+    knowledge_actions::replace(
+        &catalog,
+        &unknown_pipeline,
+        &unknown_scan,
+        &unknown_job,
+        Some(&unknown_hints),
+        true,
+    )
+    .await?;
+    let unknown = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("MysteryTool"))
+        .await?
+        .expect("pending unknown provider category");
+    assert_eq!(unknown.category_id, fallback);
+
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "Temporary", "make_fallback": false, "revision": 8}))
+        .await
+        .assert_redirect();
+    let temporary = KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Temporary"))
+        .await?
+        .expect("temporary category");
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "Destination", "make_fallback": false, "revision": 9}))
+        .await
+        .assert_redirect();
+    let destination = KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Destination"))
+        .await?
+        .expect("destination category");
+
+    let accepted = create!(KnowledgeTopic {
+        name: "Accepted Member",
+        category_id: temporary.id,
+        status: TopicStatus::Accepted,
+    })
+    .await?;
+    let pending = create!(KnowledgeTopic {
+        name: "Pending Member",
+        category_id: temporary.id,
+        status: TopicStatus::Pending,
+    })
+    .await?;
+    let dismissed = create!(KnowledgeTopic {
+        name: "Dismissed Member",
+        category_id: temporary.id,
+        status: TopicStatus::Dismissed,
+    })
+    .await?;
+    let archived = create!(KnowledgeTopic {
+        name: "Archived Member",
+        category_id: temporary.id,
+        status: TopicStatus::Accepted,
+        archived_at: Some(laravel::now()),
+    })
+    .await?;
+    let member_ids_before: Vec<i64> = KnowledgeTopic::query()
+        .filter(KnowledgeTopic::category_id.eq(temporary.id))
+        .order_by(KnowledgeTopic::id.asc())
+        .pluck(KnowledgeTopic::id)
+        .await?;
+    app.delete(format!("/admin/knowledge-vault/categories/{}", temporary.id))
+        .acting_as(&admin)
+        .json(json!({"destination_id": destination.id, "revision": 10, "confirmed": true}))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, 11);
+    let member_ids_after: Vec<i64> = KnowledgeTopic::query()
+        .filter(KnowledgeTopic::category_id.eq(destination.id))
+        .order_by(KnowledgeTopic::id.asc())
+        .pluck(KnowledgeTopic::id)
+        .await?;
+    assert_eq!(member_ids_after, member_ids_before);
+    for (id, status) in [
+        (accepted.id, TopicStatus::Accepted),
+        (pending.id, TopicStatus::Pending),
+        (dismissed.id, TopicStatus::Dismissed),
+        (archived.id, TopicStatus::Accepted),
+    ] {
+        let saved = KnowledgeTopic::find_or_fail(id).await?;
+        assert_eq!(saved.status, status);
+        assert_eq!(saved.category_id, destination.id);
+    }
+    assert!(KnowledgeTopic::find_or_fail(archived.id).await?.archived_at.is_some());
+
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "Rollback", "make_fallback": false, "revision": 11}))
+        .await
+        .assert_redirect();
+    let rollback_category = KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Rollback"))
+        .await?
+        .expect("rollback category");
+    let rollback_member = create!(KnowledgeTopic {
+        name: "Rollback Member",
+        category_id: rollback_category.id,
+        status: TopicStatus::Accepted,
+    })
+    .await?;
+    db::query!(
+        "CREATE TRIGGER fail_category_move BEFORE UPDATE OF category_id ON knowledge_topics BEGIN SELECT RAISE(ABORT, 'move failed'); END"
+    )
+    .statement()
+    .await?;
+    let before = (
+        KnowledgeCategory::find(rollback_category.id).await?.map(|row| row.name),
+        KnowledgeTopic::find_or_fail(rollback_member.id).await?.category_id,
+        revision().await?,
+    );
+    app.delete(format!("/admin/knowledge-vault/categories/{}", rollback_category.id))
+        .acting_as(&admin)
+        .json(json!({"destination_id": destination.id, "revision": 12, "confirmed": true}))
+        .await
+        .assert_server_error();
+    let after = (
+        KnowledgeCategory::find(rollback_category.id).await?.map(|row| row.name),
+        KnowledgeTopic::find_or_fail(rollback_member.id).await?.category_id,
+        revision().await?,
+    );
+    assert_eq!(after, before);
+    db::query!("DROP TRIGGER fail_category_move").statement().await?;
+
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_subjects(app: Application) -> laravel::Result<()> {
+    async fn revision() -> laravel::Result<i64> {
+        Ok(db::query!("SELECT revision FROM knowledge_catalog_state WHERE id = 1")
+            .scalar()
+            .await?
+            .unwrap_or_default())
+    }
+    async fn alias_owner(alias_key: &str) -> laravel::Result<Vec<i64>> {
+        KnowledgeTopicAlias::query()
+            .filter(KnowledgeTopicAlias::key.eq(alias_key))
+            .order_by(KnowledgeTopicAlias::id.asc())
+            .pluck(KnowledgeTopicAlias::topic_id)
+            .await
+    }
+
+    let admin = User::factory().admin().create().await?;
+    let other_id = category_id("Other").await;
+    let languages_id = category_id("Languages").await;
+
+    let page = app
+        .get("/admin/knowledge-vault/settings?section=subjects")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(page.page().component.as_str(), "admin/Knowledge/Settings");
+    page.has("revision").equals("section", "subjects");
+
+    let rev = revision().await?;
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "  Artificial Intelligence  ",
+            "category_id": other_id,
+            "aliases": [" AI "],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    let topic = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Artificial Intelligence"))
+        .await?
+        .expect("created subject");
+    let id = topic.id;
+    assert_eq!(topic.status, TopicStatus::Accepted);
+    assert_eq!(topic.category_id, other_id);
+    assert!(!topic.recognize_versions);
+    assert!(!topic.case_sensitive);
+    assert!(!topic.require_review);
+    assert!(!topic.professional);
+    assert_eq!(topic.seed_key, None);
+    let aliases = KnowledgeTopicAlias::query()
+        .filter(KnowledgeTopicAlias::topic_id.eq(id))
+        .order_by(KnowledgeTopicAlias::id.asc())
+        .get()
+        .await?;
+    assert_eq!(aliases.len(), 2);
+    let canonical_id = aliases
+        .iter()
+        .find(|alias| alias.key == "artificial intelligence")
+        .unwrap()
+        .id;
+    let ai_alias_id = aliases.iter().find(|alias| alias.key == "ai").unwrap().id;
+    assert_eq!(aliases.iter().find(|alias| alias.key == "ai").unwrap().spelling, "AI");
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("AI").unwrap().id, id);
+    assert_eq!(catalog.lookup(" artificial   intelligence ").unwrap().id, id);
+
+    let job = knowledge_job(Some("AI Engineer"), Some("AI required."));
+    let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/subject-edit-ai").await?;
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&[]), true).await?;
+    let chapter = create!(KnowledgeChapter {
+        topic_id: id,
+        kind: ChapterKind::Lesson,
+        objective: "AI fundamentals",
+        objective_key: "ai fundamentals",
+        state: ChapterState::Failed,
+        attempt: 1,
+        started_at: None,
+        content: None,
+        model: None,
+        generated_at: None,
+        title: Some("AI fundamentals"),
+        edited_at: None,
+        archived_at: None,
+    })
+    .await?;
+    let links_before: Vec<(i64, String, Option<String>, String)> = db::table("knowledge_topic_pipeline")
+        .select(["pipeline_id", "intent", "decision", "passages"])
+        .filter(db::col("topic_id").eq(id))
+        .order_by(db::col("pipeline_id").asc())
+        .get::<(i64, String, Option<String>, String)>()
+        .await?;
+    assert_eq!(links_before.len(), 1);
+    let chapter_ids_before: Vec<i64> = db::table("knowledge_chapters")
+        .select(["id"])
+        .filter(db::col("topic_id").eq(id))
+        .order_by(db::col("id").asc())
+        .pluck(db::col("id"))
+        .await?;
+    assert_eq!(chapter_ids_before, vec![chapter.id]);
+
+    let rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Artificial Intelligence Systems",
+            "category_id": other_id,
+            "aliases": ["AI"],
+            "keep_old_name": true,
+            "recognize_versions": true,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    let renamed = KnowledgeTopic::find_or_fail(id).await?;
+    assert_eq!(renamed.name, "Artificial Intelligence Systems");
+    assert!(renamed.recognize_versions);
+    assert!(renamed.require_review);
+    assert!(!renamed.case_sensitive);
+    assert!(!renamed.professional);
+    assert_eq!(renamed.seed_key, None);
+    let aliases = KnowledgeTopicAlias::query()
+        .filter(KnowledgeTopicAlias::topic_id.eq(id))
+        .order_by(KnowledgeTopicAlias::id.asc())
+        .get()
+        .await?;
+    assert!(aliases.iter().any(|alias| alias.key == "ai" && alias.id == ai_alias_id));
+    assert!(
+        aliases
+            .iter()
+            .any(|alias| alias.key == "artificial intelligence" && alias.id == canonical_id)
+    );
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("AI").unwrap().id, id);
+    assert_eq!(catalog.lookup("Artificial Intelligence").unwrap().id, id);
+    assert_eq!(catalog.lookup("Artificial Intelligence Systems").unwrap().id, id);
+
+    let rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Artificial Intelligence Systems",
+            "category_id": languages_id,
+            "aliases": ["AI", "Artificial Intelligence"],
+            "keep_old_name": true,
+            "recognize_versions": true,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    let moved = KnowledgeTopic::find_or_fail(id).await?;
+    assert_eq!(moved.category_id, languages_id);
+    assert!(moved.recognize_versions);
+    assert!(moved.require_review);
+
+    let rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Artificial Intelligence Systems",
+            "category_id": languages_id,
+            "aliases": ["AI"],
+            "keep_old_name": true,
+            "recognize_versions": true,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("AI").unwrap().id, id);
+    assert!(catalog.lookup("Artificial Intelligence").is_none());
+    assert_eq!(alias_owner("artificial intelligence").await?, Vec::<i64>::new());
+
+    let rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "AI",
+            "category_id": languages_id,
+            "aliases": [],
+            "keep_old_name": true,
+            "recognize_versions": true,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    let promoted = KnowledgeTopic::find_or_fail(id).await?;
+    assert_eq!(promoted.name, "AI");
+    let aliases = KnowledgeTopicAlias::query()
+        .filter(KnowledgeTopicAlias::topic_id.eq(id))
+        .order_by(KnowledgeTopicAlias::id.asc())
+        .get()
+        .await?;
+    assert!(aliases.iter().any(|alias| alias.key == "ai" && alias.id == ai_alias_id));
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("AI").unwrap().id, id);
+    assert_eq!(catalog.lookup("Artificial Intelligence Systems").unwrap().id, id);
+    assert!(catalog.lookup("Artificial Intelligence").is_none());
+
+    let rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Ai",
+            "category_id": languages_id,
+            "aliases": ["Artificial Intelligence Systems"],
+            "keep_old_name": false,
+            "recognize_versions": true,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    let case_renamed = KnowledgeTopic::find_or_fail(id).await?;
+    assert_eq!(case_renamed.name, "Ai");
+    let aliases = KnowledgeTopicAlias::query()
+        .filter(KnowledgeTopicAlias::topic_id.eq(id))
+        .order_by(KnowledgeTopicAlias::id.asc())
+        .get()
+        .await?;
+    let canonical = aliases.iter().find(|alias| alias.key == "ai").expect("canonical alias");
+    assert_eq!(canonical.id, ai_alias_id);
+    assert_eq!(canonical.spelling, "Ai");
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("AI").unwrap().id, id);
+    assert_eq!(catalog.lookup("Ai").unwrap().id, id);
+
+    let links_after: Vec<(i64, String, Option<String>, String)> = db::table("knowledge_topic_pipeline")
+        .select(["pipeline_id", "intent", "decision", "passages"])
+        .filter(db::col("topic_id").eq(id))
+        .order_by(db::col("pipeline_id").asc())
+        .get::<(i64, String, Option<String>, String)>()
+        .await?;
+    let chapter_ids_after: Vec<i64> = db::table("knowledge_chapters")
+        .select(["id"])
+        .filter(db::col("topic_id").eq(id))
+        .order_by(db::col("id").asc())
+        .pluck(db::col("id"))
+        .await?;
+    assert_eq!(links_after, links_before);
+    assert_eq!(chapter_ids_after, chapter_ids_before);
+
+    let stale_rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Stale Rename",
+            "category_id": languages_id,
+            "aliases": ["Artificial Intelligence Systems"],
+            "keep_old_name": false,
+            "recognize_versions": true,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": stale_rev - 1,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert_eq!(KnowledgeTopic::find_or_fail(id).await?.name, "Ai");
+    assert_eq!(revision().await?, stale_rev);
+
+    // Built-in identity and the hidden professional flag survive an edit.
+    let mentoring = Catalog::load().await?.lookup("Mentoring").unwrap().clone();
+    let mentoring_aliases: Vec<String> = KnowledgeTopicAlias::query()
+        .filter(KnowledgeTopicAlias::topic_id.eq(mentoring.id))
+        .order_by(KnowledgeTopicAlias::id.asc())
+        .get()
+        .await?
+        .into_iter()
+        .filter(|alias| alias.key != key("Mentoring"))
+        .map(|alias| alias.spelling)
+        .collect();
+    let rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{}", mentoring.id))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Coaching",
+            "category_id": mentoring.category_id,
+            "aliases": mentoring_aliases,
+            "keep_old_name": true,
+            "recognize_versions": mentoring.recognize_versions,
+            "case_sensitive": mentoring.case_sensitive,
+            "require_review": mentoring.require_review,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    let coaching = KnowledgeTopic::find_or_fail(mentoring.id).await?;
+    assert_eq!(coaching.name, "Coaching");
+    assert_eq!(coaching.seed_key.as_deref(), Some("mentoring"));
+    assert!(coaching.professional);
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("Coaching").unwrap().id, mentoring.id);
+    assert_eq!(catalog.lookup("Mentoring").unwrap().id, mentoring.id);
+
+    // Opting out releases the previous spelling for later reuse.
+    let rev = revision().await?;
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "  Deep Learning  ",
+            "category_id": other_id,
+            "aliases": ["DL"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    let ml = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Deep Learning"))
+        .await?
+        .expect("machine learning subject");
+    assert_eq!(ml.name, "Deep Learning");
+    let rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{}", ml.id))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "DL Ops",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("DL Ops").unwrap().id, ml.id);
+    assert!(catalog.lookup("Deep Learning").is_none());
+    assert!(catalog.lookup("DL").is_none());
+    assert_eq!(alias_owner("deep learning").await?, Vec::<i64>::new());
+    let rev = revision().await?;
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Deep Learning",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    let released = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Deep Learning"))
+        .await?
+        .expect("released spelling reused");
+    assert_ne!(released.id, ml.id);
+
+    let rev = revision().await?;
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Implicit Canonical",
+            "category_id": other_id,
+            "aliases": ["Implicit Canonical"],
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    let implicit = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Implicit Canonical"))
+        .await?
+        .expect("implicit canonical subject");
+    assert_eq!(alias_owner("implicit canonical").await?, vec![implicit.id]);
+    let rev = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{}", implicit.id))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Implicit Renamed",
+            "category_id": other_id,
+            "aliases": [],
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("Implicit Renamed").unwrap().id, implicit.id);
+    assert_eq!(catalog.lookup("Implicit Canonical").unwrap().id, implicit.id);
+
+    // Lengths, whitespace, duplicate explicit aliases and unsupported spellings.
+    let rev = revision().await?;
+    let long_name = "x".repeat(97);
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": long_name,
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["name"]);
+    let long_alias = "y".repeat(97);
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Long Alias Subject",
+            "category_id": other_id,
+            "aliases": [long_alias],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["aliases"]);
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Bad Spelling",
+            "category_id": other_id,
+            "aliases": ["AI-powered"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["aliases"]);
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "C--",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["name"]);
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Duplicate Aliases",
+            "category_id": other_id,
+            "aliases": ["Dup Term", " dup   term "],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["aliases"]);
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Blank Alias",
+            "category_id": other_id,
+            "aliases": ["   "],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["aliases"]);
+    assert_eq!(revision().await?, rev);
+    let ninety_six = "z".repeat(96);
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Punctuation Subject",
+            "category_id": other_id,
+            "aliases": ["X++", "X#", "X/Y", ninety_six],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    let punctuation = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Punctuation Subject"))
+        .await?
+        .expect("punctuation subject");
+    for alias in ["x++", "x#", "x/y", &ninety_six] {
+        assert_eq!(alias_owner(alias).await?, vec![punctuation.id]);
+    }
+
+    // One global alias owner across accepted, pending, dismissed, archived and
+    // case-sensitive subjects.
+    let pending = create!(KnowledgeTopic {
+        name: "Pending Claim",
+        category_id: other_id,
+        status: TopicStatus::Pending,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "pending claim",
+        topic_id: pending.id,
+        spelling: "Pending Claim",
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "pending alias",
+        topic_id: pending.id,
+        spelling: "Pending Alias",
+    })
+    .await?;
+    let dismissed = create!(KnowledgeTopic {
+        name: "Dismissed Claim",
+        category_id: other_id,
+        status: TopicStatus::Dismissed,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "dismissed claim",
+        topic_id: dismissed.id,
+        spelling: "Dismissed Claim",
+    })
+    .await?;
+    let archived = create!(KnowledgeTopic {
+        name: "Archived Claim",
+        category_id: other_id,
+        status: TopicStatus::Accepted,
+        archived_at: Some(laravel::now()),
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "archived claim",
+        topic_id: archived.id,
+        spelling: "Archived Claim",
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "archived alias",
+        topic_id: archived.id,
+        spelling: "Archived Alias",
+    })
+    .await?;
+    let active = create!(KnowledgeTopic {
+        name: "Active Owner",
+        category_id: other_id,
+        status: TopicStatus::Accepted,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "active owner",
+        topic_id: active.id,
+        spelling: "Active Owner",
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "active alias",
+        topic_id: active.id,
+        spelling: "Active Alias",
+    })
+    .await?;
+    let case_owner = create!(KnowledgeTopic {
+        name: "Case Owner",
+        category_id: other_id,
+        status: TopicStatus::Accepted,
+        case_sensitive: true,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "case owner",
+        topic_id: case_owner.id,
+        spelling: "Case Owner",
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "case reserved",
+        topic_id: case_owner.id,
+        spelling: "Case Reserved",
+    })
+    .await?;
+
+    let rev = revision().await?;
+    let pending_conflict = app
+        .post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Pending Collision",
+            "category_id": other_id,
+            "aliases": ["pending alias"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await;
+    pending_conflict.assert_status(422).assert_invalid(&["aliases"]);
+    assert!(pending_conflict.text().contains("Pending Claim"));
+    assert!(pending_conflict.text().contains("Review"));
+    let pending_body = pending_conflict.json();
+    assert_eq!(pending_body["conflict"]["field"], json!("aliases"));
+    assert_eq!(
+        pending_body["conflict"]["owner"],
+        json!({
+            "id": pending.id,
+            "name": "Pending Claim",
+            "state": "pending",
+            "action": "review"
+        })
+    );
+    let dismissed_conflict = app
+        .post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Dismissed Claim",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await;
+    dismissed_conflict.assert_status(422).assert_invalid(&["name"]);
+    assert!(dismissed_conflict.text().contains("Dismissed Claim"));
+    assert!(dismissed_conflict.text().contains("Reclaim"));
+    let dismissed_body = dismissed_conflict.json();
+    assert_eq!(dismissed_body["conflict"]["field"], json!("name"));
+    assert_eq!(
+        dismissed_body["conflict"]["owner"],
+        json!({
+            "id": dismissed.id,
+            "name": "Dismissed Claim",
+            "state": "dismissed",
+            "action": "reclaim"
+        })
+    );
+    let archived_conflict = app
+        .post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Archived Collision",
+            "category_id": other_id,
+            "aliases": ["archived alias"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await;
+    archived_conflict.assert_status(422).assert_invalid(&["aliases"]);
+    assert!(archived_conflict.text().contains("Archived Claim"));
+    assert!(archived_conflict.text().contains("Restore"));
+    let archived_body = archived_conflict.json();
+    assert_eq!(archived_body["conflict"]["field"], json!("aliases"));
+    assert_eq!(
+        archived_body["conflict"]["owner"],
+        json!({
+            "id": archived.id,
+            "name": "Archived Claim",
+            "state": "archived",
+            "action": "restore"
+        })
+    );
+    let active_conflict = app
+        .post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Active Collision",
+            "category_id": other_id,
+            "aliases": ["active alias"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await;
+    active_conflict.assert_status(422).assert_invalid(&["aliases"]);
+    assert!(active_conflict.text().contains("Active Owner"));
+    assert!(active_conflict.text().contains("Edit"));
+    let active_body = active_conflict.json();
+    assert_eq!(active_body["conflict"]["field"], json!("aliases"));
+    assert_eq!(
+        active_body["conflict"]["owner"],
+        json!({
+            "id": active.id,
+            "name": "Active Owner",
+            "state": "accepted",
+            "action": "edit"
+        })
+    );
+
+    let other_category = other_id.to_string();
+    let revision_value = rev.to_string();
+    let form_conflict = app
+        .post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .from("/admin/knowledge-vault/settings?section=subjects")
+        .form([
+            ("name", "Archived Claim"),
+            ("category_id", other_category.as_str()),
+            ("revision", revision_value.as_str()),
+        ])
+        .await;
+    form_conflict.assert_redirect_back_with_errors(&["name"]);
+    let flashed_conflict = form_conflict
+        .session("knowledge_conflict")
+        .expect("conflict metadata flashed for the form redirect");
+    assert_eq!(flashed_conflict["field"], json!("name"));
+    assert_eq!(
+        flashed_conflict["owner"],
+        json!({
+            "id": archived.id,
+            "name": "Archived Claim",
+            "state": "archived",
+            "action": "restore"
+        })
+    );
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Case Collision",
+            "category_id": other_id,
+            "aliases": ["case reserved"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": rev,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["aliases"]);
+    assert_eq!(revision().await?, rev);
+    assert!(
+        KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Pending Collision"))
+            .await?
+            .is_none()
+    );
+    assert!(
+        KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Archived Collision"))
+            .await?
+            .is_none()
+    );
+    assert_eq!(alias_owner("pending alias").await?, vec![pending.id]);
+    assert_eq!(alias_owner("archived alias").await?, vec![archived.id]);
+    assert_eq!(alias_owner("active alias").await?, vec![active.id]);
+    assert_eq!(alias_owner("case reserved").await?, vec![case_owner.id]);
+
+    // A database uniqueness race becomes a field error and rolls back every write.
+    db::query!(
+        "CREATE TRIGGER simulate_alias_unique BEFORE INSERT ON knowledge_topic_aliases \
+         WHEN NEW.key = 'raced alias' \
+         BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: knowledge_topic_aliases.key'); END"
+    )
+    .statement()
+    .await?;
+    let loser_before = (
+        revision().await?,
+        KnowledgeTopic::query().count().await?,
+        KnowledgeTopicAlias::query().count().await?,
+        KnowledgeTopic::find_or_fail(id).await?.name,
+        KnowledgeTopicAlias::query()
+            .filter(KnowledgeTopicAlias::topic_id.eq(id))
+            .pluck(KnowledgeTopicAlias::key)
+            .await?,
+    );
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Race Loser",
+            "category_id": other_id,
+            "aliases": ["Raced Alias"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": loser_before.0,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["aliases"]);
+    app.patch(format!("/admin/knowledge-vault/subjects/{id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Raced Rename",
+            "category_id": languages_id,
+            "aliases": ["Raced Alias"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": true,
+            "require_review": true,
+            "revision": loser_before.0,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["aliases"]);
+    let loser_after = (
+        revision().await?,
+        KnowledgeTopic::query().count().await?,
+        KnowledgeTopicAlias::query().count().await?,
+        KnowledgeTopic::find_or_fail(id).await?.name,
+        KnowledgeTopicAlias::query()
+            .filter(KnowledgeTopicAlias::topic_id.eq(id))
+            .pluck(KnowledgeTopicAlias::key)
+            .await?,
+    );
+    assert_eq!(loser_after, loser_before);
+    db::query!("DROP TRIGGER simulate_alias_unique").statement().await?;
+
+    // Concurrent editors claiming one alias leave a single owner and one intact loser.
+    let database = FileDatabase::new();
+    let first_app = database.app();
+    let second_app = database.app();
+    let (concurrent_admin, first_id, second_id, first_before, second_before, concurrent_rev) = first_app
+        .scope(async || {
+            let admin = User::factory().admin().create().await?;
+            let other = category_id("Other").await;
+            let snapshot = |topic: &KnowledgeTopic| {
+                let topic = topic.clone();
+                async move {
+                    let aliases: Vec<(i64, String, String)> = KnowledgeTopicAlias::query()
+                        .filter(KnowledgeTopicAlias::topic_id.eq(topic.id))
+                        .order_by(KnowledgeTopicAlias::id.asc())
+                        .get()
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|alias| (alias.id, alias.key, alias.spelling))
+                        .collect();
+                    (topic.name.clone(), topic.category_id, aliases)
+                }
+            };
+            let first = create!(KnowledgeTopic {
+                name: "Concurrent First",
+                category_id: other,
+                status: TopicStatus::Accepted,
+            })
+            .await?;
+            create!(KnowledgeTopicAlias {
+                key: "concurrent first",
+                topic_id: first.id,
+                spelling: "Concurrent First",
+            })
+            .await?;
+            let second = create!(KnowledgeTopic {
+                name: "Concurrent Second",
+                category_id: other,
+                status: TopicStatus::Accepted,
+            })
+            .await?;
+            create!(KnowledgeTopicAlias {
+                key: "concurrent second",
+                topic_id: second.id,
+                spelling: "Concurrent Second",
+            })
+            .await?;
+            let first_before = snapshot(&first).await;
+            let second_before = snapshot(&second).await;
+            Ok::<_, laravel::Error>((
+                admin,
+                first.id,
+                second.id,
+                first_before,
+                second_before,
+                revision().await?,
+            ))
+        })
+        .await?;
+    let first_url = format!("/admin/knowledge-vault/subjects/{first_id}");
+    let second_url = format!("/admin/knowledge-vault/subjects/{second_id}");
+    let first_request = first_app.patch(&first_url).acting_as(&concurrent_admin).json(json!({
+        "name": "Concurrent First",
+        "category_id": other_id,
+        "aliases": ["Shared Alias"],
+        "keep_old_name": false,
+        "recognize_versions": false,
+        "case_sensitive": false,
+        "require_review": false,
+        "revision": concurrent_rev,
+    }));
+    let second_request = second_app.patch(&second_url).acting_as(&concurrent_admin).json(json!({
+        "name": "Concurrent Second",
+        "category_id": other_id,
+        "aliases": ["Shared Alias"],
+        "keep_old_name": false,
+        "recognize_versions": false,
+        "case_sensitive": false,
+        "require_review": false,
+        "revision": concurrent_rev,
+    }));
+    let (first_response, second_response) = tokio::join!(first_request, second_request);
+    let statuses = [first_response.status().as_u16(), second_response.status().as_u16()];
+    assert!(
+        statuses.iter().any(|status| (200..400).contains(status)),
+        "one concurrent claim must succeed: {statuses:?}"
+    );
+    assert!(
+        statuses.contains(&422),
+        "one concurrent claim must be rejected: {statuses:?}"
+    );
+    first_app
+        .scope(async || {
+            let aliases = KnowledgeTopicAlias::query()
+                .filter(KnowledgeTopicAlias::key.eq("shared alias"))
+                .get()
+                .await?;
+            let owners = aliases.iter().map(|alias| alias.topic_id).collect::<HashSet<_>>().len();
+            assert_eq!(owners, 1);
+            let owner_id = aliases[0].topic_id;
+            let snapshot = |topic_id: i64| async move {
+                let topic = KnowledgeTopic::find_or_fail(topic_id).await?;
+                let aliases: Vec<(i64, String, String)> = KnowledgeTopicAlias::query()
+                    .filter(KnowledgeTopicAlias::topic_id.eq(topic_id))
+                    .order_by(KnowledgeTopicAlias::id.asc())
+                    .get()
+                    .await?
+                    .into_iter()
+                    .map(|alias| (alias.id, alias.key, alias.spelling))
+                    .collect();
+                Ok::<_, laravel::Error>((topic.name, topic.category_id, aliases))
+            };
+            let first_after = snapshot(first_id).await?;
+            let second_after = snapshot(second_id).await?;
+            let (loser_before, loser_after) = if owner_id == first_id {
+                (second_before, second_after)
+            } else {
+                (first_before, first_after)
+            };
+            assert_eq!(loser_after, loser_before);
+            assert_eq!(revision().await?, concurrent_rev + 1);
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_reclaim(app: Application) -> laravel::Result<()> {
+    async fn revision() -> laravel::Result<i64> {
+        Ok(db::query!("SELECT revision FROM knowledge_catalog_state WHERE id = 1")
+            .scalar()
+            .await?
+            .unwrap_or_default())
+    }
+
+    let admin = User::factory().admin().create().await?;
+    let other_id = category_id("Other").await;
+    let infrastructure_id = category_id("Infrastructure").await;
+
+    let catalog = Catalog::load().await?;
+    let job = knowledge_job(Some("Platform Engineer"), Some("Kube required."));
+    let observations = [Observation {
+        term: "Kube".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Required,
+        evidence: "Kube required.".into(),
+    }];
+    let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/reclaim-kube").await?;
+    knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&observations), true).await?;
+    let kube = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Kube"))
+        .await?
+        .expect("pending Kube");
+    assert_eq!(kube.status, TopicStatus::Pending);
+    assert_eq!(topic_link_count(kube.id).await?, 1);
+
+    let before_dismiss = revision().await?;
+    app.patch(format!("/admin/knowledge-vault/suggestions/{}", kube.id))
+        .acting_as(&admin)
+        .json(json!({ "action": "dismiss" }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, before_dismiss + 1);
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(kube.id).await?.status,
+        TopicStatus::Dismissed
+    );
+    assert_eq!(topic_link_count(kube.id).await?, 0);
+    app.patch(format!("/admin/knowledge-vault/suggestions/{}", kube.id))
+        .acting_as(&admin)
+        .json(json!({ "action": "accept" }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["action"]);
+    app.patch(format!("/admin/knowledge-vault/suggestions/{}", kube.id))
+        .acting_as(&admin)
+        .json(json!({ "action": "merge", "target_id": catalog.lookup("Kubernetes").unwrap().id }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["action"]);
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(kube.id).await?.status,
+        TopicStatus::Dismissed
+    );
+
+    let original = KnowledgeTopic::find_or_fail(kube.id).await?;
+    let rev = revision().await?;
+    app.post(format!("/admin/knowledge-vault/reclaims/{}", kube.id))
+        .acting_as(&admin)
+        .json(json!({ "target_id": null, "revision": rev }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    let reclaimed = KnowledgeTopic::find_or_fail(kube.id).await?;
+    assert_eq!(reclaimed.id, original.id);
+    assert_eq!(reclaimed.status, TopicStatus::Accepted);
+    assert_eq!(reclaimed.name, "Kube");
+    assert_eq!(topic_link_count(original.id).await?, 0);
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("Kube").unwrap().id, original.id);
+    let all_subjects = app
+        .get("/admin/knowledge-vault?scope=all&q=Kube")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let names: Vec<&str> = all_subjects.page().props["topics"]
+        .as_array()
+        .expect("topics prop")
+        .iter()
+        .filter_map(|topic| topic["name"].as_str())
+        .collect();
+    assert!(names.contains(&"Kube"), "{names:?}");
+    let rev_after_reclaim = revision().await?;
+    app.post(format!("/admin/knowledge-vault/reclaims/{}", kube.id))
+        .acting_as(&admin)
+        .json(json!({ "target_id": null, "revision": rev }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert_eq!(revision().await?, rev_after_reclaim);
+
+    // Separately merge a dismissed suggestion into an active target.
+    let helm_job = knowledge_job(Some("Platform Engineer"), Some("Helm required."));
+    let helm_observations = [Observation {
+        term: "Helm".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Required,
+        evidence: "Helm required.".into(),
+    }];
+    let (helm_pipeline, helm_scan) = evaluated_job(&helm_job, "https://example.org/jobs/reclaim-helm").await?;
+    knowledge_actions::replace(
+        &catalog,
+        &helm_pipeline,
+        &helm_scan,
+        &helm_job,
+        Some(&helm_observations),
+        true,
+    )
+    .await?;
+    let helm = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Helm"))
+        .await?
+        .expect("pending Helm");
+    app.patch(format!("/admin/knowledge-vault/suggestions/{}", helm.id))
+        .acting_as(&admin)
+        .json(json!({ "action": "dismiss" }))
+        .await
+        .assert_redirect();
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(helm.id).await?.status,
+        TopicStatus::Dismissed
+    );
+    assert_eq!(topic_link_count(helm.id).await?, 0);
+    let helm_id = helm.id;
+
+    let target = create!(KnowledgeTopic {
+        name: "Platform Tools",
+        category_id: infrastructure_id,
+        status: TopicStatus::Accepted,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "platform tools",
+        topic_id: target.id,
+        spelling: "Platform Tools",
+    })
+    .await?;
+    let archived_target = create!(KnowledgeTopic {
+        name: "Archived Target",
+        category_id: other_id,
+        status: TopicStatus::Accepted,
+        archived_at: Some(laravel::now()),
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "archived target",
+        topic_id: archived_target.id,
+        spelling: "Archived Target",
+    })
+    .await?;
+
+    let rev = revision().await?;
+    app.post(format!("/admin/knowledge-vault/reclaims/{helm_id}"))
+        .acting_as(&admin)
+        .json(json!({ "target_id": archived_target.id, "revision": rev }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["target_id"]);
+    assert_eq!(revision().await?, rev);
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(helm_id).await?.status,
+        TopicStatus::Dismissed
+    );
+    let alias_owner: Option<i64> = db::table("knowledge_topic_aliases")
+        .filter(db::col("key").eq("helm"))
+        .value("topic_id")
+        .await?;
+    assert_eq!(alias_owner, Some(helm_id));
+
+    app.post(format!("/admin/knowledge-vault/reclaims/{helm_id}"))
+        .acting_as(&admin)
+        .json(json!({ "target_id": target.id, "revision": rev }))
+        .await
+        .assert_redirect();
+    assert_eq!(revision().await?, rev + 1);
+    assert!(KnowledgeTopic::find(helm_id).await?.is_none());
+    assert_eq!(topic_link_count(helm_id).await?, 0);
+    let alias_owner: i64 = db::table("knowledge_topic_aliases")
+        .filter(db::col("key").eq("helm"))
+        .value("topic_id")
+        .await?
+        .expect("helm alias owner");
+    assert_eq!(alias_owner, target.id);
+    let catalog = Catalog::load().await?;
+    assert_eq!(catalog.lookup("Helm").unwrap().id, target.id);
+    assert_eq!(catalog.lookup("Platform Tools").unwrap().id, target.id);
+
+    app.post(format!("/admin/knowledge-vault/reclaims/{helm_id}"))
+        .acting_as(&admin)
+        .json(json!({ "target_id": target.id, "revision": rev }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert_eq!(revision().await?, rev + 1);
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(target.id).await?.status,
+        TopicStatus::Accepted
+    );
+
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_subject_settings(app: Application) -> laravel::Result<()> {
+    let admin = User::factory().admin().create().await?;
+    let other_id = category_id("Other").await;
+    for index in 0..27 {
+        let name = format!("Batch Subject {index:02}");
+        let topic = create!(KnowledgeTopic {
+            name: name.as_str(),
+            category_id: other_id,
+            status: TopicStatus::Accepted,
+        })
+        .await?;
+        create!(KnowledgeTopicAlias {
+            key: &key(&name),
+            topic_id: topic.id,
+            spelling: name.as_str(),
+        })
+        .await?;
+    }
+    let dismissed = create!(KnowledgeTopic {
+        name: "Recoverable Suggestion",
+        category_id: other_id,
+        status: TopicStatus::Dismissed,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "recoverable suggestion",
+        topic_id: dismissed.id,
+        spelling: "Recoverable Suggestion",
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "recoverable alias",
+        topic_id: dismissed.id,
+        spelling: "Recoverable Alias",
+    })
+    .await?;
+    let tie_first = create!(KnowledgeTopic {
+        name: "Aaa Tie Subject",
+        category_id: other_id,
+        status: TopicStatus::Accepted,
+    })
+    .await?;
+    let tie_second = create!(KnowledgeTopic {
+        name: "Aaa Tie Subject",
+        category_id: other_id,
+        status: TopicStatus::Accepted,
+    })
+    .await?;
+    let selected = create!(KnowledgeTopic {
+        name: "Editor Subject",
+        category_id: other_id,
+        status: TopicStatus::Accepted,
+        recognize_versions: true,
+        case_sensitive: true,
+        require_review: true,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "editor subject",
+        topic_id: selected.id,
+        spelling: "Editor Subject",
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "editor alias",
+        topic_id: selected.id,
+        spelling: "Editor Alias",
+    })
+    .await?;
+
+    let total: u64 = db::table("knowledge_topics")
+        .filter(db::col("archived_at").is_null())
+        .count()
+        .await?;
+    let page = app
+        .get("/admin/knowledge-vault/settings?section=subjects")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(page.page().props["section"], json!("subjects"));
+    assert_eq!(page.page().props["subjects"].as_array().unwrap().len(), 25);
+    assert_eq!(page.page().props["subject_pagination"]["total"], json!(total));
+    assert_eq!(
+        page.page().props["subject_pagination"]["last_page"],
+        json!(total.div_ceil(25).max(1))
+    );
+    let second_page = app
+        .get("/admin/knowledge-vault/settings?section=subjects&page=2")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let first_ids: Vec<i64> = page.page().props["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    let second_ids: Vec<i64> = second_page.page().props["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    assert!(first_ids.iter().all(|id| !second_ids.contains(id)));
+
+    let tie_search = app
+        .get("/admin/knowledge-vault/settings?section=subjects&q=aaa%20tie")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let tie_ids: Vec<i64> = tie_search.page().props["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["name"] == json!("Aaa Tie Subject"))
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(tie_ids, vec![tie_first.id, tie_second.id]);
+
+    let alias_search = app
+        .get("/admin/knowledge-vault/settings?section=subjects&q=recoverable%20alias")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let found = alias_search.page().props["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == json!(dismissed.id))
+        .expect("dismissed suggestion found by alias");
+    assert_eq!(found["status"], json!("dismissed"));
+    assert_eq!(found["aliases"], json!(["Recoverable Alias"]));
+
+    let editor = app
+        .get(format!(
+            "/admin/knowledge-vault/settings?section=subjects&topic_id={}",
+            selected.id
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let selected_subject = &editor.page().props["selected_subject"];
+    assert_eq!(selected_subject["name"], json!("Editor Subject"));
+    assert_eq!(selected_subject["aliases"], json!(["Editor Alias"]));
+    assert_eq!(selected_subject["recognize_versions"], json!(true));
+    assert_eq!(selected_subject["case_sensitive"], json!(true));
+    assert_eq!(selected_subject["require_review"], json!(true));
+
+    let job = knowledge_job(Some("Platform Engineer"), Some("Rust required."));
+    let (pipeline, _scan) = evaluated_job(&job, "https://example.org/jobs/no-auto-reindex").await?;
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "No Reindex Subject",
+            "category_id": other_id,
+            "aliases": ["No Reindex Alias"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": 1,
+        }))
+        .await
+        .assert_redirect();
+    assert!(extraction_for(pipeline.id).await?.is_none());
+    assert_eq!(pipeline_link_count(pipeline.id).await?, 0);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+struct ArchivePrerequisite {
+    admin: User,
+    subject: KnowledgeTopic,
+    active_lesson: KnowledgeChapter,
+    archived_lesson: KnowledgeChapter,
+    outline: KnowledgeChapter,
+    child: KnowledgeTopic,
+    pipeline: Pipeline,
+    scan: Scan,
+    job: JobPayload,
+    original_decision: Option<String>,
+}
+
+#[cfg(not(feature = "standalone"))]
+fn archive_lesson_content(solution: &str) -> Content {
+    use app::services::knowledge::handbook::{Example, Lesson};
+    Content::Lesson(Lesson {
+        explanation: "Explain the objective.".into(),
+        examples: vec![Example {
+            explanation: "Worked example.".into(),
+            code: None,
+        }],
+        exercise: "Practice.".into(),
+        solution: solution.into(),
+    })
+}
+
+#[cfg(not(feature = "standalone"))]
+fn archive_outline_content(objectives: &[&str]) -> Content {
+    use app::services::knowledge::handbook::Outline;
+    Content::Outline(Outline {
+        objectives: objectives.iter().map(|value| (*value).to_string()).collect(),
+    })
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn ready_lesson(topic_id: i64, objective: &str, solution: &str) -> laravel::Result<KnowledgeChapter> {
+    create!(KnowledgeChapter {
+        topic_id,
+        kind: ChapterKind::Lesson,
+        objective: objective,
+        objective_key: key(objective),
+        state: ChapterState::Ready,
+        attempt: 1,
+        started_at: None,
+        content: Some(db::Json(archive_lesson_content(solution))),
+        model: Some("test-model".to_string()),
+        generated_at: Some(laravel::now()),
+        title: Some(objective.to_string()),
+        edited_at: None,
+        archived_at: None,
+    })
+    .await
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn archive_catalog_revision() -> laravel::Result<i64> {
+    Ok(db::query!("SELECT revision FROM knowledge_catalog_state WHERE id = 1")
+        .scalar()
+        .await?
+        .unwrap_or_default())
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn archive_prerequisite(app: &Application) -> laravel::Result<ArchivePrerequisite> {
+    let admin = User::factory().admin().create().await?;
+    let other_id = category_id("Other").await;
+    let revision = archive_catalog_revision().await?;
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Artificial Intelligence",
+            "category_id": other_id,
+            "aliases": ["AI", "Retired alias"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": revision,
+        }))
+        .await
+        .assert_redirect();
+    let subject = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Artificial Intelligence"))
+        .await?
+        .expect("archive prerequisite subject");
+    let active_lesson = ready_lesson(subject.id, "Active objective", "ACTIVE_BODY_CANARY").await?;
+    let archived_lesson = ready_lesson(subject.id, "Archived objective", "ARCHIVED_BODY_CANARY").await?;
+    let outline = create!(KnowledgeChapter {
+        topic_id: subject.id,
+        kind: ChapterKind::Outline,
+        objective: "",
+        objective_key: "",
+        state: ChapterState::Ready,
+        attempt: 1,
+        started_at: None,
+        content: Some(db::Json(archive_outline_content(&[
+            "Active objective",
+            "Archived objective"
+        ]))),
+        model: Some("test-model".to_string()),
+        generated_at: Some(laravel::now()),
+        title: None::<String>,
+        edited_at: None,
+        archived_at: None,
+    })
+    .await?;
+    let resource_url: String = db::table("knowledge_resources")
+        .select(["url"])
+        .order_by(db::col("id").asc())
+        .value("url")
+        .await?
+        .expect("seeded reviewed resource");
+    create!(KnowledgeResource {
+        topic_id: subject.id,
+        kind: "Docs",
+        title: "Reviewed docs",
+        url: resource_url,
+    })
+    .await?;
+    let child = accepted_subject("AI Child", "Other", &["AI Child"]).await?;
+    create!(KnowledgeTopicRelation {
+        parent_id: subject.id,
+        child_id: child.id,
+        position: 0,
+    })
+    .await?;
+    let job = knowledge_job(Some("AI Engineer"), Some("AI required."));
+    let (pipeline, scan) = evaluated_job(&job, "https://example.org/jobs/archive-ai").await?;
+    knowledge_actions::replace(&Catalog::load().await?, &pipeline, &scan, &job, Some(&[]), true).await?;
+    let extraction = extraction_for(pipeline.id)
+        .await?
+        .expect("archive prerequisite extraction");
+    app.patch(format!(
+        "/admin/knowledge-vault/topics/{}/matches/{}",
+        subject.id, pipeline.id
+    ))
+    .acting_as(&admin)
+    .json(json!({"extraction_id": extraction.id, "decision": "required"}))
+    .await
+    .assert_redirect();
+    app.post(format!(
+        "/admin/knowledge-vault/archives/chapter/{}",
+        archived_lesson.id
+    ))
+    .acting_as(&admin)
+    .json(json!({"revision": 1}))
+    .await
+    .assert_redirect();
+    let archived_lesson = KnowledgeChapter::find_or_fail(archived_lesson.id).await?;
+    assert!(archived_lesson.archived_at.is_some());
+    assert_eq!(archived_lesson.revision, 2);
+    let original_decision = link(&pipeline, subject.id)
+        .await?
+        .expect("archive prerequisite link")
+        .join
+        .decision
+        .clone();
+    Ok(ArchivePrerequisite {
+        admin,
+        subject,
+        active_lesson,
+        archived_lesson,
+        outline,
+        child,
+        pipeline,
+        scan,
+        job,
+        original_decision,
+    })
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_archive(app: Application) -> laravel::Result<()> {
+    use laravel::time::ToSpan;
+
+    let http = client::fake();
+    let fixture = archive_prerequisite(&app).await?;
+    let admin = fixture.admin.clone();
+    let id = fixture.subject.id;
+    let active_id = fixture.active_lesson.id;
+    let archived_lesson_id = fixture.archived_lesson.id;
+    let outline_id = fixture.outline.id;
+
+    let initial_show = app
+        .get(format!("/admin/knowledge-vault/topics/{id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let initial_props = initial_show.page().props.clone();
+    let initial_chapters = initial_props["chapters"].as_array().expect("chapters");
+    let visible_lessons: Vec<i64> = initial_chapters
+        .iter()
+        .filter(|chapter| chapter["kind"] == json!("lesson") && chapter["state"] == json!("ready"))
+        .map(|chapter| chapter["id"].as_i64().expect("chapter id"))
+        .collect();
+    assert_eq!(visible_lessons, vec![active_id]);
+    assert_eq!(
+        initial_props["outline"]["objectives"][0]["chapter_id"],
+        json!(active_id)
+    );
+    assert_eq!(
+        initial_props["outline"]["objectives"][1]["chapter_id"],
+        serde_json::Value::Null
+    );
+    let initial_serialized = serde_json::to_string(&initial_props)?;
+    assert!(!initial_serialized.contains("ARCHIVED_BODY_CANARY"));
+    let archived_direct = app
+        .get(format!(
+            "/admin/knowledge-vault/topics/{id}?chapter={archived_lesson_id}"
+        ))
+        .acting_as(&admin)
+        .await;
+    assert_eq!(archived_direct.status().as_u16(), 404);
+    assert!(!archived_direct.text().contains("ARCHIVED_BODY_CANARY"));
+
+    let provider_calls_before = http.sent().len();
+    let archived_generation = app
+        .post(format!("/admin/knowledge-vault/topics/{id}/chapters"))
+        .acting_as(&admin)
+        .json(json!({"kind": "lesson", "objective": "Archived objective"}))
+        .await;
+    assert_eq!(
+        archived_generation.status().as_u16(),
+        409,
+        "{}",
+        archived_generation.text()
+    );
+    let archived_body = archived_generation.json();
+    assert!(
+        archived_body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("archived")),
+        "{}",
+        archived_body
+    );
+    let restore_url = archived_body["restore_url"].as_str().unwrap_or_default();
+    assert!(restore_url.contains("section=archive"), "{restore_url}");
+    assert!(
+        restore_url.contains(&format!("chapter_id={archived_lesson_id}")),
+        "{restore_url}"
+    );
+    assert!(
+        restore_url.contains(&format!("#chapter-{archived_lesson_id}")),
+        "{restore_url}"
+    );
+    let new_provider_calls = http.sent().len() - provider_calls_before;
+    assert_eq!(new_provider_calls, 0);
+
+    db::table("knowledge_chapters")
+        .filter(db::col("id").eq(outline_id))
+        .update(laravel::db::values! { archived_at: Some(laravel::now()) })
+        .await?;
+    let archived_outline_generation = app
+        .post(format!("/admin/knowledge-vault/topics/{id}/chapters"))
+        .acting_as(&admin)
+        .json(json!({"kind": "outline"}))
+        .await;
+    assert_eq!(
+        archived_outline_generation.status().as_u16(),
+        409,
+        "{}",
+        archived_outline_generation.text()
+    );
+    assert!(
+        archived_outline_generation.json()["restore_url"]
+            .as_str()
+            .is_some_and(|url| {
+                url.contains(&format!("chapter_id={outline_id}")) && url.contains(&format!("#chapter-{outline_id}"))
+            })
+    );
+    assert_eq!(http.sent().len() - provider_calls_before, 0);
+    db::table("knowledge_chapters")
+        .filter(db::col("id").eq(outline_id))
+        .update(laravel::db::values! { archived_at: None::<laravel::time::Timestamp> })
+        .await?;
+
+    for (method, url, body) in [
+        (
+            "POST",
+            format!("/admin/knowledge-vault/archives/chapter/{outline_id}"),
+            json!({"revision": 1}),
+        ),
+        (
+            "PATCH",
+            format!("/admin/knowledge-vault/archives/chapter/{outline_id}"),
+            json!({"revision": 1}),
+        ),
+        (
+            "DELETE",
+            format!("/admin/knowledge-vault/archives/chapter/{outline_id}"),
+            json!({
+                "revision": 1,
+                "confirmed": true,
+                "impact": {"aliases": 0, "links": 0, "relations": 0, "resources": 0, "outlines": 1, "lessons": 0},
+            }),
+        ),
+    ] {
+        let response = match method {
+            "POST" => app.post(&url),
+            "PATCH" => app.patch(&url),
+            _ => app.delete(&url),
+        };
+        response
+            .acting_as(&admin)
+            .json(body)
+            .await
+            .assert_status(422)
+            .assert_invalid(&["revision"]);
+    }
+    let untouched_outline = KnowledgeChapter::find_or_fail(outline_id).await?;
+    assert!(untouched_outline.archived_at.is_none());
+    assert_eq!(untouched_outline.revision, 1);
+
+    let live_claim = create!(KnowledgeChapter {
+        topic_id: id,
+        kind: ChapterKind::Lesson,
+        objective: "Live objective",
+        objective_key: key("Live objective"),
+        state: ChapterState::Pending,
+        attempt: 1,
+        started_at: Some(laravel::now()),
+        content: None,
+        model: None,
+        generated_at: None,
+        title: Some("Live objective".to_string()),
+        edited_at: None,
+        archived_at: None,
+    })
+    .await?;
+    let expired_started_at = laravel::now().minus(300.seconds()).timestamp();
+    let expired_claim = create!(KnowledgeChapter {
+        topic_id: id,
+        kind: ChapterKind::Lesson,
+        objective: "Expired objective",
+        objective_key: key("Expired objective"),
+        state: ChapterState::Pending,
+        attempt: 1,
+        started_at: Some(expired_started_at),
+        content: None,
+        model: None,
+        generated_at: None,
+        title: Some("Expired objective".to_string()),
+        edited_at: None,
+        archived_at: None,
+    })
+    .await?;
+
+    let before_archive_revision = archive_catalog_revision().await?;
+    let provider_calls_before = http.sent().len();
+    app.post(format!("/admin/knowledge-vault/archives/subject/{id}"))
+        .acting_as(&admin)
+        .json(json!({"revision": before_archive_revision}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["chapters"]);
+    let new_provider_calls = http.sent().len() - provider_calls_before;
+    assert_eq!(new_provider_calls, 0);
+    assert_eq!(archive_catalog_revision().await?, before_archive_revision);
+    assert!(KnowledgeTopic::find_or_fail(id).await?.archived_at.is_none());
+    assert_eq!(
+        KnowledgeChapter::find_or_fail(live_claim.id).await?.state,
+        ChapterState::Pending
+    );
+    KnowledgeChapter::find_or_fail(live_claim.id).await?.delete().await?;
+
+    let revision = archive_catalog_revision().await?;
+    app.post(format!("/admin/knowledge-vault/archives/subject/{id}"))
+        .acting_as(&admin)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_redirect();
+    assert_eq!(archive_catalog_revision().await?, revision + 1);
+    let archived_topic = KnowledgeTopic::find_or_fail(id).await?;
+    assert_eq!(archived_topic.status, TopicStatus::Accepted);
+    assert!(archived_topic.archived_at.is_some());
+    let invalidated = KnowledgeChapter::find_or_fail(expired_claim.id).await?;
+    assert_eq!(invalidated.state, ChapterState::Failed);
+    assert!(invalidated.content.is_none());
+    assert!(invalidated.model.is_none());
+    assert!(invalidated.generated_at.is_none());
+    let alias_owner: i64 = db::table("knowledge_topic_aliases")
+        .filter(db::col("key").eq("ai"))
+        .value("topic_id")
+        .await?
+        .expect("reserved alias owner");
+    let id = fixture.subject.id;
+    assert_eq!(alias_owner, id);
+    assert_eq!(
+        db::table("knowledge_resources")
+            .filter(db::col("topic_id").eq(id))
+            .count()
+            .await?,
+        1
+    );
+    assert_eq!(
+        db::table("knowledge_topic_relations")
+            .filter(db::any([db::col("parent_id").eq(id), db::col("child_id").eq(id),]))
+            .count()
+            .await?,
+        1
+    );
+    assert_eq!(
+        db::table("knowledge_chapters")
+            .filter(db::col("topic_id").eq(id))
+            .count()
+            .await?,
+        4
+    );
+    let carried = link(&fixture.pipeline, id).await?.expect("archived link preserved");
+    assert_eq!(carried.join.decision, fixture.original_decision);
+    let archived_child_lesson = KnowledgeChapter::find_or_fail(archived_lesson_id).await?;
+    assert!(archived_child_lesson.archived_at.is_some());
+    assert!(KnowledgeChapter::find_or_fail(outline_id).await?.archived_at.is_none());
+
+    let archive_page = app
+        .get("/admin/knowledge-vault/settings?section=archive")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    archive_page.equals("section", "archive");
+    let archive_rows = archive_page.page().props["archive"].as_array().expect("archive rows");
+    let subject_row = archive_rows
+        .iter()
+        .find(|row| row["kind"] == json!("subject") && row["id"] == json!(id))
+        .expect("archived subject row");
+    assert_eq!(subject_row["impact"]["aliases"], json!(3));
+    assert_eq!(subject_row["impact"]["links"], json!(1));
+    assert_eq!(subject_row["impact"]["relations"], json!(1));
+    assert_eq!(subject_row["impact"]["resources"], json!(1));
+    assert_eq!(subject_row["impact"]["outlines"], json!(1));
+    assert_eq!(subject_row["impact"]["lessons"], 3);
+    let lesson_row = archive_rows
+        .iter()
+        .find(|row| row["kind"] == json!("chapter") && row["id"] == json!(archived_lesson_id))
+        .expect("archived lesson row");
+    assert_eq!(lesson_row["parent_archived"], json!(true));
+    assert_eq!(lesson_row["revision"], json!(2));
+
+    let all_search = app
+        .get("/admin/knowledge-vault?scope=all&q=artificial")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let topics = topics_prop(&all_search);
+    assert!(topics.iter().all(|topic| topic["id"] != json!(id)));
+    let navigation = all_search.page().props["navigation"]["categories"]
+        .as_array()
+        .expect("navigation categories");
+    assert!(navigation.iter().all(|category| {
+        category["topics"]
+            .as_array()
+            .is_some_and(|topics| topics.iter().all(|topic| topic["id"] != json!(id)))
+    }));
+    app.get(format!("/admin/knowledge-vault/topics/{id}"))
+        .acting_as(&admin)
+        .await
+        .assert_status(404);
+    app.post(format!("/admin/knowledge-vault/topics/{id}/chapters"))
+        .acting_as(&admin)
+        .json(json!({"kind": "outline"}))
+        .await
+        .assert_status(404);
+    app.patch(format!("/admin/knowledge-vault/topics/{id}"))
+        .acting_as(&admin)
+        .json(json!({"category": "Languages"}))
+        .await
+        .assert_status(404);
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(id).await?.category_id,
+        category_id("Other").await
+    );
+    let version = initial_show.page().version.clone();
+    app.get(format!("/admin/knowledge-vault/topics/{id}"))
+        .header("x-inertia", "true")
+        .header("x-inertia-version", &version)
+        .header("x-inertia-partial-component", "admin/Knowledge/Show")
+        .header("x-inertia-partial-data", "evidence")
+        .acting_as(&admin)
+        .await
+        .assert_status(404);
+
+    let child_show = app
+        .get(format!("/admin/knowledge-vault/topics/{}", fixture.child.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert!(
+        child_show.page().props["paths"]
+            .as_array()
+            .is_some_and(|paths| paths.is_empty()),
+        "{}",
+        child_show.page().props["paths"]
+    );
+
+    let suggestions = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let merge_targets = suggestions.page().props["merge_targets"]
+        .as_array()
+        .expect("merge targets");
+    assert!(merge_targets.iter().all(|target| target["id"] != json!(id)));
+    assert_eq!(suggestions.page().props["pending_count"], json!(0));
+
+    let hidden_job = knowledge_job(Some("AI Engineer"), Some("AI required."));
+    let hidden_observations = [Observation {
+        term: "AI".into(),
+        category: "Other".into(),
+        intent: Intent::Required,
+        evidence: "AI required.".into(),
+    }];
+    let (hidden_pipeline, hidden_scan) =
+        evaluated_job(&hidden_job, "https://example.org/jobs/archive-hidden-new").await?;
+    let topic_count_before = KnowledgeTopic::query().count().await?;
+    knowledge_actions::replace(
+        &Catalog::load().await?,
+        &hidden_pipeline,
+        &hidden_scan,
+        &hidden_job,
+        Some(&hidden_observations),
+        true,
+    )
+    .await?;
+    assert_eq!(KnowledgeTopic::query().count().await?, topic_count_before);
+    assert!(link(&hidden_pipeline, id).await?.is_none());
+    assert_eq!(topic_link_count(id).await?, 1);
+    assert_eq!(
+        app.get("/admin/knowledge-vault/suggestions")
+            .acting_as(&admin)
+            .await
+            .assert_ok()
+            .assert_inertia()
+            .page()
+            .props["pending_count"],
+        json!(0)
+    );
+
+    let old_extraction = extraction_for(fixture.pipeline.id).await?.expect("old extraction");
+    knowledge_actions::replace(
+        &Catalog::load().await?,
+        &fixture.pipeline,
+        &fixture.scan,
+        &fixture.job,
+        Some(&[]),
+        true,
+    )
+    .await?;
+    let new_extraction = extraction_for(fixture.pipeline.id).await?.expect("new extraction");
+    assert_ne!(new_extraction.id, old_extraction.id);
+    let carried = link(&fixture.pipeline, id)
+        .await?
+        .expect("archived link carried through replacement");
+    assert_eq!(carried.join.extraction_id, new_extraction.id);
+    assert_eq!(carried.join.decision, fixture.original_decision);
+    assert!(
+        KnowledgeChapter::find_or_fail(archived_lesson_id)
+            .await?
+            .archived_at
+            .is_some()
+    );
+
+    let parent_archived_restore = app
+        .patch(format!("/admin/knowledge-vault/archives/chapter/{archived_lesson_id}"))
+        .acting_as(&admin)
+        .json(json!({"revision": 2}))
+        .await;
+    parent_archived_restore.assert_status(422).assert_invalid(&["revision"]);
+    app.post(format!("/admin/knowledge-vault/archives/chapter/{active_id}"))
+        .acting_as(&admin)
+        .json(json!({"revision": 1}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.delete(format!("/admin/knowledge-vault/archives/chapter/{archived_lesson_id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "revision": 2,
+            "confirmed": true,
+            "impact": {"aliases": 0, "links": 0, "relations": 0, "resources": 0, "outlines": 0, "lessons": 1},
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert!(KnowledgeChapter::find_or_fail(active_id).await?.archived_at.is_none());
+    assert!(
+        KnowledgeChapter::find_or_fail(archived_lesson_id)
+            .await?
+            .archived_at
+            .is_some()
+    );
+
+    let revision = archive_catalog_revision().await?;
+    app.patch(format!("/admin/knowledge-vault/archives/subject/{id}"))
+        .acting_as(&admin)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_redirect();
+    assert_eq!(archive_catalog_revision().await?, revision + 1);
+    assert!(KnowledgeTopic::find_or_fail(id).await?.archived_at.is_none());
+    let restored_show = app
+        .get(format!("/admin/knowledge-vault/topics/{id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let restored_props = restored_show.page().props.clone();
+    let restart_chapters = restored_props["chapters"].as_array().expect("chapters");
+    let visible_lessons_after_restore: Vec<i64> = restart_chapters
+        .iter()
+        .filter(|chapter| chapter["kind"] == json!("lesson") && chapter["state"] == json!("ready"))
+        .map(|chapter| chapter["id"].as_i64().expect("chapter id"))
+        .collect();
+    assert_eq!(visible_lessons_after_restore, [active_id]);
+    assert_eq!(
+        restored_props["outline"]["objectives"][0]["chapter_id"],
+        json!(active_id)
+    );
+    assert_eq!(
+        restored_props["outline"]["objectives"][1]["chapter_id"],
+        serde_json::Value::Null
+    );
+    let restored_serialized = serde_json::to_string(&restored_props)?;
+    assert!(!restored_serialized.contains("ARCHIVED_BODY_CANARY"));
+    assert_eq!(restored_props["topic"]["counts"]["postings"], json!(1));
+    assert_eq!(restored_props["topic"]["counts"]["required"], json!(1));
+    assert_eq!(
+        app.get(format!(
+            "/admin/knowledge-vault/topics/{id}?chapter={archived_lesson_id}"
+        ))
+        .acting_as(&admin)
+        .await
+        .status()
+        .as_u16(),
+        404
+    );
+    let restored_decision = link(&fixture.pipeline, id)
+        .await?
+        .expect("restored link")
+        .join
+        .decision
+        .clone();
+    let original_decision = fixture.original_decision.clone();
+    assert_eq!(restored_decision, original_decision);
+    assert_eq!(alias_owner, id);
+
+    app.patch(format!("/admin/knowledge-vault/archives/chapter/{archived_lesson_id}"))
+        .acting_as(&admin)
+        .json(json!({"revision": 2}))
+        .await
+        .assert_redirect();
+    let restored_lesson = KnowledgeChapter::find_or_fail(archived_lesson_id).await?;
+    assert!(restored_lesson.archived_at.is_none());
+    assert_eq!(restored_lesson.revision, 3);
+
+    let revision = archive_catalog_revision().await?;
+    app.post(format!("/admin/knowledge-vault/archives/subject/{id}"))
+        .acting_as(&admin)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_redirect();
+    let changed_job = knowledge_job(Some("AI Engineer"), Some("Unrelated gardening."));
+    db::table("pipelines")
+        .filter(db::col("id").eq(fixture.pipeline.id))
+        .update(laravel::db::values! {
+            payload: Some(serde_json::to_value(&changed_job)?),
+        })
+        .await?;
+    knowledge_actions::replace(
+        &Catalog::load().await?,
+        &fixture.pipeline,
+        &fixture.scan,
+        &changed_job,
+        Some(&[]),
+        true,
+    )
+    .await?;
+    assert_eq!(topic_link_count(id).await?, 0);
+
+    // Dormant manual decisions survive an unchanged job and discard on changed text or source deletion.
+    let revision = archive_catalog_revision().await?;
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Dormant Subject",
+            "category_id": category_id("Other").await,
+            "aliases": ["Dormant Term"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": revision,
+        }))
+        .await
+        .assert_redirect();
+    let dormant_subject = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Dormant Subject"))
+        .await?
+        .expect("dormant subject");
+    let dormant_job = knowledge_job(Some("Dormant Engineer"), Some("Dormant Term required."));
+    let (dormant_pipeline, dormant_scan) = evaluated_job(&dormant_job, "https://example.org/jobs/dormant").await?;
+    knowledge_actions::replace(
+        &Catalog::load().await?,
+        &dormant_pipeline,
+        &dormant_scan,
+        &dormant_job,
+        Some(&[]),
+        true,
+    )
+    .await?;
+    let dormant_extraction = extraction_for(dormant_pipeline.id).await?.expect("dormant extraction");
+    app.patch(format!(
+        "/admin/knowledge-vault/topics/{}/matches/{}",
+        dormant_subject.id, dormant_pipeline.id
+    ))
+    .acting_as(&admin)
+    .json(json!({"extraction_id": dormant_extraction.id, "decision": "excluded"}))
+    .await
+    .assert_redirect();
+    let revision = archive_catalog_revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{}", dormant_subject.id))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Dormant Subject",
+            "category_id": category_id("Other").await,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": revision,
+        }))
+        .await
+        .assert_redirect();
+    knowledge_actions::replace(
+        &Catalog::load().await?,
+        &dormant_pipeline,
+        &dormant_scan,
+        &dormant_job,
+        Some(&[]),
+        true,
+    )
+    .await?;
+    let dormant = link(&dormant_pipeline, dormant_subject.id)
+        .await?
+        .expect("dormant decision retained");
+    assert!(!dormant.join.matched);
+    assert_eq!(dormant.join.decision.as_deref(), Some("excluded"));
+    let dormant_show = app
+        .get(format!("/admin/knowledge-vault/topics/{}", dormant_subject.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    dormant_show
+        .equals("topic.counts.postings", 0)
+        .has_count("evidence.data", 0);
+    let revision = archive_catalog_revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{}", dormant_subject.id))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Dormant Subject",
+            "category_id": category_id("Other").await,
+            "aliases": ["Dormant Term"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": revision,
+        }))
+        .await
+        .assert_redirect();
+    knowledge_actions::replace(
+        &Catalog::load().await?,
+        &dormant_pipeline,
+        &dormant_scan,
+        &dormant_job,
+        Some(&[]),
+        true,
+    )
+    .await?;
+    let restored_dormant = link(&dormant_pipeline, dormant_subject.id)
+        .await?
+        .expect("dormant decision restored to live match");
+    assert!(restored_dormant.join.matched);
+    assert_eq!(restored_dormant.join.decision.as_deref(), Some("excluded"));
+    assert_eq!(topic_link_count(dormant_subject.id).await?, 1);
+    let revision = archive_catalog_revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{}", dormant_subject.id))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Dormant Subject",
+            "category_id": category_id("Other").await,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": true,
+            "revision": revision,
+        }))
+        .await
+        .assert_redirect();
+    knowledge_actions::replace(
+        &Catalog::load().await?,
+        &dormant_pipeline,
+        &dormant_scan,
+        &dormant_job,
+        Some(&[]),
+        true,
+    )
+    .await?;
+    let changed_dormant_job = knowledge_job(Some("Dormant Engineer"), Some("Unrelated gardening."));
+    db::table("pipelines")
+        .filter(db::col("id").eq(dormant_pipeline.id))
+        .update(laravel::db::values! {
+            payload: Some(serde_json::to_value(&changed_dormant_job)?),
+        })
+        .await?;
+    knowledge_actions::replace(
+        &Catalog::load().await?,
+        &dormant_pipeline,
+        &dormant_scan,
+        &changed_dormant_job,
+        Some(&[]),
+        true,
+    )
+    .await?;
+    assert_eq!(topic_link_count(dormant_subject.id).await?, 0);
+    let dormant_pipeline_id = dormant_pipeline.id;
+    dormant_pipeline.delete().await?;
+    assert_eq!(pipeline_link_count(dormant_pipeline_id).await?, 0);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_purge(app: Application) -> laravel::Result<()> {
+    let fixture = archive_prerequisite(&app).await?;
+    let admin = fixture.admin.clone();
+    let id = fixture.subject.id;
+    let archived_lesson_id = fixture.archived_lesson.id;
+    let active_lesson_id = fixture.active_lesson.id;
+    let outline_id = fixture.outline.id;
+
+    let revision = archive_catalog_revision().await?;
+    app.post(format!("/admin/knowledge-vault/archives/subject/{id}"))
+        .acting_as(&admin)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_redirect();
+
+    let other_subject = accepted_subject("Other Voting", "Other", &["Other Voting"]).await?;
+    let other_job = knowledge_job(Some("Backend"), Some("Other Voting required."));
+    let (other_pipeline, other_scan) = evaluated_job(&other_job, "https://example.org/jobs/other-vote").await?;
+    knowledge_actions::replace(
+        &Catalog::load().await?,
+        &other_pipeline,
+        &other_scan,
+        &other_job,
+        Some(&[]),
+        true,
+    )
+    .await?;
+    let before_votes: Vec<(i64, i64, String, Option<String>)> = db::table("knowledge_topic_pipeline")
+        .select(["topic_id", "pipeline_id", "intent", "decision"])
+        .filter(db::col("topic_id").eq(other_subject.id))
+        .order_by(db::col("pipeline_id").asc())
+        .get()
+        .await?;
+    assert_eq!(before_votes.len(), 1);
+    let pipeline_before = db::table("pipelines")
+        .select(["id", "url", "original_url", "status", "payload"])
+        .filter(db::col("id").eq(fixture.pipeline.id))
+        .first::<(i64, String, String, String, Option<String>)>()
+        .await?;
+    let scan_before = db::table("scans")
+        .select(["id", "pipeline_id", "score", "decision", "summary"])
+        .filter(db::col("id").eq(fixture.scan.id))
+        .first::<(i64, i64, f64, String, String)>()
+        .await?
+        .expect("scan row");
+    let extraction_before = extraction_for(fixture.pipeline.id).await?.expect("extraction");
+    let pipeline_count_before = db::table("pipelines").count().await?;
+
+    // Active targets cannot be purged.
+    let active_revision = archive_catalog_revision().await?;
+    app.delete(format!("/admin/knowledge-vault/archives/subject/{}", other_subject.id))
+        .acting_as(&admin)
+        .json(json!({
+            "revision": active_revision,
+            "confirmed": true,
+            "impact": {"aliases": 2, "links": 1, "relations": 0, "resources": 0, "outlines": 0, "lessons": 0},
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert!(KnowledgeTopic::find(other_subject.id).await?.is_some());
+    let chapter_revision = KnowledgeChapter::find_or_fail(active_lesson_id).await?.revision;
+    app.delete(format!("/admin/knowledge-vault/archives/chapter/{active_lesson_id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "revision": chapter_revision,
+            "confirmed": true,
+            "impact": {"aliases": 0, "links": 0, "relations": 0, "resources": 0, "outlines": 0, "lessons": 1},
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert!(KnowledgeChapter::find(active_lesson_id).await?.is_some());
+
+    // Make the displayed impact stale by adding an incident relation inside a transaction.
+    create!(KnowledgeTopicRelation {
+        parent_id: other_subject.id,
+        child_id: id,
+        position: 0,
+    })
+    .await?;
+    let stale_impact = json!({
+        "aliases": 3,
+        "links": 1,
+        "relations": 1,
+        "resources": 1,
+        "outlines": 1,
+        "lessons": 2,
+    });
+    let purge_url = format!("/admin/knowledge-vault/archives/subject/{id}");
+    let revision = archive_catalog_revision().await?;
+    app.delete(&purge_url)
+        .acting_as(&admin)
+        .json(json!({"revision": revision, "confirmed": true, "impact": stale_impact}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["impact"]);
+    assert!(KnowledgeTopic::find(id).await?.is_some());
+
+    let purge_impact = json!({
+        "aliases": 3,
+        "links": 1,
+        "relations": 2,
+        "resources": 1,
+        "outlines": 1,
+        "lessons": 2,
+    });
+    app.delete("/admin/knowledge-vault/archives/subject/999999999")
+        .acting_as(&admin)
+        .json(json!({"revision": revision, "confirmed": true, "impact": purge_impact}))
+        .await
+        .assert_status(404);
+    app.delete(&purge_url)
+        .acting_as(&admin)
+        .json(json!({"revision": revision, "impact": purge_impact}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["confirmed"]);
+    app.delete(&purge_url)
+        .acting_as(&admin)
+        .json(json!({"revision": revision - 1, "confirmed": true, "impact": purge_impact}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert!(KnowledgeTopic::find(id).await?.is_some());
+
+    // Archived children of an archived parent are inaccessible until the parent is restored.
+    app.patch(format!("/admin/knowledge-vault/archives/chapter/{archived_lesson_id}"))
+        .acting_as(&admin)
+        .json(json!({"revision": 2}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.post(format!("/admin/knowledge-vault/archives/chapter/{active_lesson_id}"))
+        .acting_as(&admin)
+        .json(json!({"revision": chapter_revision}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.delete(format!("/admin/knowledge-vault/archives/chapter/{archived_lesson_id}"))
+        .acting_as(&admin)
+        .json(json!({
+            "revision": 2,
+            "confirmed": true,
+            "impact": {"aliases": 0, "links": 0, "relations": 0, "resources": 0, "outlines": 0, "lessons": 1},
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert!(KnowledgeChapter::find(archived_lesson_id).await?.is_some());
+    assert!(KnowledgeChapter::find(active_lesson_id).await?.is_some());
+
+    // Outlines cannot be archived, restored or purged directly.
+    for (method, body) in [
+        ("POST", json!({"revision": 1})),
+        ("PATCH", json!({"revision": 1})),
+        (
+            "DELETE",
+            json!({
+                "revision": 1,
+                "confirmed": true,
+                "impact": {"aliases": 0, "links": 0, "relations": 0, "resources": 0, "outlines": 1, "lessons": 0},
+            }),
+        ),
+    ] {
+        let url = format!("/admin/knowledge-vault/archives/chapter/{outline_id}");
+        let response = match method {
+            "POST" => app.post(&url),
+            "PATCH" => app.patch(&url),
+            _ => app.delete(&url),
+        };
+        response
+            .acting_as(&admin)
+            .json(body)
+            .await
+            .assert_status(422)
+            .assert_invalid(&["revision"]);
+    }
+    assert!(KnowledgeChapter::find_or_fail(outline_id).await?.archived_at.is_none());
+    assert!(KnowledgeTopic::find(id).await?.is_some());
+
+    let revision = archive_catalog_revision().await?;
+    app.delete(&purge_url)
+        .acting_as(&admin)
+        .json(json!({"revision": revision, "confirmed": true, "impact": purge_impact}))
+        .await
+        .assert_redirect();
+    assert_eq!(archive_catalog_revision().await?, revision + 1);
+    assert!(KnowledgeTopic::find(id).await?.is_none());
+
+    assert_eq!(
+        db::table("knowledge_topic_aliases")
+            .filter(db::col("topic_id").eq(id))
+            .count()
+            .await?,
+        0
+    );
+    assert_eq!(
+        db::table("knowledge_topic_relations")
+            .filter(db::any([db::col("parent_id").eq(id), db::col("child_id").eq(id),]))
+            .count()
+            .await?,
+        0
+    );
+    assert_eq!(
+        db::table("knowledge_resources")
+            .filter(db::col("topic_id").eq(id))
+            .count()
+            .await?,
+        0
+    );
+    assert_eq!(
+        db::table("knowledge_chapters")
+            .filter(db::col("topic_id").eq(id))
+            .count()
+            .await?,
+        0
+    );
+    assert_eq!(
+        db::table("knowledge_topic_pipeline")
+            .filter(db::col("topic_id").eq(id))
+            .count()
+            .await?,
+        0
+    );
+    assert!(KnowledgeTopic::find(fixture.child.id).await?.is_some());
+    assert!(KnowledgeTopic::find(other_subject.id).await?.is_some());
+
+    let pipeline_after = db::table("pipelines")
+        .select(["id", "url", "original_url", "status", "payload"])
+        .filter(db::col("id").eq(fixture.pipeline.id))
+        .first::<(i64, String, String, String, Option<String>)>()
+        .await?;
+    assert_eq!(pipeline_after, pipeline_before);
+    let scan_after = db::table("scans")
+        .select(["id", "pipeline_id", "score", "decision", "summary"])
+        .filter(db::col("id").eq(fixture.scan.id))
+        .first::<(i64, i64, f64, String, String)>()
+        .await?;
+    assert_eq!(scan_after, Some(scan_before));
+    assert_eq!(db::table("pipelines").count().await?, pipeline_count_before);
+    assert_eq!(
+        extraction_for(fixture.pipeline.id).await?.map(|row| row.id),
+        Some(extraction_before.id)
+    );
+    let other_subject_votes: Vec<(i64, i64, String, Option<String>)> = db::table("knowledge_topic_pipeline")
+        .select(["topic_id", "pipeline_id", "intent", "decision"])
+        .filter(db::col("topic_id").eq(other_subject.id))
+        .order_by(db::col("pipeline_id").asc())
+        .get()
+        .await?;
+    assert_eq!(other_subject_votes, before_votes);
+    let catalog = Catalog::load().await?;
+    assert!(catalog.lookup("Retired alias").is_none());
+
+    // A released spelling can reappear as a new suggestion after its owner is purged.
+    let release_job = knowledge_job(Some("Platform Engineer"), Some("Retired alias required."));
+    let release_observations = [Observation {
+        term: "Retired alias".into(),
+        category: "Other".into(),
+        intent: Intent::Required,
+        evidence: "Retired alias required.".into(),
+    }];
+    let (release_pipeline, release_scan) =
+        evaluated_job(&release_job, "https://example.org/jobs/released-alias").await?;
+    knowledge_actions::replace(
+        &catalog,
+        &release_pipeline,
+        &release_scan,
+        &release_job,
+        Some(&release_observations),
+        true,
+    )
+    .await?;
+    let suggested = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Retired alias"))
+        .await?
+        .expect("released alias suggestion");
+    assert_eq!(suggested.status, TopicStatus::Pending);
+    assert_ne!(suggested.id, id);
+    let released_page = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert!(
+        released_page.page().props["suggestions"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["name"] == json!("Retired alias")))
+    );
+
+    // An individually archived lesson is purged by row revision without touching its parent.
+    let revision = archive_catalog_revision().await?;
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Lesson Owner",
+            "category_id": category_id("Other").await,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": revision,
+        }))
+        .await
+        .assert_redirect();
+    let lesson_owner = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Lesson Owner"))
+        .await?
+        .expect("lesson owner");
+    let owner_lesson = ready_lesson(lesson_owner.id, "Owner objective", "OWNER_BODY").await?;
+    let owner_outline = create!(KnowledgeChapter {
+        topic_id: lesson_owner.id,
+        kind: ChapterKind::Outline,
+        objective: "",
+        objective_key: "",
+        state: ChapterState::Ready,
+        attempt: 1,
+        started_at: None,
+        content: Some(db::Json(archive_outline_content(&["Owner objective"]))),
+        model: Some("test-model".to_string()),
+        generated_at: Some(laravel::now()),
+        title: None::<String>,
+        edited_at: None,
+        archived_at: None,
+    })
+    .await?;
+    app.post(format!("/admin/knowledge-vault/archives/chapter/{}", owner_lesson.id))
+        .acting_as(&admin)
+        .json(json!({"revision": 1}))
+        .await
+        .assert_redirect();
+    app.patch(format!("/admin/knowledge-vault/archives/chapter/{}", owner_lesson.id))
+        .acting_as(&admin)
+        .json(json!({"revision": 2}))
+        .await
+        .assert_redirect();
+    assert_eq!(KnowledgeChapter::find_or_fail(owner_lesson.id).await?.revision, 3);
+    app.post(format!("/admin/knowledge-vault/archives/chapter/{}", owner_lesson.id))
+        .acting_as(&admin)
+        .json(json!({"revision": 3}))
+        .await
+        .assert_redirect();
+    let lesson_impact = json!({
+        "aliases": 0,
+        "links": 0,
+        "relations": 0,
+        "resources": 0,
+        "outlines": 0,
+        "lessons": 1,
+    });
+    app.delete(format!("/admin/knowledge-vault/archives/chapter/{}", owner_lesson.id))
+        .acting_as(&admin)
+        .json(json!({"revision": 3, "confirmed": true, "impact": lesson_impact}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.delete(format!("/admin/knowledge-vault/archives/chapter/{}", owner_lesson.id))
+        .acting_as(&admin)
+        .json(json!({"revision": 4, "impact": lesson_impact}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["confirmed"]);
+    app.delete(format!(
+        "/admin/knowledge-vault/archives/chapter/{}",
+        owner_lesson.id
+    ))
+    .acting_as(&admin)
+    .json(json!({"revision": 4, "confirmed": true, "impact": {"aliases": 0, "links": 0, "relations": 0, "resources": 0, "outlines": 0, "lessons": 9}}))
+    .await
+    .assert_status(422)
+    .assert_invalid(&["impact"]);
+    app.delete(format!("/admin/knowledge-vault/archives/chapter/{}", owner_lesson.id))
+        .acting_as(&admin)
+        .json(json!({"revision": 4, "confirmed": true, "impact": lesson_impact}))
+        .await
+        .assert_redirect();
+    assert!(KnowledgeChapter::find(owner_lesson.id).await?.is_none());
+    assert!(KnowledgeTopic::find(lesson_owner.id).await?.is_some());
+    assert!(KnowledgeChapter::find(owner_outline.id).await?.is_some());
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct QualityCorpus {
     cases: Vec<QualityCase>,
@@ -1170,15 +4784,16 @@ async fn knowledge_quality_full_description(_app: Application) -> laravel::Resul
 
 #[laravel::test(app = sqlite)]
 async fn knowledge_catalog_rejects_cycle(_app: Application) -> laravel::Result<()> {
+    let other = category_id("Other").await;
     let a = create!(KnowledgeTopic {
         name: "A",
-        category: "Other",
+        category_id: other,
         status: TopicStatus::Accepted
     })
     .await?;
     let b = create!(KnowledgeTopic {
         name: "B",
-        category: "Other",
+        category_id: other,
         status: TopicStatus::Accepted
     })
     .await?;
@@ -1514,7 +5129,7 @@ async fn knowledge_replace_claims_pending_terms_once_and_suppresses_dismissed(
     assert_eq!(pending.len(), 1);
     let open_tofu = &pending[0];
     assert_eq!(open_tofu.status, TopicStatus::Pending);
-    assert_eq!(open_tofu.category, "Infrastructure");
+    assert_eq!(catalog.category_name(open_tofu.category_id), Some("Infrastructure"));
     let aliases = KnowledgeTopicAlias::query()
         .filter(KnowledgeTopicAlias::topic_id.eq(open_tofu.id))
         .get()
@@ -1907,6 +5522,14 @@ async fn knowledge_postgres_disabled(_app: Application) -> laravel::Result<()> {
     .await?
     .unwrap();
     assert_eq!(vault_table_count, 0);
+    let managed_table_count: i64 = db::query!(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() \
+         AND table_name IN ('knowledge_categories', 'knowledge_catalog_state')"
+    )
+    .scalar()
+    .await?
+    .unwrap();
+    assert_eq!(managed_table_count, 0);
     Ok(())
 }
 
@@ -2049,7 +5672,7 @@ async fn knowledge_category_review_and_rescan(app: Application) -> laravel::Resu
     let catalog = Catalog::load().await?;
     let php = catalog.lookup("php").unwrap();
     assert_eq!(php.status, TopicStatus::Pending);
-    assert_eq!(php.category, "Languages");
+    assert_eq!(catalog.category_name(php.category_id), Some("Languages"));
     let suggestion = format!("/admin/knowledge-vault/suggestions/{}", php.id);
     let topic = format!("/admin/knowledge-vault/topics/{}", php.id);
     app.patch(&topic)
@@ -2073,7 +5696,10 @@ async fn knowledge_category_review_and_rescan(app: Application) -> laravel::Resu
             .assert_redirect();
         let saved = KnowledgeTopic::find_or_fail(php.id).await?;
         assert_eq!(saved.status, TopicStatus::Accepted);
-        assert_eq!(saved.category, "Infrastructure");
+        assert_eq!(
+            Catalog::load().await?.category_name(saved.category_id),
+            Some("Infrastructure")
+        );
     }
     for body in [json!({}), json!({"category":"Invalid"})] {
         app.patch(&topic)
@@ -2105,7 +5731,12 @@ async fn knowledge_category_review_and_rescan(app: Application) -> laravel::Resu
     knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&hints), true).await?;
     let refreshed = Catalog::load().await?;
     assert_eq!(refreshed.lookup("php").unwrap().id, php.id);
-    assert_eq!(refreshed.lookup("php").unwrap().category, "Other");
+    assert_eq!(
+        refreshed
+            .lookup("php")
+            .and_then(|topic| refreshed.category_name(topic.category_id)),
+        Some("Other")
+    );
     assert!(link(&pipeline, php.id).await?.is_some());
     http.assert_sent_count(0);
     Ok(())
@@ -2365,6 +5996,867 @@ async fn knowledge_scan_history_indexes_null_payloads_once(_app: Application) ->
 }
 
 #[cfg(not(feature = "standalone"))]
+async fn reindex_state() -> laravel::Result<(i64, i64, Option<i64>, Option<i64>, i64)> {
+    db::table("knowledge_catalog_state")
+        .filter(db::col("id").eq(1))
+        .select(["run_id", "after_id", "through_id", "run_revision", "revision"])
+        .first::<(i64, i64, Option<i64>, Option<i64>, i64)>()
+        .await?
+        .ok_or_else(|| laravel::Error::new(500, std::io::Error::other("missing catalog state")))
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn logical_links() -> laravel::Result<Vec<(i64, i64, String, String, Option<String>, i64)>> {
+    db::table("knowledge_topic_pipeline")
+        .select(["pipeline_id", "topic_id", "intent", "passages", "decision", "matched"])
+        .order_by(db::col("pipeline_id").asc())
+        .order_by(db::col("topic_id").asc())
+        .get()
+        .await
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn scan_scores() -> laravel::Result<Vec<(i64, i64, f64, String, String)>> {
+    db::table("scans")
+        .select(["id", "pipeline_id", "score", "decision", "summary"])
+        .order_by(db::col("id").asc())
+        .get()
+        .await
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn create_vault_subject(
+    app: &Application,
+    admin: &User,
+    name: &str,
+    aliases: &[&str],
+    require_review: bool,
+) -> laravel::Result<KnowledgeTopic> {
+    let revision = archive_catalog_revision().await?;
+    let category_id = category_id("Other").await;
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(admin)
+        .json(json!({
+            "name": name,
+            "category_id": category_id,
+            "aliases": aliases,
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": require_review,
+            "revision": revision,
+        }))
+        .await
+        .assert_redirect();
+    KnowledgeTopic::first_where(KnowledgeTopic::name.eq(name))
+        .await?
+        .ok_or_else(|| laravel::Error::new(500, std::io::Error::other("created subject missing")))
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn save_vault_subject(
+    app: &Application,
+    admin: &User,
+    subject: &KnowledgeTopic,
+    aliases: &[&str],
+    require_review: bool,
+) -> laravel::Result<()> {
+    let revision = archive_catalog_revision().await?;
+    app.patch(format!("/admin/knowledge-vault/subjects/{}", subject.id))
+        .acting_as(admin)
+        .json(json!({
+            "name": subject.name,
+            "category_id": subject.category_id,
+            "aliases": aliases,
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": require_review,
+            "revision": revision,
+        }))
+        .await
+        .assert_redirect();
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn resolve_vault_decision(
+    app: &Application,
+    admin: &User,
+    topic_id: i64,
+    pipeline_id: i64,
+    decision: &str,
+) -> laravel::Result<()> {
+    let extraction = extraction_for(pipeline_id)
+        .await?
+        .ok_or_else(|| laravel::Error::new(500, std::io::Error::other("missing extraction")))?;
+    app.patch(format!(
+        "/admin/knowledge-vault/topics/{topic_id}/matches/{pipeline_id}"
+    ))
+    .acting_as(admin)
+    .json(json!({"extraction_id": extraction.id, "decision": decision}))
+    .await
+    .assert_redirect();
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn finish_reindex_run(run_id: i64) -> laravel::Result<usize> {
+    let mut total = 0;
+    for _ in 0..16 {
+        let (_, after_id, through_id, _, _) = reindex_state().await?;
+        let Some(through_id) = through_id else {
+            return Ok(total);
+        };
+        if after_id >= through_id {
+            return Ok(total);
+        }
+        total += knowledge_actions::reindex_batch(run_id, after_id).await?;
+    }
+    Err(laravel::Error::new(
+        500,
+        std::io::Error::other("reindex did not finish in bounded batches"),
+    ))
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn new_test_scan(
+    pipeline: &Pipeline,
+    requirements: Vec<RequirementMatch>,
+    score: f64,
+    decision: Decision,
+) -> laravel::Result<Scan> {
+    let cv = Cv::query().first_or_fail().await?;
+    let evaluation = Evaluation {
+        score,
+        decision,
+        archetype: "ai".into(),
+        confidence: Confidence::High,
+        summary: "Replaced fit".into(),
+        dimensions: vec![],
+        strengths: vec![],
+        gaps: vec![],
+        red_flags: vec![],
+        requirements,
+        next_action: "Apply.".into(),
+    };
+    create!(Scan {
+        pipeline_id: pipeline.id,
+        cv_id: cv.id,
+        score,
+        decision,
+        archetype: "ai",
+        confidence: Confidence::High,
+        summary: "Replaced fit",
+        evaluation: db::Json(evaluation),
+        model: "test/model",
+        evaluated_at: laravel::now(),
+    })
+    .await
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_reindex(app: Application) -> laravel::Result<()> {
+    let http = client::fake();
+    let admin = User::factory().admin().create().await?;
+    let initial_revision = archive_catalog_revision().await?;
+
+    // An empty eligible range completes immediately and allows a new start.
+    knowledge_actions::start_reindex(initial_revision).await?;
+    assert_eq!(
+        reindex_state().await?,
+        (1, 0, None, Some(initial_revision), initial_revision)
+    );
+    knowledge_actions::start_reindex(initial_revision).await?;
+    assert_eq!(reindex_state().await?.0, 2);
+
+    let ai = create_vault_subject(&app, &admin, "Artificial Intelligence", &["AI"], true).await?;
+    let data_tools = create_vault_subject(&app, &admin, "Data Tools", &[], false).await?;
+    let dormant = create_vault_subject(&app, &admin, "Dormant Tech", &["Dormant Term"], true).await?;
+    let title_subject = create_vault_subject(&app, &admin, "Title Tech", &["Title Term"], true).await?;
+    let archived = create_vault_subject(&app, &admin, "Archived Subject", &["Archived Term"], true).await?;
+
+    let mut pipelines = Vec::new();
+    for index in 0..101 {
+        let url = format!("https://example.org/jobs/reindex-{index}");
+        let (job, requirements) = match index {
+            0 => (
+                knowledge_job(Some("Platform Engineer"), Some("AI and Machine Intelligence required.")),
+                vec![],
+            ),
+            1 => (
+                knowledge_job(Some("Platform Engineer"), Some("Dormant Term required.")),
+                vec![],
+            ),
+            2 => (knowledge_job(Some("Engineer"), Some("Title Term required.")), vec![]),
+            3 | 4 => (
+                knowledge_job(Some("Platform Engineer"), Some("Archived Term required.")),
+                vec![],
+            ),
+            5 => (
+                knowledge_job(Some("Platform Engineer"), Some("Terraform is a plus. Rust required.")),
+                vec![RequirementMatch {
+                    requirement: "Terraform".into(),
+                    importance: Importance::Critical,
+                    matched: Match::Strong,
+                    evidence: "Terraform is a plus.".into(),
+                }],
+            ),
+            6 => (
+                knowledge_job(Some("Platform Engineer"), Some("OpenTofu is a plus.")),
+                vec![RequirementMatch {
+                    requirement: "OpenTofu".into(),
+                    importance: Importance::Critical,
+                    matched: Match::Strong,
+                    evidence: "OpenTofu is a plus.".into(),
+                }],
+            ),
+            7 => (
+                knowledge_job(Some("Platform Engineer"), Some("Spark required.")),
+                vec![],
+            ),
+            _ => (knowledge_job(Some("Platform Engineer"), Some("Rust required.")), vec![]),
+        };
+        let (pipeline, scan) = evaluated_job_with_requirements(&job, &url, requirements).await?;
+        match index {
+            5 => {
+                let catalog = Catalog::load().await?;
+                knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&[]), true).await?;
+            }
+            6 => {
+                let catalog = Catalog::load().await?;
+                knowledge_actions::replace(&catalog, &pipeline, &scan, &job, None, false).await?;
+            }
+            _ => {}
+        }
+        pipelines.push(pipeline);
+    }
+
+    let initial_indexed = knowledge_actions::index_batch().await?;
+    assert_eq!(initial_indexed, 99);
+
+    resolve_vault_decision(&app, &admin, ai.id, pipelines[0].id, "excluded").await?;
+    resolve_vault_decision(&app, &admin, dormant.id, pipelines[1].id, "excluded").await?;
+    resolve_vault_decision(&app, &admin, title_subject.id, pipelines[2].id, "excluded").await?;
+    resolve_vault_decision(&app, &admin, archived.id, pipelines[3].id, "excluded").await?;
+
+    // Catalog edits require an explicit reindex; the exclusions follow their subject IDs.
+    save_vault_subject(&app, &admin, &ai, &["AI", "Machine Intelligence"], true).await?;
+    save_vault_subject(&app, &admin, &dormant, &[], true).await?;
+    save_vault_subject(&app, &admin, &data_tools, &["Spark"], false).await?;
+
+    let changed_title_job = knowledge_job(Some("Title Term Engineer"), Some("Title Term required."));
+    let title_id = pipelines[2].id;
+    db::table("pipelines")
+        .filter(db::col("id").eq(title_id))
+        .update(laravel::db::values! {
+            payload: Some(serde_json::to_value(&changed_title_job)?),
+        })
+        .await?;
+
+    let revision = archive_catalog_revision().await?;
+    app.post(format!("/admin/knowledge-vault/archives/subject/{}", archived.id))
+        .acting_as(&admin)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_redirect();
+    let archived_second_id = pipelines[4].id;
+    db::table("knowledge_topic_pipeline")
+        .filter(db::col("pipeline_id").eq(archived_second_id))
+        .delete()
+        .await?;
+
+    let ineligible_job = knowledge_job(Some("Platform Engineer"), Some("Rust required."));
+    let mut ineligible_ids = Vec::new();
+    for (index, status) in [PipelineStatus::Fetched, PipelineStatus::Skipped, PipelineStatus::Failed]
+        .into_iter()
+        .enumerate()
+    {
+        let url = format!("https://example.org/jobs/reindex-ineligible-{index}");
+        let (pipeline, _) = evaluated_job(&ineligible_job, &url).await?;
+        let mut row = Pipeline::find_or_fail(pipeline.id).await?;
+        update!(row { status }).await?;
+        ineligible_ids.push(pipeline.id);
+    }
+    let missing_scan_url = "https://example.org/jobs/reindex-missing-scan";
+    let missing_scan = create!(Pipeline {
+        url: missing_scan_url,
+        original_url: missing_scan_url,
+        status: PipelineStatus::Evaluated,
+        payload: Some(serde_json::to_value(&ineligible_job)?),
+    })
+    .await?;
+
+    assert_eq!(knowledge_actions::index_batch().await?, 0);
+
+    let revision = archive_catalog_revision().await?;
+    knowledge_actions::start_reindex(revision).await?;
+    let (run_id, started_after, through_id, run_revision, state_revision) = reindex_state().await?;
+    assert_eq!(started_after, 0);
+    assert_eq!(run_revision, Some(revision));
+    assert_eq!(state_revision, revision);
+    let through_id = through_id.expect("captured upper ID");
+    assert_eq!(through_id, pipelines[100].id);
+    assert!(knowledge_actions::start_reindex(revision).await.is_err());
+    assert_eq!(reindex_state().await?.0, run_id);
+
+    let settings = app
+        .get("/admin/knowledge-vault/settings?section=categories")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let reindex_prop = &settings.page().props["reindex"];
+    assert_eq!(reindex_prop["run_id"], json!(run_id));
+    assert_eq!(reindex_prop["after_id"], json!(0));
+    assert_eq!(reindex_prop["through_id"], json!(through_id));
+    assert_eq!(reindex_prop["remaining"], json!(101));
+    assert_eq!(reindex_prop["stale"], json!(false));
+
+    let above_job = knowledge_job(Some("Above Engineer"), Some("Rust required."));
+    let (above_pipeline, _) = evaluated_job(&above_job, "https://example.org/jobs/reindex-above").await?;
+    assert!(above_pipeline.id > through_id);
+    let scores_before = scan_scores().await?;
+
+    let first = knowledge_actions::reindex_batch(run_id, started_after).await?;
+    let (_, first_cursor, _, _, _) = reindex_state().await?;
+    assert_eq!(first_cursor, pipelines[99].id);
+    let resumed = knowledge_actions::reindex_batch(run_id, first_cursor).await?;
+    assert_eq!((first, resumed), (100, 1));
+    let finished_state = reindex_state().await?;
+    assert_eq!(finished_state.1, through_id);
+    assert_eq!(finished_state.2, Some(through_id));
+
+    let ai_link = link(&pipelines[0], ai.id).await?.expect("AI link after alias change");
+    assert_eq!(ai_link.join.decision.as_deref(), Some("excluded"));
+    let dormant_link = link(&pipelines[1], dormant.id)
+        .await?
+        .expect("retained dormant decision");
+    assert!(!dormant_link.join.matched);
+    assert_eq!(dormant_link.join.decision.as_deref(), Some("excluded"));
+    let title_extraction = extraction_for(pipelines[2].id).await?.expect("title extraction");
+    assert_eq!(title_extraction.title.as_deref(), Some("Title Term Engineer"));
+    assert_eq!(title_extraction.title_key.as_deref(), Some("title term engineer"));
+    let title_link = link(&pipelines[2], title_subject.id).await?.expect("title link");
+    assert_eq!(title_link.join.decision, None);
+    let archived_link = link(&pipelines[3], archived.id).await?.expect("archived link carried");
+    assert_eq!(archived_link.join.decision.as_deref(), Some("excluded"));
+    assert_eq!(pipeline_link_count(archived_second_id).await?, 0);
+
+    let empty_observations = extraction_for(pipelines[5].id)
+        .await?
+        .expect("empty observation extraction");
+    assert_eq!(empty_observations.observations, Some(json!([])));
+    assert!(empty_observations.complete);
+    assert!(
+        KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Terraform"))
+            .await?
+            .is_none()
+    );
+    let local_hint_pipeline = Pipeline::find_or_fail(pipelines[6].id).await?;
+    let open_tofu = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("OpenTofu"))
+        .await?
+        .expect("OpenTofu suggestion from local hints");
+    let open_link = link(&local_hint_pipeline, open_tofu.id)
+        .await?
+        .expect("OpenTofu link from local hints");
+    assert_eq!(open_link.join.intent, "preferred");
+    assert!(
+        link(&pipelines[7], data_tools.id)
+            .await?
+            .expect("new alias link")
+            .join
+            .decision
+            .is_none()
+    );
+    for id in ineligible_ids {
+        assert!(extraction_for(id).await?.is_none());
+        assert_eq!(pipeline_link_count(id).await?, 0);
+    }
+    assert!(extraction_for(missing_scan.id).await?.is_none());
+    assert_eq!(pipeline_link_count(missing_scan.id).await?, 0);
+    assert!(extraction_for(above_pipeline.id).await?.is_none());
+    assert_eq!(pipeline_link_count(above_pipeline.id).await?, 0);
+
+    let scores_after = scan_scores().await?;
+    assert_eq!(scores_after, scores_before);
+    http.assert_sent_count(0);
+
+    // A dormant decision becomes live again when the alias returns.
+    save_vault_subject(&app, &admin, &dormant, &["Dormant Term"], true).await?;
+    let revision = archive_catalog_revision().await?;
+    knowledge_actions::start_reindex(revision).await?;
+    let (restored_run, _, _, _, _) = reindex_state().await?;
+    assert!(restored_run > run_id);
+    let _ = finish_reindex_run(restored_run).await?;
+    let restored_dormant = link(&pipelines[1], dormant.id).await?.expect("restored dormant link");
+    assert!(restored_dormant.join.matched);
+    assert_eq!(restored_dormant.join.decision.as_deref(), Some("excluded"));
+    assert!(extraction_for(above_pipeline.id).await?.is_some());
+
+    let first_run_links = logical_links().await?;
+    let revision = archive_catalog_revision().await?;
+    knowledge_actions::start_reindex(revision).await?;
+    let (second_run, _, _, _, _) = reindex_state().await?;
+    let _ = finish_reindex_run(second_run).await?;
+    let second_run_links = logical_links().await?;
+    assert_eq!(second_run_links, first_run_links);
+    let scores_after = scan_scores().await?;
+    assert_eq!(scores_after, scores_before);
+
+    // Gaps from deletion and newly ineligible pipelines still finish the bounded range.
+    knowledge_actions::start_reindex(revision).await?;
+    let (gap_run, _, gap_through, _, _) = reindex_state().await?;
+    let gap_through = gap_through.expect("captured upper ID");
+    assert_eq!(knowledge_actions::reindex_batch(gap_run, 0).await?, 100);
+    let (_, gap_cursor, _, _, _) = reindex_state().await?;
+    let mut last_original = Pipeline::find_or_fail(pipelines[100].id).await?;
+    update!(last_original {
+        status: PipelineStatus::Failed
+    })
+    .await?;
+    Pipeline::find_or_fail(above_pipeline.id).await?.delete().await?;
+    assert_eq!(knowledge_actions::reindex_batch(gap_run, gap_cursor).await?, 0);
+    let gap_state = reindex_state().await?;
+    assert_eq!(gap_state.1, gap_through);
+    assert_eq!(gap_state.2, Some(gap_through));
+    http.assert_sent_count(0);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_reindex_races(app: Application) -> laravel::Result<()> {
+    let http = client::fake();
+    let admin = User::factory().admin().create().await?;
+    let subject = create_vault_subject(&app, &admin, "Race Subject", &["Race Term"], true).await?;
+    let mut pipelines = Vec::new();
+    for index in 0..155 {
+        let job = if index == 151 {
+            knowledge_job(Some("Platform Engineer"), Some("OpenTofu is a plus."))
+        } else {
+            knowledge_job(Some("Platform Engineer"), Some("Race Term required."))
+        };
+        let url = format!("https://example.org/jobs/reindex-race-{index}");
+        let (pipeline, _) = evaluated_job(&job, &url).await?;
+        pipelines.push(pipeline);
+    }
+    let mut indexed = 0;
+    loop {
+        let count = knowledge_actions::index_batch().await?;
+        if count == 0 {
+            break;
+        }
+        indexed += count;
+    }
+    assert_eq!(indexed, 155);
+
+    let malformed = &pipelines[49];
+    let last_committed_id = pipelines[48].id;
+    let malformed_payload =
+        serde_json::to_value(knowledge_job(Some("Platform Engineer"), Some("Race Term required.")))?;
+    let malformed_links_before = pipeline_link_count(malformed.id).await?;
+    let malformed_extraction_before = extraction_for(malformed.id).await?.expect("malformed extraction").id;
+    let corrupt = r#"{"title":"SECRET_REINDEX_TEXT""#;
+    let malformed_id = malformed.id;
+    db::query!("UPDATE pipelines SET payload = {corrupt} WHERE id = {malformed_id}")
+        .update()
+        .await?;
+
+    let revision = archive_catalog_revision().await?;
+    app.post("/admin/knowledge-vault/reindexes")
+        .acting_as(&admin)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_redirect();
+    let (run_id, started_after, through_id, _, _) = reindex_state().await?;
+    assert_eq!(started_after, 0);
+    assert_eq!(through_id, Some(pipelines[154].id));
+
+    let error = knowledge_actions::reindex_batch(run_id, 0).await.unwrap_err();
+    let message = error.to_string();
+    assert!(message.to_lowercase().contains("retry"), "message: {message}");
+    assert!(!message.contains("SECRET_REINDEX_TEXT"));
+    let (_, cursor_after_error, _, _, _) = reindex_state().await?;
+    assert_eq!(cursor_after_error, last_committed_id);
+    assert_eq!(
+        extraction_for(malformed_id).await?.expect("old extraction kept").id,
+        malformed_extraction_before
+    );
+    assert_eq!(pipeline_link_count(malformed_id).await?, malformed_links_before);
+
+    db::table("pipelines")
+        .filter(db::col("id").eq(malformed_id))
+        .update(laravel::db::values! { payload: Some(malformed_payload) })
+        .await?;
+    app.patch(format!("/admin/knowledge-vault/reindexes/{run_id}"))
+        .acting_as(&admin)
+        .json(json!({"after_id": cursor_after_error}))
+        .await
+        .assert_redirect();
+    let (_, current_cursor, _, _, _) = reindex_state().await?;
+    assert_eq!(current_cursor, pipelines[148].id);
+
+    // Replaying an older cursor cannot advance or overwrite newer progress.
+    app.patch(format!("/admin/knowledge-vault/reindexes/{run_id}"))
+        .acting_as(&admin)
+        .json(json!({"after_id": cursor_after_error}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["after_id"]);
+    assert_eq!(reindex_state().await?.1, current_cursor);
+
+    // A review submitted between requests follows the subject through later replacement.
+    resolve_vault_decision(&app, &admin, subject.id, pipelines[150].id, "excluded").await?;
+    let reviewed_decision = link(&pipelines[150], subject.id)
+        .await?
+        .expect("reviewed link")
+        .join
+        .decision
+        .clone();
+    assert_eq!(reviewed_decision.as_deref(), Some("excluded"));
+
+    // Replacing the scan drops the old extraction; reindex reads the current scan.
+    let replaced = &pipelines[151];
+    let replaced_id = replaced.id;
+    let old_scan = Scan::first_where(Scan::pipeline_id.eq(replaced_id))
+        .await?
+        .expect("old scan");
+    old_scan.delete().await?;
+    assert!(extraction_for(replaced_id).await?.is_none());
+    let new_scan = new_test_scan(
+        replaced,
+        vec![RequirementMatch {
+            requirement: "OpenTofu".into(),
+            importance: Importance::Critical,
+            matched: Match::Strong,
+            evidence: "OpenTofu is a plus.".into(),
+        }],
+        4.5,
+        Decision::Apply,
+    )
+    .await?;
+    let new_scan_id = new_scan.id;
+
+    // Editing matching rules invalidates the active run and offers a restart.
+    save_vault_subject(&app, &admin, &subject, &["Race Term"], false).await?;
+    let current_revision = archive_catalog_revision().await?;
+    let stale_error = knowledge_actions::reindex_batch(run_id, current_cursor)
+        .await
+        .unwrap_err();
+    assert_eq!(stale_error.status().as_u16(), 422);
+    assert_eq!(reindex_state().await?.1, current_cursor);
+    app.patch(format!("/admin/knowledge-vault/reindexes/{run_id}"))
+        .acting_as(&admin)
+        .json(json!({"after_id": current_cursor}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert_eq!(reindex_state().await?.1, current_cursor);
+    let settings = app
+        .get("/admin/knowledge-vault/settings?section=categories")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let stale = settings.page().props["reindex"]["stale"].as_bool().unwrap_or(false);
+    assert!(stale);
+
+    knowledge_actions::start_reindex(current_revision).await?;
+    let (restarted_run, restarted_after, restarted_through, restarted_revision, _) = reindex_state().await?;
+    assert!(restarted_run > run_id);
+    assert_eq!(restarted_after, 0);
+    assert_eq!(restarted_through, Some(pipelines[154].id));
+    assert_eq!(restarted_revision, Some(current_revision));
+    assert_eq!(finish_reindex_run(restarted_run).await?, 155);
+
+    let later_link = link(&pipelines[150], subject.id).await?.expect("later link");
+    let decision = later_link.join.decision.as_deref();
+    assert_eq!(decision, Some("excluded"));
+    let replaced_extraction = extraction_for(replaced_id).await?.expect("replaced scan extraction");
+    assert_eq!(replaced_extraction.scan_id, new_scan_id);
+    let open_tofu = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("OpenTofu"))
+        .await?
+        .expect("OpenTofu suggestion");
+    let replaced_pipeline = Pipeline::find_or_fail(replaced_id).await?;
+    let scan_link = link(&replaced_pipeline, open_tofu.id)
+        .await?
+        .expect("link from replaced scan hints");
+    assert_eq!(scan_link.join.intent, "preferred");
+    let updated_rule = link(&pipelines[0], subject.id).await?.expect("rule link");
+    assert_eq!(updated_rule.join.intent, "required");
+    http.assert_sent_count(0);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_title_only(app: Application) -> laravel::Result<()> {
+    let admin = User::factory().admin().create().await?;
+    let subject = create_vault_subject(&app, &admin, "Title Tech", &["Title Term"], false).await?;
+    let quiet = create_vault_subject(&app, &admin, "Quiet Tech", &["Quiet Term"], false).await?;
+    let catalog = Catalog::load().await?;
+    let base = 1_700_000_000_i64;
+
+    let mut title_pipelines = Vec::new();
+    for index in 0..26 {
+        let (company, title) = match index {
+            0 => (Some("Acme"), "Title Term Backend Role".to_string()),
+            1 => (Some("Cedar"), "Title Term Frontend Role".to_string()),
+            _ => (Some("Globex"), format!("Title Term Engineer {index:02}")),
+        };
+        let job = job_with_company(company, Some(&title), Some("Build internal tools."));
+        let (pipeline, scan) =
+            indexed_job(&catalog, &job, &format!("https://example.org/jobs/title-only-{index}")).await?;
+        // Pipelines 24 and 25 share the newest evaluation time so the pipeline ID tie-breaker applies.
+        let second = if index == 24 { base + 25 } else { base + index as i64 };
+        let evaluated_at = laravel::time::Timestamp::from_second(second).expect("valid timestamp");
+        let mut row = Scan::find_or_fail(scan.id).await?;
+        update!(row { evaluated_at }).await?;
+        title_pipelines.push((pipeline, title));
+    }
+
+    let demand_job = job_with_company(
+        Some("Demand Co"),
+        Some("Title Term Demand Engineer"),
+        Some("Title Term required."),
+    );
+    let (demand_pipeline, _) = indexed_job(&catalog, &demand_job, "https://example.org/jobs/title-demand").await?;
+    assert_eq!(
+        link(&demand_pipeline, subject.id)
+            .await?
+            .expect("demand link")
+            .join
+            .intent,
+        "required"
+    );
+
+    let neutral_job = job_with_company(
+        Some("Neutral Co"),
+        Some("Title Term Neutral Engineer"),
+        Some("Benefits: Title Term training budget"),
+    );
+    let (neutral_pipeline, _) = indexed_job(&catalog, &neutral_job, "https://example.org/jobs/title-neutral").await?;
+    let neutral_link = link(&neutral_pipeline, subject.id).await?.expect("neutral link");
+    assert_eq!(neutral_link.join.intent, "mention");
+    assert_eq!(neutral_link.join.passages.0.len(), 2);
+
+    let negated_job = job_with_company(
+        Some("Negated Co"),
+        Some("Title Term Negated Engineer"),
+        Some("No Title Term experience required."),
+    );
+    let (negated_pipeline, _) = indexed_job(&catalog, &negated_job, "https://example.org/jobs/title-negated").await?;
+    assert!(link(&negated_pipeline, subject.id).await?.is_none());
+
+    let disputed_job = job_with_company(
+        Some("Disputed Co"),
+        Some("Title Term Disputed Engineer"),
+        Some("Title Term required. Title Term is not required."),
+    );
+    let (disputed_pipeline, _) =
+        indexed_job(&catalog, &disputed_job, "https://example.org/jobs/title-disputed").await?;
+    assert_eq!(
+        link(&disputed_pipeline, subject.id)
+            .await?
+            .expect("disputed link")
+            .join
+            .intent,
+        "review"
+    );
+
+    let page = app
+        .get(format!("/admin/knowledge-vault/topics/{}", subject.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    page.has_count("title_matches.rows", 25)
+        .equals("title_matches.pagination.total", 26)
+        .equals("topic.counts.postings", 1)
+        .equals("pagination.total", 1);
+    page.equals("title_matches.pagination.page", 1)
+        .equals("title_matches.pagination.per_page", 25)
+        .equals("title_matches.pagination.last_page", 2)
+        .equals("title_matches.rows.0.pipeline_id", title_pipelines[24].0.id)
+        .equals("title_matches.rows.0.title", "Title Term Engineer 24")
+        .equals("title_matches.rows.0.company", "Globex")
+        .equals("title_matches.rows.1.pipeline_id", title_pipelines[25].0.id)
+        .equals("title_matches.rows.2.pipeline_id", title_pipelines[23].0.id)
+        .equals("title_matches.rows.24.pipeline_id", title_pipelines[1].0.id)
+        .has_count("evidence.data", 1)
+        .equals("evidence.data.0.pipeline_id", demand_pipeline.id);
+    let row_keys: HashSet<&str> = page.page().props["title_matches"]["rows"][0]
+        .as_object()
+        .expect("title row object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        row_keys,
+        HashSet::from(["pipeline_id", "company", "title", "evaluated_at"])
+    );
+
+    let page_two = app
+        .get(format!("/admin/knowledge-vault/topics/{}?title_page=2", subject.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    page_two
+        .has_count("title_matches.rows", 1)
+        .equals("title_matches.pagination.page", 2)
+        .equals("title_matches.pagination.total", 26)
+        .equals("title_matches.rows.0.pipeline_id", title_pipelines[0].0.id)
+        .equals("title_matches.rows.0.title", "Title Term Backend Role")
+        .equals("title_matches.rows.0.company", "Acme")
+        .equals("topic.counts.postings", 1)
+        .equals("pagination.total", 1);
+
+    let company_filtered = app
+        .get(format!("/admin/knowledge-vault/topics/{}?company=Cedar", subject.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    company_filtered
+        .equals("title_matches.pagination.total", 1)
+        .has_count("title_matches.rows", 1)
+        .equals("title_matches.rows.0.pipeline_id", title_pipelines[1].0.id)
+        .equals("title_matches.rows.0.title", "Title Term Frontend Role")
+        .equals("title_matches.rows.0.company", "Cedar")
+        .equals("topic.counts.postings", 0)
+        .equals("pagination.total", 0);
+    let role_filtered = app
+        .get(format!("/admin/knowledge-vault/topics/{}?role=engineer", subject.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    role_filtered
+        .equals("title_matches.pagination.total", 24)
+        .equals("title_matches.pagination.last_page", 1)
+        .equals("title_matches.rows.0.pipeline_id", title_pipelines[24].0.id)
+        .equals("topic.counts.postings", 1);
+    let combined_filtered = app
+        .get(format!(
+            "/admin/knowledge-vault/topics/{}?company=Cedar&role=frontend",
+            subject.id
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    combined_filtered
+        .equals("title_matches.pagination.total", 1)
+        .equals("title_matches.rows.0.pipeline_id", title_pipelines[1].0.id)
+        .equals("topic.counts.postings", 0);
+
+    let quiet_job = job_with_company(
+        Some("Quiet Co"),
+        Some("Quiet Term Engineer"),
+        Some("Build internal tools."),
+    );
+    let (quiet_pipeline, _) = indexed_job(&catalog, &quiet_job, "https://example.org/jobs/quiet-title").await?;
+    app.get("/admin/knowledge-vault?q=quiet")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .has_count("topics", 0);
+    let quiet_all = app
+        .get("/admin/knowledge-vault?scope=all&q=quiet")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    quiet_all
+        .has_count("topics", 1)
+        .equals("topics.0.name", "Quiet Tech")
+        .equals("topics.0.counts.postings", 0);
+    let quiet_show = app
+        .get(format!("/admin/knowledge-vault/topics/{}", quiet.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    quiet_show
+        .equals("topic.counts.postings", 0)
+        .equals("pagination.total", 0)
+        .equals("title_matches.pagination.total", 1)
+        .has_count("title_matches.rows", 1)
+        .equals("title_matches.rows.0.pipeline_id", quiet_pipeline.id)
+        .equals("title_matches.rows.0.title", "Quiet Term Engineer");
+
+    let retained_pipeline = title_pipelines[2].0.id;
+    let topic_id = subject.id;
+    let decision = "required";
+    db::query!("UPDATE knowledge_topic_pipeline SET decision = {decision} WHERE topic_id = {topic_id} AND pipeline_id = {retained_pipeline}")
+        .update()
+        .await?;
+    let retained = app
+        .get(format!("/admin/knowledge-vault/topics/{}", subject.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    retained
+        .equals("title_matches.pagination.total", 26)
+        .equals("topic.counts.postings", 1)
+        .equals("pagination.total", 1)
+        .has_count("evidence.data", 1)
+        .equals("evidence.data.0.pipeline_id", demand_pipeline.id);
+
+    let decision = "excluded";
+    db::query!("UPDATE knowledge_topic_pipeline SET decision = {decision} WHERE topic_id = {topic_id} AND pipeline_id = {retained_pipeline}")
+        .update()
+        .await?;
+    let excluded = app
+        .get(format!("/admin/knowledge-vault/topics/{}", subject.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    excluded
+        .equals("title_matches.pagination.total", 25)
+        .equals("topic.counts.postings", 1)
+        .equals("pagination.total", 1);
+
+    db::query!("UPDATE knowledge_topic_pipeline SET decision = NULL WHERE topic_id = {topic_id} AND pipeline_id = {retained_pipeline}")
+        .update()
+        .await?;
+    let dormant_pipeline = title_pipelines[3].0.id;
+    db::query!("UPDATE knowledge_topic_pipeline SET matched = 0 WHERE topic_id = {topic_id} AND pipeline_id = {dormant_pipeline}")
+        .update()
+        .await?;
+    let dormant = app
+        .get(format!("/admin/knowledge-vault/topics/{}", subject.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    dormant
+        .equals("title_matches.pagination.total", 25)
+        .equals("topic.counts.postings", 1)
+        .equals("pagination.total", 1);
+
+    let version = page.page().version.clone();
+    let partial = app
+        .get(format!("/admin/knowledge-vault/topics/{}", subject.id))
+        .header("x-inertia", "true")
+        .header("x-inertia-version", version)
+        .header("x-inertia-partial-component", "admin/Knowledge/Show")
+        .header("x-inertia-partial-data", "evidence")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    partial.missing("title_matches").has_count("evidence.data", 1);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
 async fn pending_topic_count() -> laravel::Result<usize> {
     Ok(KnowledgeTopic::query()
         .filter(KnowledgeTopic::status.eq(TopicStatus::Pending))
@@ -2450,7 +6942,7 @@ async fn review_concurrent_accept_merge() -> laravel::Result<()> {
             let kubernetes_id = catalog.lookup("Kubernetes").unwrap().id;
             let kube = create!(KnowledgeTopic {
                 name: "Kube",
-                category: "Infrastructure",
+                category_id: category_id("Infrastructure").await,
                 status: TopicStatus::Pending,
             })
             .await?;
@@ -2849,7 +7341,7 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
 
     let kube = create!(KnowledgeTopic {
         name: "Kube",
-        category: "Infrastructure",
+        category_id: category_id("Infrastructure").await,
         status: TopicStatus::Pending,
     })
     .await?;
@@ -2857,6 +7349,19 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
         key: "kube",
         topic_id: kube.id,
         spelling: "Kube",
+    })
+    .await?;
+    let other_id = category_id("Other").await;
+    let dismissed = create!(KnowledgeTopic {
+        name: "Reclaim Access",
+        category_id: other_id,
+        status: TopicStatus::Dismissed,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: "reclaim access",
+        topic_id: dismissed.id,
+        spelling: "Reclaim Access",
     })
     .await?;
 
@@ -2868,6 +7373,14 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
     let suggestion_url = format!("/admin/knowledge-vault/suggestions/{}", kube.id);
     let match_url = format!("/admin/knowledge-vault/topics/{go_id}/matches/{}", go_pipeline.id);
     let extraction_id = go_extraction.id.to_string();
+    let settings_url = "/admin/knowledge-vault/settings?section=categories";
+    let categories_url = "/admin/knowledge-vault/categories";
+    let subjects_url = "/admin/knowledge-vault/subjects";
+    let subject_url = format!("/admin/knowledge-vault/subjects/{go_id}");
+    let reclaim_url = format!("/admin/knowledge-vault/reclaims/{}", dismissed.id);
+    let other_id_value = other_id.to_string();
+    let languages_id = category_id("Languages").await;
+    let category_url = format!("/admin/knowledge-vault/categories/{languages_id}");
 
     let topic_url = format!("/admin/knowledge-vault/topics/{go_id}");
     app.patch(&topic_url)
@@ -2886,6 +7399,175 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
         .await
         .assert_status(404);
 
+    app.get(settings_url).await.assert_redirect_to("/admin/login");
+    app.post(categories_url)
+        .form([
+            ("name", "Guest Category"),
+            ("make_fallback", "false"),
+            ("revision", "1"),
+        ])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.patch(&category_url)
+        .form([("name", "Guest Rename"), ("make_fallback", "false"), ("revision", "1")])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.delete(&category_url)
+        .form([("revision", "1"), ("confirmed", "true")])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.post(subjects_url)
+        .form([
+            ("name", "Guest Subject"),
+            ("category_id", other_id_value.as_str()),
+            ("revision", "1"),
+        ])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.patch(&subject_url)
+        .form([
+            ("name", "Guest Rename"),
+            ("category_id", other_id_value.as_str()),
+            ("revision", "1"),
+        ])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.post(&reclaim_url)
+        .form([("target_id", ""), ("revision", "1")])
+        .await
+        .assert_redirect_to("/admin/login");
+
+    app.get(settings_url).acting_as(&member).await.assert_status(404);
+    app.post(categories_url)
+        .acting_as(&member)
+        .json(json!({"name": "Member Category", "make_fallback": false, "revision": 1}))
+        .await
+        .assert_status(404);
+    app.patch(&category_url)
+        .acting_as(&member)
+        .json(json!({"name": "Member Rename", "make_fallback": false, "revision": 1}))
+        .await
+        .assert_status(404);
+    app.delete(&category_url)
+        .acting_as(&member)
+        .json(json!({"destination_id": null, "revision": 1, "confirmed": true}))
+        .await
+        .assert_status(404);
+    app.post(subjects_url)
+        .acting_as(&member)
+        .json(json!({
+            "name": "Member Subject",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": 1,
+        }))
+        .await
+        .assert_status(404);
+    app.patch(&subject_url)
+        .acting_as(&member)
+        .json(json!({
+            "name": "Member Rename",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": 1,
+        }))
+        .await
+        .assert_status(404);
+    app.post(&reclaim_url)
+        .acting_as(&member)
+        .json(json!({"target_id": null, "revision": 1}))
+        .await
+        .assert_status(404);
+
+    disabled_knowledge_app()
+        .get(settings_url)
+        .acting_as(&admin)
+        .await
+        .assert_status(404);
+    disabled_knowledge_app()
+        .post(categories_url)
+        .acting_as(&admin)
+        .json(json!({"name": "Disabled Category", "make_fallback": false, "revision": 1}))
+        .await
+        .assert_status(404);
+    disabled_knowledge_app()
+        .patch(&category_url)
+        .acting_as(&admin)
+        .json(json!({"name": "Disabled Rename", "make_fallback": false, "revision": 1}))
+        .await
+        .assert_status(404);
+    disabled_knowledge_app()
+        .delete(&category_url)
+        .acting_as(&admin)
+        .json(json!({"destination_id": null, "revision": 1, "confirmed": true}))
+        .await
+        .assert_status(404);
+    disabled_knowledge_app()
+        .post(subjects_url)
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Disabled Subject",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": 1,
+        }))
+        .await
+        .assert_status(404);
+    disabled_knowledge_app()
+        .patch(&subject_url)
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Disabled Rename",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": 1,
+        }))
+        .await
+        .assert_status(404);
+    disabled_knowledge_app()
+        .post(&reclaim_url)
+        .acting_as(&admin)
+        .json(json!({"target_id": null, "revision": 1}))
+        .await
+        .assert_status(404);
+    assert_eq!(KnowledgeCategory::find_or_fail(languages_id).await?.name, "Languages");
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(dismissed.id).await?.status,
+        TopicStatus::Dismissed
+    );
+    assert!(
+        KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Member Subject"))
+            .await?
+            .is_none()
+    );
+    assert!(
+        KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Disabled Subject"))
+            .await?
+            .is_none()
+    );
+    assert!(
+        KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Member Category"))
+            .await?
+            .is_none()
+    );
+
+    let reindex_state_before_unauthorized = reindex_state().await?;
     app.patch(&suggestion_url)
         .form([("action", "accept")])
         .await
@@ -2896,6 +7578,14 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
         .assert_redirect_to("/admin/login");
     app.post("/admin/knowledge-vault/indexes")
         .form(std::collections::HashMap::<String, String>::new())
+        .await
+        .assert_redirect_to("/admin/login");
+    app.post("/admin/knowledge-vault/reindexes")
+        .form([("revision", "1")])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.patch("/admin/knowledge-vault/reindexes/1")
+        .form([("after_id", "0")])
         .await
         .assert_redirect_to("/admin/login");
 
@@ -2912,6 +7602,16 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
     app.post("/admin/knowledge-vault/indexes")
         .acting_as(&member)
         .form(std::collections::HashMap::<String, String>::new())
+        .await
+        .assert_status(404);
+    app.post("/admin/knowledge-vault/reindexes")
+        .acting_as(&member)
+        .json(json!({"revision": 1}))
+        .await
+        .assert_status(404);
+    app.patch("/admin/knowledge-vault/reindexes/1")
+        .acting_as(&member)
+        .json(json!({"after_id": 0}))
         .await
         .assert_status(404);
 
@@ -2934,6 +7634,19 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
         .form(std::collections::HashMap::<String, String>::new())
         .await
         .assert_status(404);
+    disabled
+        .post("/admin/knowledge-vault/reindexes")
+        .acting_as(&admin)
+        .json(json!({"revision": 1}))
+        .await
+        .assert_status(404);
+    disabled
+        .patch("/admin/knowledge-vault/reindexes/1")
+        .acting_as(&admin)
+        .json(json!({"after_id": 0}))
+        .await
+        .assert_status(404);
+    assert_eq!(reindex_state().await?, reindex_state_before_unauthorized);
 
     app.patch(&suggestion_url)
         .acting_as(&admin)
@@ -2984,6 +7697,792 @@ async fn knowledge_review_access(app: Application) -> laravel::Result<()> {
         .await
         .assert_redirect()
         .assert_session_has("status", "Indexed 0 saved jobs.");
+
+    let reindex_before_admin = reindex_state().await?;
+    app.post("/admin/knowledge-vault/reindexes")
+        .acting_as(&admin)
+        .json(json!({"unexpected": true}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["unexpected"]);
+    app.post("/admin/knowledge-vault/reindexes")
+        .acting_as(&admin)
+        .json(json!({"revision": reindex_before_admin.4 - 1}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.patch("/admin/knowledge-vault/reindexes/999")
+        .acting_as(&admin)
+        .json(json!({"after_id": 0}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["after_id"]);
+    assert_eq!(reindex_state().await?, reindex_before_admin);
+    let reindex_revision = reindex_before_admin.4;
+    app.post("/admin/knowledge-vault/reindexes")
+        .acting_as(&admin)
+        .json(json!({"revision": reindex_revision}))
+        .await
+        .assert_redirect();
+    let (reindex_run, reindex_after, reindex_through, reindex_run_revision, reindex_revision_after) =
+        reindex_state().await?;
+    assert_eq!(reindex_after, 0);
+    assert_eq!(reindex_through, Some(go_pipeline.id));
+    assert_eq!(reindex_run_revision, Some(reindex_revision));
+    assert_eq!(reindex_revision_after, reindex_revision);
+    app.patch(format!("/admin/knowledge-vault/reindexes/{reindex_run}"))
+        .acting_as(&admin)
+        .json(json!({"after_id": 0}))
+        .await
+        .assert_redirect();
+    let reindex_after_admin = reindex_state().await?;
+    assert_eq!(reindex_after_admin.1, reindex_through.unwrap());
+    assert_eq!(
+        link(&go_pipeline, go_id).await?.unwrap().join.decision.as_deref(),
+        Some("excluded")
+    );
+    app.patch(format!("/admin/knowledge-vault/reindexes/{reindex_run}"))
+        .acting_as(&admin)
+        .json(json!({"after_id": 0}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["after_id"]);
+    assert_eq!(reindex_state().await?, reindex_after_admin);
+
+    let settings = app
+        .get(settings_url)
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(settings.page().component.as_str(), "admin/Knowledge/Settings");
+    settings.has("revision").equals("section", "categories");
+    app.post(categories_url)
+        .acting_as(&admin)
+        .json(json!({"name": "", "make_fallback": false, "revision": 1}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["name"]);
+    app.post(categories_url)
+        .acting_as(&admin)
+        .json(json!({"name": "Stale Access Category", "make_fallback": false, "revision": 1}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    let revision: i64 = db::query!("SELECT revision FROM knowledge_catalog_state WHERE id = 1")
+        .scalar()
+        .await?
+        .unwrap_or_default();
+    app.post(categories_url)
+        .acting_as(&admin)
+        .json(json!({"name": "Access Category", "make_fallback": false, "revision": revision}))
+        .await
+        .assert_redirect();
+    let access_category = KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Access Category"))
+        .await?
+        .expect("admin-created category");
+    app.patch(format!("/admin/knowledge-vault/categories/{}", access_category.id))
+        .acting_as(&admin)
+        .json(json!({"name": "Access Category Renamed", "make_fallback": false, "revision": revision + 1}))
+        .await
+        .assert_redirect();
+    assert_eq!(
+        KnowledgeCategory::find_or_fail(access_category.id).await?.name,
+        "Access Category Renamed"
+    );
+    app.delete(format!("/admin/knowledge-vault/categories/{}", access_category.id))
+        .acting_as(&admin)
+        .json(json!({"destination_id": null, "revision": revision + 2, "confirmed": true}))
+        .await
+        .assert_redirect();
+    assert!(KnowledgeCategory::find(access_category.id).await?.is_none());
+
+    let current_revision: i64 = db::query!("SELECT revision FROM knowledge_catalog_state WHERE id = 1")
+        .scalar()
+        .await?
+        .unwrap_or_default();
+    app.post(subjects_url)
+        .acting_as(&admin)
+        .json(json!({
+            "name": "",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": current_revision,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["name"]);
+    app.post(subjects_url)
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Stale Access Subject",
+            "category_id": other_id,
+            "aliases": [],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": current_revision - 1,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.patch(&subject_url)
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Go",
+            "category_id": 999999,
+            "aliases": [],
+            "keep_old_name": true,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": current_revision,
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["category_id"]);
+    app.post(&reclaim_url)
+        .acting_as(&admin)
+        .json(json!({"target_id": null, "revision": current_revision - 1}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.post(subjects_url)
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Access Subject",
+            "category_id": other_id,
+            "aliases": ["Access Alias"],
+            "keep_old_name": false,
+            "recognize_versions": true,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": current_revision,
+        }))
+        .await
+        .assert_redirect();
+    let access_subject = KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Access Subject"))
+        .await?
+        .expect("admin-created subject");
+    app.patch(format!("/admin/knowledge-vault/subjects/{}", access_subject.id))
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Access Subject Renamed",
+            "category_id": other_id,
+            "aliases": ["Access Alias"],
+            "keep_old_name": true,
+            "recognize_versions": true,
+            "case_sensitive": true,
+            "require_review": true,
+            "revision": current_revision + 1,
+        }))
+        .await
+        .assert_redirect();
+    app.post(&reclaim_url)
+        .acting_as(&admin)
+        .json(json!({"target_id": null, "revision": current_revision + 2}))
+        .await
+        .assert_redirect();
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(dismissed.id).await?.status,
+        TopicStatus::Accepted
+    );
+    let settings_subjects = app
+        .get("/admin/knowledge-vault/settings?section=subjects&topic_id=1")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    settings_subjects.equals("section", "subjects");
+
+    let archive_active = accepted_subject("Access Archive Subject", "Other", &["Access Archive Subject"]).await?;
+    let mut archive_archived =
+        accepted_subject("Access Archived Subject", "Other", &["Access Archived Subject"]).await?;
+    update!(archive_archived {
+        archived_at: Some(laravel::now()),
+    })
+    .await?;
+    let archive_archived = KnowledgeTopic::find_or_fail(archive_archived.id).await?;
+    let access_lesson = ready_lesson(go_id, "Access lesson objective", "ACCESS_LESSON_BODY").await?;
+    let archived_access_lesson = create!(KnowledgeChapter {
+        topic_id: go_id,
+        kind: ChapterKind::Lesson,
+        objective: "Access archived lesson",
+        objective_key: key("Access archived lesson"),
+        state: ChapterState::Ready,
+        attempt: 1,
+        started_at: None,
+        content: Some(db::Json(archive_lesson_content("ACCESS_ARCHIVED_BODY"))),
+        model: Some("test-model".to_string()),
+        generated_at: Some(laravel::now()),
+        title: Some("Access archived lesson".to_string()),
+        edited_at: None,
+        archived_at: Some(laravel::now()),
+    })
+    .await?;
+    let access_outline = create!(KnowledgeChapter {
+        topic_id: go_id,
+        kind: ChapterKind::Outline,
+        objective: "",
+        objective_key: "",
+        state: ChapterState::Ready,
+        attempt: 1,
+        started_at: None,
+        content: Some(db::Json(archive_outline_content(&["Access lesson objective"]))),
+        model: Some("test-model".to_string()),
+        generated_at: Some(laravel::now()),
+        title: None::<String>,
+        edited_at: None,
+        archived_at: None,
+    })
+    .await?;
+    let active_subject_archive = format!("/admin/knowledge-vault/archives/subject/{}", archive_active.id);
+    let archived_subject_archive = format!("/admin/knowledge-vault/archives/subject/{}", archive_archived.id);
+    let active_chapter_archive = format!("/admin/knowledge-vault/archives/chapter/{}", access_lesson.id);
+    let archived_chapter_archive = format!("/admin/knowledge-vault/archives/chapter/{}", archived_access_lesson.id);
+    let outlined_chapter_archive = format!("/admin/knowledge-vault/archives/chapter/{}", access_outline.id);
+
+    app.post(&active_subject_archive)
+        .form([("revision", "1")])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.patch(&archived_subject_archive)
+        .form([("revision", "1")])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.delete(&archived_subject_archive)
+        .form([("revision", "1"), ("confirmed", "true")])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.post(&active_chapter_archive)
+        .form([("revision", "1")])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.patch(&archived_chapter_archive)
+        .form([("revision", "1")])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.delete(&archived_chapter_archive)
+        .form([("revision", "1"), ("confirmed", "true")])
+        .await
+        .assert_redirect_to("/admin/login");
+
+    for (method, url, body) in [
+        ("POST", &active_subject_archive, json!({"revision": 1})),
+        ("PATCH", &archived_subject_archive, json!({"revision": 1})),
+        (
+            "DELETE",
+            &archived_subject_archive,
+            json!({"revision": 1, "confirmed": true, "impact": {"aliases": 1, "links": 0, "relations": 0, "resources": 0, "outlines": 0, "lessons": 0}}),
+        ),
+        ("POST", &active_chapter_archive, json!({"revision": 1})),
+        ("PATCH", &archived_chapter_archive, json!({"revision": 1})),
+        (
+            "DELETE",
+            &archived_chapter_archive,
+            json!({"revision": 1, "confirmed": true, "impact": {"aliases": 0, "links": 0, "relations": 0, "resources": 0, "outlines": 0, "lessons": 1}}),
+        ),
+    ] {
+        let response = match method {
+            "POST" => app.post(url),
+            "PATCH" => app.patch(url),
+            _ => app.delete(url),
+        };
+        response.acting_as(&member).json(body.clone()).await.assert_status(404);
+    }
+    let disabled_archive = disabled_knowledge_app();
+    for (method, url, body) in [
+        ("POST", &active_subject_archive, json!({"revision": 1})),
+        ("PATCH", &archived_subject_archive, json!({"revision": 1})),
+        (
+            "DELETE",
+            &archived_subject_archive,
+            json!({"revision": 1, "confirmed": true, "impact": {"aliases": 1, "links": 0, "relations": 0, "resources": 0, "outlines": 0, "lessons": 0}}),
+        ),
+        ("POST", &active_chapter_archive, json!({"revision": 1})),
+        ("PATCH", &archived_chapter_archive, json!({"revision": 1})),
+        (
+            "DELETE",
+            &archived_chapter_archive,
+            json!({"revision": 1, "confirmed": true, "impact": {"aliases": 0, "links": 0, "relations": 0, "resources": 0, "outlines": 0, "lessons": 1}}),
+        ),
+    ] {
+        let response = match method {
+            "POST" => disabled_archive.post(url),
+            "PATCH" => disabled_archive.patch(url),
+            _ => disabled_archive.delete(url),
+        };
+        response.acting_as(&admin).json(body.clone()).await.assert_status(404);
+    }
+    assert!(
+        KnowledgeTopic::find_or_fail(archive_active.id)
+            .await?
+            .archived_at
+            .is_none()
+    );
+    assert!(
+        KnowledgeTopic::find_or_fail(archive_archived.id)
+            .await?
+            .archived_at
+            .is_some()
+    );
+    assert!(
+        KnowledgeChapter::find_or_fail(access_lesson.id)
+            .await?
+            .archived_at
+            .is_none()
+    );
+    assert!(
+        KnowledgeChapter::find_or_fail(archived_access_lesson.id)
+            .await?
+            .archived_at
+            .is_some()
+    );
+
+    app.get("/admin/knowledge-vault/settings?section=archive")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("section", "archive");
+    app.post("/admin/knowledge-vault/archives/bogus/1")
+        .acting_as(&admin)
+        .json(json!({"revision": 1}))
+        .await
+        .assert_status(404);
+    let access_revision = archive_catalog_revision().await?;
+    app.post(&active_subject_archive)
+        .acting_as(&admin)
+        .json(json!({"revision": access_revision - 1}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.delete(&archived_subject_archive)
+        .acting_as(&admin)
+        .json(json!({
+            "revision": access_revision,
+            "impact": {"aliases": 1, "links": 0, "relations": 0, "resources": 0, "outlines": 0, "lessons": 0},
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["confirmed"]);
+    app.delete(&archived_subject_archive)
+        .acting_as(&admin)
+        .json(json!({
+            "revision": access_revision,
+            "confirmed": true,
+            "impact": {"aliases": 2, "links": 0, "relations": 0, "resources": 0, "outlines": 0, "lessons": 0},
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["impact"]);
+    app.post(&outlined_chapter_archive)
+        .acting_as(&admin)
+        .json(json!({"revision": 1}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert!(
+        KnowledgeChapter::find_or_fail(access_outline.id)
+            .await?
+            .archived_at
+            .is_none()
+    );
+    assert!(
+        KnowledgeTopic::find_or_fail(archive_active.id)
+            .await?
+            .archived_at
+            .is_none()
+    );
+    assert!(
+        KnowledgeTopic::find_or_fail(archive_archived.id)
+            .await?
+            .archived_at
+            .is_some()
+    );
+    assert!(
+        KnowledgeChapter::find_or_fail(access_lesson.id)
+            .await?
+            .archived_at
+            .is_none()
+    );
+    assert!(KnowledgeChapter::find(archived_access_lesson.id).await?.is_some());
+
+    let mut revision = archive_catalog_revision().await?;
+    app.post(&active_subject_archive)
+        .acting_as(&admin)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_redirect();
+    assert_eq!(archive_catalog_revision().await?, revision + 1);
+    assert!(
+        KnowledgeTopic::find_or_fail(archive_active.id)
+            .await?
+            .archived_at
+            .is_some()
+    );
+    revision += 1;
+    app.patch(&active_subject_archive)
+        .acting_as(&admin)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_redirect();
+    assert_eq!(archive_catalog_revision().await?, revision + 1);
+    assert!(
+        KnowledgeTopic::find_or_fail(archive_active.id)
+            .await?
+            .archived_at
+            .is_none()
+    );
+    revision += 1;
+    app.post(&active_subject_archive)
+        .acting_as(&admin)
+        .json(json!({"revision": revision}))
+        .await
+        .assert_redirect();
+    revision += 1;
+    app.delete(&active_subject_archive)
+        .acting_as(&admin)
+        .json(json!({
+            "revision": revision,
+            "confirmed": true,
+            "impact": {"aliases": 1, "links": 0, "relations": 0, "resources": 0, "outlines": 0, "lessons": 0},
+        }))
+        .await
+        .assert_redirect();
+    assert_eq!(archive_catalog_revision().await?, revision + 1);
+    assert!(KnowledgeTopic::find(archive_active.id).await?.is_none());
+
+    app.post(&active_chapter_archive)
+        .acting_as(&admin)
+        .json(json!({"revision": 1}))
+        .await
+        .assert_redirect();
+    let archived_chapter = KnowledgeChapter::find_or_fail(access_lesson.id).await?;
+    assert!(archived_chapter.archived_at.is_some());
+    assert_eq!(archived_chapter.revision, 2);
+    app.patch(&active_chapter_archive)
+        .acting_as(&admin)
+        .json(json!({"revision": 2}))
+        .await
+        .assert_redirect();
+    assert_eq!(KnowledgeChapter::find_or_fail(access_lesson.id).await?.revision, 3);
+    app.post(&active_chapter_archive)
+        .acting_as(&admin)
+        .json(json!({"revision": 3}))
+        .await
+        .assert_redirect();
+    assert_eq!(KnowledgeChapter::find_or_fail(access_lesson.id).await?.revision, 4);
+    app.delete(&active_chapter_archive)
+        .acting_as(&admin)
+        .json(json!({
+            "revision": 4,
+            "confirmed": true,
+            "impact": {"aliases": 0, "links": 0, "relations": 0, "resources": 0, "outlines": 0, "lessons": 1},
+        }))
+        .await
+        .assert_redirect();
+    assert!(KnowledgeChapter::find(access_lesson.id).await?.is_none());
+
+    let lesson_active = accepted_subject("Lesson Access Subject", "Other", &["Lesson Access Subject"]).await?;
+    let lesson_pending = create!(KnowledgeTopic {
+        name: "Lesson Pending Subject",
+        category_id: other_id,
+        status: TopicStatus::Pending,
+    })
+    .await?;
+    let mut lesson_archived_subject =
+        accepted_subject("Lesson Archived Subject", "Other", &["Lesson Archived Subject"]).await?;
+    update!(lesson_archived_subject {
+        archived_at: Some(laravel::now()),
+    })
+    .await?;
+    let lesson_archived_subject = KnowledgeTopic::find_or_fail(lesson_archived_subject.id).await?;
+    let lesson_url = "/admin/knowledge-vault/lessons";
+    let lesson_source = ready_lesson(lesson_active.id, "Editable access objective", "ACCESS_EDIT_BODY").await?;
+    let lesson_source_row = chapter_row(&app, lesson_active.id, &key("Editable access objective")).await?;
+    let lesson_outline = create!(KnowledgeChapter {
+        topic_id: lesson_active.id,
+        kind: ChapterKind::Outline,
+        objective: "",
+        objective_key: "",
+        state: ChapterState::Ready,
+        attempt: 1,
+        started_at: None,
+        content: Some(db::Json(archive_outline_content(&["Editable access objective"]))),
+        model: Some("test-model".to_string()),
+        generated_at: Some(laravel::now()),
+        title: None::<String>,
+        edited_at: None,
+        archived_at: None,
+    })
+    .await?;
+    let archived_source_lesson = ready_lesson(
+        lesson_archived_subject.id,
+        "Archived source objective",
+        "ARCHIVED_SOURCE_BODY",
+    )
+    .await?;
+    let archived_source_before =
+        chapter_row(&app, lesson_archived_subject.id, &key("Archived source objective")).await?;
+    let lesson_edit_url = format!("/admin/knowledge-vault/lessons/{}", lesson_source.id);
+    let lesson_input =
+        |solution: &str| lesson_content_json("Explain.", vec![lesson_example("Example.", None)], "Try.", solution);
+
+    let rows_before_unauthorized = chapter_rows(&app, lesson_active.id).await?;
+    app.post(lesson_url)
+        .form(lesson_form(
+            lesson_active.id,
+            "Guest lesson",
+            Some("Guest lesson objective"),
+            None,
+            "GUEST",
+        ))
+        .await
+        .assert_redirect_to("/admin/login");
+    app.patch(&lesson_edit_url)
+        .form(lesson_form(
+            lesson_active.id,
+            "Guest edit",
+            Some("Editable access objective"),
+            Some(lesson_source_row.revision),
+            "GUEST_EDIT",
+        ))
+        .await
+        .assert_redirect_to("/admin/login");
+    app.post(lesson_url)
+        .acting_as(&member)
+        .json(lesson_body(
+            lesson_active.id,
+            "Member lesson",
+            Some("Member lesson objective"),
+            None,
+            lesson_input("MEMBER"),
+        ))
+        .await
+        .assert_status(404);
+    app.patch(&lesson_edit_url)
+        .acting_as(&member)
+        .json(lesson_body(
+            lesson_active.id,
+            "Member edit",
+            Some("Editable access objective"),
+            Some(lesson_source_row.revision),
+            lesson_input("MEMBER_EDIT"),
+        ))
+        .await
+        .assert_status(404);
+    let disabled_lessons = disabled_knowledge_app();
+    disabled_lessons
+        .post(lesson_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Disabled lesson",
+            Some("Disabled lesson objective"),
+            None,
+            lesson_input("DISABLED"),
+        ))
+        .await
+        .assert_status(404);
+    disabled_lessons
+        .patch(&lesson_edit_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Disabled edit",
+            Some("Editable access objective"),
+            Some(lesson_source_row.revision),
+            lesson_input("DISABLED_EDIT"),
+        ))
+        .await
+        .assert_status(404);
+    app.post(lesson_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_pending.id,
+            "Pending subject lesson",
+            Some("Pending subject objective"),
+            None,
+            lesson_input("PENDING"),
+        ))
+        .await
+        .assert_status(404);
+    app.post(lesson_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_archived_subject.id,
+            "Archived subject lesson",
+            Some("Archived subject objective"),
+            None,
+            lesson_input("ARCHIVED_SUBJECT"),
+        ))
+        .await
+        .assert_status(404);
+    app.patch(&lesson_edit_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_pending.id,
+            "Move to pending",
+            Some("Editable access objective"),
+            Some(lesson_source_row.revision),
+            lesson_input("MOVE_PENDING"),
+        ))
+        .await
+        .assert_status(404);
+    app.patch(&lesson_edit_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_archived_subject.id,
+            "Move to archived",
+            Some("Editable access objective"),
+            Some(lesson_source_row.revision),
+            lesson_input("MOVE_ARCHIVED"),
+        ))
+        .await
+        .assert_status(404);
+    assert_eq!(chapter_rows(&app, lesson_active.id).await?, rows_before_unauthorized);
+    assert_eq!(
+        db::table("knowledge_chapters")
+            .filter(db::col("topic_id").eq(lesson_pending.id))
+            .count()
+            .await?,
+        0
+    );
+    assert_eq!(
+        db::table("knowledge_chapters")
+            .filter(db::col("topic_id").eq(lesson_archived_subject.id))
+            .count()
+            .await?,
+        1
+    );
+
+    let mut unknown_lesson = lesson_body(
+        lesson_active.id,
+        "Unknown lesson",
+        Some("Unknown lesson objective"),
+        None,
+        lesson_input("UNKNOWN"),
+    );
+    unknown_lesson["unexpected"] = json!(true);
+    app.post(lesson_url)
+        .acting_as(&admin)
+        .json(unknown_lesson)
+        .await
+        .assert_status(422)
+        .assert_invalid(&["unexpected"]);
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", lesson_outline.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Outline edit",
+            Some("Editable access objective"),
+            Some(lesson_outline.revision),
+            lesson_input("OUTLINE"),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.patch("/admin/knowledge-vault/lessons/999999")
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Missing lesson",
+            Some("Missing lesson objective"),
+            Some(1),
+            lesson_input("MISSING"),
+        ))
+        .await
+        .assert_status(404);
+    app.patch(&lesson_edit_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Missing revision",
+            Some("Editable access objective"),
+            None,
+            lesson_input("MISSING_REVISION"),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.patch(&lesson_edit_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Stale revision",
+            Some("Editable access objective"),
+            Some(lesson_source_row.revision - 1),
+            lesson_input("STALE_REVISION"),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    app.patch(&lesson_edit_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Objective change",
+            Some("Different objective"),
+            Some(lesson_source_row.revision),
+            lesson_input("OBJECTIVE_CHANGE"),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", archived_source_lesson.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Archived source",
+            Some("Archived source objective"),
+            Some(archived_source_before.revision),
+            lesson_input("ARCHIVED_SOURCE_BODY"),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["revision"]);
+    assert_eq!(chapter_rows(&app, lesson_active.id).await?, rows_before_unauthorized);
+    assert_eq!(
+        chapter_row(&app, lesson_archived_subject.id, &key("Archived source objective")).await?,
+        archived_source_before
+    );
+    assert_eq!(KnowledgeChapter::find_or_fail(lesson_outline.id).await?.revision, 1);
+
+    app.post(lesson_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Access created lesson",
+            Some("Access created objective"),
+            None,
+            lesson_input("ACCESS_CREATED_BODY"),
+        ))
+        .await
+        .assert_redirect();
+    let created_access_lesson = chapter_row(&app, lesson_active.id, &key("Access created objective")).await?;
+    assert_eq!(created_access_lesson.authorship, "manual");
+    app.patch(&lesson_edit_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            lesson_active.id,
+            "Edited access lesson",
+            Some("Editable access objective"),
+            Some(lesson_source_row.revision),
+            lesson_input("ACCESS_EDITED_BODY"),
+        ))
+        .await
+        .assert_redirect();
+    let edited_access_lesson = chapter_row(&app, lesson_active.id, &key("Editable access objective")).await?;
+    assert_eq!(edited_access_lesson.title.as_deref(), Some("Edited access lesson"));
+    assert_eq!(edited_access_lesson.authorship, "edited_generated");
+    assert_eq!(edited_access_lesson.revision, lesson_source_row.revision + 1);
+    assert_eq!(stored_lesson(&edited_access_lesson).solution, "ACCESS_EDITED_BODY");
 
     let provider_calls = http.sent().len();
     assert_eq!(provider_calls, 0);
@@ -3428,7 +8927,7 @@ async fn knowledge_pages_counts(app: Application) -> laravel::Result<()> {
     for index in 0..26 {
         create!(KnowledgeTopic {
             name: format!("Paged {index:02}"),
-            category: "Other",
+            category_id: category_id("Other").await,
             status: TopicStatus::Accepted,
         })
         .await?;
@@ -4389,7 +9888,7 @@ where
     (base, requests, calls)
 }
 
-#[derive(db::FromRow)]
+#[derive(db::FromRow, Debug, Clone, PartialEq, Eq)]
 #[cfg(not(feature = "standalone"))]
 struct ChapterRow {
     id: i64,
@@ -4402,6 +9901,13 @@ struct ChapterRow {
     content: Option<String>,
     model: Option<String>,
     generated_at: Option<laravel::time::Timestamp>,
+    title: Option<String>,
+    authorship: String,
+    edited_at: Option<laravel::time::Timestamp>,
+    archived_at: Option<laravel::time::Timestamp>,
+    revision: i64,
+    created_at: laravel::time::Timestamp,
+    updated_at: laravel::time::Timestamp,
 }
 
 #[cfg(not(feature = "standalone"))]
@@ -4419,6 +9925,13 @@ async fn chapter_rows(app: &Application, topic_id: i64) -> laravel::Result<Vec<C
                 "content",
                 "model",
                 "generated_at",
+                "title",
+                "authorship",
+                "edited_at",
+                "archived_at",
+                "revision",
+                "created_at",
+                "updated_at",
             ])
             .filter(db::col("topic_id").eq(topic_id))
             .order_by(db::col("id").asc())
@@ -4443,6 +9956,13 @@ async fn chapter_row(app: &Application, topic_id: i64, objective_key: &str) -> l
                 "content",
                 "model",
                 "generated_at",
+                "title",
+                "authorship",
+                "edited_at",
+                "archived_at",
+                "revision",
+                "created_at",
+                "updated_at",
             ])
             .filter(db::col("topic_id").eq(topic_id))
             .filter(db::col("kind").eq("lesson"))
@@ -4452,6 +9972,102 @@ async fn chapter_row(app: &Application, topic_id: i64, objective_key: &str) -> l
             .map(|row| row.expect("chapter row"))
     })
     .await
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn objective_rows(app: &Application, topic_id: i64, objective_key: &str) -> laravel::Result<u64> {
+    app.scope(async || {
+        db::table("knowledge_chapters")
+            .filter(db::col("topic_id").eq(topic_id))
+            .filter(db::col("kind").eq("lesson"))
+            .filter(db::col("objective_key").eq(objective_key))
+            .count()
+            .await
+    })
+    .await
+}
+
+#[cfg(not(feature = "standalone"))]
+fn stored_lesson(row: &ChapterRow) -> app::services::knowledge::handbook::Lesson {
+    match serde_json::from_str::<Content>(row.content.as_deref().expect("lesson content")) {
+        Ok(Content::Lesson(lesson)) => lesson,
+        other => panic!("stored chapter is not a lesson: {other:?}"),
+    }
+}
+
+#[cfg(not(feature = "standalone"))]
+fn lesson_example(explanation: &str, code: Option<&str>) -> serde_json::Value {
+    let mut example = serde_json::Map::new();
+    example.insert("explanation".into(), json!(explanation));
+    if let Some(code) = code {
+        example.insert("code".into(), json!(code));
+    }
+    serde_json::Value::Object(example)
+}
+
+#[cfg(not(feature = "standalone"))]
+fn lesson_content_json(
+    explanation: &str,
+    examples: Vec<serde_json::Value>,
+    exercise: &str,
+    solution: &str,
+) -> serde_json::Value {
+    json!({
+        "explanation": explanation,
+        "examples": examples,
+        "exercise": exercise,
+        "solution": solution
+    })
+}
+
+#[cfg(not(feature = "standalone"))]
+fn lesson_body(
+    topic_id: i64,
+    title: &str,
+    objective: Option<&str>,
+    revision: Option<i64>,
+    vault_lesson: serde_json::Value,
+) -> serde_json::Value {
+    let mut body = json!({
+        "topic_id": topic_id,
+        "title": title,
+        "vault_lesson": vault_lesson,
+    });
+    if let Some(objective) = objective {
+        body["objective"] = json!(objective);
+    }
+    if let Some(revision) = revision {
+        body["revision"] = json!(revision);
+    }
+    body
+}
+
+#[cfg(not(feature = "standalone"))]
+fn lesson_form(
+    topic_id: i64,
+    title: &str,
+    objective: Option<&str>,
+    revision: Option<i64>,
+    solution: &str,
+) -> std::collections::HashMap<String, String> {
+    let mut form = std::collections::HashMap::new();
+    form.insert("topic_id".to_string(), topic_id.to_string());
+    form.insert("title".to_string(), title.to_string());
+    if let Some(objective) = objective {
+        form.insert("objective".to_string(), objective.to_string());
+    }
+    if let Some(revision) = revision {
+        form.insert("revision".to_string(), revision.to_string());
+    }
+    form.insert("vault_lesson[explanation]".to_string(), "Explain.".to_string());
+    form.insert(
+        "vault_lesson[examples][0][explanation]".to_string(),
+        "Example.".to_string(),
+    );
+    form.insert("vault_lesson[examples][0][code]".to_string(), "let x = 1;".to_string());
+    form.insert("vault_lesson[exercise]".to_string(), "Try it.".to_string());
+    form.insert("vault_lesson[solution]".to_string(), solution.to_string());
+    form
 }
 
 #[cfg(not(feature = "standalone"))]
@@ -4686,7 +10302,10 @@ async fn knowledge_chapter_idempotent(_app: Application) -> laravel::Result<()> 
     assert_eq!(chapters.len(), 4);
     for chapter in chapters {
         let keys: HashSet<&str> = chapter.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, HashSet::from(["id", "kind", "objective", "state"]));
+        assert_eq!(
+            keys,
+            HashSet::from(["id", "kind", "objective", "state", "title", "revision"])
+        );
     }
     let follow_meta = chapters
         .iter()
@@ -4951,13 +10570,13 @@ async fn knowledge_chapter_access(_app: Application) -> laravel::Result<()> {
             let rust = catalog.lookup("Rust").unwrap();
             let pending = create!(KnowledgeTopic {
                 name: "Pending Chapter Topic",
-                category: "Other",
+                category_id: category_id("Other").await,
                 status: TopicStatus::Pending,
             })
             .await?;
             let dismissed = create!(KnowledgeTopic {
                 name: "Dismissed Chapter Topic",
-                category: "Other",
+                category_id: category_id("Other").await,
                 status: TopicStatus::Dismissed,
             })
             .await?;
@@ -5380,6 +10999,2593 @@ fn knowledge_chapter_content_parser_shared() {
     let value: Content = serde_json::from_str(&lesson).unwrap();
     assert!(handbook::checked(value.clone(), "lesson").is_some());
     assert!(handbook::checked(value, "outline").is_none());
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_manual_lesson(_app: Application) -> laravel::Result<()> {
+    let (base, _requests, calls) = counted_chapter_server(|_, _| (500, "application/json", "{}".to_string()));
+    let (database, setup_app) = chapter_setup(&base).await?;
+    let manual_app = database.app(None);
+    let (admin, topic_id) = setup_app
+        .scope(async || -> laravel::Result<(User, i64)> {
+            let admin = User::factory().admin().create().await?;
+            let catalog = Catalog::load().await?;
+            Ok((admin, catalog.lookup("Rust").unwrap().id))
+        })
+        .await?;
+    let url = "/admin/knowledge-vault/lessons";
+    let manual_lesson = || {
+        lesson_content_json(
+            "Explain vector embeddings.",
+            vec![lesson_example("Embed a vector.", Some("    return x\n"))],
+            "Try embedding a word.",
+            "The vector is returned.",
+        )
+    };
+    let created = manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "  Vector embeddings  ",
+            None,
+            None,
+            manual_lesson(),
+        ))
+        .await;
+    created.assert_redirect();
+    let row = chapter_row(&setup_app, topic_id, &key("Vector embeddings")).await?;
+    created.assert_redirect_to(format!(
+        "/admin/knowledge-vault/topics/{topic_id}?chapter={}#handbook-chapter-heading",
+        row.id
+    ));
+    assert_eq!(row.objective, "Vector embeddings");
+    assert_eq!(row.title.as_deref(), Some("Vector embeddings"));
+    assert_eq!(row.authorship, "manual");
+    assert!(row.model.is_none() && row.generated_at.is_none());
+    assert!(row.started_at.is_none());
+    assert!(row.edited_at.is_none());
+    assert_eq!(row.revision, 1);
+    assert_eq!(stored_lesson(&row).examples[0].code.as_deref(), Some("    return x\n"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let lesson_id = row.id;
+    let renamed = manual_app
+        .patch(format!("/admin/knowledge-vault/lessons/{lesson_id}"))
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Vector spaces",
+            Some("Vector embeddings"),
+            Some(row.revision),
+            manual_lesson(),
+        ))
+        .await;
+    renamed.assert_redirect();
+    renamed.assert_redirect_to(format!(
+        "/admin/knowledge-vault/topics/{topic_id}?chapter={lesson_id}#handbook-chapter-heading"
+    ));
+    let saved = chapter_row(&setup_app, topic_id, &key("Vector embeddings")).await?;
+    let reopened = setup_app
+        .scope(async move || KnowledgeChapter::find_or_fail(lesson_id).await)
+        .await?;
+    let stored = match reopened.parsed_content() {
+        Some(Content::Lesson(lesson)) => lesson,
+        _ => panic!("manual lesson content must reopen"),
+    };
+    let example = &stored.examples[0];
+    assert_eq!(saved.objective_key, key("Vector embeddings"));
+    assert_eq!(saved.objective, "Vector embeddings");
+    assert_eq!(saved.title.as_deref(), Some("Vector spaces"));
+    assert_eq!(saved.authorship, "manual");
+    assert_eq!(example.code.as_deref(), Some("    return x\n"));
+    assert!(saved.model.is_none() && saved.generated_at.is_none());
+    assert!(saved.edited_at.is_none());
+    assert_eq!(saved.revision, row.revision + 1);
+    assert_eq!(saved.created_at, row.created_at);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let changed_objective = manual_app
+        .patch(format!("/admin/knowledge-vault/lessons/{lesson_id}"))
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Vector spaces",
+            Some("Another objective"),
+            Some(saved.revision),
+            manual_lesson(),
+        ))
+        .await;
+    changed_objective.assert_status(422).assert_invalid(&["objective"]);
+    assert_eq!(
+        chapter_row(&setup_app, topic_id, &key("Vector embeddings")).await?,
+        saved
+    );
+
+    let long_title = "é".repeat(160);
+    let long_title_body = lesson_body(topic_id, &long_title, None, None, manual_lesson());
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(long_title_body)
+        .await
+        .assert_redirect();
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(topic_id, &"é".repeat(161), None, None, manual_lesson()))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["title"]);
+    let long_objective = "ü".repeat(160);
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Objective boundary",
+            Some(long_objective.as_str()),
+            None,
+            manual_lesson(),
+        ))
+        .await
+        .assert_redirect();
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Objective boundary over",
+            Some(&"é".repeat(161)),
+            None,
+            manual_lesson(),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+
+    let one_example = lesson_content_json(
+        "One example.",
+        vec![lesson_example("Only example.", None)],
+        "Try.",
+        "Done.",
+    );
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(topic_id, "One example objective", None, None, one_example))
+        .await
+        .assert_redirect();
+    let three_examples = lesson_content_json(
+        "Three examples.",
+        vec![
+            lesson_example("First example.", None),
+            lesson_example("Second example.", Some("code();")),
+            lesson_example("Third example.", None),
+        ],
+        "Try.",
+        "Done.",
+    );
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Three examples objective",
+            None,
+            None,
+            three_examples,
+        ))
+        .await
+        .assert_redirect();
+    let four_examples = lesson_content_json(
+        "Four examples.",
+        vec![
+            lesson_example("First.", None),
+            lesson_example("Second.", None),
+            lesson_example("Third.", None),
+            lesson_example("Fourth.", None),
+        ],
+        "Try.",
+        "Done.",
+    );
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Four examples objective",
+            None,
+            None,
+            four_examples,
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["vault_lesson.examples"]);
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "No examples objective",
+            None,
+            None,
+            lesson_content_json("No examples.", vec![], "Try.", "Done."),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["vault_lesson.examples"]);
+
+    for (field, body) in [
+        ("title", lesson_body(topic_id, "   ", None, None, manual_lesson())),
+        (
+            "vault_lesson.explanation",
+            lesson_body(
+                topic_id,
+                "Blank explanation",
+                None,
+                None,
+                lesson_content_json("   ", vec![lesson_example("Example.", None)], "Try.", "Done."),
+            ),
+        ),
+        (
+            "vault_lesson.exercise",
+            lesson_body(
+                topic_id,
+                "Blank exercise",
+                None,
+                None,
+                lesson_content_json("Explain.", vec![lesson_example("Example.", None)], "\n", "Done."),
+            ),
+        ),
+        (
+            "vault_lesson.solution",
+            lesson_body(
+                topic_id,
+                "Blank solution",
+                None,
+                None,
+                lesson_content_json("Explain.", vec![lesson_example("Example.", None)], "Try.", "  "),
+            ),
+        ),
+        (
+            "vault_lesson.examples.0.explanation",
+            lesson_body(
+                topic_id,
+                "Blank example explanation",
+                None,
+                None,
+                lesson_content_json("Explain.", vec![lesson_example("   ", None)], "Try.", "Done."),
+            ),
+        ),
+    ] {
+        manual_app
+            .post(url)
+            .acting_as(&admin)
+            .json(body)
+            .await
+            .assert_status(422)
+            .assert_invalid(&[field]);
+    }
+    for code in ["", "   ", "\n"] {
+        manual_app
+            .post(url)
+            .acting_as(&admin)
+            .json(lesson_body(
+                topic_id,
+                "Blank code",
+                None,
+                None,
+                lesson_content_json(
+                    "Explain.",
+                    vec![lesson_example("Example.", Some(code))],
+                    "Try.",
+                    "Done.",
+                ),
+            ))
+            .await
+            .assert_status(422)
+            .assert_invalid(&["vault_lesson.examples.0.code"]);
+    }
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Omitted code objective",
+            None,
+            None,
+            lesson_content_json("Explain.", vec![lesson_example("Example.", None)], "Try.", "Done."),
+        ))
+        .await
+        .assert_redirect();
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Padded prose objective",
+            None,
+            None,
+            lesson_content_json(
+                "  Padded explanation.\n",
+                vec![lesson_example("  Padded example.  ", Some("    return x\n"))],
+                "  Padded exercise.  ",
+                "  Padded solution.  ",
+            ),
+        ))
+        .await
+        .assert_redirect();
+    let padded = chapter_row(&setup_app, topic_id, &key("Padded prose objective")).await?;
+    let padded_lesson = stored_lesson(&padded);
+    assert_eq!(padded_lesson.explanation, "  Padded explanation.\n");
+    assert_eq!(padded_lesson.examples[0].explanation, "  Padded example.  ");
+    assert_eq!(padded_lesson.examples[0].code.as_deref(), Some("    return x\n"));
+    assert_eq!(padded_lesson.exercise, "  Padded exercise.  ");
+    assert_eq!(padded_lesson.solution, "  Padded solution.  ");
+    let mut form = lesson_form(topic_id, "Form lesson objective", None, None, "Form solution.");
+    form.insert(
+        "vault_lesson[examples][0][code]".to_string(),
+        "    return x\n".to_string(),
+    );
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .form(form)
+        .await
+        .assert_redirect();
+    let form_row = chapter_row(&setup_app, topic_id, &key("Form lesson objective")).await?;
+    assert_eq!(
+        stored_lesson(&form_row).examples[0].code.as_deref(),
+        Some("    return x\n")
+    );
+
+    for (label, field) in [
+        ("explanation", "vault_lesson.explanation"),
+        ("exercise", "vault_lesson.exercise"),
+        ("solution", "vault_lesson.solution"),
+        ("example explanation", "vault_lesson.examples.0.explanation"),
+        ("code", "vault_lesson.examples.0.code"),
+    ] {
+        for (length, accepted) in [(8_000usize, true), (8_001usize, false)] {
+            let big = "é".repeat(length);
+            let examples = |code: Option<&str>| vec![lesson_example("Example.", code)];
+            let content = match label {
+                "explanation" => lesson_content_json(&big, examples(Some("x")), "Try.", "Done."),
+                "exercise" => lesson_content_json("Explain.", examples(Some("x")), &big, "Done."),
+                "solution" => lesson_content_json("Explain.", examples(Some("x")), "Try.", &big),
+                "example explanation" => {
+                    lesson_content_json("Explain.", vec![lesson_example(&big, None)], "Try.", "Done.")
+                }
+                "code" => lesson_content_json("Explain.", examples(Some(&big)), "Try.", "Done."),
+                _ => unreachable!(),
+            };
+            let title = format!("Boundary {label} {length}");
+            let response = manual_app
+                .post(url)
+                .acting_as(&admin)
+                .json(lesson_body(topic_id, &title, None, None, content))
+                .await;
+            if accepted {
+                response.assert_redirect();
+            } else {
+                response.assert_status(422).assert_invalid(&[field]);
+            }
+        }
+    }
+
+    let forged = lesson_body(topic_id, "Forged fields", None, None, manual_lesson());
+    for field in ["authorship", "model", "generated_at", "edited_at", "attempt", "state"] {
+        let mut body = forged.clone();
+        body[field] = json!("forged");
+        manual_app
+            .post(url)
+            .acting_as(&admin)
+            .json(body)
+            .await
+            .assert_status(422)
+            .assert_invalid(&[field]);
+    }
+    let mut nested_model = forged.clone();
+    nested_model["vault_lesson"]["model"] = json!("forged-model");
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(nested_model)
+        .await
+        .assert_status(422)
+        .assert_invalid(&["vault_lesson.model"]);
+    let mut nested_author = forged;
+    nested_author["vault_lesson"]["examples"][0]["authorship"] = json!("generated");
+    manual_app
+        .post(url)
+        .acting_as(&admin)
+        .json(nested_author)
+        .await
+        .assert_status(422)
+        .assert_invalid(&["vault_lesson.examples.0.authorship"]);
+    let forged_rows: u64 = setup_app
+        .scope(async || {
+            db::table("knowledge_chapters")
+                .filter(db::col("title").eq("Forged fields"))
+                .count()
+                .await
+        })
+        .await?;
+    assert_eq!(forged_rows, 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_lesson_conflicts(_app: Application) -> laravel::Result<()> {
+    use laravel::time::ToSpan;
+
+    struct Gate {
+        arrived: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Gate {
+        fn new() -> (Arc<Gate>, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            (
+                Arc::new(Self {
+                    arrived: std::sync::Mutex::new(Some(arrived_tx)),
+                    release: std::sync::Mutex::new(Some(release_rx)),
+                }),
+                arrived_rx,
+                release_tx,
+            )
+        }
+
+        fn wait(&self) {
+            self.arrived.lock().unwrap().take().unwrap().send(()).unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }
+    }
+
+    let (gate0, arrived0, release0) = Gate::new();
+    let (gate1, arrived1, release1) = Gate::new();
+    let (gate2, arrived2, release2) = Gate::new();
+    let (gate3, arrived3, release3) = Gate::new();
+    let (base, requests, calls) = counted_chapter_server(move |call, _body| match call {
+        0 => {
+            gate0.wait();
+            (
+                200,
+                "application/json",
+                chapter_chat_body(&chapter_lesson_json("LATE_SUCCESS_BODY")),
+            )
+        }
+        1 => {
+            gate1.wait();
+            (500, "application/json", "{}".to_string())
+        }
+        2 => {
+            gate2.wait();
+            (
+                200,
+                "application/json",
+                chapter_chat_body(&chapter_lesson_json("LATE_ARCHIVED_SUCCESS_BODY")),
+            )
+        }
+        3 => {
+            gate3.wait();
+            (500, "application/json", "{}".to_string())
+        }
+        _ => (
+            200,
+            "application/json",
+            chapter_chat_body(&chapter_lesson_json("PROMPT_LESSON_BODY")),
+        ),
+    });
+    let (database, app) = chapter_setup(&base).await?;
+    let retry_app = database.app(Some(&base));
+    let no_key_app = database.app(None);
+    let (admin, topic_id) = app
+        .scope(async || -> laravel::Result<(User, i64)> {
+            let admin = User::factory().admin().create().await?;
+            let catalog = Catalog::load().await?;
+            Ok((admin, catalog.lookup("Rust").unwrap().id))
+        })
+        .await?;
+    app.freeze_time();
+    let frozen_now = app.scope(async || laravel::now().timestamp()).await;
+    retry_app.travel_to(frozen_now);
+    let lessons_url = "/admin/knowledge-vault/lessons";
+    let chapters_url = format!("/admin/knowledge-vault/topics/{topic_id}/chapters");
+    let manual_payload = |title: &str, solution: &str| {
+        lesson_body(
+            topic_id,
+            title,
+            Some(title),
+            None,
+            lesson_content_json("Explain.", vec![lesson_example("Example.", None)], "Try.", solution),
+        )
+    };
+
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Duplicate objective", "FIRST_MANUAL_BODY"))
+        .await
+        .assert_redirect();
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Duplicate objective", "SECOND_MANUAL_BODY"))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    let rows_for_objective = objective_rows(&app, topic_id, &key("Duplicate objective")).await?;
+    assert_eq!(rows_for_objective, 1);
+    let duplicate = chapter_row(&app, topic_id, &key("Duplicate objective")).await?;
+    assert_eq!(stored_lesson(&duplicate).solution, "FIRST_MANUAL_BODY");
+
+    no_key_app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Missing key objective" }))
+        .await
+        .assert_status(503);
+    let failed = chapter_row(&app, topic_id, &key("Missing key objective")).await?;
+    assert_eq!(failed.state, "failed");
+    assert_eq!(failed.attempt, 1);
+    assert!(failed.content.is_none() && failed.model.is_none() && failed.generated_at.is_none());
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Missing key objective", "MANUAL_TAKEOVER_BODY"))
+        .await
+        .assert_redirect();
+    let recovered = chapter_row(&app, topic_id, &key("Missing key objective")).await?;
+    assert_eq!(recovered.id, failed.id);
+    assert_eq!(recovered.state, "ready");
+    assert_eq!(recovered.attempt, 2);
+    assert_eq!(recovered.authorship, "manual");
+    assert_eq!(recovered.objective, "Missing key objective");
+    assert!(recovered.model.is_none() && recovered.generated_at.is_none());
+    assert!(recovered.started_at.is_none());
+    assert_eq!(recovered.revision, failed.revision + 1);
+    assert_eq!(stored_lesson(&recovered).solution, "MANUAL_TAKEOVER_BODY");
+    assert_eq!(objective_rows(&app, topic_id, &key("Missing key objective")).await?, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let late_success_request = retry_app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Late success objective" }));
+    let late_success_task = tokio::spawn(async move { late_success_request.await });
+    tokio::task::spawn_blocking(move || arrived0.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("late success request reached provider");
+    let pending = chapter_row(&app, topic_id, &key("Late success objective")).await?;
+    assert_eq!(pending.state, "pending");
+    assert_eq!(pending.attempt, 1);
+    let initial_revision = pending.revision;
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Late success objective", "LIVE_BLOCKED_MANUAL"))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    assert_eq!(
+        chapter_row(&app, topic_id, &key("Late success objective")).await?,
+        pending
+    );
+    app.travel(239.seconds());
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Late success objective", "BOUNDARY_BLOCKED_MANUAL"))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    assert_eq!(
+        chapter_row(&app, topic_id, &key("Late success objective")).await?,
+        pending
+    );
+    app.travel(1.seconds());
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Late success objective", "MANUAL_WINNER_BODY"))
+        .await
+        .assert_redirect();
+    let winner = chapter_row(&app, topic_id, &key("Late success objective")).await?;
+    assert_eq!(winner.id, pending.id);
+    assert_eq!(winner.state, "ready");
+    assert_eq!(winner.attempt, 2);
+    assert_eq!(winner.authorship, "manual");
+    assert_eq!(winner.revision, initial_revision + 1);
+    assert!(winner.model.is_none() && winner.generated_at.is_none());
+    assert!(winner.started_at.is_none());
+    release0.send(()).unwrap();
+    let late_success_response = late_success_task.await.unwrap();
+    assert_eq!(
+        late_success_response.status().as_u16(),
+        502,
+        "{}",
+        late_success_response.text()
+    );
+    let after_late_completion = chapter_row(&app, topic_id, &key("Late success objective")).await?;
+    assert_eq!(after_late_completion, winner);
+    let rows_for_objective = objective_rows(&app, topic_id, &key("Late success objective")).await?;
+    assert_eq!(rows_for_objective, 1);
+
+    let late_failure_request = retry_app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Late failure objective" }));
+    let late_failure_task = tokio::spawn(async move { late_failure_request.await });
+    tokio::task::spawn_blocking(move || arrived1.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("late failure request reached provider");
+    let pending = chapter_row(&app, topic_id, &key("Late failure objective")).await?;
+    assert_eq!(pending.state, "pending");
+    assert_eq!(pending.attempt, 1);
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Late failure objective", "MANUAL_FAILURE_WINNER_BODY"))
+        .await
+        .assert_redirect();
+    let failure_winner = chapter_row(&app, topic_id, &key("Late failure objective")).await?;
+    assert_eq!(failure_winner.id, pending.id);
+    assert_eq!(failure_winner.state, "ready");
+    assert_eq!(failure_winner.attempt, 2);
+    assert_eq!(failure_winner.authorship, "manual");
+    assert!(failure_winner.model.is_none() && failure_winner.generated_at.is_none());
+    release1.send(()).unwrap();
+    let late_failure_response = late_failure_task.await.unwrap();
+    assert_eq!(
+        late_failure_response.status().as_u16(),
+        502,
+        "{}",
+        late_failure_response.text()
+    );
+    assert_eq!(
+        chapter_row(&app, topic_id, &key("Late failure objective")).await?,
+        failure_winner
+    );
+    assert_eq!(objective_rows(&app, topic_id, &key("Late failure objective")).await?, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let archived_success_request = retry_app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Archived late success" }));
+    let archived_success_task = tokio::spawn(async move { archived_success_request.await });
+    tokio::task::spawn_blocking(move || arrived2.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("archived late success request reached provider");
+    let pending = chapter_row(&app, topic_id, &key("Archived late success")).await?;
+    assert_eq!(pending.state, "pending");
+    app.scope(async move || -> laravel::Result<()> {
+        db::table("knowledge_chapters")
+            .filter(db::col("id").eq(pending.id))
+            .update(db::values! { archived_at: Some(laravel::now()) })
+            .await?;
+        Ok(())
+    })
+    .await?;
+    let archived_pending = chapter_row(&app, topic_id, &key("Archived late success")).await?;
+    release2.send(()).unwrap();
+    let archived_success_response = archived_success_task.await.unwrap();
+    assert_eq!(
+        archived_success_response.status().as_u16(),
+        409,
+        "{}",
+        archived_success_response.text()
+    );
+    assert_eq!(
+        chapter_row(&app, topic_id, &key("Archived late success")).await?,
+        archived_pending
+    );
+    assert!(archived_pending.archived_at.is_some());
+    assert!(archived_pending.content.is_none() && archived_pending.model.is_none());
+    assert!(archived_pending.generated_at.is_none());
+
+    let archived_failure_request = retry_app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Archived late failure" }));
+    let archived_failure_task = tokio::spawn(async move { archived_failure_request.await });
+    tokio::task::spawn_blocking(move || arrived3.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("archived late failure request reached provider");
+    let pending = chapter_row(&app, topic_id, &key("Archived late failure")).await?;
+    assert_eq!(pending.state, "pending");
+    app.scope(async move || -> laravel::Result<()> {
+        db::table("knowledge_chapters")
+            .filter(db::col("id").eq(pending.id))
+            .update(db::values! { archived_at: Some(laravel::now()) })
+            .await?;
+        Ok(())
+    })
+    .await?;
+    let archived_pending = chapter_row(&app, topic_id, &key("Archived late failure")).await?;
+    release3.send(()).unwrap();
+    let archived_failure_response = archived_failure_task.await.unwrap();
+    assert_eq!(
+        archived_failure_response.status().as_u16(),
+        502,
+        "{}",
+        archived_failure_response.text()
+    );
+    assert_eq!(
+        chapter_row(&app, topic_id, &key("Archived late failure")).await?,
+        archived_pending
+    );
+    assert!(archived_pending.archived_at.is_some());
+
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Same second objective", "SAME_SECOND_INITIAL"))
+        .await
+        .assert_redirect();
+    let initial = chapter_row(&app, topic_id, &key("Same second objective")).await?;
+    let initial_revision = initial.revision;
+    app.freeze_time();
+    let lesson_url = format!("/admin/knowledge-vault/lessons/{}", initial.id);
+    let edit_input =
+        |solution: &str| lesson_content_json("Explain.", vec![lesson_example("Example.", None)], "Try.", solution);
+    let first_edit = app.patch(&lesson_url).acting_as(&admin).json(lesson_body(
+        topic_id,
+        "Same second title A",
+        Some("Same second objective"),
+        Some(initial.revision),
+        edit_input("SAME_SECOND_INITIAL"),
+    ));
+    let second_edit = app.patch(&lesson_url).acting_as(&admin).json(lesson_body(
+        topic_id,
+        "Same second title B",
+        Some("Same second objective"),
+        Some(initial.revision),
+        edit_input("SAME_SECOND_INITIAL"),
+    ));
+    let (first_response, second_response) = tokio::join!(first_edit, second_edit);
+    let mut redirects = 0;
+    let mut conflicts = 0;
+    for response in [&first_response, &second_response] {
+        if response.status().is_redirection() {
+            redirects += 1;
+        } else {
+            response.assert_status(422).assert_invalid(&["revision"]);
+            conflicts += 1;
+        }
+    }
+    assert_eq!((redirects, conflicts), (1, 1));
+    let edit_winner = chapter_row(&app, topic_id, &key("Same second objective")).await?;
+    assert_eq!(edit_winner.revision, initial_revision + 1);
+    assert_eq!(edit_winner.authorship, "manual");
+    assert!(
+        matches!(
+            edit_winner.title.as_deref(),
+            Some("Same second title A") | Some("Same second title B")
+        ),
+        "unexpected winner title {:?}",
+        edit_winner.title
+    );
+
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Archived prompt objective", "PROMPT_BODY_CANARY"))
+        .await
+        .assert_redirect();
+    let archived_prompt = chapter_row(&app, topic_id, &key("Archived prompt objective")).await?;
+    app.post(format!(
+        "/admin/knowledge-vault/archives/chapter/{}",
+        archived_prompt.id
+    ))
+    .acting_as(&admin)
+    .json(json!({ "revision": archived_prompt.revision }))
+    .await
+    .assert_redirect();
+    let generated = retry_app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Prompt check objective" }))
+        .await;
+    assert_eq!(generated.status().as_u16(), 200, "{}", generated.text());
+    let captured: Vec<CapturedRequest> = requests.try_iter().collect();
+    assert_eq!(captured.len(), 5);
+    let prompt_request = captured.last().expect("prompt request");
+    let prompt_data = chapter_prompt_data(&prompt_request.body);
+    let titles: Vec<&str> = prompt_data["titles"]
+        .as_array()
+        .expect("prompt titles")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        !titles.contains(&"Archived prompt title") && !titles.contains(&"Archived prompt objective"),
+        "archived objective leaked into prompt titles: {titles:?}"
+    );
+    let display_title = edit_winner.title.as_deref().expect("edited title");
+    assert!(
+        titles.contains(&display_title),
+        "renamed title missing from prompt titles: {titles:?}"
+    );
+    let prompt_text = prompt_request.body.to_string();
+    assert!(!prompt_text.contains("PROMPT_BODY_CANARY"));
+    assert!(!prompt_text.contains("LATE_SUCCESS_BODY"));
+    assert!(!prompt_text.contains("MANUAL_WINNER_BODY"));
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+    app.post(lessons_url)
+        .acting_as(&admin)
+        .json(manual_payload("Protected manual objective", "PROTECTED_MANUAL_BODY"))
+        .await
+        .assert_redirect();
+    let protected_manual = chapter_row(&app, topic_id, &key("Protected manual objective")).await?;
+    let corrupt_manual = "not json MANUAL_CORRUPT".to_string();
+    let manual_id = protected_manual.id;
+    app.scope(async move || -> laravel::Result<()> {
+        db::query!("UPDATE knowledge_chapters SET content = {corrupt_manual} WHERE id = {manual_id}")
+            .update()
+            .await?;
+        Ok(())
+    })
+    .await?;
+    let corrupted_manual = chapter_row(&app, topic_id, &key("Protected manual objective")).await?;
+    assert_eq!(corrupted_manual.content.as_deref(), Some("not json MANUAL_CORRUPT"));
+    let generation = app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Protected manual objective" }))
+        .await;
+    assert_eq!(generation.status().as_u16(), 200, "{}", generation.text());
+    assert_eq!(generation.json()["id"].as_i64(), Some(protected_manual.id));
+    assert_eq!(
+        chapter_row(&app, topic_id, &key("Protected manual objective")).await?,
+        corrupted_manual
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+    let protected_edited = app
+        .scope(async || ready_lesson(topic_id, "Protected edited objective", "EDIT_BODY").await)
+        .await?;
+    let protected_edited_row = chapter_row(&app, topic_id, &key("Protected edited objective")).await?;
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", protected_edited.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            topic_id,
+            "Protected edited title",
+            Some("Protected edited objective"),
+            Some(protected_edited_row.revision),
+            lesson_content_json(
+                "Explain the objective.",
+                vec![lesson_example("Worked example.", None)],
+                "Practice.",
+                "EDIT_BODY",
+            ),
+        ))
+        .await
+        .assert_redirect();
+    let edited_ready = chapter_row(&app, topic_id, &key("Protected edited objective")).await?;
+    assert_eq!(edited_ready.authorship, "edited_generated");
+    assert!(edited_ready.edited_at.is_some());
+    let corrupt_edited = "not json EDITED_CORRUPT".to_string();
+    let edited_id = edited_ready.id;
+    app.scope(async move || -> laravel::Result<()> {
+        db::query!("UPDATE knowledge_chapters SET content = {corrupt_edited} WHERE id = {edited_id}")
+            .update()
+            .await?;
+        Ok(())
+    })
+    .await?;
+    let corrupted_edited = chapter_row(&app, topic_id, &key("Protected edited objective")).await?;
+    assert_eq!(corrupted_edited.content.as_deref(), Some("not json EDITED_CORRUPT"));
+    let generation = app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Protected edited objective" }))
+        .await;
+    assert_eq!(generation.status().as_u16(), 200, "{}", generation.text());
+    assert_eq!(generation.json()["id"].as_i64(), Some(edited_ready.id));
+    assert_eq!(
+        chapter_row(&app, topic_id, &key("Protected edited objective")).await?,
+        corrupted_edited
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_lesson_move(_app: Application) -> laravel::Result<()> {
+    use laravel::time::{Dates, ToSpan};
+
+    let (base, _requests, calls) = counted_chapter_server(|_, _| (500, "application/json", "{}".to_string()));
+    let (_database, app) = chapter_setup(&base).await?;
+    let (admin, source_id, dest_id, go_id) = app
+        .scope(async || -> laravel::Result<(User, i64, i64, i64)> {
+            let admin = User::factory().admin().create().await?;
+            let catalog = Catalog::load().await?;
+            Ok((
+                admin,
+                catalog.lookup("Rust").unwrap().id,
+                catalog.lookup("PostgreSQL").unwrap().id,
+                catalog.lookup("Go").unwrap().id,
+            ))
+        })
+        .await?;
+    let original = app
+        .scope(async || -> laravel::Result<KnowledgeChapter> {
+            create!(KnowledgeChapter {
+                topic_id: source_id,
+                kind: ChapterKind::Outline,
+                objective: "",
+                objective_key: "",
+                state: ChapterState::Ready,
+                attempt: 1,
+                started_at: None,
+                content: Some(db::Json(archive_outline_content(&["Borrow shared data"]))),
+                model: Some("test-model".to_string()),
+                generated_at: Some(laravel::now()),
+                title: None::<String>,
+                edited_at: None,
+                archived_at: None,
+            })
+            .await?;
+            create!(KnowledgeChapter {
+                topic_id: dest_id,
+                kind: ChapterKind::Outline,
+                objective: "",
+                objective_key: "",
+                state: ChapterState::Ready,
+                attempt: 1,
+                started_at: None,
+                content: Some(db::Json(archive_outline_content(&[
+                    "Borrow shared data",
+                    "Other objective"
+                ]))),
+                model: Some("test-model".to_string()),
+                generated_at: Some(laravel::now()),
+                title: None::<String>,
+                edited_at: None,
+                archived_at: None,
+            })
+            .await?;
+            ready_lesson(source_id, "Borrow shared data", "ORIGINAL_BODY_CANARY").await
+        })
+        .await?;
+    let original_row = chapter_row(&app, source_id, &key("Borrow shared data")).await?;
+    let input_lesson = lesson_content_json(
+        "Explain the objective.",
+        vec![lesson_example("Worked example.", None)],
+        "Practice.",
+        "ORIGINAL_BODY_CANARY",
+    );
+    let move_url = format!("/admin/knowledge-vault/lessons/{}", original.id);
+    let moved_response = app
+        .patch(&move_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Borrow shared data",
+            Some("Borrow shared data"),
+            Some(original_row.revision),
+            input_lesson.clone(),
+        ))
+        .await;
+    moved_response.assert_redirect();
+    moved_response.assert_redirect_to(format!(
+        "/admin/knowledge-vault/topics/{dest_id}?chapter={}#handbook-chapter-heading",
+        original.id
+    ));
+    let moved = chapter_row(&app, dest_id, &key("Borrow shared data")).await?;
+    assert_eq!(moved.id, original.id);
+    assert_eq!(moved.content, original_row.content);
+    assert_eq!(moved.authorship, "generated");
+    assert!(moved.edited_at.is_none());
+    assert_eq!(moved.model, original_row.model);
+    assert_eq!(moved.generated_at, original_row.generated_at);
+    assert_eq!(moved.objective, "Borrow shared data");
+    assert_eq!(moved.revision, original_row.revision + 1);
+    assert_eq!(moved.created_at, original_row.created_at);
+    assert_eq!(moved.title.as_deref(), Some("Borrow shared data"));
+    assert!(
+        chapter_rows(&app, source_id)
+            .await?
+            .iter()
+            .all(|row| row.id != original.id)
+    );
+
+    let source_page = app
+        .get(format!("/admin/knowledge-vault/topics/{source_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    source_page.equals("outline.objectives.0.chapter_id", serde_json::Value::Null);
+    let dest_page = app
+        .get(format!("/admin/knowledge-vault/topics/{dest_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    dest_page
+        .equals("outline.objectives.0.chapter_id", moved.id)
+        .equals("outline.objectives.1.chapter_id", serde_json::Value::Null);
+
+    app.post("/admin/knowledge-vault/lessons")
+        .acting_as(&admin)
+        .json(lesson_body(
+            source_id,
+            "Borrow shared data",
+            Some("Borrow shared data"),
+            None,
+            lesson_content_json(
+                "Replacement explanation.",
+                vec![lesson_example("Replacement example.", Some("    let x = 1;\n"))],
+                "Replacement practice.",
+                "REPLACEMENT_BODY",
+            ),
+        ))
+        .await
+        .assert_redirect();
+    let replacement = chapter_row(&app, source_id, &key("Borrow shared data")).await?;
+    assert_ne!(replacement.id, original.id);
+    assert_eq!(replacement.authorship, "manual");
+    let source_page_after = app
+        .get(format!("/admin/knowledge-vault/topics/{source_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    source_page_after.equals("outline.objectives.0.chapter_id", replacement.id);
+
+    app.patch(&move_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Borrow shared data",
+            Some("Borrow shared data"),
+            Some(moved.revision),
+            input_lesson.clone(),
+        ))
+        .await
+        .assert_redirect();
+    let unchanged = chapter_row(&app, dest_id, &key("Borrow shared data")).await?;
+    assert_eq!(unchanged.authorship, "generated");
+    assert!(unchanged.edited_at.is_none());
+    assert_eq!(unchanged.content, original_row.content);
+    assert_eq!(unchanged.revision, moved.revision + 1);
+
+    app.patch(&move_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Lifetimes in practice",
+            Some("Borrow shared data"),
+            Some(unchanged.revision),
+            lesson_content_json(
+                "Updated explanation.",
+                vec![lesson_example("Updated example.", Some("let y = 2;\n"))],
+                "Updated practice.",
+                "UPDATED_BODY_CANARY",
+            ),
+        ))
+        .await
+        .assert_redirect();
+    let edited = chapter_row(&app, dest_id, &key("Borrow shared data")).await?;
+    assert_eq!(edited.id, original.id);
+    assert_eq!(edited.authorship, "edited_generated");
+    assert_eq!(edited.generated_at, original_row.generated_at);
+    assert_eq!(edited.model, original_row.model);
+    assert!(edited.edited_at.is_some());
+    assert_eq!(edited.title.as_deref(), Some("Lifetimes in practice"));
+    assert_eq!(edited.objective, "Borrow shared data");
+    assert_eq!(edited.objective_key, key("Borrow shared data"));
+    assert_eq!(edited.revision, unchanged.revision + 1);
+    assert_eq!(edited.created_at, original_row.created_at);
+    assert_eq!(stored_lesson(&edited).solution, "UPDATED_BODY_CANARY");
+    let edited_page = app
+        .get(format!("/admin/knowledge-vault/topics/{dest_id}?chapter={}", edited.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    edited_page.equals("outline.objectives.0.chapter_id", edited.id);
+    assert_eq!(
+        chapter_row(&app, source_id, &key("Borrow shared data")).await?.id,
+        replacement.id
+    );
+
+    let title_only = app
+        .scope(async || ready_lesson(dest_id, "Title only generated", "TITLE_ONLY_BODY").await)
+        .await?;
+    let title_only_row = chapter_row(&app, dest_id, &key("Title only generated")).await?;
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", title_only.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Renamed generated lesson",
+            Some("Title only generated"),
+            Some(title_only_row.revision),
+            lesson_content_json(
+                "Explain the objective.",
+                vec![lesson_example("Worked example.", None)],
+                "Practice.",
+                "TITLE_ONLY_BODY",
+            ),
+        ))
+        .await
+        .assert_redirect();
+    let renamed_generated = chapter_row(&app, dest_id, &key("Title only generated")).await?;
+    assert_eq!(renamed_generated.authorship, "edited_generated");
+    assert!(renamed_generated.edited_at.is_some());
+    assert_eq!(renamed_generated.content, title_only_row.content);
+    assert_eq!(renamed_generated.title.as_deref(), Some("Renamed generated lesson"));
+
+    let standalone = app
+        .scope(async || ready_lesson(dest_id, "Standalone move objective", "STANDALONE_BODY").await)
+        .await?;
+    let standalone_row = chapter_row(&app, dest_id, &key("Standalone move objective")).await?;
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", standalone.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            go_id,
+            "Standalone move objective",
+            Some("Standalone move objective"),
+            Some(standalone_row.revision),
+            lesson_content_json(
+                "Explain the objective.",
+                vec![lesson_example("Worked example.", None)],
+                "Practice.",
+                "STANDALONE_BODY",
+            ),
+        ))
+        .await
+        .assert_redirect();
+    let standalone_moved = chapter_row(&app, go_id, &key("Standalone move objective")).await?;
+    assert_eq!(standalone_moved.id, standalone.id);
+    assert_eq!(standalone_moved.content, standalone_row.content);
+    assert_eq!(standalone_moved.authorship, "generated");
+    let go_page = app
+        .get(format!("/admin/knowledge-vault/topics/{go_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert!(go_page.page().props["outline"].is_null());
+    let go_chapters = go_page.page().props["chapters"].as_array().expect("chapters");
+    assert!(go_chapters.iter().any(|chapter| {
+        chapter["id"] == json!(standalone.id)
+            && chapter["objective"] == json!("Standalone move objective")
+            && chapter["state"] == json!("ready")
+    }));
+
+    let conflicting_content = |solution: &str| {
+        lesson_content_json(
+            "Explain the objective.",
+            vec![lesson_example("Worked example.", None)],
+            "Practice.",
+            solution,
+        )
+    };
+
+    let (ready_source, ready_dest) = app
+        .scope(async || -> laravel::Result<(KnowledgeChapter, KnowledgeChapter)> {
+            Ok((
+                ready_lesson(source_id, "Ready conflict objective", "READY_SOURCE_BODY").await?,
+                ready_lesson(dest_id, "Ready conflict objective", "READY_DEST_BODY").await?,
+            ))
+        })
+        .await?;
+    let ready_source_before = chapter_row(&app, source_id, &key("Ready conflict objective")).await?;
+    let ready_dest_before = chapter_row(&app, dest_id, &key("Ready conflict objective")).await?;
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", ready_source.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Ready conflict objective",
+            Some("Ready conflict objective"),
+            Some(ready_source_before.revision),
+            conflicting_content("READY_SOURCE_BODY"),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    assert_eq!(
+        chapter_row(&app, source_id, &key("Ready conflict objective")).await?,
+        ready_source_before
+    );
+    assert_eq!(
+        chapter_row(&app, dest_id, &key("Ready conflict objective")).await?,
+        ready_dest_before
+    );
+    assert_eq!(ready_dest.id, ready_dest_before.id);
+
+    let archived_source = app
+        .scope(async || ready_lesson(source_id, "Archived conflict objective", "ARCHIVED_SOURCE_BODY").await)
+        .await?;
+    app.scope(async || -> laravel::Result<()> {
+        let mut archived = ready_lesson(dest_id, "Archived conflict objective", "ARCHIVED_DEST_BODY").await?;
+        update!(archived {
+            archived_at: Some(laravel::now()),
+        })
+        .await?;
+        Ok(())
+    })
+    .await?;
+    let archived_source_before = chapter_row(&app, source_id, &key("Archived conflict objective")).await?;
+    let archived_dest_before = chapter_row(&app, dest_id, &key("Archived conflict objective")).await?;
+    assert!(archived_dest_before.archived_at.is_some());
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", archived_source.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Archived conflict objective",
+            Some("Archived conflict objective"),
+            Some(archived_source_before.revision),
+            conflicting_content("ARCHIVED_SOURCE_BODY"),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    assert_eq!(
+        chapter_row(&app, source_id, &key("Archived conflict objective")).await?,
+        archived_source_before
+    );
+    assert_eq!(
+        chapter_row(&app, dest_id, &key("Archived conflict objective")).await?,
+        archived_dest_before
+    );
+
+    let live_source = app
+        .scope(async || ready_lesson(source_id, "Live conflict objective", "LIVE_SOURCE_BODY").await)
+        .await?;
+    app.scope(async || -> laravel::Result<()> {
+        create!(KnowledgeChapter {
+            topic_id: dest_id,
+            kind: ChapterKind::Lesson,
+            objective: "Live conflict objective",
+            objective_key: key("Live conflict objective"),
+            state: ChapterState::Pending,
+            attempt: 1,
+            started_at: Some(laravel::now()),
+            content: None,
+            model: None,
+            generated_at: None,
+            title: Some("Live conflict objective".to_string()),
+            edited_at: None,
+            archived_at: None,
+        })
+        .await?;
+        Ok(())
+    })
+    .await?;
+    let live_source_before = chapter_row(&app, source_id, &key("Live conflict objective")).await?;
+    let live_dest_before = chapter_row(&app, dest_id, &key("Live conflict objective")).await?;
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", live_source.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Live conflict objective",
+            Some("Live conflict objective"),
+            Some(live_source_before.revision),
+            conflicting_content("LIVE_SOURCE_BODY"),
+        ))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["objective"]);
+    assert_eq!(
+        chapter_row(&app, source_id, &key("Live conflict objective")).await?,
+        live_source_before
+    );
+    assert_eq!(
+        chapter_row(&app, dest_id, &key("Live conflict objective")).await?,
+        live_dest_before
+    );
+
+    let failed_source = app
+        .scope(async || ready_lesson(source_id, "Failed conflict objective", "FAILED_SOURCE_BODY").await)
+        .await?;
+    let failed_dest = app
+        .scope(async || -> laravel::Result<KnowledgeChapter> {
+            create!(KnowledgeChapter {
+                topic_id: dest_id,
+                kind: ChapterKind::Lesson,
+                objective: "Failed conflict objective",
+                objective_key: key("Failed conflict objective"),
+                state: ChapterState::Failed,
+                attempt: 2,
+                started_at: Some(laravel::now()),
+                content: None,
+                model: None,
+                generated_at: None,
+                title: Some("Failed conflict objective".to_string()),
+                edited_at: None,
+                archived_at: None,
+            })
+            .await
+        })
+        .await?;
+    let failed_source_before = chapter_row(&app, source_id, &key("Failed conflict objective")).await?;
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", failed_source.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Failed conflict objective",
+            Some("Failed conflict objective"),
+            Some(failed_source_before.revision),
+            conflicting_content("FAILED_SOURCE_BODY"),
+        ))
+        .await
+        .assert_redirect();
+    let moved_failed = chapter_row(&app, dest_id, &key("Failed conflict objective")).await?;
+    assert_eq!(moved_failed.id, failed_source.id);
+    assert_eq!(moved_failed.content, failed_source_before.content);
+    assert_eq!(moved_failed.authorship, "generated");
+    assert_eq!(moved_failed.model, failed_source_before.model);
+    assert_eq!(moved_failed.generated_at, failed_source_before.generated_at);
+    assert_eq!(moved_failed.revision, failed_source_before.revision + 1);
+    assert_ne!(moved_failed.id, failed_dest.id);
+    assert!(
+        chapter_rows(&app, source_id)
+            .await?
+            .iter()
+            .all(|row| row.id != failed_source_before.id)
+    );
+    assert_eq!(
+        chapter_rows(&app, dest_id)
+            .await?
+            .iter()
+            .filter(|row| row.objective_key == key("Failed conflict objective"))
+            .count(),
+        1
+    );
+
+    let expired_started_at = laravel::now().minus(300.seconds()).timestamp();
+    let expired_source = app
+        .scope(async || ready_lesson(source_id, "Expired conflict objective", "EXPIRED_SOURCE_BODY").await)
+        .await?;
+    let expired_dest = app
+        .scope(async move || -> laravel::Result<KnowledgeChapter> {
+            create!(KnowledgeChapter {
+                topic_id: dest_id,
+                kind: ChapterKind::Lesson,
+                objective: "Expired conflict objective",
+                objective_key: key("Expired conflict objective"),
+                state: ChapterState::Pending,
+                attempt: 4,
+                started_at: Some(expired_started_at),
+                content: None,
+                model: None,
+                generated_at: None,
+                title: Some("Expired conflict objective".to_string()),
+                edited_at: None,
+                archived_at: None,
+            })
+            .await
+        })
+        .await?;
+    let expired_source_before = chapter_row(&app, source_id, &key("Expired conflict objective")).await?;
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", expired_source.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Expired conflict objective",
+            Some("Expired conflict objective"),
+            Some(expired_source_before.revision),
+            conflicting_content("EXPIRED_SOURCE_BODY"),
+        ))
+        .await
+        .assert_redirect();
+    let moved_expired = chapter_row(&app, dest_id, &key("Expired conflict objective")).await?;
+    assert_eq!(moved_expired.id, expired_source.id);
+    assert_eq!(moved_expired.content, expired_source_before.content);
+    assert_eq!(moved_expired.authorship, "generated");
+    assert_ne!(moved_expired.id, expired_dest.id);
+    assert!(
+        chapter_rows(&app, dest_id)
+            .await?
+            .iter()
+            .all(|row| row.id != expired_dest.id)
+    );
+
+    let forced_source = app
+        .scope(async || ready_lesson(source_id, "Forced failure objective", "FORCED_SOURCE_BODY").await)
+        .await?;
+    let forced_dest = app
+        .scope(async move || -> laravel::Result<KnowledgeChapter> {
+            create!(KnowledgeChapter {
+                topic_id: dest_id,
+                kind: ChapterKind::Lesson,
+                objective: "Forced failure objective",
+                objective_key: key("Forced failure objective"),
+                state: ChapterState::Pending,
+                attempt: 3,
+                started_at: Some(expired_started_at),
+                content: None,
+                model: None,
+                generated_at: None,
+                title: Some("Forced failure objective".to_string()),
+                edited_at: None,
+                archived_at: None,
+            })
+            .await
+        })
+        .await?;
+    let forced_source_before = chapter_row(&app, source_id, &key("Forced failure objective")).await?;
+    let forced_dest_before = chapter_row(&app, dest_id, &key("Forced failure objective")).await?;
+    app.scope(async || -> laravel::Result<()> {
+        db::query!(
+            "CREATE TRIGGER force_lesson_move_failure BEFORE UPDATE OF topic_id ON knowledge_chapters BEGIN SELECT RAISE(ABORT, 'forced move failure'); END"
+        )
+        .statement()
+        .await?;
+        Ok(())
+    })
+    .await?;
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", forced_source.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            dest_id,
+            "Forced failure objective",
+            Some("Forced failure objective"),
+            Some(forced_source_before.revision),
+            conflicting_content("FORCED_SOURCE_BODY"),
+        ))
+        .await
+        .assert_server_error();
+    app.scope(async || -> laravel::Result<()> {
+        db::query!("DROP TRIGGER force_lesson_move_failure").statement().await?;
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        chapter_row(&app, source_id, &key("Forced failure objective")).await?,
+        forced_source_before
+    );
+    assert_eq!(
+        chapter_row(&app, dest_id, &key("Forced failure objective")).await?,
+        forced_dest_before
+    );
+    assert_eq!(forced_source.id, forced_source_before.id);
+    assert_eq!(forced_dest.id, forced_dest_before.id);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_lesson_views(_app: Application) -> laravel::Result<()> {
+    let (base, _requests, calls) = counted_chapter_server(|_call, body| {
+        if chapter_is_outline(body) {
+            (
+                200,
+                "application/json",
+                chapter_chat_body(&chapter_outline_json(&["Generated objective"])),
+            )
+        } else {
+            (
+                200,
+                "application/json",
+                chapter_chat_body(&chapter_lesson_json("GENERATED_SELECTED_BODY")),
+            )
+        }
+    });
+    let (database, setup_app) = chapter_setup(&base).await?;
+    let app = database.app(Some(&base));
+    let no_ai = database.app(None);
+    let (admin, rust_id, postgres_id) = setup_app
+        .scope(async || -> laravel::Result<(User, i64, i64)> {
+            let admin = User::factory().admin().create().await?;
+            let catalog = Catalog::load().await?;
+            Ok((
+                admin,
+                catalog.lookup("Rust").unwrap().id,
+                catalog.lookup("PostgreSQL").unwrap().id,
+            ))
+        })
+        .await?;
+
+    let outline = setup_app
+        .scope(async || -> laravel::Result<KnowledgeChapter> {
+            create!(KnowledgeChapter {
+                topic_id: rust_id,
+                kind: ChapterKind::Outline,
+                objective: "",
+                objective_key: "",
+                state: ChapterState::Ready,
+                attempt: 1,
+                started_at: None,
+                content: Some(db::Json(archive_outline_content(&[
+                    "Vector embeddings",
+                    "Generated objective",
+                ]))),
+                model: Some("outline-test".to_string()),
+                generated_at: Some(laravel::now()),
+                title: None::<String>,
+                edited_at: None,
+                archived_at: None,
+            })
+            .await
+        })
+        .await?;
+
+    let lessons_url = "/admin/knowledge-vault/lessons";
+    let manual_content = lesson_content_json(
+        "Explain vector embeddings.",
+        vec![lesson_example("Embed a vector.", Some("    return x\n"))],
+        "Try embedding a word.",
+        "MANUAL_SELECTED_BODY",
+    );
+    no_ai
+        .post(lessons_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            rust_id,
+            "Vector embeddings",
+            None,
+            None,
+            manual_content.clone(),
+        ))
+        .await
+        .assert_redirect();
+    let manual_created = chapter_row(&setup_app, rust_id, &key("Vector embeddings")).await?;
+    no_ai
+        .patch(format!("/admin/knowledge-vault/lessons/{}", manual_created.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            rust_id,
+            "Vector spaces",
+            Some("Vector embeddings"),
+            Some(manual_created.revision),
+            manual_content,
+        ))
+        .await
+        .assert_redirect();
+    let manual = chapter_row(&setup_app, rust_id, &key("Vector embeddings")).await?;
+    assert_eq!(manual.title.as_deref(), Some("Vector spaces"));
+    assert_eq!(manual.authorship, "manual");
+
+    no_ai
+        .post(lessons_url)
+        .acting_as(&admin)
+        .json(lesson_body(
+            rust_id,
+            "Unselected lesson",
+            Some("Unselected objective"),
+            None,
+            lesson_content_json(
+                "Unselected explanation.",
+                vec![lesson_example("Unselected example.", None)],
+                "Unselected exercise.",
+                "UNSELECTED_BODY_CANARY",
+            ),
+        ))
+        .await
+        .assert_redirect();
+    let unselected = chapter_row(&setup_app, rust_id, &key("Unselected objective")).await?;
+
+    let generated_response = app
+        .post(format!("/admin/knowledge-vault/topics/{rust_id}/chapters"))
+        .acting_as(&admin)
+        .json(json!({ "kind": "lesson", "objective": "Generated objective" }))
+        .await;
+    assert_eq!(generated_response.status().as_u16(), 200);
+    let generated = chapter_row(&setup_app, rust_id, &key("Generated objective")).await?;
+    assert_eq!(generated.authorship, "generated");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let generated_page = no_ai
+        .get(format!(
+            "/admin/knowledge-vault/topics/{rust_id}?chapter={}",
+            generated.id
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    generated_page
+        .equals("chapter.title", "Generated objective")
+        .equals("chapter.objective", "Generated objective")
+        .equals("chapter.authorship", "generated")
+        .equals("chapter.model", "knowledge-test")
+        .equals("chapter.edited_at", serde_json::Value::Null)
+        .equals("chapter.revision", generated.revision);
+    assert!(generated_page.page().props["chapter"]["generated_at"].is_string());
+    let generated_serialized = serde_json::to_string(&generated_page.page().props)?;
+    assert!(!generated_serialized.contains("UNSELECTED_BODY"));
+
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", generated.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            rust_id,
+            "Generated renamed",
+            Some("Generated objective"),
+            Some(generated.revision),
+            lesson_content_json(
+                "Edited explanation.",
+                vec![lesson_example("Edited example.", None)],
+                "Edited exercise.",
+                "EDITED_GENERATED_BODY",
+            ),
+        ))
+        .await
+        .assert_redirect();
+    let edited = chapter_row(&setup_app, rust_id, &key("Generated objective")).await?;
+    assert_eq!(edited.authorship, "edited_generated");
+    assert_eq!(edited.model, generated.model);
+    assert_eq!(edited.generated_at, generated.generated_at);
+    assert!(edited.edited_at.is_some());
+
+    let edited_page = no_ai
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}?chapter={}", edited.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    edited_page
+        .equals("chapter.title", "Generated renamed")
+        .equals("chapter.objective", "Generated objective")
+        .equals("chapter.authorship", "edited_generated")
+        .equals("chapter.model", "knowledge-test")
+        .equals("chapter.revision", edited.revision);
+    let edited_props = edited_page.page().props.clone();
+    assert_eq!(
+        edited_props["chapter"]["generated_at"],
+        generated_page.page().props["chapter"]["generated_at"]
+    );
+    assert!(edited_props["chapter"]["edited_at"].is_string());
+    assert_eq!(edited_props["outline"]["objectives"][1]["chapter_id"], json!(edited.id));
+
+    let manual_page = no_ai
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}?chapter={}", manual.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    manual_page
+        .equals("chapter.title", "Vector spaces")
+        .equals("chapter.objective", "Vector embeddings")
+        .equals("chapter.authorship", "manual")
+        .equals("chapter.model", serde_json::Value::Null)
+        .equals("chapter.generated_at", serde_json::Value::Null)
+        .equals("chapter.edited_at", serde_json::Value::Null)
+        .equals("chapter.revision", manual.revision)
+        .equals("chapter.content.solution", "MANUAL_SELECTED_BODY")
+        .equals("outline.objectives.0.chapter_id", manual.id)
+        .equals("outline.objectives.1.chapter_id", edited.id)
+        .equals("chapters.0.id", outline.id)
+        .equals("chapters.0.kind", "outline")
+        .equals("chapters.0.title", serde_json::Value::Null)
+        .equals("chapters.0.revision", outline.revision)
+        .equals("chapters.1.id", manual.id)
+        .equals("chapters.1.kind", "lesson")
+        .equals("chapters.1.objective", "Vector embeddings")
+        .equals("chapters.1.title", "Vector spaces")
+        .equals("chapters.1.state", "ready")
+        .equals("chapters.1.revision", manual.revision)
+        .equals("chapters.2.id", unselected.id)
+        .equals("chapters.3.id", generated.id);
+    let serialized_props = serde_json::to_string(&manual_page.page().props)?;
+    assert!(serialized_props.contains("MANUAL_SELECTED_BODY"));
+    assert!(!serialized_props.contains("UNSELECTED_BODY"));
+    assert!(!serialized_props.contains("EDITED_GENERATED_BODY"));
+    assert!(!serialized_props.contains("GENERATED_SELECTED_BODY"));
+    for forbidden in ["\"attempt\"", "\"started_at\"", "\"objective_key\""] {
+        assert!(!serialized_props.contains(forbidden), "{forbidden}");
+    }
+
+    no_ai
+        .get(format!(
+            "/admin/knowledge-vault/topics/{postgres_id}?chapter={}",
+            manual.id
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_status(404);
+    no_ai
+        .get(format!(
+            "/admin/knowledge-vault/settings?section=chapters&topic_id={postgres_id}&chapter_id={}",
+            manual.id
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_status(404);
+
+    let settings_list = no_ai
+        .get("/admin/knowledge-vault/settings?section=chapters")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    settings_list.equals("section", "chapters");
+    let rows = settings_list.page().props["chapters"].as_array().expect("chapter rows");
+    let manual_row = rows
+        .iter()
+        .find(|row| row["id"] == json!(manual.id))
+        .expect("manual chapter row");
+    assert_eq!(manual_row["topic_id"], json!(rust_id));
+    assert_eq!(manual_row["subject"], json!("Rust"));
+    assert_eq!(manual_row["title"], json!("Vector spaces"));
+    assert_eq!(manual_row["objective"], json!("Vector embeddings"));
+    assert_eq!(manual_row["source"], json!("manual"));
+    assert_eq!(manual_row["state"], json!("ready"));
+    assert_eq!(manual_row["revision"], json!(manual.revision));
+    let edited_row = rows
+        .iter()
+        .find(|row| row["id"] == json!(edited.id))
+        .expect("edited chapter row");
+    assert_eq!(edited_row["title"], json!("Generated renamed"));
+    assert_eq!(edited_row["source"], json!("edited_generated"));
+    assert_eq!(edited_row["state"], json!("ready"));
+    assert_eq!(edited_row["revision"], json!(edited.revision));
+    let settings_serialized = serde_json::to_string(&settings_list.page().props)?;
+    assert!(!settings_serialized.contains("UNSELECTED_BODY"));
+    assert!(!settings_serialized.contains("MANUAL_SELECTED_BODY"));
+    assert!(!settings_serialized.contains("GENERATED_SELECTED_BODY"));
+    assert!(!settings_serialized.contains("EDITED_GENERATED_BODY"));
+
+    let title_search = no_ai
+        .get("/admin/knowledge-vault/settings?section=chapters&q=Vector%20spaces")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let title_rows = title_search.page().props["chapters"]
+        .as_array()
+        .expect("title search rows");
+    assert_eq!(title_rows.len(), 1);
+    assert_eq!(title_rows[0]["id"], json!(manual.id));
+    let subject_search = no_ai
+        .get("/admin/knowledge-vault/settings?section=chapters&q=Rust")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let subject_rows = subject_search.page().props["chapters"]
+        .as_array()
+        .expect("subject search rows");
+    assert!(!subject_rows.is_empty());
+    assert!(subject_rows.iter().all(|row| row["topic_id"] == json!(rust_id)));
+    assert!(subject_rows.iter().any(|row| row["id"] == json!(manual.id)));
+
+    let editor = no_ai
+        .get(format!(
+            "/admin/knowledge-vault/settings?section=chapters&chapter_id={}",
+            manual.id
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    editor
+        .equals("selected_chapter.id", manual.id)
+        .equals("selected_chapter.title", "Vector spaces")
+        .equals("selected_chapter.objective", "Vector embeddings")
+        .equals("selected_chapter.authorship", "manual")
+        .equals("selected_chapter.model", serde_json::Value::Null)
+        .equals("selected_chapter.revision", manual.revision)
+        .equals("selected_subject.id", rust_id);
+    let editor_serialized = serde_json::to_string(&editor.page().props)?;
+    assert!(editor_serialized.contains("MANUAL_SELECTED_BODY"));
+    assert!(!editor_serialized.contains("UNSELECTED_BODY"));
+
+    let create_editor = no_ai
+        .get(format!(
+            "/admin/knowledge-vault/settings?section=chapters&topic_id={rust_id}&objective=Vector%20embeddings"
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    create_editor
+        .equals("selected_subject.id", rust_id)
+        .equals("chapter_objective", "Vector embeddings");
+    assert!(create_editor.page().props["selected_chapter"].is_null());
+
+    let archived = setup_app
+        .scope(async || -> laravel::Result<KnowledgeChapter> {
+            let title = "Archived lesson";
+            create!(KnowledgeChapter {
+                topic_id: rust_id,
+                kind: ChapterKind::Lesson,
+                objective: title,
+                objective_key: key(title),
+                state: ChapterState::Ready,
+                attempt: 1,
+                started_at: None,
+                content: Some(db::Json(archive_lesson_content("ARCHIVED_BODY"))),
+                model: Some("test-model".to_string()),
+                generated_at: Some(laravel::now()),
+                title: Some(title.to_string()),
+                edited_at: None,
+                archived_at: Some(laravel::now()),
+            })
+            .await
+        })
+        .await?;
+    let archived_search = no_ai
+        .get("/admin/knowledge-vault/settings?section=chapters&q=Archived%20lesson")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let archived_rows = archived_search.page().props["chapters"]
+        .as_array()
+        .expect("archived rows");
+    assert_eq!(archived_rows.len(), 1);
+    assert_eq!(archived_rows[0]["id"], json!(archived.id));
+    assert_eq!(archived_rows[0]["state"], json!("archived"));
+    assert!(!serde_json::to_string(&archived_search.page().props)?.contains("ARCHIVED_BODY"));
+
+    setup_app
+        .scope(async || -> laravel::Result<()> {
+            for index in 0..27 {
+                let title = format!("Paged lesson {index:02}");
+                create!(KnowledgeChapter {
+                    topic_id: postgres_id,
+                    kind: ChapterKind::Lesson,
+                    objective: title.as_str(),
+                    objective_key: key(&title),
+                    state: ChapterState::Ready,
+                    attempt: 1,
+                    started_at: None,
+                    content: Some(db::Json(archive_lesson_content("PAGED_BODY_CANARY"))),
+                    model: Some("test-model".to_string()),
+                    generated_at: Some(laravel::now()),
+                    title: Some(title.clone()),
+                    edited_at: None,
+                    archived_at: None,
+                })
+                .await?;
+            }
+            Ok(())
+        })
+        .await?;
+    let first_page = no_ai
+        .get("/admin/knowledge-vault/settings?section=chapters&q=Paged%20lesson")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(
+        first_page.page().props["chapters"]
+            .as_array()
+            .expect("first page")
+            .len(),
+        25
+    );
+    assert_eq!(first_page.page().props["chapter_pagination"]["total"], json!(27));
+    assert_eq!(first_page.page().props["chapter_pagination"]["last_page"], json!(2));
+    let second_page = no_ai
+        .get("/admin/knowledge-vault/settings?section=chapters&q=Paged%20lesson&page=2")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(
+        second_page.page().props["chapters"]
+            .as_array()
+            .expect("second page")
+            .len(),
+        2
+    );
+    assert!(!serde_json::to_string(&first_page.page().props)?.contains("PAGED_BODY_CANARY"));
+    assert!(!serde_json::to_string(&second_page.page().props)?.contains("PAGED_BODY_CANARY"));
+
+    let corrupt = no_ai
+        .scope(async || -> laravel::Result<KnowledgeChapter> {
+            create!(KnowledgeChapter {
+                topic_id: rust_id,
+                kind: ChapterKind::Lesson,
+                objective: "Corrupt metadata",
+                objective_key: key("Corrupt metadata"),
+                state: ChapterState::Ready,
+                attempt: 1,
+                started_at: None,
+                content: Some(db::Json(archive_lesson_content("CORRUPT_METADATA_BODY"))),
+                model: None::<String>,
+                generated_at: Some(laravel::now()),
+                title: Some("Corrupt metadata".to_string()),
+                edited_at: None,
+                archived_at: None,
+            })
+            .await
+        })
+        .await?;
+    let corrupt_direct = no_ai
+        .get(format!(
+            "/admin/knowledge-vault/topics/{rust_id}?chapter={}",
+            corrupt.id
+        ))
+        .acting_as(&admin)
+        .await;
+    assert_eq!(corrupt_direct.status().as_u16(), 404);
+    assert!(!corrupt_direct.text().contains("CORRUPT_METADATA_BODY"));
+    no_ai
+        .get(format!(
+            "/admin/knowledge-vault/settings?section=chapters&chapter_id={}",
+            corrupt.id
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_status(404);
+    let corrupt_list = no_ai
+        .get("/admin/knowledge-vault/settings?section=chapters&q=Corrupt%20metadata")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    corrupt_list.equals("chapters.0.state", "failed");
+    assert!(!serde_json::to_string(&corrupt_list.page().props)?.contains("CORRUPT_METADATA_BODY"));
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_management_journey(_app: Application) -> laravel::Result<()> {
+    let (base, requests, calls) = counted_chapter_server(|_call, _body| {
+        (
+            200,
+            "application/json",
+            chapter_chat_body(&chapter_lesson_json("GENERATED_SECOND_BODY")),
+        )
+    });
+    let (_database, app) = chapter_setup(&base).await?;
+    let admin = app.scope(async || User::factory().admin().create().await).await?;
+
+    async fn catalog_revision(app: &Application) -> laravel::Result<i64> {
+        app.scope(async || archive_catalog_revision().await).await
+    }
+    assert_eq!(catalog_revision(&app).await?, 1);
+    app.post("/admin/knowledge-vault/categories")
+        .acting_as(&admin)
+        .json(json!({"name": "Data and AI", "make_fallback": false, "revision": 1}))
+        .await
+        .assert_redirect();
+    let data_ai = app
+        .scope(async || -> laravel::Result<KnowledgeCategory> {
+            KnowledgeCategory::first_where(KnowledgeCategory::name.eq("Data and AI"))
+                .await?
+                .ok_or_else(|| laravel::Error::new(500, std::io::Error::other("missing Data and AI category")))
+        })
+        .await?;
+    assert_eq!(data_ai.source_label, None);
+    let revision = catalog_revision(&app).await?;
+    assert_eq!(revision, 2);
+
+    app.post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .json(json!({
+            "name": "Artificial Intelligence",
+            "category_id": data_ai.id,
+            "aliases": ["AI"],
+            "keep_old_name": false,
+            "recognize_versions": false,
+            "case_sensitive": false,
+            "require_review": false,
+            "revision": revision,
+        }))
+        .await
+        .assert_redirect();
+    let ai = app
+        .scope(async || -> laravel::Result<KnowledgeTopic> {
+            KnowledgeTopic::first_where(KnowledgeTopic::name.eq("Artificial Intelligence"))
+                .await?
+                .ok_or_else(|| {
+                    laravel::Error::new(500, std::io::Error::other("missing Artificial Intelligence subject"))
+                })
+        })
+        .await?;
+    assert_eq!(ai.status, TopicStatus::Accepted);
+    assert_eq!(ai.category_id, data_ai.id);
+    assert_eq!(ai.seed_key, None);
+    let catalog = app.scope(async || Catalog::load().await).await?;
+    assert_eq!(catalog.lookup("AI").expect("AI alias").id, ai.id);
+    assert_eq!(catalog_revision(&app).await?, 3);
+
+    let (required_pipeline, title_only_pipeline, negated_pipeline) = app
+        .scope(async || -> laravel::Result<(Pipeline, Pipeline, Pipeline)> {
+            let requirement = job_with_company(Some("Acme"), Some("AI Engineer"), Some("AI required."));
+            let (required_pipeline, _) =
+                evaluated_job(&requirement, "https://example.org/jobs/journey-requirement").await?;
+            let title_only_job = job_with_company(Some("Cedar"), Some("AI Researcher"), Some("Build reliable models."));
+            let (title_only_pipeline, _) =
+                evaluated_job(&title_only_job, "https://example.org/jobs/journey-title-only").await?;
+            let negated_job = job_with_company(
+                Some("Globex"),
+                Some("AI Platform Engineer"),
+                Some("No AI experience required."),
+            );
+            let (negated_pipeline, _) =
+                evaluated_job(&negated_job, "https://example.org/jobs/journey-negation").await?;
+            Ok((required_pipeline, title_only_pipeline, negated_pipeline))
+        })
+        .await?;
+    let scores_before = app.scope(async || scan_scores().await).await?;
+    assert_eq!(scores_before.len(), 3);
+    assert!(
+        app.scope(async || extraction_for(required_pipeline.id).await)
+            .await?
+            .is_none()
+    );
+
+    let reindex_revision = catalog_revision(&app).await?;
+    app.post("/admin/knowledge-vault/reindexes")
+        .acting_as(&admin)
+        .json(json!({"revision": reindex_revision}))
+        .await
+        .assert_redirect()
+        .assert_session_has("status", "Reindex started.");
+    let mut finished = false;
+    for _ in 0..8 {
+        let settings = app
+            .get("/admin/knowledge-vault/settings?section=categories")
+            .acting_as(&admin)
+            .await
+            .assert_ok()
+            .assert_inertia();
+        let reindex = &settings.page().props["reindex"];
+        let remaining = reindex["remaining"].as_u64().unwrap_or_default();
+        if remaining == 0 {
+            finished = true;
+            break;
+        }
+        let run_id = reindex["run_id"].as_i64().expect("reindex run id");
+        let after_id = reindex["after_id"].as_i64().expect("reindex cursor");
+        let response = app
+            .patch(format!("/admin/knowledge-vault/reindexes/{run_id}"))
+            .acting_as(&admin)
+            .json(json!({"after_id": after_id}))
+            .await;
+        response.assert_redirect().assert_session_has(
+            "status",
+            if remaining == 1 {
+                "Reindexed 1 saved job.".to_string()
+            } else {
+                format!("Reindexed {remaining} saved jobs.")
+            },
+        );
+    }
+    assert!(finished, "reindex must finish through the HTTP contract");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let scores_after = app.scope(async || scan_scores().await).await?;
+    assert_eq!(scores_after, scores_before);
+
+    let topic_page = app
+        .get(format!("/admin/knowledge-vault/topics/{}", ai.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let topic_props = topic_page.page().props.clone();
+    let postings = topic_props["topic"]["counts"]["postings"]
+        .as_u64()
+        .expect("AI postings");
+    let title_only = topic_props["title_matches"]["rows"]
+        .as_array()
+        .expect("title matches")
+        .len() as u64;
+    assert_eq!((postings, title_only), (1, 1));
+    topic_page
+        .equals("title_matches.pagination.total", 1)
+        .equals("title_matches.rows.0.title", "AI Researcher")
+        .has_count("evidence.data", 1)
+        .equals("evidence.data.0.title", "AI Engineer")
+        .equals("evidence.data.0.company", "Acme")
+        .equals("evidence.data.0.intent", "required");
+    let required_link = app
+        .scope(async || link(&required_pipeline, ai.id).await)
+        .await?
+        .expect("requirement link");
+    assert_eq!(required_link.join.intent, "required");
+    let title_link = app
+        .scope(async || link(&title_only_pipeline, ai.id).await)
+        .await?
+        .expect("title-only link");
+    assert_eq!(title_link.join.intent, "mention");
+    assert!(
+        app.scope(async || link(&negated_pipeline, ai.id).await)
+            .await?
+            .is_none()
+    );
+    assert!(
+        app.scope(async || extraction_for(negated_pipeline.id).await)
+            .await?
+            .is_some()
+    );
+
+    let manual_content = lesson_content_json(
+        "Explain vector embeddings.",
+        vec![lesson_example("Embed a vector.", Some("    return x\n"))],
+        "Try embedding a word.",
+        "Vector embeddings map tokens to vectors.",
+    );
+    app.post("/admin/knowledge-vault/lessons")
+        .acting_as(&admin)
+        .json(lesson_body(
+            ai.id,
+            "Vector spaces",
+            Some("Vector embeddings"),
+            None,
+            manual_content,
+        ))
+        .await
+        .assert_redirect();
+    let manual = chapter_row(&app, ai.id, &key("Vector embeddings")).await?;
+    assert_eq!(manual.title.as_deref(), Some("Vector spaces"));
+    assert_eq!(manual.authorship, "manual");
+    assert_eq!(
+        stored_lesson(&manual).examples[0].code.as_deref(),
+        Some("    return x\n")
+    );
+    assert!(manual.model.is_none() && manual.generated_at.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "manual authoring must not call AI");
+
+    let chapters_url = format!("/admin/knowledge-vault/topics/{}/chapters", ai.id);
+    let generated_response = app
+        .post(&chapters_url)
+        .acting_as(&admin)
+        .json(json!({"kind": "lesson", "objective": "Neural networks"}))
+        .await;
+    assert_eq!(
+        generated_response.status().as_u16(),
+        200,
+        "{}",
+        generated_response.text()
+    );
+    let generated_id = generated_response.json()["id"].as_i64().expect("generated lesson id");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let generated = chapter_row(&app, ai.id, &key("Neural networks")).await?;
+    assert_eq!(generated.id, generated_id);
+    assert_eq!(generated.authorship, "generated");
+    assert_eq!(generated.model.as_deref(), Some("knowledge-test"));
+    assert_eq!(stored_lesson(&generated).solution, "GENERATED_SECOND_BODY");
+
+    let edited_content = lesson_content_json(
+        "Edited neural networks explanation.",
+        vec![lesson_example("Worked network example.", Some("    return y\n"))],
+        "Edited exercise.",
+        "EDITED_SECOND_BODY",
+    );
+    app.patch(format!("/admin/knowledge-vault/lessons/{}", generated.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            ai.id,
+            "Neural networks in practice",
+            Some("Neural networks"),
+            Some(generated.revision),
+            edited_content.clone(),
+        ))
+        .await
+        .assert_redirect();
+    let edited = chapter_row(&app, ai.id, &key("Neural networks")).await?;
+    assert_eq!(edited.authorship, "edited_generated");
+    assert_eq!(edited.model, generated.model);
+    assert_eq!(edited.generated_at, generated.generated_at);
+    assert_eq!(edited.objective_key, generated.objective_key);
+    assert_eq!(edited.title.as_deref(), Some("Neural networks in practice"));
+    assert_eq!(stored_lesson(&edited).solution, "EDITED_SECOND_BODY");
+    assert!(edited.edited_at.is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "manual editing must not call AI");
+
+    let rust_id = app
+        .scope(async || Ok::<_, laravel::Error>(Catalog::load().await?.lookup("Rust").unwrap().id))
+        .await?;
+    let moved_response = app
+        .patch(format!("/admin/knowledge-vault/lessons/{}", edited.id))
+        .acting_as(&admin)
+        .json(lesson_body(
+            rust_id,
+            "Neural networks in practice",
+            Some("Neural networks"),
+            Some(edited.revision),
+            edited_content,
+        ))
+        .await;
+    moved_response.assert_redirect().assert_redirect_to(format!(
+        "/admin/knowledge-vault/topics/{rust_id}?chapter={}#handbook-chapter-heading",
+        edited.id
+    ));
+    let moved = chapter_row(&app, rust_id, &key("Neural networks")).await?;
+    assert_eq!(moved.id, edited.id);
+    assert_eq!(moved.title, edited.title);
+    assert_eq!(moved.content, edited.content);
+    assert_eq!(moved.authorship, "edited_generated");
+    assert_eq!(moved.model, edited.model);
+    assert_eq!(moved.objective_key, edited.objective_key);
+    assert_eq!(moved.revision, edited.revision + 1);
+    assert!(chapter_rows(&app, ai.id).await?.iter().all(|row| row.id != edited.id));
+
+    app.post(format!("/admin/knowledge-vault/archives/chapter/{}", moved.id))
+        .acting_as(&admin)
+        .json(json!({"revision": moved.revision}))
+        .await
+        .assert_redirect()
+        .assert_session_has("status", "Lesson archived.");
+    let archived = chapter_row(&app, rust_id, &key("Neural networks")).await?;
+    assert!(archived.archived_at.is_some());
+    assert_eq!(archived.revision, moved.revision + 1);
+    app.get(format!(
+        "/admin/knowledge-vault/topics/{rust_id}?chapter={}",
+        archived.id
+    ))
+    .acting_as(&admin)
+    .await
+    .assert_status(404);
+    let archived_page = app
+        .get(format!("/admin/knowledge-vault/topics/{rust_id}"))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert!(!serde_json::to_string(&archived_page.page().props)?.contains("EDITED_SECOND_BODY"));
+
+    app.patch(format!("/admin/knowledge-vault/archives/chapter/{}", archived.id))
+        .acting_as(&admin)
+        .json(json!({"revision": archived.revision}))
+        .await
+        .assert_redirect()
+        .assert_session_has("status", "Lesson restored.");
+    let restored = chapter_row(&app, rust_id, &key("Neural networks")).await?;
+    assert!(restored.archived_at.is_none());
+    assert_eq!(restored.revision, archived.revision + 1);
+    assert_eq!(restored.content, archived.content);
+    let restored_page = app
+        .get(format!(
+            "/admin/knowledge-vault/topics/{rust_id}?chapter={}",
+            restored.id
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    restored_page
+        .equals("chapter.title", "Neural networks in practice")
+        .equals("chapter.objective", "Neural networks")
+        .equals("chapter.authorship", "edited_generated")
+        .equals("chapter.model", "knowledge-test")
+        .equals("chapter.content.solution", "EDITED_SECOND_BODY");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let captured: Vec<CapturedRequest> = requests.try_iter().collect();
+    assert_eq!(captured.len(), 1, "only the requested lesson may call AI");
+    let prompt = chapter_prompt_data(&captured[0].body);
+    assert_eq!(prompt["topic"], "Artificial Intelligence");
+    assert_eq!(prompt["objective"], "Neural networks");
+    assert!(
+        prompt["titles"]
+            .as_array()
+            .is_some_and(|titles| titles.iter().any(|title| title == "Vector spaces")),
+        "manual title should lead the generated lesson prompt context: {}",
+        prompt["titles"]
+    );
+
+    let catalog_subject_id = app
+        .scope(async move || -> laravel::Result<i64> {
+            let mut first_subject = 0;
+            for index in 0..51 {
+                let name = format!("Catalog Subject {index:02}");
+                let subject = create!(KnowledgeTopic {
+                    name: name.as_str(),
+                    category_id: data_ai.id,
+                    status: TopicStatus::Accepted,
+                })
+                .await?;
+                if index == 0 {
+                    first_subject = subject.id;
+                }
+                let canonical_key = key(&name);
+                create!(KnowledgeTopicAlias {
+                    key: &canonical_key,
+                    topic_id: subject.id,
+                    spelling: name.as_str(),
+                })
+                .await?;
+                create!(KnowledgeTopicAlias {
+                    key: format!("catalog alias {index:02}"),
+                    topic_id: subject.id,
+                    spelling: format!("Catalog Alias {index:02}"),
+                })
+                .await?;
+            }
+            for index in 0..30 {
+                let name = format!("Retired Subject {index:02}");
+                let subject = create!(KnowledgeTopic {
+                    name: name.as_str(),
+                    category_id: data_ai.id,
+                    status: TopicStatus::Accepted,
+                    archived_at: Some(laravel::now()),
+                })
+                .await?;
+                let canonical_key = key(&name);
+                create!(KnowledgeTopicAlias {
+                    key: &canonical_key,
+                    topic_id: subject.id,
+                    spelling: name.as_str(),
+                })
+                .await?;
+                create!(KnowledgeTopicAlias {
+                    key: format!("retired alias {index:02}"),
+                    topic_id: subject.id,
+                    spelling: format!("Retired Alias {index:02}"),
+                })
+                .await?;
+            }
+            for index in 0..51 {
+                let title = format!("Catalog Lesson {index:02}");
+                create!(KnowledgeChapter {
+                    topic_id: first_subject,
+                    kind: ChapterKind::Lesson,
+                    objective: title.as_str(),
+                    objective_key: key(&title),
+                    state: ChapterState::Ready,
+                    attempt: 1,
+                    started_at: None,
+                    content: Some(db::Json(archive_lesson_content("CATALOG_LESSON_BODY"))),
+                    model: Some("test-model".to_string()),
+                    generated_at: Some(laravel::now()),
+                    title: Some(title),
+                    edited_at: None,
+                    archived_at: None,
+                })
+                .await?;
+            }
+            for index in 0..26 {
+                let title = format!("Retired Lesson {index:02}");
+                create!(KnowledgeChapter {
+                    topic_id: first_subject,
+                    kind: ChapterKind::Lesson,
+                    objective: title.as_str(),
+                    objective_key: key(&title),
+                    state: ChapterState::Ready,
+                    attempt: 1,
+                    started_at: None,
+                    content: Some(db::Json(archive_lesson_content("RETIRED_LESSON_BODY"))),
+                    model: Some("test-model".to_string()),
+                    generated_at: Some(laravel::now()),
+                    title: Some(title),
+                    edited_at: None,
+                    archived_at: Some(laravel::now()),
+                })
+                .await?;
+            }
+            Ok(first_subject)
+        })
+        .await?;
+    assert!(catalog_subject_id > 0);
+
+    let measuring = Arc::new(AtomicBool::new(false));
+    let read_count = Arc::new(AtomicUsize::new(0));
+    {
+        let measuring = Arc::clone(&measuring);
+        let read_count = Arc::clone(&read_count);
+        app.scope(async move || -> laravel::Result<()> {
+            db::listen(move |query| {
+                if measuring.load(Ordering::SeqCst) && query.read {
+                    read_count.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            Ok(())
+        })
+        .await?;
+    }
+    async fn measured_settings(
+        app: &Application,
+        admin: &User,
+        url: &str,
+        measuring: &Arc<AtomicBool>,
+        read_count: &Arc<AtomicUsize>,
+    ) -> laravel::Result<(usize, serde_json::Map<String, serde_json::Value>)> {
+        read_count.store(0, Ordering::SeqCst);
+        measuring.store(true, Ordering::SeqCst);
+        let response = app.get(url).acting_as(admin).await;
+        measuring.store(false, Ordering::SeqCst);
+        let queries = read_count.load(Ordering::SeqCst);
+        response.assert_ok();
+        let page = response.assert_inertia();
+        Ok((queries, page.page().props.clone()))
+    }
+    const MAX_SETTINGS_QUERIES: usize = 16;
+
+    let (categories_queries, categories_props) = measured_settings(
+        &app,
+        &admin,
+        "/admin/knowledge-vault/settings?section=categories",
+        &measuring,
+        &read_count,
+    )
+    .await?;
+    assert!(categories_queries <= MAX_SETTINGS_QUERIES, "{categories_queries}");
+    assert!(
+        categories_props["rows"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["name"] == "Data and AI"))
+    );
+
+    let (subjects_full_queries, subjects_full) = measured_settings(
+        &app,
+        &admin,
+        "/admin/knowledge-vault/settings?section=subjects",
+        &measuring,
+        &read_count,
+    )
+    .await?;
+    assert!(
+        subjects_full["subjects"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 25)
+    );
+    assert!(
+        subjects_full["subject_pagination"]["total"]
+            .as_u64()
+            .is_some_and(|total| total > 25)
+    );
+    let (subjects_one_queries, subjects_one) = measured_settings(
+        &app,
+        &admin,
+        "/admin/knowledge-vault/settings?section=subjects&q=Catalog%20Alias%2007",
+        &measuring,
+        &read_count,
+    )
+    .await?;
+    assert!(
+        subjects_one["subjects"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1 && rows[0]["name"] == "Catalog Subject 07")
+    );
+    assert_eq!(
+        subjects_full_queries, subjects_one_queries,
+        "subject settings must not query aliases per row"
+    );
+    assert!(
+        subjects_full_queries <= MAX_SETTINGS_QUERIES,
+        "subjects queries {subjects_full_queries}"
+    );
+
+    let (chapters_full_queries, chapters_full) = measured_settings(
+        &app,
+        &admin,
+        "/admin/knowledge-vault/settings?section=chapters",
+        &measuring,
+        &read_count,
+    )
+    .await?;
+    assert!(
+        chapters_full["chapters"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 25)
+    );
+    assert!(
+        chapters_full["chapter_pagination"]["total"]
+            .as_u64()
+            .is_some_and(|total| total > 25)
+    );
+    let (chapters_one_queries, chapters_one) = measured_settings(
+        &app,
+        &admin,
+        "/admin/knowledge-vault/settings?section=chapters&q=Catalog%20Lesson%2007",
+        &measuring,
+        &read_count,
+    )
+    .await?;
+    assert!(
+        chapters_one["chapters"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1 && rows[0]["title"] == "Catalog Lesson 07")
+    );
+    assert_eq!(
+        chapters_full_queries, chapters_one_queries,
+        "chapter settings must not query per row"
+    );
+    assert!(
+        chapters_full_queries <= MAX_SETTINGS_QUERIES,
+        "chapters queries {chapters_full_queries}"
+    );
+
+    let (archive_one_queries, archive_one) = measured_settings(
+        &app,
+        &admin,
+        "/admin/knowledge-vault/settings?section=archive&page=1",
+        &measuring,
+        &read_count,
+    )
+    .await?;
+    let archive_one_rows = archive_one["archive"].as_array().expect("archive page 1");
+    assert_eq!(archive_one_rows.len(), 25);
+    assert_eq!(archive_one["archive_pagination"]["total"], 56);
+    assert_eq!(archive_one_rows[0]["impact"]["aliases"], 2);
+    let (archive_two_queries, archive_two) = measured_settings(
+        &app,
+        &admin,
+        "/admin/knowledge-vault/settings?section=archive&page=2",
+        &measuring,
+        &read_count,
+    )
+    .await?;
+    let archive_two_rows = archive_two["archive"].as_array().expect("archive page 2");
+    assert_eq!(archive_two_rows.len(), 25);
+    assert!(archive_two_rows.iter().any(|row| row["kind"] == "subject"));
+    assert!(archive_two_rows.iter().any(|row| row["kind"] == "chapter"));
+    assert_eq!(
+        archive_one_queries, archive_two_queries,
+        "archive settings must not compute impacts per row"
+    );
+    let (archive_three_queries, archive_three) = measured_settings(
+        &app,
+        &admin,
+        "/admin/knowledge-vault/settings?section=archive&page=3",
+        &measuring,
+        &read_count,
+    )
+    .await?;
+    let archive_three_rows = archive_three["archive"].as_array().expect("archive page 3");
+    assert_eq!(archive_three_rows.len(), 6);
+    assert!(archive_three_queries <= archive_one_queries);
+    assert!(
+        archive_one_queries <= MAX_SETTINGS_QUERIES,
+        "archive queries {archive_one_queries}"
+    );
+    let focus_subject = archive_two_rows
+        .iter()
+        .find(|row| row["kind"] == json!("subject"))
+        .and_then(|row| row["id"].as_i64())
+        .expect("archived subject on page 2");
+    let focused_subject_page = app
+        .get(format!(
+            "/admin/knowledge-vault/settings?section=archive&topic_id={focus_subject}"
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(
+        focused_subject_page.page().props["archive_pagination"]["page"],
+        json!(2)
+    );
+    assert!(
+        focused_subject_page.page().props["archive"]
+            .as_array()
+            .is_some_and(|rows| rows
+                .iter()
+                .any(|row| row["kind"] == json!("subject") && row["id"] == json!(focus_subject)))
+    );
+    let focus_chapter = archive_three_rows
+        .iter()
+        .find(|row| row["kind"] == json!("chapter"))
+        .and_then(|row| row["id"].as_i64())
+        .expect("archived lesson on page 3");
+    let focused_chapter_page = app
+        .get(format!(
+            "/admin/knowledge-vault/settings?section=archive&chapter_id={focus_chapter}"
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(
+        focused_chapter_page.page().props["archive_pagination"]["page"],
+        json!(3)
+    );
+    assert!(
+        focused_chapter_page.page().props["archive"]
+            .as_array()
+            .is_some_and(|rows| rows
+                .iter()
+                .any(|row| row["kind"] == json!("chapter") && row["id"] == json!(focus_chapter)))
+    );
+    println!(
+        "knowledge_management_journey settings queries: categories={categories_queries} subjects_full={subjects_full_queries} subjects_one={subjects_one_queries} chapters_full={chapters_full_queries} chapters_one={chapters_one_queries} archive_one={archive_one_queries} archive_two={archive_two_queries} archive_three={archive_three_queries}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
 #[cfg(not(feature = "standalone"))]

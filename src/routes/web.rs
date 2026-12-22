@@ -75,6 +75,8 @@ pub fn routes(route: &mut Router) {
             route.get("/knowledge-vault", admin::knowledge::index);
             route.get("/knowledge-vault/topics/{topic}", admin::knowledge::show);
             route.patch("/knowledge-vault/topics/{topic}", admin::knowledge::update);
+            route.post("/knowledge-vault/lessons", admin::knowledge_lessons::store);
+            route.patch("/knowledge-vault/lessons/{chapter}", admin::knowledge_lessons::update);
             route
                 .post(
                     "/knowledge-vault/topics/{topic}/chapters",
@@ -86,11 +88,38 @@ pub fn routes(route: &mut Router) {
                 "/knowledge-vault/suggestions/{topic}",
                 admin::knowledge_suggestions::update,
             );
+            route.get("/knowledge-vault/settings", admin::knowledge_settings::index);
+            route.post("/knowledge-vault/subjects", admin::knowledge_subjects::store);
+            route.patch("/knowledge-vault/subjects/{subject}", admin::knowledge_subjects::update);
+            route.post("/knowledge-vault/reclaims/{topic}", admin::knowledge_reclaims::store);
+            route.post(
+                "/knowledge-vault/archives/{kind}/{id}",
+                admin::knowledge_archives::store,
+            );
+            route.patch(
+                "/knowledge-vault/archives/{kind}/{id}",
+                admin::knowledge_archives::update,
+            );
+            route.delete(
+                "/knowledge-vault/archives/{kind}/{id}",
+                admin::knowledge_archives::destroy,
+            );
+            route.post("/knowledge-vault/categories", admin::knowledge_categories::store);
+            route.patch(
+                "/knowledge-vault/categories/{category}",
+                admin::knowledge_categories::update,
+            );
+            route.delete(
+                "/knowledge-vault/categories/{category}",
+                admin::knowledge_categories::destroy,
+            );
             route.patch(
                 "/knowledge-vault/topics/{topic}/matches/{pipeline}",
                 admin::knowledge_matches::update,
             );
             route.post("/knowledge-vault/indexes", admin::knowledge_indexes::store);
+            route.post("/knowledge-vault/reindexes", admin::knowledge_reindexes::store);
+            route.patch("/knowledge-vault/reindexes/{run}", admin::knowledge_reindexes::update);
             route.get("/scheduled-scans", admin::scan_sources::index);
             route.post("/scheduled-scans", admin::scan_sources::store);
             route.delete("/scheduled-scans/{scan_source}", admin::scan_sources::destroy);

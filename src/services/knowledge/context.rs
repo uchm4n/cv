@@ -3,9 +3,15 @@ use std::ops::Range;
 
 use unicode_normalization::char::is_combining_mark;
 
-use crate::models::{Finding, Intent, JobPayload, Observation, Passage};
+use crate::models::{Finding, Intent, JobPayload, KnowledgeTopic, Observation, Passage};
 
 use super::{Catalog, Field, key};
+
+fn topic_category(catalog: &Catalog, topic: &KnowledgeTopic) -> String {
+    catalog
+        .category_name(topic.category_id)
+        .map_or_else(|| "Other".to_string(), str::to_string)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum UnitKey {
@@ -39,6 +45,9 @@ struct Occurrence {
     local_clear: bool,
     final_intent: Intent,
     group: Option<Range<usize>>,
+    professional: bool,
+    require_review: bool,
+    ambiguous: bool,
 }
 
 struct LineInfo {
@@ -261,7 +270,7 @@ fn classify_with(catalog: &Catalog, job: &JobPayload, hints: &[Observation], anc
         let line = ctx.line_at(mention.span.start);
         let section = line.and_then(|line| line.section);
         if !technical_sense(
-            &topic.name,
+            topic.seed_key.as_deref(),
             surface,
             &text[sentence.clone()],
             &(mention.span.start - sentence.start..mention.span.end - sentence.start),
@@ -269,10 +278,11 @@ fn classify_with(catalog: &Catalog, job: &JobPayload, hints: &[Observation], anc
         ) {
             continue;
         }
+        let ambiguous = ambiguous_seed(topic.seed_key.as_deref(), &topic.name, surface);
         occurrences.push(new_occurrence(
             UnitKey::Topic(mention.topic_id),
             topic.name.clone(),
-            topic.category.clone(),
+            topic_category(catalog, topic),
             mention.field,
             mention.span,
             mention.version,
@@ -280,6 +290,9 @@ fn classify_with(catalog: &Catalog, job: &JobPayload, hints: &[Observation], anc
             sentence,
             line,
             section,
+            topic.professional,
+            topic.require_review,
+            ambiguous,
         ));
     }
 
@@ -291,23 +304,55 @@ fn classify_with(catalog: &Catalog, job: &JobPayload, hints: &[Observation], anc
         let Some((term, category, evidence)) = valid_observation(observation) else {
             continue;
         };
-        let resolved = catalog
-            .lookup(term)
-            .map(|topic| (topic.id, topic.name.clone(), topic.category.clone()));
-        let (unit_key, display_term, display_category, topic_name) = match resolved {
-            Some((id, name, topic_category)) => (UnitKey::Topic(id), name.clone(), topic_category, Some(name)),
-            None => (
-                UnitKey::Term(key(term)),
-                term.to_string(),
-                default_category(term).map_or_else(|| canonical_category(category), String::from),
-                None,
-            ),
-        };
         let term_atoms = atoms(term);
         let evidence_atoms = atoms(evidence);
         if term_atoms.is_empty() || evidence_atoms.is_empty() {
             continue;
         }
+
+        if let Some(topic) = catalog.lookup(term) {
+            let unit_key = UnitKey::Topic(topic.id);
+            for (field, text_opt) in [(Field::Title, title_text), (Field::Description, description_text)] {
+                let Some(text) = text_opt else {
+                    continue;
+                };
+                let field_atoms = atoms(text);
+                let term_positions = find_atoms(&field_atoms, &term_atoms);
+                let evidence_positions = find_atoms(&field_atoms, &evidence_atoms);
+                for evidence_pos in evidence_positions {
+                    let evidence_span =
+                        field_atoms[evidence_pos].start..field_atoms[evidence_pos + evidence_atoms.len() - 1].end;
+                    for &term_pos in &term_positions {
+                        let span = field_atoms[term_pos].start..field_atoms[term_pos + term_atoms.len() - 1].end;
+                        if span.start < evidence_span.start || span.end > evidence_span.end {
+                            continue;
+                        }
+                        let Some(existing) = occurrences.iter_mut().find(|occurrence| {
+                            occurrence.field == field && occurrence.key == unit_key && occurrence.span == span
+                        }) else {
+                            continue;
+                        };
+                        if let Some(intent) = claimed {
+                            existing.hint_intents.push(intent);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if catalog.aliases.contains_key(&key(term)) {
+            continue;
+        }
+
+        let display_category = default_category(term).map_or_else(|| canonical_category(category), String::from);
+        let (unit_key, display_term, display_category, professional) = (
+            UnitKey::Term(key(term)),
+            term.to_string(),
+            display_category.clone(),
+            // A term with no stored subject keeps the observation's
+            // category string as its only professional cue.
+            display_category == "Professional skills",
+        );
 
         for (field, text_opt, ctx_opt) in [
             (Field::Title, title_text, title_ctx.as_ref()),
@@ -349,17 +394,7 @@ fn classify_with(catalog: &Catalog, job: &JobPayload, hints: &[Observation], anc
                     let sentence = ctx.sentence_at(&span);
                     let line = ctx.line_at(span.start);
                     let section = line.and_then(|line| line.section);
-                    if let Some(topic_name) = topic_name.as_deref()
-                        && !technical_sense(
-                            topic_name,
-                            surface,
-                            &text[sentence.clone()],
-                            &(span.start - sentence.start..span.end - sentence.start),
-                            section,
-                        )
-                    {
-                        continue;
-                    }
+                    let ambiguous = ambiguous_seed(None, term, surface);
                     let mut occurrence = new_occurrence(
                         unit_key.clone(),
                         display_term.clone(),
@@ -371,6 +406,9 @@ fn classify_with(catalog: &Catalog, job: &JobPayload, hints: &[Observation], anc
                         sentence,
                         line,
                         section,
+                        professional,
+                        false,
+                        ambiguous,
                     );
                     if let Some(intent) = claimed {
                         occurrence.hint_intents.push(intent);
@@ -442,6 +480,18 @@ fn classify_with(catalog: &Catalog, job: &JobPayload, hints: &[Observation], anc
             }
             _ => Intent::Review,
         };
+    }
+
+    for occurrence in &mut occurrences {
+        if occurrence.require_review
+            && occurrence.field == Field::Description
+            && matches!(
+                occurrence.final_intent,
+                Intent::Required | Intent::Alternative | Intent::Preferred | Intent::Responsibility
+            )
+        {
+            occurrence.final_intent = Intent::Review;
+        }
     }
 
     let mut ordered: Vec<usize> = (0..occurrences.len()).collect();
@@ -534,6 +584,9 @@ fn new_occurrence(
     sentence: Range<usize>,
     line: Option<&LineInfo>,
     section: Option<SectionKind>,
+    professional: bool,
+    require_review: bool,
+    ambiguous: bool,
 ) -> Occurrence {
     Occurrence {
         key,
@@ -552,6 +605,9 @@ fn new_occurrence(
         local_clear: false,
         final_intent: Intent::Mention,
         group: None,
+        professional,
+        require_review,
+        ambiguous,
     }
 }
 
@@ -690,8 +746,8 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
     let mut outcomes: Vec<(Intent, bool, Option<Range<usize>>)> = Vec::with_capacity(units.len());
     for (unit_index, unit) in units.iter().enumerate() {
         let first = unit.members[0];
-        let term = occurrences[first].term.clone();
-        let category = occurrences[first].category.clone();
+        let professional = occurrences[first].professional;
+        let ambiguous = occurrences[first].ambiguous;
         let section = occurrences[first].section;
         let is_heading_line = unit.members.iter().any(|&index| occurrences[index].is_heading_line);
         let unit_rel = &unit_rel_spans[unit_index];
@@ -734,9 +790,9 @@ fn classify_sentence(indices: &[usize], text: &str, occurrences: &mut [Occurrenc
             (Intent::Responsibility, true)
         } else if is_heading_line {
             (Intent::Mention, true)
-        } else if category == "Professional skills" {
+        } else if professional {
             (Intent::Responsibility, false)
-        } else if ambiguous_term(&term) {
+        } else if ambiguous {
             (Intent::Review, false)
         } else {
             (Intent::Mention, false)
@@ -1190,6 +1246,13 @@ fn ambiguous_term(term: &str) -> bool {
     matches!(term, "Go" | "R" | "C" | "Rust")
 }
 
+fn ambiguous_seed(seed_key: Option<&str>, term: &str, surface: &str) -> bool {
+    match seed_key {
+        Some(seed) => matches!(seed, "go" | "rust" | "c" | "r") && surface.eq_ignore_ascii_case(seed),
+        None => ambiguous_term(term),
+    }
+}
+
 fn segment_bounds(sentence: &str, unit: &Range<usize>, words: &[Word]) -> (usize, usize) {
     let mut start = 0;
     let mut end = sentence.len();
@@ -1465,7 +1528,7 @@ pub(super) fn exclusion_cue_spans(text: &str, field: Field, term_span: &Range<us
 }
 
 fn technical_sense(
-    topic: &str,
+    seed_key: Option<&str>,
     surface: &str,
     sentence: &str,
     span: &Range<usize>,
@@ -1491,8 +1554,8 @@ fn technical_sense(
     );
     let lowercase_surface = surface.chars().all(|ch| !ch.is_uppercase());
 
-    match topic {
-        "Go" => {
+    match seed_key {
+        Some("go") => {
             if surface.eq_ignore_ascii_case("golang") {
                 return true;
             }
@@ -1587,7 +1650,7 @@ fn technical_sense(
             }
             preceding_tech || tech_after || demand_section || !lowercase_surface
         }
-        "Rust" => {
+        Some("rust") => {
             let metal_context = near_before.last().is_some_and(|word| {
                 matches!(
                     *word,
@@ -1652,7 +1715,7 @@ fn technical_sense(
             }
             true
         }
-        "C" => {
+        Some("c") => {
             if near_before.last().is_some_and(|word| {
                 matches!(
                     *word,
@@ -1698,7 +1761,7 @@ fn technical_sense(
                 true
             }
         }
-        "R" => {
+        Some("r") => {
             let after_slice = &sentence[span.end.min(sentence.len())..];
             let next_char = after_slice.trim_start().chars().next();
             let nontechnical = near_before.last().is_some_and(|word| {

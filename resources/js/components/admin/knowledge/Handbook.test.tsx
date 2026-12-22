@@ -3,7 +3,13 @@ import { describe, expect, it, vi } from 'vite-plus/test';
 
 import type { ChapterSummaryView, ChapterView, KnowledgeFilters, LessonContent, OutlineView } from '@/types';
 
-import Handbook, { busyReloadOptions, FollowUpForm, validateFollowUpObjective } from './Handbook';
+import Handbook, {
+    ActionError,
+    archivedGenerationConflict,
+    busyReloadOptions,
+    FollowUpForm,
+    validateFollowUpObjective,
+} from './Handbook';
 import { filterSummary, type HandbookProps } from './types';
 
 const filters: KnowledgeFilters = {
@@ -37,23 +43,31 @@ function lessonContent(overrides: Partial<LessonContent> = {}): LessonContent {
 }
 
 function lesson(overrides: Partial<ChapterView> = {}): ChapterView {
+    const objective = overrides.objective ?? 'Borrow shared data';
     return {
         id: 21,
         kind: 'lesson',
-        objective: 'Borrow shared data',
+        objective,
+        title: objective,
         content: lessonContent(),
+        authorship: 'generated',
         model: 'knowledge-test',
         generated_at: '2026-12-20T12:00:00Z',
+        edited_at: null,
+        revision: 1,
         ...overrides,
     };
 }
 
 function chapterSummary(overrides: Partial<ChapterSummaryView> = {}): ChapterSummaryView {
+    const objective = overrides.objective === undefined ? 'Borrow shared data' : overrides.objective;
     return {
         id: 21,
         kind: 'lesson',
-        objective: 'Borrow shared data',
+        objective,
         state: 'ready',
+        title: typeof objective === 'string' ? objective : null,
+        revision: 1,
         ...overrides,
     };
 }
@@ -224,6 +238,14 @@ describe('Handbook', () => {
         expect(hrefs).toContain('/admin/knowledge-vault/topics/7?company=Acme&scope=all&chapter=31#handbook');
     });
 
+    it('marks the solution disclosure as a focusable deep-link target', () => {
+        const html = renderHandbook({ chapter: lesson() });
+
+        expect(html).toContain('id="handbook-solution"');
+        expect(html).toContain('tabindex="-1"');
+        expect(html).toContain('href="#handbook-solution"');
+    });
+
     it('shows an unavailable message while keeping saved lessons readable without an AI provider', () => {
         const html = renderHandbook({
             aiConfigured: false,
@@ -351,6 +373,129 @@ describe('Handbook', () => {
 
         expect(fetchSpy).not.toHaveBeenCalled();
         fetchSpy.mockRestore();
+    });
+
+    it('manual editing works without generation', () => {
+        const fetchSpy = vi.spyOn(globalThis, 'fetch');
+        const manual = renderHandbook({
+            aiConfigured: false,
+            outline: {
+                ...readyOutline,
+                model: null,
+                generated_at: null,
+                objectives: [
+                    { objective: 'Vector embeddings', chapter_id: 42 },
+                    { objective: 'Next objective', chapter_id: null },
+                ],
+            },
+            chapters: [
+                chapterSummary({
+                    id: 42,
+                    objective: 'Vector embeddings',
+                    title: 'Vector spaces',
+                    revision: 3,
+                }),
+            ],
+            chapter: lesson({
+                id: 42,
+                objective: 'Vector embeddings',
+                title: 'Vector spaces',
+                authorship: 'manual',
+                model: null,
+                generated_at: null,
+                edited_at: null,
+                revision: 3,
+                content: lessonContent({
+                    explanation: 'Manual <script>alert(1)</script> explanation.',
+                    examples: [
+                        {
+                            explanation: 'Optional code example <b>bold</b>.',
+                            code: '    return <x>;\n',
+                        },
+                        { explanation: 'No code example.', code: null },
+                    ],
+                    exercise: 'Manual exercise <img src=x>.',
+                    solution: 'Manual solution.',
+                }),
+            }),
+        });
+
+        expect(manual).toContain('Manually authored');
+        expect(manual).not.toContain('Model ');
+        expect(manual).toContain('Vector spaces');
+        expect(manual).toContain('&lt;script&gt;');
+        expect(manual).not.toContain('<script>');
+        expect(manual).toContain('&lt;x&gt;');
+        expect(manual).toContain('    return &lt;x&gt;;');
+        expect(manual).toContain('No code example.');
+        expect(manual.match(/<pre/g)?.length).toBe(1);
+        expect(manual).toContain('Edit chapter');
+        expect(manual).toContain('section=chapters&amp;chapter_id=42');
+        expect(manual).toContain('Write chapter');
+        expect(manual).toContain('objective=Next+objective');
+        expect(fetchSpy).not.toHaveBeenCalled();
+        fetchSpy.mockRestore();
+
+        const noKey = renderHandbook({ aiConfigured: false, outline: readyOutline });
+        expect(noKey).toContain('Write chapter');
+        expect(noKey).toContain('AI generation is unavailable');
+    });
+
+    it('editing generated work preserves attribution', () => {
+        const edited = renderHandbook({
+            outline: {
+                ...readyOutline,
+                objectives: [{ objective: 'Borrow shared data', chapter_id: 21 }],
+            },
+            chapters: [chapterSummary({ id: 21, title: 'Owning values', revision: 4 })],
+            chapter: lesson({
+                id: 21,
+                objective: 'Borrow shared data',
+                title: 'Owning values',
+                authorship: 'edited_generated',
+                model: 'knowledge-test',
+                generated_at: '2026-12-20T12:00:00Z',
+                edited_at: '2026-12-21T12:00:00Z',
+                revision: 4,
+            }),
+        });
+
+        expect(edited).toContain('AI-generated with manual edits');
+        expect(edited).toContain('knowledge-test');
+        expect(edited).toContain('Dec 20, 2026');
+        expect(edited).toContain('Edited');
+        expect(edited).toContain('Dec 21, 2026');
+        expect(edited).toContain('Owning values');
+        expect(edited).toContain('Edit chapter');
+        expect(edited).toContain('chapter_id=21');
+        expect(edited).not.toContain('Manually authored');
+    });
+});
+
+describe('Handbook archived objective messaging', () => {
+    it('turns an archived generation conflict into a restore link instead of a busy reload', () => {
+        const conflict = archivedGenerationConflict(409, {
+            archived: true,
+            message: 'This objective is archived. Restore it from Archive before generating it again.',
+            restore_url: '/admin/knowledge-vault/settings?section=archive&chapter_id=12#chapter-12',
+        });
+        expect(conflict?.restoreUrl).toBe('/admin/knowledge-vault/settings?section=archive&chapter_id=12#chapter-12');
+        expect(
+            archivedGenerationConflict(409, {
+                message: 'This chapter is already being generated. Refresh and try again.',
+            }),
+        ).toBeNull();
+        expect(archivedGenerationConflict(500, { restore_url: '/bad' })).toBeNull();
+
+        const html = renderToStaticMarkup(
+            <ActionError
+                id="handbook-outline-error"
+                message={conflict?.message ?? null}
+                restoreUrl={conflict?.restoreUrl}
+            />,
+        );
+        expect(html).toContain('Restore in Archive');
+        expect(html).toContain('href="/admin/knowledge-vault/settings?section=archive&amp;chapter_id=12#chapter-12"');
     });
 });
 

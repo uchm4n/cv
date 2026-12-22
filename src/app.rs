@@ -41,6 +41,10 @@ pub fn configure() -> ApplicationBuilder {
                 "uchm4n.ge",
                 "*.uchm4n.ge",
             ]);
+            middleware.replace(laravel::http::middleware::TrimStrings::except(["vault_lesson.*"]));
+            middleware.replace(laravel::http::middleware::ConvertEmptyStringsToNull::except([
+                "vault_lesson.*",
+            ]));
             middleware.web(|web| {
                 web.append(inertia::middleware(HandleInertiaRequests));
                 #[cfg(feature = "standalone")]
@@ -62,6 +66,29 @@ pub fn configure() -> ApplicationBuilder {
                 environment.add_filter("rich_text", rich_text);
                 environment.add_function("date_range", date_range);
             });
+        })
+        .with_errors(|errors, _| {
+            errors.render(
+                |conflict: &crate::actions::knowledge_catalog::SpellingConflict, request, _| {
+                    use laravel::http::{IntoResponse, Json, Redirect, StatusCode};
+                    use laravel::validation::InvalidInput;
+
+                    let invalid = InvalidInput::new().with(conflict.field.clone(), conflict.message.clone());
+                    if request.expects_json() {
+                        let body = serde_json::json!({
+                            "message": conflict.message,
+                            "errors": invalid,
+                            "conflict": conflict,
+                        });
+                        return Some(Json(body).into_response().with_status(StatusCode::UNPROCESSABLE_ENTITY));
+                    }
+                    let redirect = Redirect::back()
+                        .with_errors(&invalid)
+                        .with("knowledge_conflict", conflict)
+                        .with_input(request);
+                    Some(redirect.into_response())
+                },
+            );
         });
     // Standalone queue/scheduler children signal post-boot readiness
     // and hold intake until their attempt is published (see

@@ -6,7 +6,6 @@ use crate::actions::knowledge::{self, Review};
 use crate::http::handlers::admin::ensure_knowledge_access;
 use crate::http::handlers::admin::requests::knowledge::{KnowledgeQuery, UpdateSuggestion};
 use crate::models::User;
-use crate::services::knowledge::CATEGORIES;
 use crate::support::knowledge as knowledge_pages;
 
 pub async fn index(
@@ -19,6 +18,7 @@ pub async fn index(
     query.role = None;
     query.scope = Default::default();
     let page = knowledge_pages::suggestions(&query).await?;
+    let categories = knowledge_pages::category_names().await?;
 
     Ok(inertia::render(
         "admin/Knowledge/Suggestions",
@@ -28,7 +28,7 @@ pub async fn index(
             pending_count => page.pending_count,
             navigation => page.navigation,
             suggestions => page.suggestions,
-            categories => CATEGORIES,
+            categories => categories,
             disputes => page.disputes,
             merge_targets => page.merge_targets,
             pagination => page.pagination,
