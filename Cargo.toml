@@ -171,9 +171,11 @@ aisdk = { path = "patches/aisdk" }
 [profile.release]
 strip = true
 
-# Line tables keep panic and backtrace locations while making builds faster and binaries smaller.
+# Keep local build artifacts small; use lower settings only when actively debugging.
 [profile.dev]
-debug = "line-tables-only"
+debug = 0
+incremental = false
 
-[profile.dev.package."*"]
-debug = false
+[profile.test]
+debug = 0
+incremental = false
