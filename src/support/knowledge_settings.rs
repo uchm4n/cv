@@ -505,7 +505,16 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<Option<SettingsPage
             .get()
             .await?;
         let total = (archived_subjects.len() + archived_lessons.len()) as u64;
-        let page = query.page.max(1);
+        let mut page = query.page.max(1);
+        if let Some(chapter_id) = query.chapter_id
+            && let Some(position) = archived_lessons.iter().position(|lesson| lesson.id == chapter_id)
+        {
+            page = ((archived_subjects.len() + position) / PAGE_SIZE + 1) as u32;
+        } else if let Some(topic_id) = query.topic_id
+            && let Some(position) = archived_subjects.iter().position(|subject| subject.id == topic_id)
+        {
+            page = (position / PAGE_SIZE + 1) as u32;
+        }
         archive_pagination = Pagination {
             page,
             per_page: PAGE_SIZE,

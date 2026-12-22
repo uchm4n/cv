@@ -1,12 +1,15 @@
-import { useForm } from '@inertiajs/react';
+import { Link, useForm } from '@inertiajs/react';
 import { Loader2 } from 'lucide-react';
 import type { FormEvent } from 'react';
+import { useEffect } from 'react';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/utils';
-import type { SettingsSubjectRow } from '@/types';
+import type { KnowledgeConflict, SettingsSubjectRow } from '@/types';
+
+import { withServerRevision } from './formSync';
 
 const selectClass =
     'flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50';
@@ -23,6 +26,37 @@ interface SubjectEditorProps {
     revision: number;
     errors?: Record<string, unknown>;
     processing?: boolean;
+    conflict?: KnowledgeConflict | null;
+}
+
+export function conflictHref(conflict: KnowledgeConflict): string {
+    const { owner } = conflict;
+    switch (owner.action) {
+        case 'edit': {
+            const params = new URLSearchParams({ section: 'subjects', topic_id: String(owner.id) });
+            return `/admin/knowledge-vault/settings?${params.toString()}`;
+        }
+        case 'review':
+            return `/admin/knowledge-vault/suggestions?q=${encodeURIComponent(owner.name)}`;
+        case 'reclaim': {
+            const params = new URLSearchParams({ section: 'subjects', q: owner.name });
+            return `/admin/knowledge-vault/settings?${params.toString()}#subject-${owner.id}`;
+        }
+        case 'restore': {
+            const params = new URLSearchParams({ section: 'archive', topic_id: String(owner.id) });
+            return `/admin/knowledge-vault/settings?${params.toString()}#subject-${owner.id}`;
+        }
+    }
+}
+
+export function conflictLabel(conflict: KnowledgeConflict): string {
+    const prefix = {
+        edit: 'Edit',
+        review: 'Review',
+        reclaim: 'Reclaim',
+        restore: 'Restore',
+    }[conflict.owner.action];
+    return `${prefix} ${conflict.owner.name}`;
 }
 
 function messageFor(errors: Record<string, unknown> | undefined, field: string): string | null {
@@ -65,6 +99,7 @@ export function SubjectEditor({
     revision,
     errors: errorsOverride,
     processing: processingOverride,
+    conflict = null,
 }: SubjectEditorProps) {
     const form = useForm({
         name: subject?.name ?? '',
@@ -76,12 +111,29 @@ export function SubjectEditor({
         require_review: subject?.require_review ?? false,
         revision,
     });
+    useEffect(() => {
+        const next = withServerRevision(form.data, revision);
+        if (next !== form.data) {
+            form.setData(next);
+        }
+    }, [form, revision]);
     const errors = errorsOverride ?? (form.errors as Record<string, unknown>);
     const busy = processingOverride ?? form.processing;
     const nameError = messageFor(errors, 'name');
     const categoryError = messageFor(errors, 'category_id');
     const aliasesError = messageFor(errors, 'aliases');
     const revisionError = messageFor(errors, 'revision');
+    const conflictLink =
+        conflict && (errors[conflict.field] !== undefined || messageFor(errors, conflict.field) !== null) ? (
+            <p className="text-sm leading-5">
+                <Link
+                    href={conflictHref(conflict)}
+                    className="font-medium text-vault-link underline decoration-vault-rule/70 underline-offset-4"
+                >
+                    {conflictLabel(conflict)}
+                </Link>
+            </p>
+        ) : null;
 
     function submit(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
@@ -127,6 +179,7 @@ export function SubjectEditor({
                         aria-describedby={nameError ? 'subject-name-error' : undefined}
                     />
                     <FieldError message={nameError} id="subject-name-error" />
+                    {conflict?.field === 'name' && conflictLink}
                 </div>
                 <div className="space-y-1.5">
                     <label htmlFor="subject-category" className="text-sm leading-5 font-medium">
@@ -167,6 +220,7 @@ export function SubjectEditor({
                     aria-describedby={aliasesError ? 'subject-aliases-error' : undefined}
                 />
                 <FieldError message={aliasesError} id="subject-aliases-error" />
+                {conflict?.field === 'aliases' && conflictLink}
             </div>
             {mode === 'edit' && (
                 <label className="mt-3 flex items-start gap-2 text-sm leading-5">
@@ -233,7 +287,7 @@ export function SubjectEditor({
                     </span>
                 </label>
             </fieldset>
-            <input type="hidden" name="revision" value={revision} readOnly />
+            <input type="hidden" name="revision" value={form.data.revision} readOnly />
             <FieldError message={revisionError} id="subject-revision-error" />
             <div className="mt-4 flex items-center gap-2">
                 <Button

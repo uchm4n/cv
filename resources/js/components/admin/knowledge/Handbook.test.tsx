@@ -477,9 +477,9 @@ describe('Handbook archived objective messaging', () => {
         const conflict = archivedGenerationConflict(409, {
             archived: true,
             message: 'This objective is archived. Restore it from Archive before generating it again.',
-            restore_url: '/admin/knowledge-vault/settings?section=archive#chapter-12',
+            restore_url: '/admin/knowledge-vault/settings?section=archive&chapter_id=12#chapter-12',
         });
-        expect(conflict?.restoreUrl).toBe('/admin/knowledge-vault/settings?section=archive#chapter-12');
+        expect(conflict?.restoreUrl).toBe('/admin/knowledge-vault/settings?section=archive&chapter_id=12#chapter-12');
         expect(
             archivedGenerationConflict(409, {
                 message: 'This chapter is already being generated. Refresh and try again.',
@@ -495,7 +495,7 @@ describe('Handbook archived objective messaging', () => {
             />,
         );
         expect(html).toContain('Restore in Archive');
-        expect(html).toContain('href="/admin/knowledge-vault/settings?section=archive#chapter-12"');
+        expect(html).toContain('href="/admin/knowledge-vault/settings?section=archive&amp;chapter_id=12#chapter-12"');
     });
 });
 

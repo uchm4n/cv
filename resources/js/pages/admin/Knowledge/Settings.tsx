@@ -7,12 +7,14 @@ import { ArchiveButton, ArchiveSettings } from '@/components/admin/knowledge/Arc
 import ChapterEditor from '@/components/admin/knowledge/ChapterEditor';
 import GuideLayout from '@/components/admin/knowledge/GuideLayout';
 import SubjectEditor, { type SubjectCategoryOption } from '@/components/admin/knowledge/SubjectEditor';
+import { withServerRevision } from '@/components/admin/knowledge/formSync';
 import { chapterEditorHref, chapterSourceLabel } from '@/components/admin/knowledge/types';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import type {
     ChapterView,
+    KnowledgeConflict,
     Pagination,
     SettingsCategoryRow,
     SettingsChapterRow,
@@ -512,6 +514,12 @@ function FieldError({ message, id }: { message: string | null; id: string }) {
 
 function CreateCategoryForm({ revision }: { revision: number }) {
     const form = useForm({ name: '', make_fallback: false, revision });
+    useEffect(() => {
+        const next = withServerRevision(form.data, revision);
+        if (next !== form.data) {
+            form.setData(next);
+        }
+    }, [form, revision]);
 
     function submit(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
@@ -561,7 +569,7 @@ function CreateCategoryForm({ revision }: { revision: number }) {
                 />
                 Use as fallback category
             </label>
-            <input type="hidden" name="revision" value={revision} readOnly />
+            <input type="hidden" name="revision" value={form.data.revision} readOnly />
             <FieldError message={revisionError} id="new-category-revision-error" />
         </form>
     );
@@ -569,6 +577,12 @@ function CreateCategoryForm({ revision }: { revision: number }) {
 
 function RenameCategoryForm({ row, revision }: { row: SettingsCategoryRow; revision: number }) {
     const form = useForm({ name: row.name, make_fallback: false, revision });
+    useEffect(() => {
+        const next = withServerRevision(form.data, revision);
+        if (next !== form.data) {
+            form.setData(next);
+        }
+    }, [form, revision]);
 
     function submit(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
@@ -621,7 +635,7 @@ function RenameCategoryForm({ row, revision }: { row: SettingsCategoryRow; revis
                     Make fallback category
                 </label>
             )}
-            <input type="hidden" name="revision" value={revision} readOnly />
+            <input type="hidden" name="revision" value={form.data.revision} readOnly />
             <FieldError message={revisionError} id={`category-revision-${row.id}-error`} />
         </form>
     );
@@ -637,6 +651,12 @@ function DeleteCategoryForm({
     revision: number;
 }) {
     const form = useForm({ destination_id: '', revision, confirmed: false });
+    useEffect(() => {
+        const next = withServerRevision(form.data, revision);
+        if (next !== form.data) {
+            form.setData(next);
+        }
+    }, [form, revision]);
     const destinations = rows.filter((candidate) => candidate.id !== row.id);
     const destinationError = messageFor(form.errors, 'destination_id');
     const confirmedError = messageFor(form.errors, 'confirmed');
@@ -702,7 +722,7 @@ function DeleteCategoryForm({
                 <span>I confirm I want to delete this category.</span>
             </label>
             <FieldError message={confirmedError} id={`category-confirmed-${row.id}-error`} />
-            <input type="hidden" name="revision" value={revision} readOnly />
+            <input type="hidden" name="revision" value={form.data.revision} readOnly />
             <FieldError message={revisionError} id={`category-delete-revision-${row.id}-error`} />
             <Button
                 type="submit"
@@ -746,11 +766,11 @@ export function CategorySettings({
 
             <ReindexSettings revision={revision} reindex={reindex} />
 
-            <CreateCategoryForm key={`create-${revision}`} revision={revision} />
+            <CreateCategoryForm revision={revision} />
 
             <ul className="space-y-4">
                 {rows.map((row) => (
-                    <li key={`${row.id}-${revision}`} className="rounded-lg border border-border bg-card/50 p-4">
+                    <li key={row.id} className="rounded-lg border border-border bg-card/50 p-4">
                         <div className="flex flex-wrap items-center gap-2">
                             <h3 className="text-base leading-7 font-semibold">{row.name}</h3>
                             {row.is_fallback && (
@@ -764,18 +784,13 @@ export function CategorySettings({
                         </div>
 
                         <div className="mt-3 space-y-4">
-                            <RenameCategoryForm key={`rename-${row.id}-${revision}`} row={row} revision={revision} />
+                            <RenameCategoryForm row={row} revision={revision} />
                             {row.is_fallback ? (
                                 <p className="text-sm leading-5 text-muted-foreground">
                                     Choose another fallback category before deleting this one.
                                 </p>
                             ) : (
-                                <DeleteCategoryForm
-                                    key={`delete-${row.id}-${revision}`}
-                                    row={row}
-                                    rows={rows}
-                                    revision={revision}
-                                />
+                                <DeleteCategoryForm row={row} rows={rows} revision={revision} />
                             )}
                         </div>
                     </li>
@@ -806,8 +821,8 @@ function statusLabel(row: SettingsSubjectRow): string {
     return `${row.status.charAt(0).toUpperCase()}${row.status.slice(1)}`;
 }
 
-export function reclaimFormKey(rowId: number, revision: number): string {
-    return `reclaim-${rowId}-${revision}`;
+export function reclaimFormKey(rowId: number): string {
+    return `reclaim-${rowId}`;
 }
 
 function DismissedReclaimForm({
@@ -820,6 +835,12 @@ function DismissedReclaimForm({
     revision: number;
 }) {
     const form = useForm({ target_id: '', revision });
+    useEffect(() => {
+        const next = withServerRevision(form.data, revision);
+        if (next !== form.data) {
+            form.setData(next);
+        }
+    }, [form, revision]);
     const targetError = messageFor(form.errors, 'target_id');
     const revisionError = messageFor(form.errors, 'revision');
 
@@ -863,7 +884,7 @@ function DismissedReclaimForm({
                 </select>
                 <FieldError message={targetError} id={`reclaim-target-${row.id}-error`} />
             </div>
-            <input type="hidden" name="revision" value={revision} readOnly />
+            <input type="hidden" name="revision" value={form.data.revision} readOnly />
             <FieldError message={revisionError} id={`reclaim-revision-${row.id}-error`} />
             <Button
                 type="submit"
@@ -888,6 +909,7 @@ export function SubjectSettings({
     q = '',
     pagination,
     reindex = IDLE_REINDEX,
+    conflict = null,
 }: {
     subjects: SettingsSubjectRow[];
     selectedSubject: SettingsSubjectRow | null;
@@ -897,6 +919,7 @@ export function SubjectSettings({
     q?: string;
     pagination?: Pagination;
     reindex?: SettingsReindex;
+    conflict?: KnowledgeConflict | null;
 }) {
     return (
         <section aria-labelledby="subjects-heading" className="mt-6 space-y-6">
@@ -938,20 +961,21 @@ export function SubjectSettings({
             </form>
 
             <SubjectEditor
-                key={`create-subject-${revision}`}
                 mode="create"
                 subject={null}
                 categories={categories}
                 revision={revision}
+                conflict={conflict}
             />
 
             {selectedSubject && (
                 <SubjectEditor
-                    key={`edit-subject-${selectedSubject.id}-${revision}`}
+                    key={`edit-subject-${selectedSubject.id}`}
                     mode="edit"
                     subject={selectedSubject}
                     categories={categories}
                     revision={revision}
+                    conflict={conflict}
                 />
             )}
 
@@ -960,7 +984,11 @@ export function SubjectSettings({
             ) : (
                 <ul className="space-y-3">
                     {subjects.map((row) => (
-                        <li key={row.id} className="rounded-lg border border-border bg-card/50 p-4">
+                        <li
+                            key={row.id}
+                            id={`subject-${row.id}`}
+                            className="scroll-mt-6 rounded-lg border border-border bg-card/50 p-4"
+                        >
                             <div className="flex flex-wrap items-center gap-2">
                                 <h3 className="text-base leading-7 font-semibold">{row.name}</h3>
                                 <span className="rounded-full border border-border px-2 py-0.5 text-xs font-medium">
@@ -982,7 +1010,7 @@ export function SubjectSettings({
                                         Edit
                                     </Link>
                                     <ArchiveButton
-                                        key={`archive-${row.id}-${revision}`}
+                                        key={`archive-subject-${row.id}`}
                                         kind="subject"
                                         id={row.id}
                                         revision={revision}
@@ -999,7 +1027,7 @@ export function SubjectSettings({
                             )}
                             {row.status === 'dismissed' && (
                                 <DismissedReclaimForm
-                                    key={reclaimFormKey(row.id, revision)}
+                                    key={reclaimFormKey(row.id)}
                                     row={row}
                                     targets={targets}
                                     revision={revision}
@@ -1104,7 +1132,7 @@ export function ChapterSettings({
                         </Link>
                     </p>
                     <ChapterEditor
-                        key={`edit-chapter-${selectedChapter.id}-${selectedChapter.revision}`}
+                        key={`edit-chapter-${selectedChapter.id}`}
                         selectedSubject={selectedTarget}
                         subjects={subjects}
                         chapter={selectedChapter}
@@ -1142,10 +1170,7 @@ export function ChapterSettings({
             ) : (
                 <ul className="space-y-3">
                     {chapters.map((row) => (
-                        <li
-                            key={`${row.id}-${row.revision}`}
-                            className="rounded-lg border border-border bg-card/50 p-4"
-                        >
+                        <li key={row.id} className="rounded-lg border border-border bg-card/50 p-4">
                             <div className="flex flex-wrap items-center gap-2">
                                 <h3 className="text-base leading-7 font-semibold">{row.title}</h3>
                                 <span className="rounded-full border border-border px-2 py-0.5 text-xs font-medium">
@@ -1184,7 +1209,7 @@ export function ChapterSettings({
                                             Request generation
                                         </Link>
                                         <ArchiveButton
-                                            key={`archive-chapter-${row.id}-${row.revision}`}
+                                            key={`archive-chapter-${row.id}`}
                                             kind="chapter"
                                             id={row.id}
                                             revision={row.revision}
@@ -1220,7 +1245,7 @@ export function ChapterSettings({
                                 )}
                                 {row.state === 'archived' && (
                                     <Link
-                                        href={`/admin/knowledge-vault/settings?section=archive#chapter-${row.id}`}
+                                        href={`/admin/knowledge-vault/settings?section=archive&chapter_id=${row.id}#chapter-${row.id}`}
                                         className="text-sm leading-5 font-medium text-vault-link underline decoration-vault-rule/70 underline-offset-4"
                                     >
                                         Restore
@@ -1276,6 +1301,7 @@ export default function KnowledgeSettings({
     archive,
     archive_pagination,
     reindex,
+    knowledge_conflict = null,
 }: SettingsPage) {
     return (
         <GuideLayout navigation={navigation} filters={filters} pending_count={pending_count}>
@@ -1327,6 +1353,7 @@ export default function KnowledgeSettings({
                     q={filters.q}
                     pagination={subject_pagination}
                     reindex={reindex}
+                    conflict={knowledge_conflict}
                 />
             )}
             {section === 'chapters' && (
@@ -1340,7 +1367,13 @@ export default function KnowledgeSettings({
                     q={filters.q}
                 />
             )}
-            {section === 'archive' && <ArchiveSettings rows={archive} pagination={archive_pagination} />}
+            {section === 'archive' && (
+                <ArchiveSettings
+                    rows={archive}
+                    pagination={archive_pagination}
+                    reindex={<ReindexSettings revision={revision} reindex={reindex} />}
+                />
+            )}
         </GuideLayout>
     );
 }

@@ -760,6 +760,19 @@ export interface SettingsReindex {
     stale: boolean;
 }
 
+export interface KnowledgeConflictOwner {
+    id: number;
+    name: string;
+    state: 'accepted' | 'pending' | 'dismissed' | 'archived';
+    action: 'edit' | 'review' | 'reclaim' | 'restore';
+}
+
+export interface KnowledgeConflict {
+    field: string;
+    message: string;
+    owner: KnowledgeConflictOwner;
+}
+
 export interface SettingsPage {
     filters: KnowledgeFilters;
     pending_count: number;
@@ -779,6 +792,7 @@ export interface SettingsPage {
     archive: SettingsArchiveRow[];
     archive_pagination: Pagination;
     reindex: SettingsReindex;
+    knowledge_conflict?: KnowledgeConflict | null;
 }
 
 export type KnowledgePageProps = IndexPage;

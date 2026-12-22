@@ -2639,6 +2639,17 @@ async fn knowledge_management_subjects(app: Application) -> laravel::Result<()> 
     pending_conflict.assert_status(422).assert_invalid(&["aliases"]);
     assert!(pending_conflict.text().contains("Pending Claim"));
     assert!(pending_conflict.text().contains("Review"));
+    let pending_body = pending_conflict.json();
+    assert_eq!(pending_body["conflict"]["field"], json!("aliases"));
+    assert_eq!(
+        pending_body["conflict"]["owner"],
+        json!({
+            "id": pending.id,
+            "name": "Pending Claim",
+            "state": "pending",
+            "action": "review"
+        })
+    );
     let dismissed_conflict = app
         .post("/admin/knowledge-vault/subjects")
         .acting_as(&admin)
@@ -2656,6 +2667,17 @@ async fn knowledge_management_subjects(app: Application) -> laravel::Result<()> 
     dismissed_conflict.assert_status(422).assert_invalid(&["name"]);
     assert!(dismissed_conflict.text().contains("Dismissed Claim"));
     assert!(dismissed_conflict.text().contains("Reclaim"));
+    let dismissed_body = dismissed_conflict.json();
+    assert_eq!(dismissed_body["conflict"]["field"], json!("name"));
+    assert_eq!(
+        dismissed_body["conflict"]["owner"],
+        json!({
+            "id": dismissed.id,
+            "name": "Dismissed Claim",
+            "state": "dismissed",
+            "action": "reclaim"
+        })
+    );
     let archived_conflict = app
         .post("/admin/knowledge-vault/subjects")
         .acting_as(&admin)
@@ -2673,6 +2695,17 @@ async fn knowledge_management_subjects(app: Application) -> laravel::Result<()> 
     archived_conflict.assert_status(422).assert_invalid(&["aliases"]);
     assert!(archived_conflict.text().contains("Archived Claim"));
     assert!(archived_conflict.text().contains("Restore"));
+    let archived_body = archived_conflict.json();
+    assert_eq!(archived_body["conflict"]["field"], json!("aliases"));
+    assert_eq!(
+        archived_body["conflict"]["owner"],
+        json!({
+            "id": archived.id,
+            "name": "Archived Claim",
+            "state": "archived",
+            "action": "restore"
+        })
+    );
     let active_conflict = app
         .post("/admin/knowledge-vault/subjects")
         .acting_as(&admin)
@@ -2690,6 +2723,44 @@ async fn knowledge_management_subjects(app: Application) -> laravel::Result<()> 
     active_conflict.assert_status(422).assert_invalid(&["aliases"]);
     assert!(active_conflict.text().contains("Active Owner"));
     assert!(active_conflict.text().contains("Edit"));
+    let active_body = active_conflict.json();
+    assert_eq!(active_body["conflict"]["field"], json!("aliases"));
+    assert_eq!(
+        active_body["conflict"]["owner"],
+        json!({
+            "id": active.id,
+            "name": "Active Owner",
+            "state": "accepted",
+            "action": "edit"
+        })
+    );
+
+    let other_category = other_id.to_string();
+    let revision_value = rev.to_string();
+    let form_conflict = app
+        .post("/admin/knowledge-vault/subjects")
+        .acting_as(&admin)
+        .from("/admin/knowledge-vault/settings?section=subjects")
+        .form([
+            ("name", "Archived Claim"),
+            ("category_id", other_category.as_str()),
+            ("revision", revision_value.as_str()),
+        ])
+        .await;
+    form_conflict.assert_redirect_back_with_errors(&["name"]);
+    let flashed_conflict = form_conflict
+        .session("knowledge_conflict")
+        .expect("conflict metadata flashed for the form redirect");
+    assert_eq!(flashed_conflict["field"], json!("name"));
+    assert_eq!(
+        flashed_conflict["owner"],
+        json!({
+            "id": archived.id,
+            "name": "Archived Claim",
+            "state": "archived",
+            "action": "restore"
+        })
+    );
     app.post("/admin/knowledge-vault/subjects")
         .acting_as(&admin)
         .json(json!({
@@ -3533,6 +3604,10 @@ async fn knowledge_management_archive(app: Application) -> laravel::Result<()> {
     let restore_url = archived_body["restore_url"].as_str().unwrap_or_default();
     assert!(restore_url.contains("section=archive"), "{restore_url}");
     assert!(
+        restore_url.contains(&format!("chapter_id={archived_lesson_id}")),
+        "{restore_url}"
+    );
+    assert!(
         restore_url.contains(&format!("#chapter-{archived_lesson_id}")),
         "{restore_url}"
     );
@@ -3557,7 +3632,9 @@ async fn knowledge_management_archive(app: Application) -> laravel::Result<()> {
     assert!(
         archived_outline_generation.json()["restore_url"]
             .as_str()
-            .is_some_and(|url| url.contains(&format!("#chapter-{outline_id}")))
+            .is_some_and(|url| {
+                url.contains(&format!("chapter_id={outline_id}")) && url.contains(&format!("#chapter-{outline_id}"))
+            })
     );
     assert_eq!(http.sent().len() - provider_calls_before, 0);
     db::table("knowledge_chapters")
@@ -13455,6 +13532,54 @@ async fn knowledge_management_journey(_app: Application) -> laravel::Result<()> 
     assert!(
         archive_one_queries <= MAX_SETTINGS_QUERIES,
         "archive queries {archive_one_queries}"
+    );
+    let focus_subject = archive_two_rows
+        .iter()
+        .find(|row| row["kind"] == json!("subject"))
+        .and_then(|row| row["id"].as_i64())
+        .expect("archived subject on page 2");
+    let focused_subject_page = app
+        .get(format!(
+            "/admin/knowledge-vault/settings?section=archive&topic_id={focus_subject}"
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(
+        focused_subject_page.page().props["archive_pagination"]["page"],
+        json!(2)
+    );
+    assert!(
+        focused_subject_page.page().props["archive"]
+            .as_array()
+            .is_some_and(|rows| rows
+                .iter()
+                .any(|row| row["kind"] == json!("subject") && row["id"] == json!(focus_subject)))
+    );
+    let focus_chapter = archive_three_rows
+        .iter()
+        .find(|row| row["kind"] == json!("chapter"))
+        .and_then(|row| row["id"].as_i64())
+        .expect("archived lesson on page 3");
+    let focused_chapter_page = app
+        .get(format!(
+            "/admin/knowledge-vault/settings?section=archive&chapter_id={focus_chapter}"
+        ))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    assert_eq!(
+        focused_chapter_page.page().props["archive_pagination"]["page"],
+        json!(3)
+    );
+    assert!(
+        focused_chapter_page.page().props["archive"]
+            .as_array()
+            .is_some_and(|rows| rows
+                .iter()
+                .any(|row| row["kind"] == json!("chapter") && row["id"] == json!(focus_chapter)))
     );
     println!(
         "knowledge_management_journey settings queries: categories={categories_queries} subjects_full={subjects_full_queries} subjects_one={subjects_one_queries} chapters_full={chapters_full_queries} chapters_one={chapters_one_queries} archive_one={archive_one_queries} archive_two={archive_two_queries} archive_three={archive_three_queries}"

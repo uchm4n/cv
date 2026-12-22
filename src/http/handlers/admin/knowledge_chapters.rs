@@ -39,7 +39,9 @@ pub async fn store(
             serde_json::json!({
                 "archived": true,
                 "message": "This objective is archived. Restore it from Archive before generating it again.",
-                "restore_url": format!("/admin/knowledge-vault/settings?section=archive#chapter-{id}"),
+                "restore_url": format!(
+                    "/admin/knowledge-vault/settings?section=archive&chapter_id={id}#chapter-{id}"
+                ),
             }),
         ),
         ChapterResult::Busy => (

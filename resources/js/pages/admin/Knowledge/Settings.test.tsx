@@ -2,8 +2,10 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vite-plus/test';
 
 import ChapterEditor, { buildLessonPayload } from '@/components/admin/knowledge/ChapterEditor';
+import { withServerImpact, withServerRevision } from '@/components/admin/knowledge/formSync';
 import type {
     ChapterView,
+    KnowledgeConflict,
     SettingsArchiveRow,
     SettingsCategoryRow,
     SettingsChapterRow,
@@ -118,6 +120,61 @@ describe('Knowledge Settings', () => {
         expect(html).toContain('fresh matching');
     });
 
+    it('links subject conflicts to the owner action', () => {
+        const cases: { conflict: KnowledgeConflict; href: string; label: string }[] = [
+            {
+                conflict: {
+                    field: 'aliases',
+                    message: 'active alias is already used by Active Owner.',
+                    owner: { id: 12, name: 'Active Owner', state: 'accepted', action: 'edit' },
+                },
+                href: '/admin/knowledge-vault/settings?section=subjects&amp;topic_id=12',
+                label: 'Edit Active Owner',
+            },
+            {
+                conflict: {
+                    field: 'aliases',
+                    message: 'pending alias is reserved by Pending Claim.',
+                    owner: { id: 13, name: 'Pending Claim', state: 'pending', action: 'review' },
+                },
+                href: '/admin/knowledge-vault/suggestions?q=Pending%20Claim',
+                label: 'Review Pending Claim',
+            },
+            {
+                conflict: {
+                    field: 'name',
+                    message: 'Dismissed Claim belongs to the dismissed suggestion.',
+                    owner: { id: 14, name: 'Dismissed Claim', state: 'dismissed', action: 'reclaim' },
+                },
+                href: '/admin/knowledge-vault/settings?section=subjects&amp;q=Dismissed+Claim#subject-14',
+                label: 'Reclaim Dismissed Claim',
+            },
+            {
+                conflict: {
+                    field: 'aliases',
+                    message: 'archived alias is reserved by Archived Claim.',
+                    owner: { id: 15, name: 'Archived Claim', state: 'archived', action: 'restore' },
+                },
+                href: '/admin/knowledge-vault/settings?section=archive&amp;topic_id=15#subject-15',
+                label: 'Restore Archived Claim',
+            },
+        ];
+        for (const item of cases) {
+            const html = renderToStaticMarkup(
+                <SubjectEditor
+                    mode="create"
+                    subject={null}
+                    categories={[{ id: 7, name: 'Other' }]}
+                    revision={4}
+                    errors={{ [item.conflict.field]: item.conflict.message }}
+                    conflict={item.conflict}
+                />,
+            );
+            expect(html).toContain(`href="${item.href}"`);
+            expect(html).toContain(item.label);
+        }
+    });
+
     it('lists archived subjects and lessons with restore, impact and permanent deletion controls', () => {
         const rows: SettingsArchiveRow[] = [
             {
@@ -151,7 +208,7 @@ describe('Knowledge Settings', () => {
                 impact: { aliases: 0, links: 0, relations: 0, resources: 0, outlines: 0, lessons: 1 },
             },
         ];
-        const html = renderToStaticMarkup(<ArchiveSettings rows={rows} />);
+        const html = renderToStaticMarkup(<ArchiveSettings rows={rows} reindex={<ReindexSettings revision={4} />} />);
 
         expect(html).toContain('Restore');
         expect(html).toContain('Permanently delete');
@@ -160,6 +217,10 @@ describe('Knowledge Settings', () => {
         expect(html).toContain('4 links');
         expect(html).toContain('2 lessons');
         expect(html).toContain('Restore the parent subject first');
+        expect(html).toContain('id="subject-1"');
+        expect(html).toContain('id="chapter-9"');
+        expect(html).toContain('scroll-mt-6');
+        expect(html).toContain('Reindex saved jobs');
     });
 
     it('links Archive from Subjects and offers an archive control', () => {
@@ -178,10 +239,25 @@ describe('Knowledge Settings', () => {
         expect(html).toContain('Archive');
     });
 
-    it('remounts dismissed reclaim forms when the catalog revision changes', () => {
-        expect(reclaimFormKey(9, 4)).toBe('reclaim-9-4');
-        expect(reclaimFormKey(9, 5)).not.toBe(reclaimFormKey(9, 4));
-        expect(reclaimFormKey(10, 5)).not.toBe(reclaimFormKey(9, 5));
+    it('keys dismissed reclaim forms by row rather than catalog revision', () => {
+        expect(reclaimFormKey(9)).toBe('reclaim-9');
+        expect(reclaimFormKey(10)).not.toBe(reclaimFormKey(9));
+    });
+
+    it('syncs server revisions and purge impacts without dropping local form state', () => {
+        const draft = { revision: 4, name: 'Draft subject', aliases: 'AI\nML', keep_old_name: true };
+        const renewed = withServerRevision(draft, 5);
+        expect(renewed).toEqual({ ...draft, revision: 5 });
+        expect(renewed.name).toBe('Draft subject');
+        expect(withServerRevision(renewed, 5)).toBe(renewed);
+
+        const oldImpact = { aliases: 1, links: 2, relations: 0, resources: 1, outlines: 0, lessons: 1 };
+        const newImpact = { aliases: 1, links: 3, relations: 0, resources: 1, outlines: 0, lessons: 1 };
+        const purge = { revision: 4, confirmed: true, impact: oldImpact };
+        const synced = withServerImpact(purge, newImpact);
+        expect(synced).toEqual({ revision: 4, confirmed: true, impact: newImpact });
+        expect(synced.confirmed).toBe(true);
+        expect(withServerImpact(synced, newImpact)).toBe(synced);
     });
 
     it('offers local reindexing after catalog saves and shows paused progress', () => {
@@ -294,8 +370,8 @@ describe('Knowledge Settings', () => {
         expect(busy).toContain('Explain the lesson.');
         expect(busy).toContain('Code is too long.');
         expect(busy).toContain('The lesson changed. Refresh and try again.');
-        expect(busy).toContain('Reload the page');
         expect(busy).toContain('Your unsaved draft is kept');
+        expect(busy).toContain('latest revision is loaded');
         expect(busy).toContain('Saving…');
         expect(busy).toContain('disabled=""');
         expect(busy).toContain('Owning values');
@@ -434,7 +510,7 @@ describe('Knowledge Settings', () => {
         expect(html).toContain('Move');
         expect(html).toContain('href="/admin/knowledge-vault/topics/1#handbook"');
         expect(html).toContain('Retry generation');
-        expect(html).toContain('href="/admin/knowledge-vault/settings?section=archive#chapter-24"');
+        expect(html).toContain('href="/admin/knowledge-vault/settings?section=archive&amp;chapter_id=24#chapter-24"');
         expect(html).toContain('Restore');
         expect(html).toContain('Archive');
     });

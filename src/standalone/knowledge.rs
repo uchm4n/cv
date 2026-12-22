@@ -223,6 +223,7 @@ fn validate_vault(
                 require(topic.settings.is_none())?;
             }
             3 => {
+                require(topic.name == topic.name.trim() && topic.name.chars().count() <= 96)?;
                 require(category_names.contains(topic.category.as_str()))?;
                 let settings = topic.settings.as_ref().ok_or(StandaloneError::InvalidArchive)?;
                 if let Some(archived_at) = &settings.archived_at {
@@ -249,6 +250,9 @@ fn validate_vault(
         };
         let normalized = key(&alias.spelling);
         require(!normalized.is_empty() && alias.key == normalized)?;
+        if version == 3 {
+            require(alias.spelling == alias.spelling.trim() && alias.spelling.chars().count() <= 96)?;
+        }
         require(alias_keys.insert(alias.key.clone()))?;
         if alias.key == key(&topic.name) {
             canonical_aliases.insert(alias.topic_id);
@@ -397,6 +401,7 @@ fn validate_vault(
                 }
                 match (chapter.kind.as_str(), authorship) {
                     ("outline", ChapterAuthorship::Generated) => {
+                        require(chapter.archived_at.is_none())?;
                         require(chapter.title.is_none())?;
                         require_generated_attribution(&chapter.model, &chapter.generated_at)?;
                         require(chapter.edited_at.is_none())?;
@@ -961,21 +966,32 @@ pub fn import(
                 rows.collect::<Result<Vec<_>, _>>()
                     .map_err(|_| StandaloneError::RestoreFailed)?
             };
-            let categories_by_name: HashMap<String, i64> = {
+            let fallback_category_id: i64 = tx
+                .query_row(
+                    "SELECT fallback_category_id FROM knowledge_catalog_state WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|_| StandaloneError::RestoreFailed)?;
+            let categories_by_source: Vec<(i64, Option<String>)> = {
                 let mut stmt = tx
-                    .prepare("SELECT name, id FROM knowledge_categories")
+                    .prepare("SELECT id, source_label FROM knowledge_categories ORDER BY id")
                     .map_err(|_| StandaloneError::RestoreFailed)?;
                 let rows = stmt
                     .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
                     .map_err(|_| StandaloneError::RestoreFailed)?;
-                rows.collect::<Result<HashMap<_, _>, _>>()
+                rows.collect::<Result<Vec<_>, _>>()
                     .map_err(|_| StandaloneError::RestoreFailed)?
             };
-            let category_id = |name: &str| -> Result<i64, StandaloneError> {
-                categories_by_name
-                    .get(name)
-                    .copied()
-                    .ok_or(StandaloneError::InvalidArchive)
+            let category_id = |label: &str| -> Result<i64, StandaloneError> {
+                let normalized = key(label);
+                if normalized.is_empty() || normalized == "other" {
+                    return Ok(fallback_category_id);
+                }
+                Ok(categories_by_source
+                    .iter()
+                    .find(|(_, source_label)| source_label.as_deref().is_some_and(|source| key(source) == normalized))
+                    .map_or(fallback_category_id, |(id, _)| *id))
             };
             let mut topics_by_key: HashMap<String, CatalogTopic> = existing_topics
                 .into_iter()

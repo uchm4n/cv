@@ -1,6 +1,7 @@
 import { Link, useForm } from '@inertiajs/react';
 import { Loader2 } from 'lucide-react';
 import type { FormEvent } from 'react';
+import { useEffect } from 'react';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -8,6 +9,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/utils';
 import type { ChapterView, SettingsSubjectTarget } from '@/types';
 
+import { withServerRevision } from './formSync';
 import { chapterSourceLabel } from './types';
 
 const selectClass =
@@ -135,6 +137,16 @@ export function ChapterEditor({
             solution: chapter?.content.solution ?? '',
         },
     });
+    const chapterRevision = chapter?.revision;
+    useEffect(() => {
+        if (chapterRevision === undefined) {
+            return;
+        }
+        const next = withServerRevision(form.data, chapterRevision);
+        if (next !== form.data) {
+            form.setData(next);
+        }
+    }, [form, chapterRevision]);
     const errors = errorsOverride ?? (form.errors as Record<string, unknown>);
     const busy = processingOverride ?? form.processing;
     const editing = chapter !== null;
@@ -430,8 +442,8 @@ export function ChapterEditor({
                         >
                             <p>{revisionError}</p>
                             <p>
-                                Reload the page to see the latest saved version, then apply your changes again. Your
-                                unsaved draft is kept in this form.
+                                Your unsaved draft is kept in this form and the latest revision is loaded; review your
+                                changes against the saved version before saving again.
                             </p>
                         </div>
                     )}

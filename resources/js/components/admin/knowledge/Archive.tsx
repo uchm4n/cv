@@ -1,9 +1,12 @@
 import { Link, useForm } from '@inertiajs/react';
 import { Loader2 } from 'lucide-react';
-import type { FormEvent } from 'react';
+import type { FormEvent, ReactNode } from 'react';
+import { useEffect } from 'react';
 
 import { Button } from '@/components/ui/button';
 import type { ArchiveImpact, Pagination, SettingsArchiveRow } from '@/types';
+
+import { withServerImpact, withServerRevision } from './formSync';
 
 function messageFor(errors: unknown, field: string): string | null {
     if (typeof errors !== 'object' || errors === null) {
@@ -62,6 +65,12 @@ export function ArchiveButton({
     label?: string;
 }) {
     const form = useForm({ revision });
+    useEffect(() => {
+        const next = withServerRevision(form.data, revision);
+        if (next !== form.data) {
+            form.setData(next);
+        }
+    }, [form, revision]);
 
     function submit(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
@@ -86,6 +95,12 @@ export function ArchiveButton({
 
 function RestoreForm({ kind, id, revision }: { kind: 'subject' | 'chapter'; id: number; revision: number }) {
     const form = useForm({ revision });
+    useEffect(() => {
+        const next = withServerRevision(form.data, revision);
+        if (next !== form.data) {
+            form.setData(next);
+        }
+    }, [form, revision]);
 
     function submit(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
@@ -99,7 +114,7 @@ function RestoreForm({ kind, id, revision }: { kind: 'subject' | 'chapter'; id: 
 
     return (
         <form onSubmit={submit} className="space-y-2">
-            <input type="hidden" name="revision" value={revision} readOnly />
+            <input type="hidden" name="revision" value={form.data.revision} readOnly />
             <Button
                 type="submit"
                 variant="outline"
@@ -140,6 +155,13 @@ function PurgeForm({
             lessons: impact.lessons,
         },
     });
+    useEffect(() => {
+        const revisioned = withServerRevision(form.data, revision);
+        const next = withServerImpact(revisioned, impact);
+        if (next !== form.data) {
+            form.setData(next);
+        }
+    }, [form, revision, impact]);
 
     function submit(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
@@ -174,7 +196,7 @@ function PurgeForm({
             <FieldError message={confirmedError} id={`purge-${kind}-${id}-confirmed-error`} />
             <FieldError message={impactError} id={`purge-${kind}-${id}-impact-error`} />
             <FieldError message={revisionError} id={`purge-${kind}-${id}-revision-error`} />
-            <input type="hidden" name="revision" value={revision} readOnly />
+            <input type="hidden" name="revision" value={form.data.revision} readOnly />
             <Button type="submit" variant="outline" size="sm" disabled={form.processing}>
                 {form.processing && <Loader2 className="animate-spin" aria-hidden="true" />}
                 {form.processing ? 'Deleting…' : 'Permanently delete'}
@@ -214,9 +236,9 @@ export function ArchiveControls({
     }
     return (
         <div className="mt-3 space-y-3">
-            <RestoreForm key={`restore-${kind}-${id}-${revision}`} kind={kind} id={id} revision={revision} />
+            <RestoreForm key={`restore-${kind}-${id}`} kind={kind} id={id} revision={revision} />
             <PurgeForm
-                key={`purge-${kind}-${id}-${revision}`}
+                key={`purge-${kind}-${id}`}
                 kind={kind}
                 id={id}
                 name={name}
@@ -235,7 +257,15 @@ function archivePageHref(page: number): string {
     return `/admin/knowledge-vault/settings?${params.toString()}`;
 }
 
-export function ArchiveSettings({ rows, pagination }: { rows: SettingsArchiveRow[]; pagination?: Pagination }) {
+export function ArchiveSettings({
+    rows,
+    pagination,
+    reindex,
+}: {
+    rows: SettingsArchiveRow[];
+    pagination?: Pagination;
+    reindex?: ReactNode;
+}) {
     return (
         <section aria-labelledby="archive-heading" className="mt-6 space-y-6">
             <div>
@@ -248,14 +278,17 @@ export function ArchiveSettings({ rows, pagination }: { rows: SettingsArchiveRow
                 </p>
             </div>
 
+            {reindex}
+
             {rows.length === 0 ? (
                 <p className="text-sm leading-5 text-muted-foreground">Nothing is archived.</p>
             ) : (
                 <ul className="space-y-4">
                     {rows.map((row) => (
                         <li
-                            key={`archive-${row.kind}-${row.id}-${row.revision}`}
-                            className="rounded-lg border border-border bg-card/50 p-4"
+                            key={`archive-${row.kind}-${row.id}`}
+                            id={`${row.kind === 'subject' ? 'subject' : 'chapter'}-${row.id}`}
+                            className="scroll-mt-6 rounded-lg border border-border bg-card/50 p-4"
                         >
                             <div className="flex flex-wrap items-center gap-2">
                                 <h3 className="text-base leading-7 font-semibold">{row.name}</h3>

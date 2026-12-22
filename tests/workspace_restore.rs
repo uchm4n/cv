@@ -1589,6 +1589,54 @@ fn knowledge_v3_rejects_invalid_metadata() {
                 value["knowledge"]["chapters"][0]["authorship"] = serde_json::Value::Null;
             }),
         ),
+        (
+            "untrimmed topic name",
+            Box::new(|value| {
+                value["knowledge"]["topics"][0]["name"] = serde_json::json!(" Rust ");
+            }),
+        ),
+        (
+            "topic name too long",
+            Box::new(|value| {
+                let long = "a".repeat(97);
+                value["knowledge"]["topics"][1]["name"] = serde_json::json!(long);
+                value["knowledge"]["aliases"][2]["key"] = serde_json::json!(long);
+                value["knowledge"]["aliases"][2]["spelling"] = serde_json::json!(long);
+            }),
+        ),
+        (
+            "untrimmed alias spelling",
+            Box::new(|value| {
+                value["knowledge"]["aliases"][1]["spelling"] = serde_json::json!(" Rustlang ");
+            }),
+        ),
+        (
+            "alias spelling too long",
+            Box::new(|value| {
+                let long = "a".repeat(97);
+                value["knowledge"]["aliases"][1]["key"] = serde_json::json!(long);
+                value["knowledge"]["aliases"][1]["spelling"] = serde_json::json!(long);
+            }),
+        ),
+        (
+            "archived outline",
+            Box::new(|value| {
+                let chapter = value["knowledge"]["chapters"][0].as_object_mut().expect("chapter");
+                chapter.insert("kind".into(), serde_json::json!("outline"));
+                chapter.insert("objective".into(), serde_json::json!(""));
+                chapter.insert("objective_key".into(), serde_json::json!(""));
+                chapter.insert(
+                    "content".into(),
+                    serde_json::json!({ "kind": "outline", "objectives": ["Learn Posting"] }),
+                );
+                chapter.insert("authorship".into(), serde_json::json!("generated"));
+                chapter.insert("model".into(), serde_json::json!("model-a"));
+                chapter.insert("generated_at".into(), serde_json::json!("2026-01-07 00:00:00"));
+                chapter.insert("title".into(), serde_json::Value::Null);
+                chapter.insert("edited_at".into(), serde_json::Value::Null);
+                chapter.insert("archived_at".into(), serde_json::json!("2026-01-08 00:00:00"));
+            }),
+        ),
     ];
     for (label, mutate) in semantic {
         let mut value = valid_v3_value();
@@ -5009,6 +5057,197 @@ fn knowledge_v2_preserves_manual_other() -> Result<(), Box<dyn std::error::Error
     );
     assert_eq!(dest_owner_id(restored), fixture.owner_id);
     assert_eq!(foreign_key_errors(restored), 0);
+    Ok(())
+}
+
+#[test]
+fn knowledge_v2_restore_categories_follow_builtin_identity() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = dest_fixture();
+    let mut conn = dest_open(&fixture.paths.database);
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    let old_other_id: i64 = conn.query_row(
+        "SELECT fallback_category_id FROM knowledge_catalog_state WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let languages_id: i64 = conn.query_row(
+        "SELECT id FROM knowledge_categories WHERE source_label = 'Languages'",
+        [],
+        |row| row.get(0),
+    )?;
+    let fallback_id: i64 = conn.query_row(
+        "SELECT id FROM knowledge_categories WHERE source_label = 'Engineering practices'",
+        [],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "UPDATE knowledge_categories SET name = 'Programming', key = 'programming' WHERE id = ?1",
+        [languages_id],
+    )?;
+    conn.execute(
+        "UPDATE knowledge_categories SET name = 'General Operations', key = 'general operations' WHERE id = ?1",
+        [fallback_id],
+    )?;
+    conn.execute(
+        "UPDATE knowledge_catalog_state SET fallback_category_id = ?1 WHERE id = 1",
+        [fallback_id],
+    )?;
+    conn.execute(
+        "UPDATE knowledge_topics SET category_id = ?1 WHERE category_id = ?2",
+        rusqlite::params![fallback_id, old_other_id],
+    )?;
+    conn.execute("DELETE FROM knowledge_categories WHERE id = ?1", [old_other_id])?;
+    conn.execute(
+        "INSERT INTO knowledge_categories (name, key, source_label, created_at, updated_at) \
+         VALUES ('Other', 'other', NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [],
+    )?;
+    let custom_other_id = conn.last_insert_rowid();
+    for (label, key) in [
+        ("Databases", "databases"),
+        ("Infrastructure", "infrastructure"),
+        ("Frameworks and runtimes", "frameworks and runtimes"),
+    ] {
+        let id: i64 = conn.query_row(
+            "SELECT id FROM knowledge_categories WHERE source_label = ?1",
+            [label],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "UPDATE knowledge_topics SET category_id = ?1 WHERE category_id = ?2",
+            rusqlite::params![fallback_id, id],
+        )?;
+        conn.execute("DELETE FROM knowledge_categories WHERE id = ?1", [id])?;
+        if label != "Frameworks and runtimes" {
+            conn.execute(
+                "INSERT INTO knowledge_categories (name, key, source_label, created_at, updated_at) \
+                 VALUES (?1, ?2, NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+                rusqlite::params![label, key],
+            )?;
+        }
+    }
+    conn.execute(
+        "INSERT INTO knowledge_categories (name, key, source_label, created_at, updated_at) \
+         VALUES ('Languages', 'languages', NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [],
+    )?;
+    let custom_languages_id = conn.last_insert_rowid();
+    let custom_databases_id: i64 = conn.query_row(
+        "SELECT id FROM knowledge_categories WHERE name = 'Databases' AND source_label IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    let custom_infrastructure_id: i64 = conn.query_row(
+        "SELECT id FROM knowledge_categories WHERE name = 'Infrastructure' AND source_label IS NULL",
+        [],
+        |row| row.get(0),
+    )?;
+
+    let mut value = v2_value();
+    value["knowledge"]["extractions"] = serde_json::json!([]);
+    value["knowledge"]["links"] = serde_json::json!([]);
+    value["knowledge"]["chapters"] = serde_json::json!([]);
+    value["knowledge"]["relations"] = serde_json::json!([]);
+    let mut new_topics = Vec::new();
+    let mut new_aliases = Vec::new();
+    for (id, alias_id, name, category) in [
+        (3, 4, "V2 Analytics", "Languages"),
+        (4, 5, "V2 Postgres", "Databases"),
+        (5, 6, "V2 Docker", "Infrastructure"),
+        (6, 7, "V2 Teamwork", "Other"),
+        (7, 8, "V2 Web", "Frameworks and runtimes"),
+    ] {
+        let alias_key = key(name);
+        new_topics.push(serde_json::json!({
+            "id": id,
+            "name": name,
+            "category": category,
+            "status": "accepted"
+        }));
+        new_aliases.push(serde_json::json!({
+            "id": alias_id,
+            "topic_id": id,
+            "key": alias_key,
+            "spelling": name
+        }));
+    }
+    value["knowledge"]["topics"]
+        .as_array_mut()
+        .expect("topics")
+        .extend(new_topics);
+    value["knowledge"]["aliases"]
+        .as_array_mut()
+        .expect("aliases")
+        .extend(new_aliases);
+    let records: Records = serde_json::from_value(value)?;
+    assert!(knowledge::validate(&records, 2)?.is_some());
+    let vault = records.knowledge.as_ref().expect("vault");
+
+    let tx = conn.transaction()?;
+    knowledge::import(&tx, vault, &HashMap::new(), &HashMap::new(), 2)?;
+    tx.commit()?;
+
+    let category = |name: &str| -> Result<(String, i64, bool, bool), Box<dyn std::error::Error>> {
+        let row = conn.query_row(
+            "SELECT c.name, t.category_id, t.recognize_versions, t.professional \
+             FROM knowledge_topics t JOIN knowledge_categories c ON c.id = t.category_id \
+             WHERE t.name = ?1",
+            [name],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                    row.get::<_, i64>(3)? != 0,
+                ))
+            },
+        )?;
+        Ok(row)
+    };
+    assert_eq!(
+        category("Rust")?.0,
+        "Programming",
+        "renamed built-in keeps its identity"
+    );
+    let analytics = category("V2 Analytics")?;
+    assert_eq!((analytics.0.as_str(), analytics.1), ("Programming", languages_id));
+    assert_ne!(analytics.1, custom_languages_id);
+    assert!(analytics.2, "Languages migration defaults follow the original label");
+    let postgres = category("V2 Postgres")?;
+    assert_eq!((postgres.0.as_str(), postgres.1), ("General Operations", fallback_id));
+    assert_ne!(postgres.1, custom_databases_id);
+    assert!(postgres.2, "Databases migration defaults follow the original label");
+    let docker = category("V2 Docker")?;
+    assert_eq!((docker.0.as_str(), docker.1), ("General Operations", fallback_id));
+    assert_ne!(docker.1, custom_infrastructure_id);
+    assert!(docker.2, "Infrastructure migration defaults follow the original label");
+    let teamwork = category("V2 Teamwork")?;
+    assert_eq!((teamwork.0.as_str(), teamwork.1), ("General Operations", fallback_id));
+    assert_ne!(teamwork.1, custom_other_id);
+    assert!(!teamwork.2 && !teamwork.3);
+    let web = category("V2 Web")?;
+    assert_eq!((web.0.as_str(), web.1), ("General Operations", fallback_id));
+    assert!(web.2, "removed built-in label falls back to the current fallback");
+    for custom_id in [
+        custom_languages_id,
+        custom_databases_id,
+        custom_infrastructure_id,
+        custom_other_id,
+    ] {
+        let members: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM knowledge_topics WHERE category_id = ?1",
+            [custom_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(members, 0, "custom replacement category stays unused");
+    }
+    let fallback_name: String = conn.query_row(
+        "SELECT c.name FROM knowledge_catalog_state s \
+         JOIN knowledge_categories c ON c.id = s.fallback_category_id WHERE s.id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(fallback_name, "General Operations");
     Ok(())
 }
 

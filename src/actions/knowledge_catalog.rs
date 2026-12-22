@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use laravel::db::{self, values};
+use laravel::errors::Status;
 use laravel::time::Timestamp;
 use laravel::validation::InvalidInput;
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,23 @@ pub struct ReclaimInput {
     pub revision: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictOwner {
+    pub id: i64,
+    pub name: String,
+    pub state: String,
+    pub action: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, thiserror::Error, Status)]
+#[error("{message}")]
+#[status(422)]
+pub struct SpellingConflict {
+    pub field: String,
+    pub message: String,
+    pub owner: ConflictOwner,
+}
+
 #[derive(db::FromRow)]
 struct AliasRow {
     id: i64,
@@ -51,6 +69,7 @@ struct AliasRow {
 
 #[derive(db::FromRow)]
 struct OwnerRow {
+    id: i64,
     name: String,
     status: String,
     archived_at: Option<Timestamp>,
@@ -244,6 +263,7 @@ pub async fn save_subject(id: Option<i64>, input: SubjectInput) -> laravel::Resu
                     db::col("knowledge_topics.id").eq(db::col("knowledge_topic_aliases.topic_id")),
                 )
                 .select((
+                    "knowledge_topics.id",
                     "knowledge_topics.name",
                     "knowledge_topics.status",
                     "knowledge_topics.archived_at",
@@ -254,7 +274,12 @@ pub async fn save_subject(id: Option<i64>, input: SubjectInput) -> laravel::Resu
             }
             if let Some(owner) = query.first::<OwnerRow>().await? {
                 let field = if spelling_key == &new_key { "name" } else { "aliases" };
-                return Err(invalid(field, &conflict_message(spelling, &owner)));
+                let conflict = SpellingConflict {
+                    field: field.to_string(),
+                    message: conflict_message(spelling, &owner),
+                    owner: conflict_owner(&owner),
+                };
+                return Err(conflict.into());
             }
         }
 
@@ -451,6 +476,24 @@ fn validate_subject_name(name: &str) -> laravel::Result<()> {
         ));
     }
     Ok(())
+}
+
+fn conflict_owner(owner: &OwnerRow) -> ConflictOwner {
+    let (state, action) = if owner.archived_at.is_some() {
+        ("archived", "restore")
+    } else {
+        match owner.status.as_str() {
+            "pending" => ("pending", "review"),
+            "dismissed" => ("dismissed", "reclaim"),
+            _ => ("accepted", "edit"),
+        }
+    };
+    ConflictOwner {
+        id: owner.id,
+        name: owner.name.clone(),
+        state: state.to_string(),
+        action: action.to_string(),
+    }
 }
 
 fn conflict_message(spelling: &str, owner: &OwnerRow) -> String {
