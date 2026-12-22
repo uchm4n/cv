@@ -10357,6 +10357,400 @@ async fn knowledge_cleanup_stale_reviews(app: Application) -> laravel::Result<()
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
+async fn clear_state() -> laravel::Result<(usize, usize, usize)> {
+    let pending = pending_topic_count().await?;
+    let disputes = db::table("knowledge_topic_pipeline")
+        .filter(db::col("intent").eq("review"))
+        .filter(db::col("decision").is_null())
+        .count()
+        .await? as usize;
+    let references = db::table("knowledge_cleared_scans").count().await? as usize;
+    Ok((pending, disputes, references))
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn suggestions_snapshot(app: &Application, admin: &User) -> laravel::Result<String> {
+    let page = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    Ok(page.page().props["cleanup_snapshot"]
+        .as_str()
+        .expect("cleanup_snapshot prop")
+        .to_string())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_cleanup_clear_all(app: Application) -> laravel::Result<()> {
+    let http = client::fake();
+    let catalog = Catalog::load().await?;
+    let admin = User::factory().admin().create().await?;
+    let go_id = catalog.lookup("Go").unwrap().id;
+
+    app.freeze_second();
+
+    // Accepted Go evidence that a clear must leave untouched.
+    let evidence_job = job_with_company(Some("Acme"), Some("Backend Engineer"), Some("Go required."));
+    let (evidence_pipeline, _) =
+        indexed_job(&catalog, &evidence_job, "https://example.org/jobs/clear-all-evidence").await?;
+
+    // 26 pending subjects and 26 ambiguous Go matches, like the pagination fixture.
+    for index in 0..26 {
+        let description = format!("Tool {index:02} required.");
+        let job = job_with_company(Some("Acme"), Some("Platform Engineer"), Some(&description));
+        let observations = [Observation {
+            term: format!("Tool {index:02}"),
+            category: "Other".into(),
+            intent: Intent::Required,
+            evidence: description.clone(),
+        }];
+        let url = format!("https://example.org/jobs/clear-all-pending-{index}");
+        let (pipeline, scan) = evaluated_job(&job, &url).await?;
+        knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&observations), true).await?;
+    }
+    for index in 0..26 {
+        let job = job_with_company(Some("Acme"), Some("Backend Engineer"), Some("Go"));
+        let url = format!("https://example.org/jobs/clear-all-dispute-{index}");
+        indexed_job(&catalog, &job, &url).await?;
+    }
+
+    // Confirm from page two with a merge search; totals are search-independent.
+    let page = app
+        .get("/admin/knowledge-vault/suggestions?page=2&dispute_page=2&q=go")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    page.equals("pagination.total", 26)
+        .equals("dispute_pagination.total", 26);
+    let snapshot = suggestions_snapshot(&app, &admin).await?;
+
+    app.delete("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .json(json!({"confirmed": true, "snapshot": snapshot}))
+        .await
+        .assert_redirect()
+        .assert_session_has("status", "Suggestions cleared.");
+
+    let after = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    after.equals("pending_count", 0);
+    assert_eq!(db::table("knowledge_cleared_scans").count().await? as usize, 52);
+    assert!(
+        link(&evidence_pipeline, go_id).await?.is_some(),
+        "accepted Go evidence survives"
+    );
+
+    // A scan contributing to both sections holds one reference.
+    let shared_job = job_with_company(
+        Some("Initech"),
+        Some("Platform Engineer"),
+        Some("Go and OpenTofu are used."),
+    );
+    let shared_observation = [Observation {
+        term: "OpenTofu".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Preferred,
+        evidence: "OpenTofu are used".into(),
+    }];
+    let (shared_pipeline, shared_scan) =
+        evaluated_job(&shared_job, "https://example.org/jobs/clear-all-shared").await?;
+    knowledge_actions::replace(
+        &catalog,
+        &shared_pipeline,
+        &shared_scan,
+        &shared_job,
+        Some(&shared_observation),
+        true,
+    )
+    .await?;
+    let page = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    page.equals("pending_count", 2);
+    let snapshot = suggestions_snapshot(&app, &admin).await?;
+    app.delete("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .json(json!({"confirmed": true, "snapshot": snapshot}))
+        .await
+        .assert_redirect();
+    let shared_references: i64 =
+        db::query!("SELECT COUNT(*) FROM knowledge_cleared_scans WHERE scan_id = {shared_scan.id}")
+            .scalar()
+            .await?
+            .unwrap_or_default();
+    assert_eq!(shared_references, 1);
+
+    // Reindex and rescore before 72 hours must not revive cleared subjects.
+    let revision = archive_catalog_revision().await?;
+    knowledge_actions::start_reindex(revision).await?;
+    let (run_id, _, _, _, _) = reindex_state().await?;
+    finish_reindex_run(run_id).await?;
+    for pipeline_id in [shared_pipeline.id] {
+        db::table("scans")
+            .filter(db::col("pipeline_id").eq(pipeline_id))
+            .update(laravel::db::values! { evaluated_at: laravel::now().plus(1.hours()).timestamp() })
+            .await?;
+    }
+    knowledge_actions::start_reindex(revision).await?;
+    let (run_id, _, _, _, _) = reindex_state().await?;
+    finish_reindex_run(run_id).await?;
+    assert_eq!(pending_topic_count().await?, 0);
+
+    // A genuinely new scan can rediscover the same spelling immediately.
+    let rediscovery_job = job_with_company(
+        Some("Cedar"),
+        Some("Platform Engineer"),
+        Some("Experience with OpenTofu is a plus."),
+    );
+    let rediscovery_observation = [Observation {
+        term: "OpenTofu".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Preferred,
+        evidence: "Experience with OpenTofu is a plus.".into(),
+    }];
+    let (rediscovery_pipeline, rediscovery_scan) =
+        evaluated_job(&rediscovery_job, "https://example.org/jobs/clear-all-rediscovery").await?;
+    knowledge_actions::replace(
+        &catalog,
+        &rediscovery_pipeline,
+        &rediscovery_scan,
+        &rediscovery_job,
+        Some(&rediscovery_observation),
+        true,
+    )
+    .await?;
+    assert!(pending_topic_count().await? > 0);
+
+    // After 72 hours the sweep removes every reference without revival.
+    app.travel(259_201.seconds());
+    knowledge_cleanup::prune_expired().await?;
+    assert_eq!(db::table("knowledge_cleared_scans").count().await? as usize, 0);
+    assert_eq!(pending_topic_count().await?, 0);
+
+    http.assert_sent_count(0);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_cleanup_changed_snapshot(app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let admin = User::factory().admin().create().await?;
+    let go_id = catalog.lookup("Go").unwrap().id;
+
+    app.freeze_second();
+
+    // 1. Exchange one subject for another with equal totals.
+    let (swap_a, _, _) = suggest_pending(&catalog, "SwapA", "Acme", "https://example.org/jobs/changed-swap-a").await?;
+    let (_swap_b, _, _) = suggest_pending(&catalog, "SwapB", "Acme", "https://example.org/jobs/changed-swap-b").await?;
+    let snapshot = suggestions_snapshot(&app, &admin).await?;
+    swap_a.delete().await?;
+    suggest_pending(&catalog, "SwapC", "Acme", "https://example.org/jobs/changed-swap-c").await?;
+    let before = clear_state().await?;
+    app.delete("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .json(json!({"confirmed": true, "snapshot": snapshot}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["snapshot"]);
+    assert_eq!(clear_state().await?, before);
+
+    // 2. Renew a subject: a second scan changes the token.
+    let (_renewed, _, _) = suggest_pending(
+        &catalog,
+        "RenewTool",
+        "Acme",
+        "https://example.org/jobs/changed-renew-old",
+    )
+    .await?;
+    let snapshot = suggestions_snapshot(&app, &admin).await?;
+    suggest_pending(
+        &catalog,
+        "RenewTool",
+        "Cedar",
+        "https://example.org/jobs/changed-renew-new",
+    )
+    .await?;
+    let before = clear_state().await?;
+    app.delete("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .json(json!({"confirmed": true, "snapshot": snapshot}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["snapshot"]);
+    assert_eq!(clear_state().await?, before);
+
+    // 3. Review from a second tab resolves the match.
+    let go_job = job_with_company(Some("Acme"), Some("Backend Engineer"), Some("Go"));
+    let (go_pipeline, go_scan) = evaluated_job(&go_job, "https://example.org/jobs/changed-go").await?;
+    knowledge_actions::replace(&catalog, &go_pipeline, &go_scan, &go_job, Some(&[]), true).await?;
+    let go_extraction = extraction_for(go_pipeline.id).await?.unwrap();
+    let snapshot = suggestions_snapshot(&app, &admin).await?;
+    knowledge_actions::resolve(
+        go_id,
+        go_pipeline.id,
+        go_extraction.id,
+        knowledge_actions::Decision::Preferred,
+    )
+    .await?;
+    let before = clear_state().await?;
+    app.delete("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .json(json!({"confirmed": true, "snapshot": snapshot}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["snapshot"]);
+    assert_eq!(clear_state().await?, before);
+
+    // 4. Expire a match: the clock moves past its deadline.
+    let expire_go_job = job_with_company(Some("Globex"), Some("Backend Engineer"), Some("Go"));
+    let (expire_pipeline, expire_scan) =
+        evaluated_job(&expire_go_job, "https://example.org/jobs/changed-go-expire").await?;
+    knowledge_actions::replace(
+        &catalog,
+        &expire_pipeline,
+        &expire_scan,
+        &expire_go_job,
+        Some(&[]),
+        true,
+    )
+    .await?;
+    let snapshot = suggestions_snapshot(&app, &admin).await?;
+    app.travel(259_201.seconds());
+    let before = clear_state().await?;
+    app.delete("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .json(json!({"confirmed": true, "snapshot": snapshot}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["snapshot"]);
+    assert_eq!(clear_state().await?, before);
+
+    // 5. Force a delete failure after reference insertion: everything rolls back.
+    let (_rollback, _, _) = suggest_pending(
+        &catalog,
+        "RollbackTool",
+        "Acme",
+        "https://example.org/jobs/changed-rollback",
+    )
+    .await?;
+    let snapshot = suggestions_snapshot(&app, &admin).await?;
+    let before = clear_state().await?;
+    db::query!(
+        "CREATE TRIGGER fail_clear_delete BEFORE DELETE ON knowledge_topics \
+         BEGIN SELECT RAISE(ABORT, 'delete failed'); END"
+    )
+    .statement()
+    .await?;
+    assert!(knowledge_cleanup::clear_all(&snapshot).await.is_err());
+    db::query!("DROP TRIGGER fail_clear_delete").statement().await?;
+    assert_eq!(clear_state().await?, before);
+
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_clear_all_access(app: Application) -> laravel::Result<()> {
+    let http = client::fake();
+    let catalog = Catalog::load().await?;
+    let admin = User::factory().admin().create().await?;
+    let member = User::factory().create().await?;
+
+    let (clear_tool, _, _) = suggest_pending(
+        &catalog,
+        "ClearAccessTool",
+        "Acme",
+        "https://example.org/jobs/access-clear",
+    )
+    .await?;
+    let clear_go_job = job_with_company(Some("Acme"), Some("Backend Engineer"), Some("Go"));
+    let (clear_go_pipeline, clear_go_scan) =
+        evaluated_job(&clear_go_job, "https://example.org/jobs/access-clear-go").await?;
+    knowledge_actions::replace(
+        &catalog,
+        &clear_go_pipeline,
+        &clear_go_scan,
+        &clear_go_job,
+        Some(&[]),
+        true,
+    )
+    .await?;
+    let clear_snapshot = suggestions_snapshot(&app, &admin).await?;
+    let clear_url = "/admin/knowledge-vault/suggestions";
+
+    app.delete(clear_url)
+        .form([("confirmed", "true"), ("snapshot", clear_snapshot.as_str())])
+        .await
+        .assert_redirect_to("/admin/login");
+    app.delete(clear_url)
+        .acting_as(&member)
+        .json(json!({"confirmed": true, "snapshot": clear_snapshot}))
+        .await
+        .assert_status(404);
+    disabled_knowledge_app()
+        .delete(clear_url)
+        .acting_as(&admin)
+        .json(json!({"confirmed": true, "snapshot": clear_snapshot}))
+        .await
+        .assert_status(404);
+
+    app.delete(clear_url)
+        .acting_as(&admin)
+        .json(json!({"snapshot": clear_snapshot}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["confirmed"]);
+    app.delete(clear_url)
+        .acting_as(&admin)
+        .json(json!({"confirmed": false, "snapshot": clear_snapshot}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["confirmed"]);
+    app.delete(clear_url)
+        .acting_as(&admin)
+        .json(json!({"confirmed": true, "snapshot": "not-hex"}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["snapshot"]);
+    app.delete(clear_url)
+        .acting_as(&admin)
+        .json(json!({"confirmed": true, "snapshot": clear_snapshot, "unexpected": true}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["unexpected"]);
+
+    app.delete(clear_url)
+        .acting_as(&admin)
+        .json(json!({"confirmed": true, "snapshot": clear_snapshot}))
+        .await
+        .assert_redirect()
+        .assert_session_has("status", "Suggestions cleared.");
+    assert!(KnowledgeTopic::find(clear_tool.id).await?.is_none());
+
+    app.delete(clear_url)
+        .acting_as(&admin)
+        .json(json!({"confirmed": true, "snapshot": clear_snapshot}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["snapshot"]);
+
+    http.assert_sent_count(0);
+    Ok(())
+}
+
 struct ChapterDatabase {
     _dir: tempfile::TempDir,
     url: String,

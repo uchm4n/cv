@@ -891,6 +891,16 @@ fn index_retry_error() -> laravel::Error {
     )
 }
 
+/// Whether a scan was cleared early and must not repopulate either suggestion
+/// list until its original retention deadline elapses. SQLite-only, matching
+/// the `knowledge_cleared_scans` table.
+async fn scan_cleared(scan_id: i64) -> laravel::Result<bool> {
+    db::table("knowledge_cleared_scans")
+        .filter(db::col("scan_id").eq(scan_id))
+        .exists()
+        .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn write_replacement(
     expected_revision: i64,
@@ -927,10 +937,15 @@ async fn write_replacement(
         if current.scan.as_ref().map(|current| current.id) != Some(scan_id) {
             return Err(invalid_state("scan is not current for pipeline"));
         }
-        let allow_suggestions = current.scan.as_ref().is_some_and(|scan| {
-            scan.created_at.as_second() + crate::support::knowledge::RETENTION_SECONDS
-                > laravel::now().timestamp().as_second()
-        });
+        let allow_suggestions = match current.scan.as_ref() {
+            Some(scan)
+                if scan.created_at.as_second() + crate::support::knowledge::RETENTION_SECONDS
+                    > laravel::now().timestamp().as_second() =>
+            {
+                !scan_cleared(scan.id).await?
+            }
+            _ => false,
+        };
         let saved = match &current.payload {
             None | Some(serde_json::Value::Null) => empty_job(),
             Some(value) => serde_json::from_value::<JobPayload>(value.clone())

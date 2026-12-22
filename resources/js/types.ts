@@ -697,6 +697,7 @@ export interface SuggestionsPage {
     dispute_pagination: Pagination;
     server_now: number;
     next_expiry: number | null;
+    cleanup_snapshot: string;
 }
 
 export interface SettingsCategoryRow {

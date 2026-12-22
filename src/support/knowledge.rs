@@ -11,6 +11,7 @@ use crate::config::services::Ai;
 use crate::http::handlers::admin::requests::knowledge::{KnowledgeQuery, KnowledgeScope};
 use crate::models::{ChapterAuthorship, ChapterKind, KnowledgeCategory, Passage};
 use crate::services::ai::AiClient;
+use crate::services::job_scan::mapping::body_hash;
 use crate::services::knowledge::handbook::{self, Content};
 use crate::services::knowledge::{EXTRACTION_CONTRACT, Field, key};
 
@@ -249,6 +250,7 @@ pub struct SuggestionsPage {
     pub dispute_pagination: Pagination,
     pub server_now: i64,
     pub next_expiry: Option<i64>,
+    pub cleanup_snapshot: String,
 }
 
 pub(crate) struct NormalizedFilters {
@@ -333,6 +335,7 @@ struct SourceLinkRow {
     topic_category: String,
     pipeline_id: i64,
     extraction_id: i64,
+    scan_id: i64,
     passages: db::Json<Vec<serde_json::Value>>,
     effective_intent: String,
     company: Option<String>,
@@ -614,6 +617,9 @@ fn eligible_links(filters: &NormalizedFilters, topic_id: Option<i64>) -> db::Bui
 }
 
 pub(crate) fn review_links() -> db::Builder {
+    let cleared = db::table("knowledge_cleared_scans")
+        .select(["scan_id"])
+        .filter(db::col("knowledge_cleared_scans.scan_id").eq(db::col("scans.id")));
     let pending = db::col("knowledge_topics.status").eq("pending")
         & db::col("knowledge_topic_pipeline.decision").is_null()
         & db::raw!(
@@ -622,12 +628,54 @@ pub(crate) fn review_links() -> db::Builder {
     let accepted = db::col("knowledge_topics.status").eq("accepted")
         & db::col("knowledge_topic_pipeline.decision").is_null()
         & db::col("knowledge_topic_pipeline.intent").eq("review");
-    live_links().filter(pending | accepted)
+    live_links().filter(!db::exists(cleared)).filter(pending | accepted)
 }
 
 pub(crate) fn active_review_links(now: i64) -> db::Builder {
     let cutoff = now - RETENTION_SECONDS;
     review_links().filter(db::raw!("unixepoch(scans.created_at, 'auto') > {cutoff}"))
+}
+
+/// A narrow projection of every active review link, used to recompute the
+/// Clear All change detector inside the write transaction. The tuple is the
+/// same `(status, topic_id, pipeline_id, extraction_id, scan_id, deadline)`
+/// shape the page derives its snapshot from, independent of pagination,
+/// search and the moving clock.
+#[derive(db::FromRow)]
+pub(crate) struct ReviewIdentityRow {
+    pub(crate) status: String,
+    pub(crate) topic_id: i64,
+    pub(crate) pipeline_id: i64,
+    pub(crate) extraction_id: i64,
+    pub(crate) scan_id: i64,
+    pub(crate) scan_created_at: i64,
+}
+
+pub(crate) async fn review_identities(now: i64) -> laravel::Result<Vec<ReviewIdentityRow>> {
+    active_review_links(now)
+        .select((
+            "knowledge_topics.status",
+            "knowledge_topic_pipeline.topic_id",
+            "knowledge_topic_pipeline.pipeline_id",
+            "knowledge_topic_pipeline.extraction_id",
+            "scans.id as scan_id",
+            db::raw!("unixepoch(scans.created_at, 'auto')").alias("scan_created_at"),
+        ))
+        .get()
+        .await
+}
+
+/// Hash the sorted, serialized review tuples with the shared body hash. The
+/// set must be identical to the one the page snapshot was derived from.
+pub(crate) fn cleanup_snapshot_hash(tuples: impl IntoIterator<Item = (String, i64, i64, i64, i64, i64)>) -> String {
+    let mut serialized: Vec<String> = tuples
+        .into_iter()
+        .map(|(status, topic_id, pipeline_id, extraction_id, scan_id, deadline)| {
+            format!("{status}:{topic_id}:{pipeline_id}:{extraction_id}:{scan_id}:{deadline}")
+        })
+        .collect();
+    serialized.sort_unstable();
+    body_hash(&serialized.join("\n"))
 }
 
 fn review_source_links(now: i64) -> db::Builder {
@@ -637,6 +685,7 @@ fn review_source_links(now: i64) -> db::Builder {
         "knowledge_categories.name as topic_category".into(),
         "knowledge_topic_pipeline.pipeline_id".into(),
         "knowledge_topic_pipeline.extraction_id".into(),
+        "scans.id as scan_id".into(),
         "knowledge_topic_pipeline.passages".into(),
         db::raw!("coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent)")
             .alias("effective_intent"),
@@ -1338,6 +1387,31 @@ pub async fn suggestions(query: &KnowledgeQuery) -> laravel::Result<SuggestionsP
         next_expiry = Some(next_expiry.map_or(deadline, |current| current.min(deadline)));
     }
 
+    let cleanup_snapshot = cleanup_snapshot_hash(
+        pending_rows
+            .iter()
+            .map(|row| {
+                (
+                    "pending".to_string(),
+                    row.topic_id,
+                    row.pipeline_id,
+                    row.extraction_id,
+                    row.scan_id,
+                    row.scan_created_at + RETENTION_SECONDS,
+                )
+            })
+            .chain(dispute_rows.iter().map(|row| {
+                (
+                    "accepted".to_string(),
+                    row.topic_id,
+                    row.pipeline_id,
+                    row.extraction_id,
+                    row.scan_id,
+                    row.scan_created_at + RETENTION_SECONDS,
+                )
+            })),
+    );
+
     let pending_topics: HashMap<i64, (String, String)> = pending_rows
         .iter()
         .map(|row| (row.topic_id, (row.topic_name.clone(), row.topic_category.clone())))
@@ -1467,5 +1541,6 @@ pub async fn suggestions(query: &KnowledgeQuery) -> laravel::Result<SuggestionsP
         dispute_pagination: pagination(dispute_page, disputes_total),
         server_now,
         next_expiry,
+        cleanup_snapshot,
     })
 }

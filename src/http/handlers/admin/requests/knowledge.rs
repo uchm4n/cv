@@ -188,6 +188,16 @@ pub struct UpdateSuggestion {
 
 #[laravel::input]
 #[validate(authenticated)]
+#[serde(deny_unknown_fields)]
+pub struct ClearSuggestions {
+    #[validate(accepted)]
+    pub confirmed: bool,
+    #[validate(required, regex(r"\A[0-9a-f]{16}\z"))]
+    pub snapshot: String,
+}
+
+#[laravel::input]
+#[validate(authenticated)]
 pub struct UpdateTopic {
     #[validate(required)]
     pub category: String,

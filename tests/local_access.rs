@@ -1245,6 +1245,13 @@ async fn knowledge_review_locked_workspace(app: Application) -> laravel::Result<
         local_lesson_before.content.as_ref().map(|content| content.0.clone())
     );
 
+    app.delete("/admin/knowledge-vault/suggestions")
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&entered)
+        .json(json!({"confirmed": true, "snapshot": "0123456789abcdef"}))
+        .await
+        .assert_status(403);
+
     let epoch = current_epoch().await + 1;
     db::query!("UPDATE local_workspaces SET session_epoch = {epoch} WHERE id = 1")
         .update()
@@ -1461,6 +1468,13 @@ async fn knowledge_review_locked_workspace(app: Application) -> laravel::Result<
         locked_lesson.content.as_ref().map(|content| content.0.clone()),
         local_lesson_before.content.as_ref().map(|content| content.0.clone())
     );
+
+    app.delete("/admin/knowledge-vault/suggestions")
+        .header("origin", ORIGIN)
+        .with_cookies_from(&entered)
+        .form([("confirmed", "true"), ("snapshot", "0123456789abcdef")])
+        .await
+        .assert_redirect_to("/admin/login");
 
     app.patch(format!("/admin/knowledge-vault/suggestions/{}", suggestion.id))
         .header("origin", ORIGIN)
