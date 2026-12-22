@@ -32,7 +32,9 @@ Local deviations from the published 0.6.20 sources:
 4. **Structured HTTP errors** — `Error::ApiError` carries optional
    `retry_after_seconds`, and `send_and_stream` reads non-200 SSE response
    bodies (preserving status, provider body, and `Retry-After`) instead of
-   reducing them to an error string.
+   reducing them to an error string. The non-streaming HTTP client logs only
+   the status and attempt number on an HTTP failure because error bodies can
+   contain private prompt data.
 
 5. **Preserve parallel tool-call responses and reasoning** — the core stream
    loop records a response's assistant tool calls before executing any tools,

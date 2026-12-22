@@ -260,17 +260,8 @@ where
             continue;
         }
 
-        // Non-retryable error or exhausted retries
-        if retry_count >= config.max_retries {
-            log::error!(
-                "Request failed after {} retries with status {}: {}",
-                retry_count + 1,
-                status,
-                resp_text
-            );
-        } else {
-            log::error!("Request failed with non-retryable status {status}: {resp_text}");
-        }
+        // Provider errors may echo private prompt data.
+        log::error!("Request failed with status {status} on attempt {}", retry_count + 1);
 
         return Err(Error::ApiError {
             status_code: Some(status),
