@@ -428,6 +428,11 @@ async fn accept_topic(topic_id: i64, category: Option<&str>) -> laravel::Result<
         TopicStatus::Accepted => Ok(()),
         TopicStatus::Dismissed => Err(stale_review()),
         TopicStatus::Pending => {
+            let cutoff = laravel::now().timestamp().as_second() - crate::support::knowledge::RETENTION_SECONDS;
+            if crate::actions::knowledge_cleanup::pending_subject_expired(topic_id, cutoff).await? {
+                return Err(stale_review());
+            }
+            crate::actions::knowledge_cleanup::prune_pending_links(topic_id, cutoff).await?;
             let category_id = match category {
                 Some(name) => category_id_for_name(name)
                     .await?
@@ -475,6 +480,10 @@ async fn dismiss_topic(topic_id: i64) -> laravel::Result<()> {
             Ok(())
         }
         TopicStatus::Pending => {
+            let cutoff = laravel::now().timestamp().as_second() - crate::support::knowledge::RETENTION_SECONDS;
+            if crate::actions::knowledge_cleanup::pending_subject_expired(topic_id, cutoff).await? {
+                return Err(stale_review());
+            }
             let updated = db::table("knowledge_topics")
                 .filter(db::col("id").eq(topic_id))
                 .filter(db::col("status").eq("pending"))
@@ -534,6 +543,14 @@ pub(crate) async fn merge_topic_rows(topic_id: i64, target_id: i64, source_statu
     };
     if target.status != TopicStatus::Accepted || target.archived_at.is_some() {
         return Err(stale_review());
+    }
+
+    if source_status == TopicStatus::Pending {
+        let cutoff = laravel::now().timestamp().as_second() - crate::support::knowledge::RETENTION_SECONDS;
+        if crate::actions::knowledge_cleanup::pending_subject_expired(topic_id, cutoff).await? {
+            return Err(stale_review());
+        }
+        crate::actions::knowledge_cleanup::prune_pending_links(topic_id, cutoff).await?;
     }
 
     let claimed = db::table("knowledge_topics")
@@ -646,6 +663,15 @@ pub async fn resolve(topic_id: i64, pipeline_id: i64, extraction_id: i64, decisi
             return Err(stale_review());
         };
         if topic.status != TopicStatus::Accepted || topic.archived_at.is_some() {
+            return Err(stale_review());
+        }
+        let cutoff = laravel::now().timestamp().as_second() - crate::support::knowledge::RETENTION_SECONDS;
+        let expired: Option<i64> = db::query!(
+            "SELECT 1 FROM scans WHERE id = {extraction.scan_id} AND unixepoch(created_at, 'auto') <= {cutoff}"
+        )
+        .scalar()
+        .await?;
+        if expired.is_some() {
             return Err(stale_review());
         }
         let updated = db::table("knowledge_topic_pipeline")

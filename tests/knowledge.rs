@@ -1,5 +1,7 @@
 use app::actions::knowledge as knowledge_actions;
 #[cfg(not(feature = "standalone"))]
+use app::actions::knowledge_cleanup;
+#[cfg(not(feature = "standalone"))]
 use app::models::{ChapterKind, ChapterState, KnowledgeChapter, User};
 use app::models::{
     Confidence, Cv, Decision, Evaluation, Finding, Importance, Intent, JobPayload, KnowledgeCategory,
@@ -7275,7 +7277,7 @@ async fn knowledge_review_decisions_persist(app: Application) -> laravel::Result
     .from("/admin/knowledge-vault/suggestions")
     .form([("extraction_id", stale_extraction.as_str()), ("decision", "required")])
     .await
-    .assert_redirect_back_with_errors(&["decision"]);
+    .assert_redirect_back_with_errors(&["extraction_id"]);
     assert_eq!(link(&pipeline_c, go_id).await?.unwrap().join.decision, None);
 
     let changed_job_a = knowledge_job(Some("Platform Engineer"), Some("Go required."));
@@ -9936,6 +9938,420 @@ async fn knowledge_cleanup_replay(app: Application) -> laravel::Result<()> {
             .is_some()
     );
     assert!(pending_topic_count().await? > 0);
+
+    http.assert_sent_count(0);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+async fn suggest_pending(
+    catalog: &Catalog,
+    term: &str,
+    company: &str,
+    url: &str,
+) -> laravel::Result<(KnowledgeTopic, Pipeline, Scan)> {
+    let description = format!("Experience with {term} is a plus.");
+    let job = job_with_company(Some(company), Some("Platform Engineer"), Some(&description));
+    let observation = [Observation {
+        term: term.to_string(),
+        category: "Infrastructure".into(),
+        intent: Intent::Preferred,
+        evidence: description,
+    }];
+    let (pipeline, scan) = evaluated_job(&job, url).await?;
+    knowledge_actions::replace(catalog, &pipeline, &scan, &job, Some(&observation), true).await?;
+    let topic = KnowledgeTopic::first_where(KnowledgeTopic::name.eq(term))
+        .await?
+        .expect("pending subject");
+    Ok((topic, pipeline, scan))
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_cleanup_sweep(app: Application) -> laravel::Result<()> {
+    let http = client::fake();
+    let catalog = Catalog::load().await?;
+    let go_id = catalog.lookup("Go").unwrap().id;
+
+    app.freeze_second();
+
+    // Pre-upgrade backlog: an old pending subject, an old pending orphan, and a
+    // pending subject that later gains fresh evidence. Also an unresolved Go
+    // review, ordinary Go evidence, an explicit exclusion, an archived subject,
+    // a dismissed subject and a chapter-protected pending subject.
+    let (old_tool, _old_pipeline, _) = suggest_pending(
+        &catalog,
+        "OldTool",
+        "Acme",
+        "https://example.org/jobs/cleanup-sweep-old",
+    )
+    .await?;
+    let (renewed, _renew_old_pipeline, _) = suggest_pending(
+        &catalog,
+        "RenewTool",
+        "Acme",
+        "https://example.org/jobs/cleanup-sweep-renew-old",
+    )
+    .await?;
+    let old_orphan = create!(KnowledgeTopic {
+        name: "OldOrphan",
+        category_id: category_id("Other").await,
+        status: TopicStatus::Pending,
+    })
+    .await?;
+
+    let chapter_guarded = suggest_pending(
+        &catalog,
+        "ChapterTool",
+        "Acme",
+        "https://example.org/jobs/cleanup-sweep-chapter",
+    )
+    .await?
+    .0;
+    create!(KnowledgeChapter {
+        topic_id: chapter_guarded.id,
+        kind: ChapterKind::Lesson,
+        objective: "Guard objective",
+        objective_key: "guard objective",
+        state: ChapterState::Failed,
+        attempt: 1,
+        started_at: None,
+        content: None,
+        model: None,
+        generated_at: None,
+        title: Some("Guard objective"),
+        edited_at: None,
+        archived_at: None,
+    })
+    .await?;
+
+    let go_job = job_with_company(Some("Acme"), Some("Backend Engineer"), Some("Go"));
+    let (old_go_pipeline, old_go_scan) = evaluated_job(&go_job, "https://example.org/jobs/cleanup-sweep-go").await?;
+    knowledge_actions::replace(&catalog, &old_go_pipeline, &old_go_scan, &go_job, Some(&[]), true).await?;
+
+    let go_evidence_job = job_with_company(Some("Acme"), Some("Backend Engineer"), Some("Go required."));
+    let (go_evidence_pipeline, go_evidence_scan) =
+        evaluated_job(&go_evidence_job, "https://example.org/jobs/cleanup-sweep-go-evidence").await?;
+    knowledge_actions::replace(
+        &catalog,
+        &go_evidence_pipeline,
+        &go_evidence_scan,
+        &go_evidence_job,
+        Some(&[]),
+        true,
+    )
+    .await?;
+
+    let excluded_go_job = job_with_company(Some("Globex"), Some("Backend Engineer"), Some("Go"));
+    let (excluded_go_pipeline, excluded_go_scan) =
+        evaluated_job(&excluded_go_job, "https://example.org/jobs/cleanup-sweep-go-excluded").await?;
+    knowledge_actions::replace(
+        &catalog,
+        &excluded_go_pipeline,
+        &excluded_go_scan,
+        &excluded_go_job,
+        Some(&[]),
+        true,
+    )
+    .await?;
+    let excluded_extraction = extraction_for(excluded_go_pipeline.id).await?.unwrap();
+    knowledge_actions::resolve(
+        go_id,
+        excluded_go_pipeline.id,
+        excluded_extraction.id,
+        knowledge_actions::Decision::Excluded,
+    )
+    .await?;
+
+    let archived = create!(KnowledgeTopic {
+        name: "ArchivedCleanup",
+        category_id: category_id("Other").await,
+        status: TopicStatus::Accepted,
+        archived_at: Some(laravel::now()),
+    })
+    .await?;
+    let dismissed = create!(KnowledgeTopic {
+        name: "DismissedCleanup",
+        category_id: category_id("Other").await,
+        status: TopicStatus::Dismissed,
+    })
+    .await?;
+    create!(KnowledgeTopicAlias {
+        key: key("dismissed cleanup"),
+        topic_id: dismissed.id,
+        spelling: "DismissedCleanup",
+    })
+    .await?;
+
+    // A later scan renews `RenewTool` and a recent orphan is still young.
+    app.travel(48.hours());
+    suggest_pending(
+        &catalog,
+        "RenewTool",
+        "Cedar",
+        "https://example.org/jobs/cleanup-sweep-renew-new",
+    )
+    .await?;
+    let recent_orphan = create!(KnowledgeTopic {
+        name: "RecentOrphan",
+        category_id: category_id("Other").await,
+        status: TopicStatus::Pending,
+    })
+    .await?;
+    assert_eq!(topic_link_count(renewed.id).await?, 2);
+
+    // Reach exactly 72 hours past the original scans and sweep.
+    app.travel(24.hours());
+    let extraction_ids_before: Vec<i64> = db::table("knowledge_extractions")
+        .select(["id"])
+        .order_by(db::col("id").asc())
+        .pluck(db::col("id"))
+        .await?;
+    let revision = archive_catalog_revision().await?;
+    knowledge_actions::start_reindex(revision).await?;
+    knowledge_cleanup::prune_expired().await?;
+
+    // The expired subject and the old orphan are gone; the renewed subject keeps
+    // only its recent link; the recent orphan and protected rows survive.
+    assert!(KnowledgeTopic::find(old_tool.id).await?.is_none());
+    assert!(KnowledgeTopic::find(old_orphan.id).await?.is_none());
+    assert_eq!(topic_link_count(renewed.id).await?, 1);
+    assert!(KnowledgeTopic::find(recent_orphan.id).await?.is_some());
+    assert!(KnowledgeTopic::find(chapter_guarded.id).await?.is_some());
+    assert!(KnowledgeTopic::find(archived.id).await?.is_some());
+    assert!(KnowledgeTopic::find(dismissed.id).await?.is_some());
+    assert!(link(&old_go_pipeline, go_id).await?.is_none(), "old Go review removed");
+    assert!(
+        link(&go_evidence_pipeline, go_id).await?.is_some(),
+        "ordinary Go evidence survives"
+    );
+    assert_eq!(
+        link(&excluded_go_pipeline, go_id)
+            .await?
+            .unwrap()
+            .join
+            .decision
+            .as_deref(),
+        Some("excluded"),
+        "explicit exclusion survives"
+    );
+
+    // Removed identities dropped their aliases; extractions are untouched.
+    assert!(
+        KnowledgeTopicAlias::first_where(KnowledgeTopicAlias::key.eq(key("OldTool")))
+            .await?
+            .is_none()
+    );
+    let extraction_ids_after: Vec<i64> = db::table("knowledge_extractions")
+        .select(["id"])
+        .order_by(db::col("id").asc())
+        .pluck(db::col("id"))
+        .await?;
+    assert_eq!(extraction_ids_after, extraction_ids_before);
+
+    // One revision increment for the removed identities, an active reindex now
+    // stale, and no further increment on a repeat sweep.
+    assert_eq!(archive_catalog_revision().await?, revision + 1);
+    let (_, after_id, through_id, run_revision, revision_after) = reindex_state().await?;
+    assert!(
+        through_id.is_some_and(|through| after_id < through),
+        "reindex still active"
+    );
+    assert_eq!(run_revision, Some(revision));
+    assert_eq!(revision_after, revision + 1);
+    knowledge_cleanup::prune_expired().await?;
+    assert_eq!(archive_catalog_revision().await?, revision + 1);
+
+    // The sweep is a no-op when the Vault is disabled (non-SQLite).
+    let disabled = disabled_knowledge_app();
+    disabled
+        .scope(async || knowledge_cleanup::prune_expired().await)
+        .await?;
+
+    http.assert_sent_count(0);
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_cleanup_stale_reviews(app: Application) -> laravel::Result<()> {
+    let http = client::fake();
+    let catalog = Catalog::load().await?;
+    let go_id = catalog.lookup("Go").unwrap().id;
+    let admin = User::factory().admin().create().await?;
+
+    app.freeze_second();
+
+    // A pending subject and a Go match that will be just-expired, plus a
+    // pending subject a later scan keeps alive.
+    let (stale_tool, _stale_pipeline, _stale_scan) =
+        suggest_pending(&catalog, "StaleTool", "Acme", "https://example.org/jobs/stale-tool").await?;
+    let (mixed, mixed_old_pipeline, _mixed_old_scan) = suggest_pending(
+        &catalog,
+        "MixedTool",
+        "Acme",
+        "https://example.org/jobs/stale-mixed-old",
+    )
+    .await?;
+    let go_job = job_with_company(Some("Acme"), Some("Backend Engineer"), Some("Go"));
+    let (go_pipeline, go_scan) = evaluated_job(&go_job, "https://example.org/jobs/stale-go").await?;
+    knowledge_actions::replace(&catalog, &go_pipeline, &go_scan, &go_job, Some(&[]), true).await?;
+    let go_extraction = extraction_for(go_pipeline.id).await?.unwrap();
+
+    // Renew the mixed subject with a later scan.
+    app.travel(48.hours());
+    let (_, mixed_recent_pipeline, _) = suggest_pending(
+        &catalog,
+        "MixedTool",
+        "Cedar",
+        "https://example.org/jobs/stale-mixed-new",
+    )
+    .await?;
+    assert_eq!(topic_link_count(mixed.id).await?, 2);
+
+    // Just at expiry: the original scans are over their 72 hours.
+    app.travel(24.hours());
+
+    // Accept and dismiss reject an expired pending subject.
+    for action in ["accept", "dismiss"] {
+        app.patch(format!("/admin/knowledge-vault/suggestions/{}", stale_tool.id))
+            .acting_as(&admin)
+            .json(json!({"action": action}))
+            .await
+            .assert_status(422)
+            .assert_invalid(&["action"]);
+    }
+    app.patch(format!("/admin/knowledge-vault/suggestions/{}", stale_tool.id))
+        .acting_as(&admin)
+        .json(json!({"action": "merge", "target_id": go_id}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["action"]);
+
+    // A stale match resolution rejects on the extraction identifier.
+    app.patch(format!(
+        "/admin/knowledge-vault/topics/{go_id}/matches/{}",
+        go_pipeline.id
+    ))
+    .acting_as(&admin)
+    .json(json!({"extraction_id": go_extraction.id, "decision": "required"}))
+    .await
+    .assert_status(422)
+    .assert_invalid(&["extraction_id"]);
+
+    // A still-live subject with an older excerpt accepts, carrying only the
+    // recent evidence across.
+    knowledge_actions::review(mixed.id, knowledge_actions::Review::Accept(None)).await?;
+    assert_eq!(
+        KnowledgeTopic::find_or_fail(mixed.id).await?.status,
+        TopicStatus::Accepted
+    );
+    assert_eq!(topic_link_count(mixed.id).await?, 1);
+    assert!(link(&mixed_old_pipeline, mixed.id).await?.is_none());
+    assert!(link(&mixed_recent_pipeline, mixed.id).await?.is_some());
+
+    // Two connections over one SQLite file: a committed review survives the
+    // sweep, and a later stale action cannot recreate a deleted record.
+    let database = FileDatabase::new();
+    let first_app = database.app();
+    let second_app = database.app();
+
+    let (file_admin, keep_id, gone_id) = first_app
+        .scope(async || {
+            let admin = User::factory().admin().create().await?;
+            if Cv::query().first().await?.is_none() {
+                create!(Cv {
+                    cv_type: app::models::CvType::Custom,
+                    profile_name: "Cleanup test profile",
+                    base_cv_id: None::<u64>,
+                    full_name: "Alex Example",
+                    role: "Engineer",
+                    location: String::new(),
+                    linkedin_url: String::new(),
+                    github_url: String::new(),
+                    summary: "Cleanup fixture summary",
+                    work_history: db::Json(vec![]),
+                    skills: db::Json(vec![]),
+                    projects: db::Json(vec![]),
+                    education: db::Json(vec![]),
+                    certificates: db::Json(vec![]),
+                    status: Cv::ACTIVE,
+                    pipeline_id: None::<i64>,
+                })
+                .await?;
+            }
+            let catalog = Catalog::load().await?;
+            let (keep, _keep_pipeline, _keep_scan) =
+                suggest_pending(&catalog, "KeepAcross", "Acme", "https://example.org/jobs/stale-keep").await?;
+            let (gone, _gone_pipeline, gone_scan) =
+                suggest_pending(&catalog, "GoneAcross", "Acme", "https://example.org/jobs/stale-gone").await?;
+            let old = laravel::now().timestamp().as_second() - 73 * 3600;
+            db::query!("UPDATE scans SET created_at = {old} WHERE id = {gone_scan.id}")
+                .update()
+                .await?;
+            Ok::<_, laravel::Error>((admin, keep.id, gone.id))
+        })
+        .await?;
+
+    first_app
+        .scope(async || knowledge_actions::review(keep_id, knowledge_actions::Review::Accept(None)).await)
+        .await?;
+    second_app
+        .scope(async || knowledge_cleanup::prune_expired().await)
+        .await?;
+
+    let keep_survived: bool = first_app
+        .scope(async || -> laravel::Result<bool> {
+            Ok(KnowledgeTopic::find_or_fail(keep_id).await?.status == TopicStatus::Accepted)
+        })
+        .await?;
+    assert!(keep_survived);
+    let gone_removed: bool = first_app
+        .scope(async || -> laravel::Result<bool> { Ok(KnowledgeTopic::find(gone_id).await?.is_none()) })
+        .await?;
+    assert!(gone_removed);
+
+    first_app
+        .patch(format!("/admin/knowledge-vault/suggestions/{gone_id}"))
+        .acting_as(&file_admin)
+        .json(json!({"action": "accept"}))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["action"]);
+    let gone_still_removed: bool = first_app
+        .scope(async || -> laravel::Result<bool> { Ok(KnowledgeTopic::find(gone_id).await?.is_none()) })
+        .await?;
+    assert!(gone_still_removed);
+
+    // A forced delete failure rolls the whole sweep back.
+    let catalog = Catalog::load().await?;
+    let (_fail_tool, _fail_pipeline, fail_scan) =
+        suggest_pending(&catalog, "FailTool", "Acme", "https://example.org/jobs/stale-fail").await?;
+    let old = laravel::now().timestamp().as_second() - 73 * 3600;
+    db::query!("UPDATE scans SET created_at = {old} WHERE id = {fail_scan.id}")
+        .update()
+        .await?;
+    let before = (
+        archive_catalog_revision().await?,
+        KnowledgeTopic::query().count().await?,
+        db::table("knowledge_topic_pipeline").count().await?,
+        db::table("knowledge_topic_aliases").count().await?,
+    );
+    db::query!(
+        "CREATE TRIGGER fail_cleanup_delete BEFORE DELETE ON knowledge_topics \
+         BEGIN SELECT RAISE(ABORT, 'delete failed'); END"
+    )
+    .statement()
+    .await?;
+    assert!(knowledge_cleanup::prune_expired().await.is_err());
+    db::query!("DROP TRIGGER fail_cleanup_delete").statement().await?;
+    let after = (
+        archive_catalog_revision().await?,
+        KnowledgeTopic::query().count().await?,
+        db::table("knowledge_topic_pipeline").count().await?,
+        db::table("knowledge_topic_aliases").count().await?,
+    );
+    assert_eq!(after, before);
 
     http.assert_sent_count(0);
     Ok(())

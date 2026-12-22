@@ -17,7 +17,7 @@ pub async fn update(
         Ok(()) => Ok(Redirect::back().with("status", "Match decision saved.")),
         Err(error) if knowledge::is_stale_review(&error) => {
             let mut errors = InvalidInput::new();
-            errors.add("decision", "This match has changed. Refresh and try again.");
+            errors.add("extraction_id", "This match has changed. Refresh and try again.");
             Err(errors.into())
         }
         Err(error) => Err(error),
