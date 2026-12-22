@@ -4,7 +4,7 @@ use laravel::validation::InvalidInput;
 
 use crate::actions::knowledge::{self, Review};
 use crate::http::handlers::admin::ensure_knowledge_access;
-use crate::http::handlers::admin::requests::knowledge::{KnowledgeQuery, UpdateSuggestion};
+use crate::http::handlers::admin::requests::knowledge::{ClearSuggestions, KnowledgeQuery, UpdateSuggestion};
 use crate::models::User;
 use crate::support::knowledge as knowledge_pages;
 
@@ -33,6 +33,9 @@ pub async fn index(
             merge_targets => page.merge_targets,
             pagination => page.pagination,
             dispute_pagination => page.dispute_pagination,
+            server_now => page.server_now,
+            next_expiry => page.next_expiry,
+            cleanup_snapshot => page.cleanup_snapshot,
         },
     ))
 }
@@ -80,4 +83,13 @@ fn field_error(field: &str, message: &str) -> laravel::Error {
     let mut errors = InvalidInput::new();
     errors.add(field, message);
     errors.into()
+}
+
+pub async fn destroy(
+    Authenticated(user): Authenticated<User>,
+    Valid(form): Valid<ClearSuggestions>,
+) -> laravel::Result<Redirect> {
+    ensure_knowledge_access(&user)?;
+    crate::actions::knowledge_cleanup::clear_all(&form.snapshot).await?;
+    Ok(Redirect::to("/admin/knowledge-vault/suggestions").with("status", "Suggestions cleared."))
 }

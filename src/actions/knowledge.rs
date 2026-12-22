@@ -428,6 +428,11 @@ async fn accept_topic(topic_id: i64, category: Option<&str>) -> laravel::Result<
         TopicStatus::Accepted => Ok(()),
         TopicStatus::Dismissed => Err(stale_review()),
         TopicStatus::Pending => {
+            let cutoff = laravel::now().timestamp().as_second() - crate::support::knowledge::RETENTION_SECONDS;
+            if crate::actions::knowledge_cleanup::pending_subject_expired(topic_id, cutoff).await? {
+                return Err(stale_review());
+            }
+            crate::actions::knowledge_cleanup::prune_pending_links(topic_id, cutoff).await?;
             let category_id = match category {
                 Some(name) => category_id_for_name(name)
                     .await?
@@ -475,6 +480,10 @@ async fn dismiss_topic(topic_id: i64) -> laravel::Result<()> {
             Ok(())
         }
         TopicStatus::Pending => {
+            let cutoff = laravel::now().timestamp().as_second() - crate::support::knowledge::RETENTION_SECONDS;
+            if crate::actions::knowledge_cleanup::pending_subject_expired(topic_id, cutoff).await? {
+                return Err(stale_review());
+            }
             let updated = db::table("knowledge_topics")
                 .filter(db::col("id").eq(topic_id))
                 .filter(db::col("status").eq("pending"))
@@ -534,6 +543,14 @@ pub(crate) async fn merge_topic_rows(topic_id: i64, target_id: i64, source_statu
     };
     if target.status != TopicStatus::Accepted || target.archived_at.is_some() {
         return Err(stale_review());
+    }
+
+    if source_status == TopicStatus::Pending {
+        let cutoff = laravel::now().timestamp().as_second() - crate::support::knowledge::RETENTION_SECONDS;
+        if crate::actions::knowledge_cleanup::pending_subject_expired(topic_id, cutoff).await? {
+            return Err(stale_review());
+        }
+        crate::actions::knowledge_cleanup::prune_pending_links(topic_id, cutoff).await?;
     }
 
     let claimed = db::table("knowledge_topics")
@@ -646,6 +663,15 @@ pub async fn resolve(topic_id: i64, pipeline_id: i64, extraction_id: i64, decisi
             return Err(stale_review());
         };
         if topic.status != TopicStatus::Accepted || topic.archived_at.is_some() {
+            return Err(stale_review());
+        }
+        let cutoff = laravel::now().timestamp().as_second() - crate::support::knowledge::RETENTION_SECONDS;
+        let expired: Option<i64> = db::query!(
+            "SELECT 1 FROM scans WHERE id = {extraction.scan_id} AND unixepoch(created_at, 'auto') <= {cutoff}"
+        )
+        .scalar()
+        .await?;
+        if expired.is_some() {
             return Err(stale_review());
         }
         let updated = db::table("knowledge_topic_pipeline")
@@ -865,6 +891,16 @@ fn index_retry_error() -> laravel::Error {
     )
 }
 
+/// Whether a scan was cleared early and must not repopulate either suggestion
+/// list until its original retention deadline elapses. SQLite-only, matching
+/// the `knowledge_cleared_scans` table.
+async fn scan_cleared(scan_id: i64) -> laravel::Result<bool> {
+    db::table("knowledge_cleared_scans")
+        .filter(db::col("scan_id").eq(scan_id))
+        .exists()
+        .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn write_replacement(
     expected_revision: i64,
@@ -901,6 +937,15 @@ async fn write_replacement(
         if current.scan.as_ref().map(|current| current.id) != Some(scan_id) {
             return Err(invalid_state("scan is not current for pipeline"));
         }
+        let allow_suggestions = match current.scan.as_ref() {
+            Some(scan)
+                if scan.created_at.as_second() + crate::support::knowledge::RETENTION_SECONDS
+                    > laravel::now().timestamp().as_second() =>
+            {
+                !scan_cleared(scan.id).await?
+            }
+            _ => false,
+        };
         let saved = match &current.payload {
             None | Some(serde_json::Value::Null) => empty_job(),
             Some(value) => serde_json::from_value::<JobPayload>(value.clone())
@@ -958,7 +1003,7 @@ async fn write_replacement(
         let mut links: Vec<LinkPlan> = Vec::new();
         let mut by_topic: HashMap<i64, usize> = HashMap::new();
         for plan in plans {
-            let Some(topic) = resolve_topic(&plan.term, &plan.category, plan.intent).await? else {
+            let Some(topic) = resolve_topic(&plan.term, &plan.category, plan.intent, allow_suggestions).await? else {
                 continue;
             };
             if topic.status == TopicStatus::Dismissed || topic.archived_at.is_some() {
@@ -975,6 +1020,9 @@ async fn write_replacement(
                     decision: decisions.get(&topic.id).cloned(),
                 });
             }
+        }
+        if !allow_suggestions {
+            links.retain(|link| link.decision.is_some() || link.intent != Intent::Review);
         }
 
         let mut linked_topics = HashSet::new();
@@ -1057,14 +1105,23 @@ async fn load_replacement_links(pipeline_id: i64) -> laravel::Result<Vec<Replace
         .await
 }
 
-async fn resolve_topic(term: &str, category: &str, intent: Intent) -> laravel::Result<Option<KnowledgeTopic>> {
+async fn resolve_topic(
+    term: &str,
+    category: &str,
+    intent: Intent,
+    allow_suggestions: bool,
+) -> laravel::Result<Option<KnowledgeTopic>> {
     let alias_key = key(term);
     if let Some(alias) = KnowledgeTopicAlias::first_where(KnowledgeTopicAlias::key.eq(&alias_key)).await? {
-        return Ok(KnowledgeTopic::find(alias.topic_id)
+        let topic = KnowledgeTopic::find(alias.topic_id)
             .await?
-            .filter(|topic| topic.archived_at.is_none()));
+            .filter(|topic| topic.archived_at.is_none());
+        if !allow_suggestions {
+            return Ok(topic.filter(|topic| topic.status != TopicStatus::Pending));
+        }
+        return Ok(topic);
     }
-    if intent == Intent::Mention {
+    if intent == Intent::Mention || !allow_suggestions {
         return Ok(None);
     }
 

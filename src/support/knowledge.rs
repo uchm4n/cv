@@ -11,12 +11,14 @@ use crate::config::services::Ai;
 use crate::http::handlers::admin::requests::knowledge::{KnowledgeQuery, KnowledgeScope};
 use crate::models::{ChapterAuthorship, ChapterKind, KnowledgeCategory, Passage};
 use crate::services::ai::AiClient;
+use crate::services::job_scan::mapping::body_hash;
 use crate::services::knowledge::handbook::{self, Content};
 use crate::services::knowledge::{EXTRACTION_CONTRACT, Field, key};
 
 pub const PAGE_SIZE: usize = 25;
 pub const EVIDENCE_PREVIEW_SIZE: u64 = 3;
 pub const EVIDENCE_PAGE_SIZE: u64 = 25;
+pub(crate) const RETENTION_SECONDS: i64 = 259_200;
 
 const DECISIONS: [&str; 3] = ["accept", "merge", "dismiss"];
 const MATCH_DECISIONS: [&str; 5] = ["required", "alternative", "preferred", "responsibility", "excluded"];
@@ -209,6 +211,7 @@ pub struct Suggestion {
     pub counts: TopicCounts,
     pub excerpts: Vec<KnowledgeExcerpt>,
     pub decisions: Vec<&'static str>,
+    pub expires_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -224,6 +227,7 @@ pub struct Dispute {
     pub intent: String,
     pub excerpts: Vec<KnowledgeExcerpt>,
     pub decisions: Vec<&'static str>,
+    pub expires_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -244,6 +248,9 @@ pub struct SuggestionsPage {
     pub merge_targets: Vec<MergeTarget>,
     pub pagination: Pagination,
     pub dispute_pagination: Pagination,
+    pub server_now: i64,
+    pub next_expiry: Option<i64>,
+    pub cleanup_snapshot: String,
 }
 
 pub(crate) struct NormalizedFilters {
@@ -328,6 +335,7 @@ struct SourceLinkRow {
     topic_category: String,
     pipeline_id: i64,
     extraction_id: i64,
+    scan_id: i64,
     passages: db::Json<Vec<serde_json::Value>>,
     effective_intent: String,
     company: Option<String>,
@@ -335,6 +343,7 @@ struct SourceLinkRow {
     company_key: Option<String>,
     evaluated_at: Timestamp,
     payload: Option<serde_json::Value>,
+    scan_created_at: i64,
 }
 
 #[derive(db::FromRow)]
@@ -607,40 +616,99 @@ fn eligible_links(filters: &NormalizedFilters, topic_id: Option<i64>) -> db::Bui
     ))
 }
 
-fn current_source_links() -> db::Builder {
-    live_links()
-        .select((
-            "knowledge_topics.id as topic_id",
-            "knowledge_topics.name as topic_name",
-            "knowledge_categories.name as topic_category",
-            "knowledge_topic_pipeline.pipeline_id",
-            "knowledge_topic_pipeline.extraction_id",
-            "knowledge_topic_pipeline.passages",
-            db::raw!("coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent)")
-                .alias("effective_intent"),
-            "knowledge_extractions.company",
-            "knowledge_extractions.title",
-            "knowledge_extractions.company_key",
-            "scans.evaluated_at",
-            "pipelines.payload",
-        ))
-        .filter(db::raw!(
+pub(crate) fn review_links() -> db::Builder {
+    let cleared = db::table("knowledge_cleared_scans")
+        .select(["scan_id"])
+        .filter(db::col("knowledge_cleared_scans.scan_id").eq(db::col("scans.id")));
+    let pending = db::col("knowledge_topics.status").eq("pending")
+        & db::col("knowledge_topic_pipeline.decision").is_null()
+        & db::raw!(
             "coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent) not in ('excluded', 'mention')"
-        ))
+        );
+    let accepted = db::col("knowledge_topics.status").eq("accepted")
+        & db::col("knowledge_topic_pipeline.decision").is_null()
+        & db::col("knowledge_topic_pipeline.intent").eq("review");
+    live_links().filter(!db::exists(cleared)).filter(pending | accepted)
 }
 
-fn pending_sources() -> db::Builder {
-    current_source_links()
+pub(crate) fn active_review_links(now: i64) -> db::Builder {
+    let cutoff = now - RETENTION_SECONDS;
+    review_links().filter(db::raw!("unixepoch(scans.created_at, 'auto') > {cutoff}"))
+}
+
+/// A narrow projection of every active review link, used to recompute the
+/// Clear All change detector inside the write transaction. The tuple is the
+/// same `(status, topic_id, pipeline_id, extraction_id, scan_id, deadline)`
+/// shape the page derives its snapshot from, independent of pagination,
+/// search and the moving clock.
+#[derive(db::FromRow)]
+pub(crate) struct ReviewIdentityRow {
+    pub(crate) status: String,
+    pub(crate) topic_id: i64,
+    pub(crate) pipeline_id: i64,
+    pub(crate) extraction_id: i64,
+    pub(crate) scan_id: i64,
+    pub(crate) scan_created_at: i64,
+}
+
+pub(crate) async fn review_identities(now: i64) -> laravel::Result<Vec<ReviewIdentityRow>> {
+    active_review_links(now)
+        .select((
+            "knowledge_topics.status",
+            "knowledge_topic_pipeline.topic_id",
+            "knowledge_topic_pipeline.pipeline_id",
+            "knowledge_topic_pipeline.extraction_id",
+            "scans.id as scan_id",
+            db::raw!("unixepoch(scans.created_at, 'auto')").alias("scan_created_at"),
+        ))
+        .get()
+        .await
+}
+
+/// Hash the sorted, serialized review tuples with the shared body hash. The
+/// set must be identical to the one the page snapshot was derived from.
+pub(crate) fn cleanup_snapshot_hash(tuples: impl IntoIterator<Item = (String, i64, i64, i64, i64, i64)>) -> String {
+    let mut serialized: Vec<String> = tuples
+        .into_iter()
+        .map(|(status, topic_id, pipeline_id, extraction_id, scan_id, deadline)| {
+            format!("{status}:{topic_id}:{pipeline_id}:{extraction_id}:{scan_id}:{deadline}")
+        })
+        .collect();
+    serialized.sort_unstable();
+    body_hash(&serialized.join("\n"))
+}
+
+fn review_source_links(now: i64) -> db::Builder {
+    let selections: Vec<db::Selection> = vec![
+        "knowledge_topics.id as topic_id".into(),
+        "knowledge_topics.name as topic_name".into(),
+        "knowledge_categories.name as topic_category".into(),
+        "knowledge_topic_pipeline.pipeline_id".into(),
+        "knowledge_topic_pipeline.extraction_id".into(),
+        "scans.id as scan_id".into(),
+        "knowledge_topic_pipeline.passages".into(),
+        db::raw!("coalesce(nullif(knowledge_topic_pipeline.decision, ''), knowledge_topic_pipeline.intent)")
+            .alias("effective_intent"),
+        "knowledge_extractions.company".into(),
+        "knowledge_extractions.title".into(),
+        "knowledge_extractions.company_key".into(),
+        "scans.evaluated_at".into(),
+        db::raw!("unixepoch(scans.created_at, 'auto')").alias("scan_created_at"),
+        "pipelines.payload".into(),
+    ];
+    active_review_links(now).select(selections)
+}
+
+fn pending_sources(now: i64) -> db::Builder {
+    review_source_links(now)
         .filter(db::col("knowledge_topics.status").eq("pending"))
         .order_by(db::col("scans.evaluated_at").desc())
         .order_by(db::col("knowledge_topic_pipeline.pipeline_id").asc())
 }
 
-fn dispute_links() -> db::Builder {
-    current_source_links()
+fn dispute_links(now: i64) -> db::Builder {
+    review_source_links(now)
         .filter(db::col("knowledge_topics.status").eq("accepted"))
-        .filter(db::col("knowledge_topic_pipeline.decision").is_null())
-        .filter(db::col("knowledge_topic_pipeline.intent").eq("review"))
         .order_by(db::col("scans.evaluated_at").desc())
         .order_by(db::col("knowledge_topic_pipeline.pipeline_id").asc())
         .order_by(db::col("knowledge_topic_pipeline.topic_id").asc())
@@ -651,13 +719,14 @@ async fn remaining() -> laravel::Result<u64> {
 }
 
 pub(crate) async fn pending_count() -> laravel::Result<u64> {
-    let pending = current_source_links()
+    let now = laravel::now().timestamp().as_second();
+    let pending = review_source_links(now)
         .filter(db::col("knowledge_topics.status").eq("pending"))
         .select(["knowledge_topics.id"])
         .distinct()
         .count()
         .await?;
-    let disputes = dispute_links().count().await?;
+    let disputes = dispute_links(now).count().await?;
     Ok(pending + disputes)
 }
 
@@ -1305,12 +1374,44 @@ fn collect_paths(
 
 pub async fn suggestions(query: &KnowledgeQuery) -> laravel::Result<SuggestionsPage> {
     let filters = NormalizedFilters::from_query(query);
-    let page = query.page.max(1);
-    let dispute_page = query.dispute_page.max(1);
+    let server_now = laravel::now().timestamp().as_second();
     let remaining = remaining().await?;
     let navigation = navigation(&filters).await?;
 
-    let pending_rows: Vec<SourceLinkRow> = pending_sources().get().await?;
+    let pending_rows: Vec<SourceLinkRow> = pending_sources(server_now).get().await?;
+    let dispute_rows: Vec<SourceLinkRow> = dispute_links(server_now).get().await?;
+
+    let mut next_expiry: Option<i64> = None;
+    for row in pending_rows.iter().chain(dispute_rows.iter()) {
+        let deadline = row.scan_created_at + RETENTION_SECONDS;
+        next_expiry = Some(next_expiry.map_or(deadline, |current| current.min(deadline)));
+    }
+
+    let cleanup_snapshot = cleanup_snapshot_hash(
+        pending_rows
+            .iter()
+            .map(|row| {
+                (
+                    "pending".to_string(),
+                    row.topic_id,
+                    row.pipeline_id,
+                    row.extraction_id,
+                    row.scan_id,
+                    row.scan_created_at + RETENTION_SECONDS,
+                )
+            })
+            .chain(dispute_rows.iter().map(|row| {
+                (
+                    "accepted".to_string(),
+                    row.topic_id,
+                    row.pipeline_id,
+                    row.extraction_id,
+                    row.scan_id,
+                    row.scan_created_at + RETENTION_SECONDS,
+                )
+            })),
+    );
+
     let pending_topics: HashMap<i64, (String, String)> = pending_rows
         .iter()
         .map(|row| (row.topic_id, (row.topic_name.clone(), row.topic_category.clone())))
@@ -1326,6 +1427,11 @@ pub async fn suggestions(query: &KnowledgeQuery) -> laravel::Result<SuggestionsP
             rows.iter()
                 .map(|row| (row.effective_intent.clone(), row.company_key.clone())),
         );
+        let expires_at = rows
+            .iter()
+            .map(|row| row.scan_created_at + RETENTION_SECONDS)
+            .max()
+            .unwrap_or(server_now);
         let mut excerpts = Vec::new();
         for row in rows {
             let (job_title, job_description) = payload_texts(row.payload.as_ref());
@@ -1347,6 +1453,7 @@ pub async fn suggestions(query: &KnowledgeQuery) -> laravel::Result<SuggestionsP
             counts,
             excerpts,
             decisions: DECISIONS.to_vec(),
+            expires_at,
         });
     }
     suggestions.sort_by(|a, b| {
@@ -1357,9 +1464,10 @@ pub async fn suggestions(query: &KnowledgeQuery) -> laravel::Result<SuggestionsP
             .then_with(|| a.id.cmp(&b.id))
     });
     let suggestions_total = suggestions.len() as u64;
+    let suggestions_last_page = suggestions_total.div_ceil(PAGE_SIZE as u64).max(1);
+    let page = query.page.max(1).min(suggestions_last_page as u32);
     let suggestions = page_slice(suggestions, page);
 
-    let dispute_rows: Vec<SourceLinkRow> = dispute_links().get().await?;
     let mut disputes = Vec::new();
     for row in dispute_rows {
         let (job_title, job_description) = payload_texts(row.payload.as_ref());
@@ -1385,9 +1493,12 @@ pub async fn suggestions(query: &KnowledgeQuery) -> laravel::Result<SuggestionsP
             intent: row.effective_intent,
             excerpts,
             decisions: MATCH_DECISIONS.to_vec(),
+            expires_at: row.scan_created_at + RETENTION_SECONDS,
         });
     }
     let disputes_total = disputes.len() as u64;
+    let disputes_last_page = disputes_total.div_ceil(PAGE_SIZE as u64).max(1);
+    let dispute_page = query.dispute_page.max(1).min(disputes_last_page as u32);
     let disputes = page_slice(disputes, dispute_page);
 
     let pending_count = suggestions_total + disputes_total;
@@ -1428,5 +1539,8 @@ pub async fn suggestions(query: &KnowledgeQuery) -> laravel::Result<SuggestionsP
         merge_targets,
         pagination: pagination(page, suggestions_total),
         dispute_pagination: pagination(dispute_page, disputes_total),
+        server_now,
+        next_expiry,
+        cleanup_snapshot,
     })
 }

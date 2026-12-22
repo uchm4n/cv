@@ -740,6 +740,9 @@ fn validate_records(records: &Records, version: u32) -> Result<Counts, Standalon
         check(pipeline_ids.contains(&scan.pipeline_id))?;
         check(profile_ids.contains(&scan.cv_id))?;
         check(scan.score.is_finite() && scan.score >= 0.0)?;
+        if version < 3 {
+            check(!scan.suggestions_cleared)?;
+        }
         check(matches!(
             scan.decision.as_str(),
             "apply" | "consider" | "research_first" | "skip"
@@ -2181,7 +2184,18 @@ pub fn import_records(
             ],
         )
         .map_err(|_| StandaloneError::RestoreFailed)?;
-        scan_map.insert(scan.id, tx.last_insert_rowid());
+        let new_scan_id = tx.last_insert_rowid();
+        scan_map.insert(scan.id, new_scan_id);
+        // Keep an early clear effective under the remapped id: the marker
+        // suppresses this scan from the review queue until its original
+        // retention deadline elapses, exactly as it did before the export.
+        if scan.suggestions_cleared {
+            tx.execute(
+                "INSERT INTO knowledge_cleared_scans (scan_id) VALUES (?1)",
+                [new_scan_id],
+            )
+            .map_err(|_| StandaloneError::RestoreFailed)?;
+        }
     }
     for letter in &records.cover_letters {
         tx.execute(

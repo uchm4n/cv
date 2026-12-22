@@ -3932,6 +3932,86 @@ fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn st
     Ok((destination, paths.database))
 }
 
+/// Builds a managed v3 source workspace for the cleanup round-trip: the
+/// OpenTofu pending suggestion is cleared (its scan 202 is marked in
+/// `knowledge_cleared_scans` and given a far-future creation time so the
+/// marker is still recent), a live Nomad pending suggestion is added on a
+/// fresh unmarked scan, and Go keeps its saved `excluded` review decision.
+/// Returns the archive, the source database, and the cleared job URL.
+fn source_knowledge_cleanup_archive(dir: &Path) -> Result<(PathBuf, PathBuf, String), Box<dyn std::error::Error>> {
+    let home = dir.join("source-cleanup");
+    let roots = Roots {
+        config: home.join("config"),
+        data: home.join("data"),
+        cache: home.join("cache"),
+        logs: home.join("logs"),
+    };
+    let paths = Paths::resolve(&roots, &Settings::default())?;
+    app::standalone::settings::ensure_installation(&paths.config)?;
+    let child = dest_child(&paths);
+    database::initialize(&paths, &child)?;
+    for folder in [&paths.documents, &paths.media] {
+        std::fs::create_dir_all(folder)?;
+    }
+    let conn = dest_open(&paths.database);
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    seed_source_knowledge_graph(&conn, VaultShape::Managed)?;
+
+    // A live pending suggestion on a fresh, unmarked scan.
+    let (nomad_job, nomad_payload) = fixture_job("Infrastructure Engineer", "Globex", "Nomad required.");
+    let evaluation = serde_json::json!({
+        "score": 82.0, "decision": "apply", "archetype": "backend", "confidence": "high",
+        "summary": "Strong match", "dimensions": [], "strengths": ["Nomad"], "gaps": [],
+        "red_flags": [], "requirements": [], "next_action": "Apply"
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO pipelines (id, url, original_url, status, payload, fetched_at, evaluated_at, created_at, updated_at) \
+         VALUES (105, 'https://jobs.example/105', 'https://jobs.example/105', 'evaluated', ?1, '2026-01-05 00:00:00', '2026-01-05 00:00:00', '2026-01-05 00:00:00', '2026-01-05 00:00:00')",
+        rusqlite::params![nomad_payload.to_string()],
+    )?;
+    conn.execute(
+        "INSERT INTO scans (id, pipeline_id, cv_id, score, decision, archetype, confidence, summary, evaluation, model, evaluated_at, created_at, updated_at) \
+         VALUES (205, 105, 700, 82.0, 'apply', 'backend', 'high', 'Strong match', ?1, 'fixture-model', '2026-01-06 01:00:00', '2026-01-06 01:00:00', '2026-01-06 01:00:00')",
+        rusqlite::params![evaluation],
+    )?;
+    conn.execute(
+        "INSERT INTO knowledge_topics (id, name, category_id, status, created_at, updated_at) \
+         VALUES (406, 'Nomad', (SELECT id FROM knowledge_categories WHERE name = 'Infrastructure'), 'pending', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO knowledge_topic_aliases (id, key, topic_id, spelling, created_at, updated_at) \
+         VALUES (407, 'nomad', 406, 'Nomad', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+        [],
+    )?;
+    insert_knowledge_extraction(&conn, 505, 105, 205, &nomad_job, 1, None, false)?;
+    insert_knowledge_link(
+        &conn,
+        406,
+        105,
+        505,
+        "preferred",
+        &[description_passage(
+            "Nomad required.",
+            "Nomad required.",
+            Intent::Preferred,
+        )],
+        None,
+    )?;
+
+    // Clear the OpenTofu pending suggestion: mark its scan and give it a
+    // far-future creation time so the marker is still recent on export.
+    conn.execute("UPDATE scans SET created_at = '2099-01-01 00:00:00' WHERE id = 202", [])?;
+    conn.execute("INSERT INTO knowledge_cleared_scans (scan_id) VALUES (202)", [])?;
+    drop(conn);
+
+    let destination = dir.join("exports").join("cv-workspace-cleanup.zip");
+    std::fs::create_dir_all(destination.parent().expect("export parent"))?;
+    backup::export(&paths, &destination)?;
+    Ok((destination, paths.database, "https://jobs.example/102".to_string()))
+}
+
 /// Builds a genuinely managed v3 source workspace: renamed and released
 /// built-in spelling, custom replacement subject, deleted built-in, renamed
 /// fallback, empty custom category, archived subject and lesson, dormant
@@ -5018,6 +5098,206 @@ async fn knowledge_v3_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         !Settings::load(&fixture.paths.config)?.scheduled_scans,
         "scheduled scans stay disabled after restore"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn knowledge_cleanup_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    let source_dir = tempfile::tempdir()?;
+    let (archive, source_db, cleared_url) = source_knowledge_cleanup_archive(source_dir.path())?;
+    let fixture = dest_fixture();
+
+    // The export flags exactly the cleared scan and omits the field elsewhere.
+    let (_manifest, exported, records_json, _manifest_json) = read_archive_parts(&archive);
+    assert!(
+        exported.scans.iter().any(|scan| scan.suggestions_cleared),
+        "cleared scan is flagged in the archive"
+    );
+    assert_eq!(
+        exported.scans.iter().filter(|scan| scan.suggestions_cleared).count(),
+        1,
+        "exactly one scan is flagged"
+    );
+    let cleared_scan = exported
+        .scans
+        .iter()
+        .find(|scan| scan.suggestions_cleared)
+        .expect("cleared scan");
+    assert_eq!(cleared_scan.pipeline_id, 102, "cleared scan is the OpenTofu job");
+    let json_scans = records_json["scans"].as_array().expect("scans");
+    assert_eq!(
+        json_scans
+            .iter()
+            .filter(|scan| scan.get("suggestions_cleared").and_then(|v| v.as_bool()) == Some(true))
+            .count(),
+        1,
+        "JSON flags exactly one scan"
+    );
+    assert!(
+        !json_scans
+            .iter()
+            .any(|scan| scan.get("suggestions_cleared").and_then(|v| v.as_bool()) == Some(false)),
+        "false field is omitted from unrelated scans"
+    );
+
+    // Original deadline is the cleared scan's retained creation time + 72h.
+    let original_deadline: i64 = dest_open(&source_db).query_row(
+        "SELECT unixepoch(s.created_at, 'auto') + 259200 FROM scans s \
+         JOIN pipelines p ON p.id = s.pipeline_id WHERE p.url = ?1",
+        [&cleared_url],
+        |row| row.get(0),
+    )?;
+
+    let resolved = apply_and_commit(&fixture, &archive)?;
+    let restored = &resolved.database;
+
+    // The marker survives under a remapped scan id, created_at is intact.
+    assert_eq!(
+        scalar_i64(restored, "SELECT COUNT(*) FROM knowledge_cleared_scans"),
+        1,
+        "one cleared-scan marker survives restore"
+    );
+    let marker_on_cleared: i64 = dest_open(restored).query_row(
+        "SELECT COUNT(*) FROM knowledge_cleared_scans c \
+         JOIN scans s ON s.id = c.scan_id JOIN pipelines p ON p.id = s.pipeline_id \
+         WHERE p.url = ?1",
+        [&cleared_url],
+        |row| row.get(0),
+    )?;
+    assert_eq!(marker_on_cleared, 1, "the marker points at the cleared job by URL");
+    let (restored_scan_id, restored_deadline): (i64, i64) = dest_open(restored).query_row(
+        "SELECT s.id, unixepoch(s.created_at, 'auto') + 259200 FROM scans s \
+         JOIN pipelines p ON p.id = s.pipeline_id WHERE p.url = ?1",
+        [&cleared_url],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(restored_deadline, original_deadline, "created_at survives restore");
+    assert_ne!(restored_scan_id, cleared_scan.id, "scan id is remapped");
+    assert_eq!(dest_owner_id(restored), fixture.owner_id);
+    assert_eq!(foreign_key_errors(restored), 0);
+
+    // Unrelated jobs carry no marker, and the live suggestion and saved
+    // decision both survive the restore.
+    let markers_on_unrelated: i64 = dest_open(restored).query_row(
+        "SELECT COUNT(*) FROM knowledge_cleared_scans c \
+         JOIN scans s ON s.id = c.scan_id JOIN pipelines p ON p.id = s.pipeline_id \
+         WHERE p.url != ?1",
+        [&cleared_url],
+        |row| row.get(0),
+    )?;
+    assert_eq!(markers_on_unrelated, 0, "no marker on any unrelated job");
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topics WHERE name = 'Nomad' AND status = 'pending'"
+        ),
+        1,
+        "live pending suggestion survives restore"
+    );
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_topic_pipeline l JOIN knowledge_topics t ON t.id = l.topic_id \
+             WHERE t.name = 'Go' AND l.intent = 'review' AND l.decision = 'excluded'"
+        ),
+        1,
+        "saved review decision survives restore"
+    );
+    assert_eq!(
+        scalar_i64(restored, "SELECT COUNT(*) FROM jobs"),
+        0,
+        "no replayable work survives restore"
+    );
+
+    // Reopen against the restored generation and sweep while the marker is
+    // still within its original window: it must survive.
+    let database_url = database::url(restored, false)?;
+    let app = app::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DATABASE_URL", database_url.as_str()),
+            ("CV_SEED_DIR", ""),
+            ("CV_TYPE", "full_stack_developer"),
+            ("QUEUE_CONNECTION", "sync"),
+            ("SESSION_DRIVER", "memory"),
+            ("CACHE_STORE", "memory"),
+            ("APP_URL", "http://127.0.0.1:49738"),
+            ("AI_PROVIDER", "custom"),
+            ("AI_API_KEY", "synthetic-key"),
+            ("AI_MODEL", "knowledge-test"),
+            ("AI_BASE_URL", "http://127.0.0.1:1/v1"),
+            ("AI_REASONING_EFFORT", ""),
+            ("AI_SESSION_ID", ""),
+        ])
+        .create();
+    app.scope(async || app::actions::knowledge_cleanup::prune_expired().await)
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    assert_eq!(
+        scalar_i64(restored, "SELECT COUNT(*) FROM knowledge_cleared_scans"),
+        1,
+        "recent marker is not swept before its deadline"
+    );
+
+    // Advance past the original deadline and sweep twice: the marker goes
+    // away exactly once and the second sweep is a no-op.
+    let conn = dest_open(restored);
+    conn.execute(
+        "UPDATE scans SET created_at = '2000-01-01 00:00:00' WHERE id = ?1",
+        [restored_scan_id],
+    )?;
+    drop(conn);
+    app.scope(async || app::actions::knowledge_cleanup::prune_expired().await)
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    assert_eq!(
+        scalar_i64(restored, "SELECT COUNT(*) FROM knowledge_cleared_scans"),
+        0,
+        "overdue marker is removed by the sweep"
+    );
+    app.scope(async || app::actions::knowledge_cleanup::prune_expired().await)
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    assert_eq!(
+        scalar_i64(restored, "SELECT COUNT(*) FROM knowledge_cleared_scans"),
+        0,
+        "second sweep is a no-op"
+    );
+    assert_eq!(foreign_key_errors(restored), 0);
+
+    // Older archives without the field load with the default; a forged
+    // `true` is rejected on v1/v2 and accepted on v3, and a non-boolean
+    // value never parses.
+    let dir = tempfile::tempdir()?;
+    let v1 = valid_records();
+    assert!(restore::inspect(&write_archive(dir.path(), "v1-no-field.zip", &v1, &ok_files(), |_| {}))?.version == 1);
+    let v2 = valid_v2_records();
+    assert!(restore::inspect(&write_archive(dir.path(), "v2-no-field.zip", &v2, &ok_files(), |_| {}))?.version == 2);
+    let v3 = valid_v3_records();
+    assert!(restore::inspect(&write_archive(dir.path(), "v3-no-field.zip", &v3, &ok_files(), |_| {}))?.version == 3);
+
+    let mut v1_flagged = valid_records();
+    v1_flagged.scans[0].suggestions_cleared = true;
+    let v1_flagged = write_archive(dir.path(), "v1-flagged.zip", &v1_flagged, &ok_files(), |_| {});
+    assert!(restore::inspect(&v1_flagged).is_err(), "v1 rejects a flagged scan");
+
+    let mut v2_flagged = valid_v2_records();
+    v2_flagged.scans[0].suggestions_cleared = true;
+    let v2_flagged = write_archive(dir.path(), "v2-flagged.zip", &v2_flagged, &ok_files(), |_| {});
+    assert!(restore::inspect(&v2_flagged).is_err(), "v2 rejects a flagged scan");
+
+    let mut v3_flagged = valid_v3_records();
+    v3_flagged.scans[0].suggestions_cleared = true;
+    let v3_flagged = write_archive(dir.path(), "v3-flagged.zip", &v3_flagged, &ok_files(), |_| {});
+    assert!(restore::inspect(&v3_flagged).is_ok(), "v3 accepts a flagged scan");
+
+    let mut forged = serde_json::to_value(valid_v3_records())?;
+    forged["scans"][0]["suggestions_cleared"] = serde_json::json!("yes");
+    assert!(
+        serde_json::from_value::<Records>(forged).is_err(),
+        "non-boolean value must not parse"
+    );
+
     Ok(())
 }
 

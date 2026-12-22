@@ -84,6 +84,10 @@ fn default_enabled() -> bool {
     true
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreferencesRecord {
     pub ai_provider: Option<String>,
@@ -158,6 +162,8 @@ pub struct ScanRecord {
     pub evaluated_at: String,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub suggestions_cleared: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -671,7 +677,9 @@ fn read_records(conn: &Connection, paths: &Paths) -> Result<Records, StandaloneE
 
     let scans = collect(
         conn,
-        "SELECT id, pipeline_id, cv_id, score, decision, archetype, confidence, summary, evaluation, model, evaluated_at, created_at, updated_at FROM scans ORDER BY id",
+        "SELECT id, pipeline_id, cv_id, score, decision, archetype, confidence, summary, evaluation, model, evaluated_at, created_at, updated_at, \
+                EXISTS (SELECT 1 FROM knowledge_cleared_scans c WHERE c.scan_id = scans.id) \
+         FROM scans ORDER BY id",
         |row| {
             Ok(ScanRecord {
                 id: int(&row.get(0)?),
@@ -687,6 +695,7 @@ fn read_records(conn: &Connection, paths: &Paths) -> Result<Records, StandaloneE
                 evaluated_at: text(&row.get(10)?),
                 created_at: text(&row.get(11)?),
                 updated_at: text(&row.get(12)?),
+                suggestions_cleared: boolean(&row.get(13)?),
             })
         },
     )?;

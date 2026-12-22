@@ -84,6 +84,7 @@ pub fn routes(route: &mut Router) {
                 )
                 .middleware(Timeout::after(3.minutes()));
             route.get("/knowledge-vault/suggestions", admin::knowledge_suggestions::index);
+            route.delete("/knowledge-vault/suggestions", admin::knowledge_suggestions::destroy);
             route.patch(
                 "/knowledge-vault/suggestions/{topic}",
                 admin::knowledge_suggestions::update,

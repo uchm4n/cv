@@ -6,5 +6,6 @@ pub mod knowledge;
 pub mod knowledge_archives;
 pub mod knowledge_catalog;
 pub mod knowledge_chapters;
+pub mod knowledge_cleanup;
 pub mod scan_runs;
 pub mod scan_sources;

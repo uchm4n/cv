@@ -19,5 +19,8 @@ fn schedule(schedule: &mut Schedule) {
     schedule.command("inspire").hourly();
     schedule.command("workflow:recover").every_five_minutes();
     schedule.command("workflow:prune").daily();
+    schedule
+        .call(crate::actions::knowledge_cleanup::prune_expired)
+        .every_five_minutes();
     schedule.command("sources:fetch --scheduled").every_ten_seconds();
 }
