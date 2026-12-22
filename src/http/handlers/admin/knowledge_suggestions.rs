@@ -33,6 +33,8 @@ pub async fn index(
             merge_targets => page.merge_targets,
             pagination => page.pagination,
             dispute_pagination => page.dispute_pagination,
+            server_now => page.server_now,
+            next_expiry => page.next_expiry,
         },
     ))
 }

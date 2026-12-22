@@ -9659,6 +9659,288 @@ async fn knowledge_pages_independent_dispute_pagination(app: Application) -> lar
     Ok(())
 }
 
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_cleanup_deadlines(app: Application) -> laravel::Result<()> {
+    let catalog = Catalog::load().await?;
+    let admin = User::factory().admin().create().await?;
+
+    app.freeze_second();
+    let t = app.scope(async || laravel::now().timestamp().as_second()).await;
+
+    // Two companies discover OpenTofu at `t`, and an ambiguous Go match becomes a review.
+    for (index, company) in ["Acme", "Globex"].into_iter().enumerate() {
+        let job = job_with_company(
+            Some(company),
+            Some("Platform Engineer"),
+            Some("Experience with OpenTofu is a plus."),
+        );
+        let observation = [Observation {
+            term: "OpenTofu".into(),
+            category: "Infrastructure".into(),
+            intent: Intent::Preferred,
+            evidence: "Experience with OpenTofu is a plus.".into(),
+        }];
+        let (pipeline, scan) =
+            evaluated_job(&job, &format!("https://example.org/jobs/cleanup-deadlines-{index}")).await?;
+        knowledge_actions::replace(&catalog, &pipeline, &scan, &job, Some(&observation), true).await?;
+    }
+    let go_job = job_with_company(Some("Acme"), Some("Backend Engineer"), Some("Go"));
+    indexed_job(&catalog, &go_job, "https://example.org/jobs/cleanup-deadlines-go").await?;
+
+    // Distinct jobs 48 hours later move the deadlines forward.
+    app.travel(48.hours());
+    let later_job = job_with_company(
+        Some("Cedar"),
+        Some("Platform Engineer"),
+        Some("Experience with OpenTofu is a plus."),
+    );
+    let later_observation = [Observation {
+        term: "OpenTofu".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Preferred,
+        evidence: "Experience with OpenTofu is a plus.".into(),
+    }];
+    let (later_pipeline, later_scan) =
+        evaluated_job(&later_job, "https://example.org/jobs/cleanup-deadlines-later").await?;
+    knowledge_actions::replace(
+        &catalog,
+        &later_pipeline,
+        &later_scan,
+        &later_job,
+        Some(&later_observation),
+        true,
+    )
+    .await?;
+    let later_go_job = job_with_company(Some("Globex"), Some("Backend Engineer"), Some("Go"));
+    indexed_job(
+        &catalog,
+        &later_go_job,
+        "https://example.org/jobs/cleanup-deadlines-later-go",
+    )
+    .await?;
+
+    // One second before the original scans expire: both lists still show, the latest scan's
+    // deadline tops the pending card, and the earliest expiry is the `t` scan's deadline.
+    app.travel(86_399.seconds());
+    let page = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    page.equals("pending_count", 3)
+        .equals("suggestions.0.expires_at", t + 432_000)
+        .equals("next_expiry", t + 259_200);
+
+    // At the boundary the `t` scans drop off, leaving the `t + 48h` evidence.
+    app.travel(1.seconds());
+    let page = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    page.equals("pending_count", 2)
+        .equals("suggestions.0.counts.postings", 1)
+        .has_count("disputes", 1);
+
+    // After the latest deadline both lists empty without any sweep.
+    app.travel(172_800.seconds());
+    let page = app
+        .get("/admin/knowledge-vault/suggestions")
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    page.equals("pending_count", 0)
+        .has_count("suggestions", 0)
+        .has_count("disputes", 0)
+        .equals("next_expiry", Option::<i64>::None);
+
+    Ok(())
+}
+
+#[cfg(not(feature = "standalone"))]
+#[laravel::test(app = sqlite)]
+async fn knowledge_cleanup_replay(app: Application) -> laravel::Result<()> {
+    let http = client::fake();
+    let catalog = Catalog::load().await?;
+    let rust_id = catalog.lookup("Rust").unwrap().id;
+    let go_id = catalog.lookup("Go").unwrap().id;
+
+    app.freeze_second();
+
+    // Saved observations: accepted Rust plus a pending OpenTofu subject.
+    let obs_job = job_with_company(
+        Some("Acme"),
+        Some("Platform Engineer"),
+        Some("Rust required. Experience with OpenTofu is a plus."),
+    );
+    let observation = [Observation {
+        term: "OpenTofu".into(),
+        category: "Infrastructure".into(),
+        intent: Intent::Preferred,
+        evidence: "Experience with OpenTofu is a plus.".into(),
+    }];
+    let (obs_pipeline, obs_scan) = evaluated_job(&obs_job, "https://example.org/jobs/cleanup-replay-obs").await?;
+    knowledge_actions::replace(&catalog, &obs_pipeline, &obs_scan, &obs_job, Some(&observation), true).await?;
+    assert!(
+        KnowledgeTopic::first_where(KnowledgeTopic::name.eq("OpenTofu"))
+            .await?
+            .is_some(),
+        "pending OpenTofu from saved observations"
+    );
+
+    // Local requirement anchors: a pending "Terraform" subject materialised on reindex.
+    let anchor_job = job_with_company(Some("Acme"), Some("Platform Engineer"), Some("Terraform is a plus."));
+    let (anchor_pipeline, anchor_scan) = evaluated_job_with_requirements(
+        &anchor_job,
+        "https://example.org/jobs/cleanup-replay-anchor",
+        vec![RequirementMatch {
+            requirement: "Terraform".into(),
+            importance: Importance::Critical,
+            matched: Match::Strong,
+            evidence: "Terraform is a plus.".into(),
+        }],
+    )
+    .await?;
+    knowledge_actions::replace(&catalog, &anchor_pipeline, &anchor_scan, &anchor_job, None, false).await?;
+
+    // An ambiguous Go match left undecided.
+    let go_job = job_with_company(Some("Acme"), Some("Backend Engineer"), Some("Go"));
+    let (go_pipeline, go_scan) = evaluated_job(&go_job, "https://example.org/jobs/cleanup-replay-go").await?;
+    knowledge_actions::replace(&catalog, &go_pipeline, &go_scan, &go_job, Some(&[]), true).await?;
+
+    // A second Go match carrying a manual decision.
+    let decided_go_job = job_with_company(Some("Globex"), Some("Backend Engineer"), Some("Go"));
+    let (decided_go_pipeline, decided_go_scan) =
+        evaluated_job(&decided_go_job, "https://example.org/jobs/cleanup-replay-go-decided").await?;
+    knowledge_actions::replace(
+        &catalog,
+        &decided_go_pipeline,
+        &decided_go_scan,
+        &decided_go_job,
+        Some(&[]),
+        true,
+    )
+    .await?;
+    let decided_go_extraction = extraction_for(decided_go_pipeline.id).await?.unwrap();
+    knowledge_actions::resolve(
+        go_id,
+        decided_go_pipeline.id,
+        decided_go_extraction.id,
+        knowledge_actions::Decision::Preferred,
+    )
+    .await?;
+
+    let scores_before = scan_scores().await?;
+    let cached_observations = extraction_for(obs_pipeline.id).await?.unwrap().observations.clone();
+
+    // Materialise the local-anchor subject and rebuild every link once.
+    let revision = archive_catalog_revision().await?;
+    knowledge_actions::start_reindex(revision).await?;
+    let (run_id, _, _, _, _) = reindex_state().await?;
+    finish_reindex_run(run_id).await?;
+
+    let query = serde_json::from_value(json!({}))?;
+    let deadline_before = app::support::knowledge::suggestions(&query).await?.next_expiry;
+
+    // A rescore advances `evaluated_at` but must not move the original deadline.
+    for pipeline_id in [
+        obs_pipeline.id,
+        anchor_pipeline.id,
+        go_pipeline.id,
+        decided_go_pipeline.id,
+    ] {
+        db::table("scans")
+            .filter(db::col("pipeline_id").eq(pipeline_id))
+            .update(laravel::db::values! {
+                evaluated_at: laravel::now().plus(1.hours()).timestamp(),
+            })
+            .await?;
+    }
+    knowledge_actions::start_reindex(revision).await?;
+    let (run_id, _, _, _, _) = reindex_state().await?;
+    finish_reindex_run(run_id).await?;
+
+    let deadline_after = app::support::knowledge::suggestions(&query).await?.next_expiry;
+    assert_eq!(deadline_after, deadline_before);
+    assert!(
+        link(&obs_pipeline, rust_id).await?.is_some(),
+        "accepted Rust evidence survives"
+    );
+    assert_eq!(
+        link(&decided_go_pipeline, go_id)
+            .await?
+            .unwrap()
+            .join
+            .decision
+            .as_deref(),
+        Some("preferred"),
+        "manual decision survives reindexing",
+    );
+    assert_eq!(
+        extraction_for(obs_pipeline.id).await?.unwrap().observations,
+        cached_observations
+    );
+    assert_eq!(scan_scores().await?, scores_before);
+    http.assert_sent_count(0);
+
+    // Expire every scan, remove the pending subjects as the sweep would, and replay.
+    app.travel(259_201.seconds());
+    for topic in KnowledgeTopic::query()
+        .filter(KnowledgeTopic::status.eq(TopicStatus::Pending))
+        .get()
+        .await?
+    {
+        topic.delete().await?;
+    }
+    knowledge_actions::start_reindex(revision).await?;
+    let (run_id, _, _, _, _) = reindex_state().await?;
+    finish_reindex_run(run_id).await?;
+
+    assert_eq!(pending_topic_count().await?, 0);
+    assert!(link(&go_pipeline, go_id).await?.is_none(), "no new undecided Go link");
+    assert_eq!(
+        link(&decided_go_pipeline, go_id)
+            .await?
+            .unwrap()
+            .join
+            .decision
+            .as_deref(),
+        Some("preferred"),
+        "manual decision survives expiry replay",
+    );
+
+    // A genuinely new scan with identical text can suggest the term again.
+    let rediscovery_job = job_with_company(
+        Some("Initech"),
+        Some("Platform Engineer"),
+        Some("Experience with OpenTofu is a plus."),
+    );
+    let (rediscovery_pipeline, rediscovery_scan) =
+        evaluated_job(&rediscovery_job, "https://example.org/jobs/cleanup-replay-rediscovery").await?;
+    knowledge_actions::replace(
+        &catalog,
+        &rediscovery_pipeline,
+        &rediscovery_scan,
+        &rediscovery_job,
+        Some(&observation),
+        true,
+    )
+    .await?;
+    assert!(
+        KnowledgeTopic::first_where(KnowledgeTopic::name.eq("OpenTofu"))
+            .await?
+            .is_some()
+    );
+    assert!(pending_topic_count().await? > 0);
+
+    http.assert_sent_count(0);
+    Ok(())
+}
+
 struct ChapterDatabase {
     _dir: tempfile::TempDir,
     url: String,

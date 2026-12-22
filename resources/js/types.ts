@@ -660,6 +660,7 @@ export interface Suggestion {
     counts: TopicCounts;
     excerpts: KnowledgeExcerpt[];
     decisions: SuggestionDecision[];
+    expires_at: number;
 }
 
 export interface Dispute {
@@ -674,6 +675,7 @@ export interface Dispute {
     intent: string;
     excerpts: KnowledgeExcerpt[];
     decisions: KnowledgeReviewDecision[];
+    expires_at: number;
 }
 
 export interface MergeTarget {
@@ -693,6 +695,8 @@ export interface SuggestionsPage {
     merge_targets: MergeTarget[];
     pagination: Pagination;
     dispute_pagination: Pagination;
+    server_now: number;
+    next_expiry: number | null;
 }
 
 export interface SettingsCategoryRow {

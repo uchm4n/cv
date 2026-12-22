@@ -901,6 +901,10 @@ async fn write_replacement(
         if current.scan.as_ref().map(|current| current.id) != Some(scan_id) {
             return Err(invalid_state("scan is not current for pipeline"));
         }
+        let allow_suggestions = current.scan.as_ref().is_some_and(|scan| {
+            scan.created_at.as_second() + crate::support::knowledge::RETENTION_SECONDS
+                > laravel::now().timestamp().as_second()
+        });
         let saved = match &current.payload {
             None | Some(serde_json::Value::Null) => empty_job(),
             Some(value) => serde_json::from_value::<JobPayload>(value.clone())
@@ -958,7 +962,7 @@ async fn write_replacement(
         let mut links: Vec<LinkPlan> = Vec::new();
         let mut by_topic: HashMap<i64, usize> = HashMap::new();
         for plan in plans {
-            let Some(topic) = resolve_topic(&plan.term, &plan.category, plan.intent).await? else {
+            let Some(topic) = resolve_topic(&plan.term, &plan.category, plan.intent, allow_suggestions).await? else {
                 continue;
             };
             if topic.status == TopicStatus::Dismissed || topic.archived_at.is_some() {
@@ -975,6 +979,9 @@ async fn write_replacement(
                     decision: decisions.get(&topic.id).cloned(),
                 });
             }
+        }
+        if !allow_suggestions {
+            links.retain(|link| link.decision.is_some() || link.intent != Intent::Review);
         }
 
         let mut linked_topics = HashSet::new();
@@ -1057,14 +1064,23 @@ async fn load_replacement_links(pipeline_id: i64) -> laravel::Result<Vec<Replace
         .await
 }
 
-async fn resolve_topic(term: &str, category: &str, intent: Intent) -> laravel::Result<Option<KnowledgeTopic>> {
+async fn resolve_topic(
+    term: &str,
+    category: &str,
+    intent: Intent,
+    allow_suggestions: bool,
+) -> laravel::Result<Option<KnowledgeTopic>> {
     let alias_key = key(term);
     if let Some(alias) = KnowledgeTopicAlias::first_where(KnowledgeTopicAlias::key.eq(&alias_key)).await? {
-        return Ok(KnowledgeTopic::find(alias.topic_id)
+        let topic = KnowledgeTopic::find(alias.topic_id)
             .await?
-            .filter(|topic| topic.archived_at.is_none()));
+            .filter(|topic| topic.archived_at.is_none());
+        if !allow_suggestions {
+            return Ok(topic.filter(|topic| topic.status != TopicStatus::Pending));
+        }
+        return Ok(topic);
     }
-    if intent == Intent::Mention {
+    if intent == Intent::Mention || !allow_suggestions {
         return Ok(None);
     }
 
