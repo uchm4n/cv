@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import type { ChapterSummaryView, KnowledgeFilters, OutlineView } from '@/types';
 
-import ChapterNavigation, { orderedLessons } from './ChapterNavigation';
+import ChapterNavigation, { orderedLessons, pickActiveSection } from './ChapterNavigation';
 
 const filters: KnowledgeFilters = {
     q: '',
@@ -59,6 +59,18 @@ describe('orderedLessons', () => {
         expect(orderedLessons(rows, readyOutline).map((x) => x.id)).toEqual([21, 11, 31]);
         expect(orderedLessons([], readyOutline)).toEqual([]);
         expect(orderedLessons(rows, null).map((x) => x.id)).toEqual([11, 21, 31]);
+    });
+});
+
+describe('pickActiveSection', () => {
+    it('prefers a visible targeted section over the first visible section', () => {
+        const visible = new Set(['handbook-exercise-heading', 'handbook-solution']);
+        expect(pickActiveSection(visible, '#handbook-solution')).toBe('handbook-solution');
+        expect(pickActiveSection(new Set(['handbook-exercise-heading']), '#handbook-solution')).toBe(
+            'handbook-exercise-heading',
+        );
+        expect(pickActiveSection(visible, '#handbook')).toBe('handbook-exercise-heading');
+        expect(pickActiveSection(new Set(), '#handbook-solution')).toBeNull();
     });
 });
 

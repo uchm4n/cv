@@ -1,8 +1,10 @@
+use std::collections::HashMap;
+
 use laravel::db;
 use laravel::time::{Dates, Timestamp, ToSpan};
 use serde::Serialize;
 
-use crate::actions::knowledge_archives::{self, ArchiveImpact, ArchiveKind};
+use crate::actions::knowledge_archives::{self, ArchiveImpact};
 use crate::actions::knowledge_chapters::CLAIM_EXPIRY_SECONDS;
 use crate::http::handlers::admin::requests::knowledge::{KnowledgeQuery, KnowledgeScope, SettingsQuery};
 use crate::services::knowledge::key;
@@ -117,6 +119,7 @@ struct SubjectReadRow {
 
 #[derive(db::FromRow)]
 struct SubjectAliasReadRow {
+    topic_id: i64,
     key: String,
     spelling: String,
 }
@@ -288,9 +291,7 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<Option<SettingsPage
             .for_page(page as u64, PAGE_SIZE as u64)
             .get()
             .await?;
-        for row in read_rows {
-            subjects.push(subject_row(row).await?);
-        }
+        subjects = subject_rows(read_rows).await?;
 
         if let Some(topic_id) = query.topic_id {
             let row = subject_list_query()
@@ -299,7 +300,7 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<Option<SettingsPage
                 .first::<SubjectReadRow>()
                 .await?;
             if let Some(row) = row {
-                selected_subject = Some(subject_row(row).await?);
+                selected_subject = subject_rows(vec![row]).await?.into_iter().next();
             }
         }
 
@@ -350,7 +351,7 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<Option<SettingsPage
                 .first::<SubjectReadRow>()
                 .await?;
             if let Some(row) = row {
-                selected_subject = Some(subject_row(row).await?);
+                selected_subject = subject_rows(vec![row]).await?.into_iter().next();
             }
         } else if let Some(topic_id) = query.topic_id {
             let row = subject_list_query()
@@ -359,7 +360,7 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<Option<SettingsPage
                 .first::<SubjectReadRow>()
                 .await?;
             if let Some(row) = row {
-                selected_subject = Some(subject_row(row).await?);
+                selected_subject = subject_rows(vec![row]).await?.into_iter().next();
             }
         }
 
@@ -514,7 +515,10 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<Option<SettingsPage
         let start = (page.saturating_sub(1) as usize).saturating_mul(PAGE_SIZE);
         let subject_start = start.min(archived_subjects.len());
         let subject_end = (start + PAGE_SIZE).min(archived_subjects.len());
-        for subject in &archived_subjects[subject_start..subject_end] {
+        let page_subjects = &archived_subjects[subject_start..subject_end];
+        let page_subject_ids: Vec<i64> = page_subjects.iter().map(|subject| subject.id).collect();
+        let subject_impacts = knowledge_archives::subject_impacts(&page_subject_ids).await?;
+        for subject in page_subjects {
             archive.push(SettingsArchiveRow {
                 kind: "subject".to_string(),
                 id: subject.id,
@@ -523,7 +527,7 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<Option<SettingsPage
                 archived_at: subject.archived_at,
                 revision,
                 parent_archived: false,
-                impact: knowledge_archives::impact(ArchiveKind::Subject, subject.id).await?,
+                impact: subject_impacts.get(&subject.id).cloned().unwrap_or_default(),
             });
         }
         let remaining = PAGE_SIZE - archive.len();
@@ -541,7 +545,10 @@ pub async fn index(query: &SettingsQuery) -> laravel::Result<Option<SettingsPage
                     archived_at: lesson.archived_at,
                     revision: lesson.revision,
                     parent_archived: lesson.parent_archived != 0,
-                    impact: knowledge_archives::impact(ArchiveKind::Chapter, lesson.id).await?,
+                    impact: ArchiveImpact {
+                        lessons: 1,
+                        ..ArchiveImpact::default()
+                    },
                 });
             }
         }
@@ -613,28 +620,43 @@ fn subject_list_query() -> db::Builder {
         .filter(db::col("knowledge_topics.archived_at").is_null())
 }
 
-async fn subject_row(row: SubjectReadRow) -> laravel::Result<SettingsSubjectRow> {
-    let canonical_key = key(&row.name);
-    let aliases: Vec<String> = db::table("knowledge_topic_aliases")
-        .select(["key", "spelling"])
-        .filter(db::col("topic_id").eq(row.id))
-        .order_by(db::col("id").asc())
-        .get::<SubjectAliasReadRow>()
-        .await?
+async fn subject_rows(rows: Vec<SubjectReadRow>) -> laravel::Result<Vec<SettingsSubjectRow>> {
+    let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+    let mut by_topic: HashMap<i64, Vec<SubjectAliasReadRow>> = HashMap::new();
+    if !ids.is_empty() {
+        let aliases: Vec<SubjectAliasReadRow> = db::table("knowledge_topic_aliases")
+            .select(["topic_id", "key", "spelling"])
+            .filter(db::col("topic_id").is_in(&ids))
+            .order_by(db::col("id").asc())
+            .get()
+            .await?;
+        for alias in aliases {
+            by_topic.entry(alias.topic_id).or_default().push(alias);
+        }
+    }
+    Ok(rows
         .into_iter()
-        .filter(|alias| alias.key != canonical_key)
-        .map(|alias| alias.spelling)
-        .collect();
-    Ok(SettingsSubjectRow {
-        id: row.id,
-        name: row.name,
-        category_id: row.category_id,
-        category: row.category,
-        status: row.status,
-        archived: row.archived_at.is_some(),
-        aliases,
-        recognize_versions: row.recognize_versions != 0,
-        case_sensitive: row.case_sensitive != 0,
-        require_review: row.require_review != 0,
-    })
+        .map(|row| {
+            let canonical_key = key(&row.name);
+            let aliases = by_topic
+                .remove(&row.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|alias| alias.key != canonical_key)
+                .map(|alias| alias.spelling)
+                .collect();
+            SettingsSubjectRow {
+                id: row.id,
+                name: row.name,
+                category_id: row.category_id,
+                category: row.category,
+                status: row.status,
+                archived: row.archived_at.is_some(),
+                aliases,
+                recognize_versions: row.recognize_versions != 0,
+                case_sensitive: row.case_sensitive != 0,
+                require_review: row.require_review != 0,
+            }
+        })
+        .collect())
 }

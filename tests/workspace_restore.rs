@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use app::http::handlers::admin::requests::knowledge::{ExampleInput, LessonInput, SaveLesson};
 use app::models::{Intent, JobPayload, Observation, PageType, Passage};
 use app::services::knowledge::handbook::{Content, Example, Lesson, Outline};
 use app::services::knowledge::{Field, fingerprint, key};
@@ -13,6 +14,7 @@ use app::standalone::backup::{self, BackupSummary, Counts, Manifest, MemberDiges
 use app::standalone::knowledge::{self, KnowledgeAliasRecord, KnowledgeCounts, KnowledgeRelationRecord};
 use app::standalone::restore::{self, Limits, PendingPreview};
 use app::standalone::settings::Settings;
+use laravel::validation::Sometimes;
 use sha2::{Digest as _, Sha256};
 
 mod support;
@@ -3887,7 +3889,9 @@ fn source_knowledge_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn st
 /// fallback, empty custom category, archived subject and lesson, dormant
 /// decision, edited and manual lessons, an unfinished reindex and enabled
 /// scheduling.
-fn source_v3_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+async fn source_v3_archive(
+    dir: &Path,
+) -> Result<(PathBuf, PathBuf, Option<String>, String), Box<dyn std::error::Error>> {
     let home = dir.join("source-v3");
     let roots = Roots {
         config: home.join("config"),
@@ -4070,12 +4074,108 @@ fn source_v3_archive(dir: &Path) -> Result<(PathBuf, PathBuf), Box<dyn std::erro
          through_id = NULL, run_revision = 7 WHERE id = 1",
         [],
     )?;
+
+    // Generated lesson that will be edited through the application action.
+    let generated = Content::Lesson(Lesson {
+        explanation: "Explain neural networks.".into(),
+        examples: vec![Example {
+            explanation: "A small network.".into(),
+            code: Some("let layer = 1;".into()),
+        }],
+        exercise: "Describe a network.".into(),
+        solution: "GENERATED_SECOND_BODY".into(),
+    });
+    conn.execute(
+        "INSERT INTO knowledge_chapters \
+         (id, topic_id, kind, objective, objective_key, state, attempt, started_at, content, model, generated_at, \
+          title, authorship, revision, archived_at, edited_at, created_at, updated_at) \
+         VALUES (9100, ?1, 'lesson', 'Neural networks', ?2, 'ready', 1, NULL, ?3, 'fixture-model', \
+                 '2026-01-18 00:00:00', 'Neural networks', 'generated', 1, NULL, NULL, \
+                 '2026-01-18 00:00:00', '2026-01-18 00:00:00')",
+        rusqlite::params![rust, key("Neural networks"), serde_json::to_string(&generated)?],
+    )?;
+    let original_model: Option<String> =
+        conn.query_row("SELECT model FROM knowledge_chapters WHERE id = 9100", [], |row| {
+            row.get(0)
+        })?;
+    let original_key: String = conn.query_row(
+        "SELECT objective_key FROM knowledge_chapters WHERE id = 9100",
+        [],
+        |row| row.get(0),
+    )?;
     drop(conn);
+
+    // Author and edit the same journey data through the real application actions.
+    let database_url = database::url(&paths.database, false)?;
+    let app = app::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DATABASE_URL", database_url.as_str()),
+            ("CV_SEED_DIR", ""),
+            ("CV_TYPE", "full_stack_developer"),
+            ("QUEUE_CONNECTION", "sync"),
+            ("SESSION_DRIVER", "memory"),
+            ("CACHE_STORE", "memory"),
+            ("APP_URL", "http://127.0.0.1:49737"),
+        ])
+        .with_envs([
+            ("AI_PROVIDER", "custom"),
+            ("AI_API_KEY", ""),
+            ("AI_MODEL", "test-model"),
+            ("AI_BASE_URL", ""),
+            ("AI_REASONING_EFFORT", ""),
+            ("AI_SESSION_ID", ""),
+        ])
+        .create();
+    app.scope(async move || -> laravel::Result<()> {
+        app::actions::knowledge_chapters::save_lesson(
+            None,
+            SaveLesson {
+                topic_id: rust,
+                title: "Vector spaces".into(),
+                objective: Sometimes::Present(Some("Vector embeddings".into())),
+                revision: None,
+                vault_lesson: LessonInput {
+                    explanation: "Explain vector embeddings.".into(),
+                    examples: vec![ExampleInput {
+                        explanation: "Embed a vector.".into(),
+                        code: Some("    return x\n".into()),
+                    }],
+                    exercise: "Try embedding a word.".into(),
+                    solution: "Vector embeddings map tokens to vectors.".into(),
+                },
+            },
+        )
+        .await?;
+        app::actions::knowledge_chapters::save_lesson(
+            Some(9100),
+            SaveLesson {
+                topic_id: rust,
+                title: "Neural networks in practice".into(),
+                objective: Sometimes::Present(Some("Neural networks".into())),
+                revision: Some(1),
+                vault_lesson: LessonInput {
+                    explanation: "Edited neural networks explanation.".into(),
+                    examples: vec![ExampleInput {
+                        explanation: "A worked network example.".into(),
+                        code: Some("    return y\n".into()),
+                    }],
+                    exercise: "Edited exercise.".into(),
+                    solution: "EDITED_SECOND_BODY".into(),
+                },
+            },
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| std::io::Error::other(error.to_string()))?;
+    drop(app);
 
     let destination = dir.join("exports").join("cv-workspace-v3.zip");
     std::fs::create_dir_all(destination.parent().expect("export parent"))?;
     backup::export(&paths, &destination)?;
-    Ok((destination, paths.database))
+    Ok((destination, paths.database, original_model, original_key))
 }
 
 /// Recreates the six Vault tables at the pre-management schema on an
@@ -4590,10 +4690,10 @@ fn knowledge_workspace_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[test]
-fn knowledge_v3_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::test]
+async fn knowledge_v3_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     let source_dir = tempfile::tempdir()?;
-    let (archive, source_db) = source_v3_archive(source_dir.path())?;
+    let (archive, source_db, original_model, original_key) = source_v3_archive(source_dir.path()).await?;
     let fixture = dest_fixture();
 
     let (manifest, exported_records, _records_json, manifest_json) = read_archive_parts(&archive);
@@ -4627,6 +4727,34 @@ fn knowledge_v3_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(dest_owner_id(restored), fixture.owner_id);
     assert_eq!(foreign_key_errors(restored), 0);
     database::verify_snapshot(restored)?;
+
+    let restored_code: String = dest_open(restored).query_row(
+        "SELECT json_extract(CAST(content AS TEXT), '$.examples[0].code') \
+         FROM knowledge_chapters WHERE objective = 'Vector embeddings'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(restored_code, "    return x\n");
+    let (restored_model, restored_objective_key, restored_authorship): (Option<String>, String, String) =
+        dest_open(restored).query_row(
+            "SELECT CAST(model AS TEXT), objective_key, authorship \
+             FROM knowledge_chapters WHERE objective = 'Neural networks'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+    assert_eq!(restored_model, original_model);
+    assert_eq!(restored_objective_key, original_key);
+    assert_eq!(restored_authorship, "edited_generated");
+    assert_eq!(
+        scalar_i64(
+            restored,
+            "SELECT COUNT(*) FROM knowledge_chapters \
+             WHERE objective = 'Vector embeddings' AND authorship = 'manual' \
+               AND model IS NULL AND generated_at IS NULL"
+        ),
+        1,
+        "action-authored manual lesson keeps its indentation and attribution"
+    );
 
     // Deleted built-in is not revived; renamed built-in keeps its stable
     // identity while the released spelling belongs to the custom subject.

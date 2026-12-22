@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use laravel::db::{self, col, values};
 use laravel::time::{Dates, Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
@@ -60,6 +62,104 @@ struct ChapterStateRow {
     state: String,
     archived_at: Option<Timestamp>,
     revision: i64,
+}
+
+#[derive(db::FromRow)]
+struct ImpactCountRow {
+    topic_id: i64,
+    total: i64,
+}
+
+#[derive(db::FromRow)]
+struct ImpactChapterRow {
+    topic_id: i64,
+    kind: String,
+    total: i64,
+}
+
+pub(crate) async fn subject_impacts(ids: &[i64]) -> laravel::Result<HashMap<i64, ArchiveImpact>> {
+    let mut impacts: HashMap<i64, ArchiveImpact> = ids.iter().map(|&id| (id, ArchiveImpact::default())).collect();
+    if ids.is_empty() {
+        return Ok(impacts);
+    }
+    let aliases: Vec<ImpactCountRow> = db::table("knowledge_topic_aliases")
+        .select((
+            db::raw!("topic_id").alias("topic_id"),
+            db::raw!("count(*)").alias("total"),
+        ))
+        .filter(col("topic_id").is_in(ids))
+        .group_by(["topic_id"])
+        .get()
+        .await?;
+    for row in aliases {
+        if let Some(impact) = impacts.get_mut(&row.topic_id) {
+            impact.aliases = row.total.max(0) as u64;
+        }
+    }
+    let links: Vec<ImpactCountRow> = db::table("knowledge_topic_pipeline")
+        .select((
+            db::raw!("topic_id").alias("topic_id"),
+            db::raw!("count(*)").alias("total"),
+        ))
+        .filter(col("topic_id").is_in(ids))
+        .group_by(["topic_id"])
+        .get()
+        .await?;
+    for row in links {
+        if let Some(impact) = impacts.get_mut(&row.topic_id) {
+            impact.links = row.total.max(0) as u64;
+        }
+    }
+    let relations: Vec<(i64, i64)> = db::table("knowledge_topic_relations")
+        .select(["parent_id", "child_id"])
+        .filter(db::any([col("parent_id").is_in(ids), col("child_id").is_in(ids)]))
+        .get()
+        .await?;
+    for (parent_id, child_id) in relations {
+        if let Some(impact) = impacts.get_mut(&parent_id) {
+            impact.relations += 1;
+        }
+        if child_id != parent_id
+            && let Some(impact) = impacts.get_mut(&child_id)
+        {
+            impact.relations += 1;
+        }
+    }
+    let resources: Vec<ImpactCountRow> = db::table("knowledge_resources")
+        .select((
+            db::raw!("topic_id").alias("topic_id"),
+            db::raw!("count(*)").alias("total"),
+        ))
+        .filter(col("topic_id").is_in(ids))
+        .group_by(["topic_id"])
+        .get()
+        .await?;
+    for row in resources {
+        if let Some(impact) = impacts.get_mut(&row.topic_id) {
+            impact.resources = row.total.max(0) as u64;
+        }
+    }
+    let chapters: Vec<ImpactChapterRow> = db::table("knowledge_chapters")
+        .select((
+            db::raw!("topic_id").alias("topic_id"),
+            db::raw!("kind").alias("kind"),
+            db::raw!("count(*)").alias("total"),
+        ))
+        .filter(col("topic_id").is_in(ids))
+        .group_by(["topic_id", "kind"])
+        .get()
+        .await?;
+    for row in chapters {
+        if let Some(impact) = impacts.get_mut(&row.topic_id) {
+            let total = row.total.max(0) as u64;
+            if row.kind == "outline" {
+                impact.outlines = total;
+            } else if row.kind == "lesson" {
+                impact.lessons = total;
+            }
+        }
+    }
+    Ok(impacts)
 }
 
 pub async fn impact(kind: ArchiveKind, id: i64) -> laravel::Result<ArchiveImpact> {

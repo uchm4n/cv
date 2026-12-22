@@ -67,6 +67,14 @@ function chapterTitle(chapter: ChapterSummaryView): string {
     return chapter.title?.trim() || chapter.objective?.trim() || 'Untitled chapter';
 }
 
+export function pickActiveSection(visible: ReadonlySet<string>, hash: string): string | null {
+    const targeted = hash.startsWith('#') ? hash.slice(1) : hash;
+    if ((SECTION_IDS as readonly string[]).includes(targeted) && visible.has(targeted)) {
+        return targeted;
+    }
+    return SECTION_IDS.find((id) => visible.has(id)) ?? null;
+}
+
 export default function ChapterNavigation({
     topicId,
     filters,
@@ -129,7 +137,7 @@ export default function ChapterNavigation({
                         visible.delete(entry.target.id);
                     }
                 }
-                const next = SECTION_IDS.find((id) => visible.has(id));
+                const next = pickActiveSection(visible, window.location.hash);
                 if (next) {
                     setActiveSection(next);
                 }
