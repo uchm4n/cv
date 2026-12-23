@@ -1,6 +1,8 @@
 #![cfg(not(feature = "standalone"))]
 
 use app::models::{User, UserRole};
+use laravel::hash;
+use laravel::model::update;
 use laravel::testing::prelude::*;
 
 #[laravel::test]
@@ -113,6 +115,35 @@ async fn the_dashboard_shows_cv_stats(app: Application) -> laravel::Result<()> {
         .component("admin/Dashboard")
         .has("stats")
         .equals("stats.cv_profiles", 2);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn hosted_login_keeps_six_byte_passwords_and_rejects_oversized_passwords(
+    app: Application,
+) -> laravel::Result<()> {
+    let mut user = User::factory().create().await?;
+    let six_byte_hash = hash::make("sixchr").await?;
+    update!(user {
+        password: six_byte_hash
+    })
+    .await?;
+
+    app.post("/admin/login")
+        .form([("email", user.email.as_str()), ("password", "sixchr")])
+        .await
+        .assert_redirect_to("/admin")
+        .assert_authenticated_as(&user);
+
+    let oversized = "x".repeat(73);
+    app.post("/admin/login")
+        .from("/admin/login")
+        .form([("email", user.email.as_str()), ("password", oversized.as_str())])
+        .await
+        .assert_redirect_back_with_errors(&["password"])
+        .assert_session_missing_input("password")
+        .assert_guest();
 
     Ok(())
 }

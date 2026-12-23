@@ -58,6 +58,10 @@ pub async fn local_login(
     session: Session,
     form: ValidRequest<LocalLogin>,
 ) -> laravel::Result<Redirect> {
+    if crate::config::services::server_mode() {
+        return server_local_login(auth, session, form).await;
+    }
+
     let limit = Limit::per_minute(5);
     let key = format!("local-login|{}", form.request().ip());
 
@@ -81,7 +85,58 @@ pub async fn local_login(
     rate_limit::clear(&key).await?;
     auth.login(&owner).await?;
     session.put(SESSION_EPOCH_KEY, workspace.session_epoch);
+    login_destination(&session, &workspace).await
+}
 
+/// Server-mode sign-in: password only, with per-client and shared endpoint
+/// quotas consumed before any password work. The client key comes from the
+/// validated Nginx ingress address, never a client-supplied header.
+#[cfg(feature = "standalone")]
+async fn server_local_login(
+    auth: Auth<User>,
+    session: Session,
+    form: ValidRequest<LocalLogin>,
+) -> laravel::Result<Redirect> {
+    use crate::http::middleware::ServerIngress;
+    use crate::http::middleware::server_password::valid_password;
+
+    let request = form.request();
+    let Some(ip) = request
+        .extension::<ServerIngress>()
+        .and_then(|ingress| ingress.client_ip(request.headers()))
+    else {
+        laravel::abort!(400);
+    };
+    let ip_key = format!("local-login:ip:{ip}");
+    let global_key = "local-login:global";
+    rate_limit::attempt(&ip_key, Limit::per_minute(5)).await??;
+    rate_limit::attempt(global_key, Limit::per_minute(30)).await??;
+
+    let Some(workspace) = LocalWorkspace::current().await? else {
+        return Err(password_credentials_error());
+    };
+    if !workspace.password_enabled {
+        return Err(password_credentials_error());
+    }
+    let Some(owner) = User::find(workspace.user_id).await? else {
+        return Err(password_credentials_error());
+    };
+    if !owner.is_admin() || !valid_password(form.password.as_str()) {
+        return Err(password_credentials_error());
+    }
+    if !hash::check(form.password.as_str(), &owner.password).await {
+        return Err(password_credentials_error());
+    }
+
+    auth.login(&owner).await?;
+    session.put(SESSION_EPOCH_KEY, workspace.session_epoch);
+    rate_limit::clear(&ip_key).await?;
+    rate_limit::clear(global_key).await?;
+    login_destination(&session, &workspace).await
+}
+
+#[cfg(feature = "standalone")]
+async fn login_destination(session: &Session, workspace: &LocalWorkspace) -> laravel::Result<Redirect> {
     // A stored same-origin admin destination (deep link captured while
     // logged out) still wins; anything else falls back to the workspace
     // landing rule.

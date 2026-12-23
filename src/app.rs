@@ -27,6 +27,26 @@ pub fn configure() -> ApplicationBuilder {
             .is_some_and(|boot| boot.server)
         {
             config.app.debug = false;
+            config.session.driver = laravel::config::session::Driver::Database;
+            config.session.lifetime = std::time::Duration::from_secs(120 * 60).into();
+            config.session.expire_on_close = true;
+            config.session.path = "/".to_owned();
+            config.session.domain = None;
+            config.session.secure = Some(true);
+            config.session.http_only = true;
+            config.session.same_site = laravel::cookie::SameSite::Strict;
+            if !config.session.cookie.starts_with("__Host-") {
+                let config_dir = config
+                    .section::<crate::config::services::RuntimePaths>()
+                    .standalone_config_dir
+                    .clone();
+                let suffix = config_dir
+                    .and_then(|dir| crate::standalone::settings::installation_id(std::path::Path::new(&dir)).ok())
+                    .map(|id| id.chars().take(16).collect::<String>())
+                    .filter(|suffix| !suffix.is_empty())
+                    .unwrap_or_else(|| "server".to_owned());
+                config.session.cookie = format!("__Host-cv_{suffix}");
+            }
         }
     });
 

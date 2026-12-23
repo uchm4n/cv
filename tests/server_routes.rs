@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use app::models::{Cv, User};
 use laravel::db;
 use laravel::http::Method;
+use laravel::model::update;
 use laravel::testing::prelude::*;
 use laravel::testing::{TestRequest, TestResponse};
 use sha2::{Digest as _, Sha256};
@@ -15,6 +16,7 @@ const CLIENT_IP: &str = "203.0.113.7";
 const GENERATION: &str = "server-routes-generation-0001";
 const SESSION_COOKIE: &str = "__Host-cv_testfixture";
 const BOOT_NONCE: &str = "server-routes-nonce";
+const SERVER_PASSWORD: &str = "correct horse battery staple";
 
 fn config_dir() -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -111,7 +113,12 @@ async fn workspace(user_id: u64, password_enabled: bool) -> laravel::Result<()> 
 }
 
 async fn owner(password_enabled: bool) -> laravel::Result<User> {
-    let owner = User::factory().admin().create().await?;
+    let mut owner = User::factory().admin().create().await?;
+    let password_hash = laravel::hash::make(SERVER_PASSWORD).await?;
+    update!(owner {
+        password: password_hash
+    })
+    .await?;
     workspace(owner.id, password_enabled).await?;
     Ok(owner)
 }
@@ -119,7 +126,7 @@ async fn owner(password_enabled: bool) -> laravel::Result<User> {
 async fn login(app: &Application) -> TestResponse {
     let response = ingress(app.post("/admin/login"))
         .header("origin", ORIGIN)
-        .form([("password", "password")])
+        .form([("password", SERVER_PASSWORD)])
         .await;
     response.assert_redirect_to("/admin");
     response

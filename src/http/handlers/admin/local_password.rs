@@ -1,5 +1,7 @@
 use laravel::auth::Auth;
+use laravel::db;
 use laravel::hash::{self, Password};
+use laravel::model::update;
 use laravel::prelude::*;
 use laravel::validation::InvalidInput;
 
@@ -8,10 +10,28 @@ use crate::models::{LocalWorkspace, SESSION_EPOCH_KEY, User};
 
 const MIN_PASSWORD_BYTES: usize = 6;
 
-/// Enable protection or change the password. The new password must be
-/// 6–72 UTF-8 bytes (bcrypt's input ceiling); when protection is
-/// already on, the current password must be supplied and correct.
-/// All other sessions are revoked by the epoch rotation.
+fn current_password_error() -> laravel::Error {
+    let mut errors = InvalidInput::new();
+    errors.add("current_password", "The password is incorrect.");
+    errors.into()
+}
+
+fn password_policy_error() -> laravel::Error {
+    let mut errors = InvalidInput::new();
+    let message = if crate::config::services::server_mode() {
+        "The password must be at least 15 characters and no more than 72 bytes."
+    } else {
+        "The password must be between 6 and 72 bytes."
+    };
+    errors.add("password", message);
+    errors.into()
+}
+
+/// Enable protection or change the password. In server mode the current
+/// password is always reconfirmed through the shared per-owner limiter,
+/// the new password follows the 15-character/72-byte policy, and the hash,
+/// protection flag, epoch, remember state and other sessions change in one
+/// transaction. Desktop keeps its 6–72 byte behavior.
 pub async fn update(auth: Auth<User>, session: Session, Valid(input): Valid<SetPassword>) -> laravel::Result<Redirect> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(403);
@@ -21,19 +41,47 @@ pub async fn update(auth: Auth<User>, session: Session, Valid(input): Valid<SetP
         laravel::abort!(403);
     }
 
+    if crate::config::services::server_mode() {
+        let Some(current) = input.current_password.as_ref() else {
+            return Err(current_password_error());
+        };
+        crate::http::middleware::server_password::confirm_owner_password(&user, current).await?;
+        if !crate::http::middleware::server_password::valid_password(input.password.as_str()) {
+            return Err(password_policy_error());
+        }
+
+        let new_hash = hash::make(input.password.as_str()).await?;
+        let user_id = user.id;
+        let session_id = session.id();
+        let epoch = db::transaction(async move |_| {
+            let mut owner = User::find_or_fail(user_id).await?;
+            update!(owner {
+                password: new_hash,
+                remember_token: None,
+            })
+            .await?;
+            workspace.rotate_epoch(Some(true), Some(&session_id)).await
+        })
+        .await?;
+
+        // Keep this session authenticated under the new password hash and
+        // epoch; auth.login regenerates its ID and refreshes the fingerprint.
+        let owner = User::find_or_fail(user_id).await?;
+        auth.login(&owner).await?;
+        session.put(SESSION_EPOCH_KEY, epoch);
+        LocalWorkspace::purge_tickets();
+        return Ok(Redirect::back().with("status", "Password protection updated."));
+    }
+
     if workspace.password_enabled
         && !matches!(&input.current_password, Some(current) if hash::check(current.as_str(), &user.password).await)
     {
-        let mut errors = InvalidInput::new();
-        errors.add("current_password", "The password is incorrect.");
-        return Err(errors.into());
+        return Err(current_password_error());
     }
 
     let new_password = input.password.as_str();
     if !(MIN_PASSWORD_BYTES..=72).contains(&new_password.len()) {
-        let mut errors = InvalidInput::new();
-        errors.add("password", "The password must be between 6 and 72 bytes.");
-        return Err(errors.into());
+        return Err(password_policy_error());
     }
 
     auth.update_password(&input.password).await?;
@@ -59,12 +107,13 @@ pub async fn destroy(
     if workspace.user_id != user.id {
         laravel::abort!(403);
     }
+    if crate::config::services::server_mode() {
+        laravel::abort!(403);
+    }
 
     if workspace.password_enabled {
         if !matches!(&input.current_password, Some(current) if hash::check(current.as_str(), &user.password).await) {
-            let mut errors = InvalidInput::new();
-            errors.add("current_password", "The password is incorrect.");
-            return Err(errors.into());
+            return Err(current_password_error());
         }
 
         let mut random = [0u8; 32];

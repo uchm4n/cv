@@ -69,23 +69,23 @@ impl ServerIngress {
             return false;
         }
 
+        self.client_ip(headers).is_some()
+    }
+
+    /// The single validated Nginx client address. Never derived from
+    /// Cloudflare or other forwarding aliases.
+    pub fn client_ip(&self, headers: &HeaderMap) -> Option<IpAddr> {
         let mut forwarded = headers.get_all("x-forwarded-for").iter();
-        let Some(value) = forwarded.next() else {
-            return false;
-        };
+        let value = forwarded.next()?;
         if forwarded.next().is_some() {
-            return false;
+            return None;
         }
-        let Some(value) = value.to_str().ok() else {
-            return false;
-        };
+        let value = value.to_str().ok()?;
         if value.contains(',') {
-            return false;
+            return None;
         }
-        let Ok(address) = IpAddr::from_str(value.trim()) else {
-            return false;
-        };
-        !address.is_unspecified()
+        let address = IpAddr::from_str(value.trim()).ok()?;
+        (!address.is_unspecified()).then_some(address)
     }
 
     pub fn permits_origin(&self, headers: &HeaderMap) -> bool {

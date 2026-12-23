@@ -17,7 +17,10 @@ pub struct SetPassword {
 #[laravel::input]
 #[validate(anyone)]
 pub struct LocalLogin {
-    #[validate(required)]
+    #[validate(
+        required.message("These credentials do not match our records."),
+        invalid = "These credentials do not match our records."
+    )]
     pub password: Password,
 }
 

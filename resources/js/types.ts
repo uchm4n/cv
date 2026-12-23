@@ -13,6 +13,7 @@ export type SharedData = {
     auth: { user: User | null };
     local_password: boolean;
     local_standalone: boolean;
+    serverMode: boolean;
     knowledge_vault: boolean;
 };
 

@@ -32,6 +32,8 @@ impl inertia::Middleware for HandleInertiaRequests {
         #[cfg(not(feature = "standalone"))]
         let local_standalone = false;
 
+        let server_mode = crate::config::services::server_mode();
+
         Ok(props! {
             name => laravel::config().app.name.clone(),
             status => request.session().ok().and_then(|session| session.get::<String>("status")),
@@ -41,6 +43,7 @@ impl inertia::Middleware for HandleInertiaRequests {
             auth => json!({ "user": user }),
             local_password => local_password,
             local_standalone => local_standalone,
+            serverMode => server_mode,
             knowledge_vault => knowledge_vault,
         })
     }

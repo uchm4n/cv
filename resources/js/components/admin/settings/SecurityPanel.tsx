@@ -1,14 +1,16 @@
-import { useForm } from '@inertiajs/react';
+import { useForm, usePage } from '@inertiajs/react';
 
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import type { SharedData } from '@/types';
 
 interface SecurityPanelProps {
     passwordEnabled: boolean;
 }
 
 export default function SecurityPanel({ passwordEnabled }: SecurityPanelProps) {
+    const { serverMode } = usePage<SharedData>().props;
     const setForm = useForm({ current_password: '', password: '', password_confirmation: '' });
     const disableForm = useForm({ current_password: '' });
 
@@ -18,9 +20,11 @@ export default function SecurityPanel({ passwordEnabled }: SecurityPanelProps) {
                 <CardHeader>
                     <CardTitle>Workspace password</CardTitle>
                     <CardDescription>
-                        {passwordEnabled
-                            ? 'Password protection is on. Changing or turning it off requires the current password and signs out your other sessions.'
-                            : 'Password protection is off: launch tickets open this workspace directly. Set a password to require it on every launch.'}
+                        {serverMode
+                            ? 'Password protection is required on this server. Changing it requires the current password and signs out your other sessions.'
+                            : passwordEnabled
+                              ? 'Password protection is on. Changing or turning it off requires the current password and signs out your other sessions.'
+                              : 'Password protection is off: launch tickets open this workspace directly. Set a password to require it on every launch.'}
                     </CardDescription>
                 </CardHeader>
                 <CardContent>
@@ -34,7 +38,7 @@ export default function SecurityPanel({ passwordEnabled }: SecurityPanelProps) {
                         }}
                         className="space-y-4"
                     >
-                        {passwordEnabled && (
+                        {(passwordEnabled || serverMode) && (
                             <div className="space-y-2">
                                 <label htmlFor="current-password" className="text-sm font-medium">
                                     Current password
@@ -70,7 +74,9 @@ export default function SecurityPanel({ passwordEnabled }: SecurityPanelProps) {
                                 aria-invalid={Boolean(setForm.errors.password)}
                                 aria-describedby={setForm.errors.password ? 'new-password-error' : undefined}
                             />
-                            <p className="text-xs text-muted-foreground">6 to 72 bytes.</p>
+                            <p className="text-xs text-muted-foreground">
+                                {serverMode ? 'At least 15 characters, up to 72 bytes.' : '6 to 72 bytes.'}
+                            </p>
                             {setForm.errors.password && (
                                 <p id="new-password-error" className="text-xs text-destructive">
                                     {setForm.errors.password}
@@ -101,13 +107,13 @@ export default function SecurityPanel({ passwordEnabled }: SecurityPanelProps) {
                         <Button type="submit" disabled={setForm.processing}>
                             {setForm.processing
                                 ? 'Saving…'
-                                : passwordEnabled
+                                : passwordEnabled || serverMode
                                   ? 'Change password'
                                   : 'Turn on password protection'}
                         </Button>
                     </form>
 
-                    {passwordEnabled && (
+                    {passwordEnabled && !serverMode && (
                         <form
                             onSubmit={(event) => {
                                 event.preventDefault();
