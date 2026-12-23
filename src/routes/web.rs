@@ -1,6 +1,14 @@
 use laravel::auth::{Authenticate, RedirectIfAuthenticated};
+#[cfg(feature = "standalone")]
+use laravel::cookie::EncryptCookies;
+#[cfg(feature = "standalone")]
+use laravel::http::Method;
+#[cfg(feature = "standalone")]
+use laravel::http::middleware::PreventRequestForgery;
 use laravel::http::middleware::{LimitUploads, Timeout};
 use laravel::prelude::*;
+#[cfg(feature = "standalone")]
+use laravel::session::StartSession;
 use laravel::time::ToSpan;
 
 use crate::http::handlers::{admin, cv, cv_pdf, intro};
@@ -22,28 +30,124 @@ pub(crate) async fn boot_proof() -> laravel::Result<String> {
     }
 }
 
-pub fn routes(route: &mut Router) {
+#[cfg(feature = "standalone")]
+async fn public_asset(request: Request) -> Response {
+    let path = request.path().trim_start_matches('/');
+    let allowed = path.starts_with("build/assets/")
+        || path.starts_with("fonts/")
+        || matches!(path, "favicon.svg" | "favicon.ico");
+    if !allowed {
+        return not_found().await;
+    }
+    let full = format!("public/{path}");
+    let Some((_, bytes, _)) = crate::standalone::assets::ASSETS
+        .iter()
+        .find(|(asset, _, _)| *asset == full.as_str())
+    else {
+        return not_found().await;
+    };
+    let cache = if path.starts_with("build/assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=0, must-revalidate"
+    };
+    let body: &'static [u8] = if *request.method() == Method::HEAD { &[] } else { bytes };
+    Response::new(body)
+        .with_header("content-type", asset_content_type(path))
+        .with_header("content-length", bytes.len().to_string())
+        .with_header("cache-control", cache)
+}
+
+#[cfg(feature = "standalone")]
+fn asset_content_type(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or_default() {
+        "js" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "txt" => "text/plain; charset=utf-8",
+        "json" => "application/json",
+        "html" => "text/html; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(feature = "standalone")]
+async fn not_found() -> Response {
+    Response::new("Not Found")
+        .with_status(StatusCode::NOT_FOUND)
+        .with_header("content-type", "text/plain; charset=utf-8")
+}
+
+pub fn routes(route: &mut Router, server: bool) {
     #[cfg(feature = "standalone")]
-    route.get("/local/boot-proof", boot_proof);
-    #[cfg(feature = "standalone")]
-    route.get("/local/launch", admin::local_sessions::show);
-    #[cfg(feature = "standalone")]
-    route.post("/local/session", admin::local_sessions::store);
+    if !server {
+        route.get("/local/boot-proof", boot_proof);
+        route.get("/local/launch", admin::local_sessions::show);
+        route.post("/local/session", admin::local_sessions::store);
+    }
     #[cfg(not(feature = "standalone"))]
-    route.get("/", cv::show);
-    #[cfg(not(feature = "standalone"))]
-    route.get("/cv.pdf", cv_pdf::show);
-    #[cfg(not(feature = "standalone"))]
-    route.get("/intro.mp3", intro::audio);
-    #[cfg(not(feature = "standalone"))]
-    route.get("/intro.mp4", intro::video);
-    #[cfg(feature = "standalone")]
-    route.middleware(Authenticate).group(|route| {
+    {
+        let _ = server;
         route.get("/", cv::show);
         route.get("/cv.pdf", cv_pdf::show);
         route.get("/intro.mp3", intro::audio);
         route.get("/intro.mp4", intro::video);
-    });
+    }
+    #[cfg(feature = "standalone")]
+    if server {
+        route
+            .without_middleware::<StartSession>()
+            .without_middleware::<EncryptCookies>()
+            .without_middleware::<PreventRequestForgery>()
+            .without_middleware::<crate::http::middleware::HandleInertiaRequests>()
+            .without_middleware::<crate::http::middleware::local_owner>()
+            .group(|route| {
+                route
+                    .get("/", cv::show_public_with)
+                    .middleware(Timeout::after(30.seconds()));
+                route
+                    .get("/cv.pdf", cv_pdf::show)
+                    .middleware(Timeout::after(30.seconds()));
+                route
+                    .get("/intro.mp3", intro::audio)
+                    .middleware(Timeout::after(30.seconds()));
+                route
+                    .get("/intro.mp4", intro::video)
+                    .middleware(Timeout::after(30.seconds()));
+                route
+                    .get("/build/assets/{file}", public_asset)
+                    .middleware(Timeout::after(30.seconds()));
+                route
+                    .get("/fonts/{file}", public_asset)
+                    .middleware(Timeout::after(30.seconds()));
+                route
+                    .get("/favicon.svg", public_asset)
+                    .middleware(Timeout::after(30.seconds()));
+                route
+                    .get("/favicon.ico", public_asset)
+                    .middleware(Timeout::after(30.seconds()));
+                route
+                    .any("/{*path}", not_found)
+                    .middleware(Timeout::after(30.seconds()));
+            });
+    } else {
+        route.middleware(Authenticate).group(|route| {
+            route.get("/", cv::show_owner);
+            route.get("/cv.pdf", cv_pdf::show);
+            route.get("/intro.mp3", intro::audio);
+            route.get("/intro.mp4", intro::video);
+        });
+    }
 
     route.prefix("/admin").group(|route| {
         route.middleware(RedirectIfAuthenticated).group(|route| {

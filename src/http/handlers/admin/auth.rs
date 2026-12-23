@@ -10,8 +10,6 @@ use laravel::validation::ValidRequest;
 
 use crate::http::handlers::admin::dashboard;
 #[cfg(feature = "standalone")]
-use crate::http::handlers::admin::onboarding;
-#[cfg(feature = "standalone")]
 use crate::http::handlers::admin::requests::local_password::LocalLogin;
 use crate::http::handlers::requests::login::Login;
 use crate::models::User;
@@ -84,15 +82,27 @@ pub async fn local_login(
     auth.login(&owner).await?;
     session.put(SESSION_EPOCH_KEY, workspace.session_epoch);
 
-    // A stored intended destination (deep link captured while logged
-    // out) still wins; the workspace landing rule is only the
-    // fallback default. `Redirect::intended` takes a handler
-    // fallback, so branch on the landing path to pick it.
+    // A stored same-origin admin destination (deep link captured while
+    // logged out) still wins; anything else falls back to the workspace
+    // landing rule.
     let has_active_cv = crate::support::cvs::active().await?.is_some();
-    match workspace.onboarding_step.landing(has_active_cv) {
-        "/admin/onboarding" => Ok(Redirect::intended(onboarding::show, ())),
-        _ => Ok(Redirect::intended(dashboard::index, ())),
-    }
+    let fallback = workspace.onboarding_step.landing(has_active_cv);
+    let destination = session
+        .pull::<String>("url.intended")
+        .filter(|url| same_origin_admin(url))
+        .unwrap_or_else(|| fallback.to_owned());
+    Ok(Redirect::to(destination))
+}
+
+#[cfg(feature = "standalone")]
+fn same_origin_admin(url: &str) -> bool {
+    let config = laravel::config();
+    let origin = config.app.url.trim_end_matches('/');
+    let path = url
+        .strip_prefix(origin)
+        .filter(|rest| rest.starts_with('/'))
+        .unwrap_or(url);
+    path == "/admin" || path.starts_with("/admin/") || path.starts_with("/admin?")
 }
 
 #[cfg(feature = "standalone")]

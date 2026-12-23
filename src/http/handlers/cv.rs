@@ -10,30 +10,37 @@ pub use crate::support::rich_text::{rich_text, sanitize_rich_text};
 
 #[cfg(not(feature = "standalone"))]
 pub async fn show(request: Request) -> laravel::Result<View> {
+    show_public_with(request).await
+}
+
+/// Public CV rendering: only the selected active profile, with the
+/// hosted 503 outcome when none is active. No owner or session state.
+pub async fn show_public() -> laravel::Result<View> {
+    page(false, false, false).await
+}
+
+/// Public CV page with the media query flags kept from the hosted route.
+pub async fn show_public_with(request: Request) -> laravel::Result<View> {
     let has_audio = wants_media(&request, "audio", "withAudio", "intro.mp3").await;
     let has_video = wants_media(&request, "video", "withVideo", "intro.mp4").await;
 
     page(false, has_audio, has_video).await
 }
 
-/// Standalone `/` is owner-authenticated: with no active profile it
-/// lands where the launch flow would — the wizard checkpoint while
-/// setup is incomplete, otherwise the dashboard — instead of the
-/// hosted 503. The no-active-CV branch guarantees `has_active_cv`
-/// is false, so the shared landing rule reduces to the step check.
-/// Hosted builds keep the no-active-CV response from `page` unchanged.
+/// Standalone desktop `/` is owner-authenticated: with no active profile
+/// it lands where the launch flow would — the wizard checkpoint while
+/// setup is incomplete, otherwise the dashboard — instead of the hosted
+/// 503. The no-active-CV branch guarantees `has_active_cv` is false, so
+/// the shared landing rule reduces to the step check.
 #[cfg(feature = "standalone")]
-pub async fn show(request: Request) -> laravel::Result<Response> {
+pub async fn show_owner(request: Request) -> laravel::Result<Response> {
     if cvs::active().await?.is_none() {
         if let Some(workspace) = LocalWorkspace::current().await? {
             return Ok(Redirect::to(workspace.onboarding_step.landing(false)).into_response());
         }
         return Ok(page(false, false, false).await?.into_response());
     }
-    let has_audio = wants_media(&request, "audio", "withAudio", "intro.mp3").await;
-    let has_video = wants_media(&request, "video", "withVideo", "intro.mp4").await;
-
-    Ok(page(false, has_audio, has_video).await?.into_response())
+    Ok(show_public_with(request).await?.into_response())
 }
 
 pub async fn page(for_pdf: bool, has_audio: bool, has_video: bool) -> laravel::Result<View> {

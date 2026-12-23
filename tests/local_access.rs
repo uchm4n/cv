@@ -178,7 +178,20 @@ async fn server_proof_before_admission_only(app: Application) -> laravel::Result
     app.get("/local/boot-proof")
         .await
         .assert_status(404)
-        .assert_header("cache-control", "no-store");
+        .assert_header("cache-control", "no-store")
+        .assert_header_missing("set-cookie")
+        .assert_dont_see(&digest);
+    // Once admitted, neither the exact loopback probe nor canonical Nginx
+    // traffic can obtain (or re-obtain) the proof.
+    app.get("/local/boot-proof")
+        .header("host", "cv.example.com")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-for", "203.0.113.7")
+        .await
+        .assert_status(404)
+        .assert_header("cache-control", "private, no-store")
+        .assert_header_missing("set-cookie")
+        .assert_dont_see(&digest);
     app.get("/admin/login")
         .await
         .assert_status(400)

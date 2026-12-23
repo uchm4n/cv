@@ -300,23 +300,24 @@ async fn cors_preflight_cannot_bypass_server_admission(app: Application) -> lara
     }
     app.assert_database_count("sessions", 0).await;
 
-    // CORS is removed in server mode (same-origin only); a valid admitted
-    // preflight reaches the router and cannot be answered as a bypass.
+    // CORS is removed in server mode (same-origin only); even a valid
+    // admitted preflight reaches no public API and cannot be answered as a
+    // bypass.
     let valid = ingress(app.request(laravel::http::Method::OPTIONS, "/api/version"))
         .header("origin", ORIGIN)
         .header("access-control-request-method", "GET")
         .await;
     valid
-        .assert_ok()
-        .assert_header("allow", "GET, HEAD")
+        .assert_not_found()
         .assert_header("cache-control", "private, no-store")
         .assert_header("x-content-type-options", "nosniff")
         .assert_header_missing("access-control-allow-origin")
         .assert_header_missing("set-cookie");
     ingress(app.get("/api/version"))
         .await
-        .assert_ok()
-        .assert_header("cache-control", "private, no-store");
+        .assert_not_found()
+        .assert_header("cache-control", "private, no-store")
+        .assert_header_missing("set-cookie");
     Ok(())
 }
 
@@ -414,11 +415,11 @@ async fn private_responses_uncacheable_and_unframeable(app: Application) -> lara
     assert_private_headers(&preview);
 
     let api = ingress(app.get("/api/version")).await;
-    api.assert_ok()
-        .assert_header("content-type", "application/json")
+    api.assert_not_found()
         .assert_header("cache-control", "private, no-store")
         .assert_header("x-content-type-options", "nosniff")
-        .assert_header_missing("strict-transport-security");
+        .assert_header_missing("strict-transport-security")
+        .assert_header_missing("set-cookie");
 
     let export = ingress(app.get(format!("/admin/cv/{}/export", cv.id)))
         .acting_as(&owner)
@@ -433,20 +434,18 @@ async fn private_responses_uncacheable_and_unframeable(app: Application) -> lara
     pdf.assert_ok()
         .assert_header_contains("cache-control", "no-store")
         .assert_header_contains("content-security-policy", "frame-ancestors 'none'")
-        .assert_header("x-content-type-options", "nosniff");
+        .assert_header("x-content-type-options", "nosniff")
+        .assert_header_missing("set-cookie");
 
-    let sessioned_cv = ingress(app.get("/")).acting_as(&owner).await;
-    sessioned_cv
+    let public_cv = ingress(app.get("/")).acting_as(&owner).await;
+    public_cv
         .assert_ok()
-        .assert_header("cache-control", "private, no-store")
+        .assert_header("cache-control", "public, max-age=0, must-revalidate")
         .assert_header_contains("content-security-policy", "frame-ancestors 'none'")
         .assert_header("x-content-type-options", "nosniff")
-        .assert_header_missing("strict-transport-security");
-    assert!(
-        sessioned_cv.headers().get("set-cookie").is_some(),
-        "current / is still session-bearing; it must stay private until Task 2"
-    );
-    assert_cacheable_without_session(&sessioned_cv);
+        .assert_header_missing("strict-transport-security")
+        .assert_header_missing("set-cookie");
+    assert_cacheable_without_session(&public_cv);
 
     let picker_id = format!("test{}", laravel::str::random(20));
     let picker_dir = app::config::services::picker_dir();
@@ -486,15 +485,7 @@ async fn private_responses_uncacheable_and_unframeable(app: Application) -> lara
     assert!(!text.contains("debug"), "error leaked debug view: {text}");
 
     for response in [
-        &login,
-        &admin,
-        &preview,
-        &api,
-        &export,
-        &pdf,
-        &sessioned_cv,
-        &picker,
-        &error,
+        &login, &admin, &preview, &api, &export, &pdf, &public_cv, &picker, &error,
     ] {
         assert_cacheable_without_session(response);
     }

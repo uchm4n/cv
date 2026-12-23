@@ -4,15 +4,23 @@ use laravel::prelude::*;
 use crate::http::handlers::media_file;
 
 pub async fn audio(request: Request) -> Response {
-    media(request, "intro.mp3")
+    media(request, "intro.mp3").await
 }
 
 pub async fn video(request: Request) -> Response {
-    media(request, "intro.mp4")
+    media(request, "intro.mp4").await
 }
 
-fn media(request: Request, name: &str) -> Response {
+async fn media(request: Request, name: &str) -> Response {
     let path = media_file(name);
+    if !tokio::fs::metadata(&path)
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return Response::new("Not Found")
+            .with_status(StatusCode::NOT_FOUND)
+            .with_header("content-type", "text/plain; charset=utf-8");
+    }
 
     if wants_download(&request) {
         File::download(path).name(name).into_response()

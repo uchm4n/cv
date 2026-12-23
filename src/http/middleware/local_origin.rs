@@ -8,6 +8,14 @@ use crate::models::{SESSION_EPOCH_KEY, User};
 /// Paths a guest (or a not-yet-owner session) must reach before the
 /// account guard can apply: the login page and the ticket exchange.
 const GUARD_EXEMPT: [&str; 4] = ["/admin/login", "/local/launch", "/local/session", "/local/boot-proof"];
+
+fn server_public_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/cv.pdf" | "/intro.mp3" | "/intro.mp4" | "/favicon.svg" | "/favicon.ico"
+    ) || path.starts_with("/build/assets/")
+        || path.starts_with("/fonts/")
+}
 const FORWARDED_HEADERS: [&str; 6] = [
     "x-forwarded-host",
     "x-forwarded-proto",
@@ -136,7 +144,9 @@ pub async fn local_origin(request: Request, next: Next) -> laravel::Result<Respo
 /// them to login.
 #[middleware]
 pub async fn local_owner(auth: Auth<User>, request: Request, next: Next) -> laravel::Result<Response> {
-    if GUARD_EXEMPT.contains(&request.path()) {
+    if GUARD_EXEMPT.contains(&request.path())
+        || (crate::config::services::server_mode() && server_public_path(request.path()))
+    {
         return Ok(next.run(request).await);
     }
     if let Some(user) = auth.user().await? {
@@ -171,6 +181,9 @@ pub async fn local_owner(auth: Auth<User>, request: Request, next: Next) -> lara
             }
             if request.path().starts_with("/broadcasting/") {
                 laravel::abort!(403);
+            }
+            if request.expects_json() {
+                laravel::abort!(401);
             }
             return Ok(Redirect::to("/admin/login").into_response());
         }

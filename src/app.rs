@@ -35,10 +35,6 @@ pub fn configure() -> ApplicationBuilder {
             auth.session::<model::Users<User>>();
         })
         .with_routing(|routing, config| {
-            routing
-                .web(routes::web::routes)
-                .api(routes::api::routes)
-                .channels(routes::channels::routes);
             #[cfg(feature = "standalone")]
             let server = config.section::<crate::config::services::StandaloneBoot>().server;
             #[cfg(not(feature = "standalone"))]
@@ -46,6 +42,16 @@ pub fn configure() -> ApplicationBuilder {
                 let _ = config;
                 false
             };
+            routing
+                .web(move |route| routes::web::routes(route, server))
+                .channels(routes::channels::routes);
+            if server {
+                // Server mode exposes no non-public APIs; keep the JSON
+                // 404 fallback under `/api` but register no handlers.
+                routing.api(|_| {});
+            } else {
+                routing.api(routes::api::routes);
+            }
             if !server {
                 routing.health("/up");
             }
