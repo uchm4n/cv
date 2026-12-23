@@ -534,15 +534,25 @@ impl Supervisor {
         let paths = Paths::resolve(&roots, &loaded)
             .map_err(StandaloneError::Io)
             .map_err(fail)?;
-        let server_owner = if opts.server.is_some() {
+        if opts.server.is_some() {
             let owner = server::read_owner(&paths.config).map_err(fail)?;
-            match owner {
-                Some(owner) => Some(owner),
-                None => return Err(fail(StandaloneError::InvalidServerConfig)),
+            let Some(owner) = owner else {
+                return Err(fail(StandaloneError::InvalidServerConfig));
+            };
+            let state = settings::installation_state(&paths.config)
+                .map_err(map_installation_error)
+                .map_err(fail)?;
+            if state != settings::InstallationState::Ready {
+                return Err(fail(StandaloneError::InvalidServerConfig));
             }
-        } else {
-            None
-        };
+            let installed_id = settings::installation_id(&paths.config)
+                .map_err(map_installation_error)
+                .map_err(fail)?;
+            if installed_id != owner.installation_id {
+                return Err(fail(StandaloneError::InvalidServerConfig));
+            }
+            server::require_owner(&paths, &installed_id).map_err(fail)?;
+        }
         for dir in [&paths.cache, &paths.documents, &paths.browser_profile, &paths.media] {
             std::fs::create_dir_all(dir)
                 .map_err(StandaloneError::Io)
@@ -598,13 +608,6 @@ impl Supervisor {
                 return Err(StandaloneError::Io(error));
             }
         };
-        if let Some(expected) = &server_owner {
-            if marker.state != settings::InstallationState::Ready || marker.installation_id != expected.installation_id
-            {
-                return Err(fail(StandaloneError::InvalidServerConfig));
-            }
-            server::require_owner(&paths, &marker.installation_id).map_err(fail)?;
-        }
         let mut secret_values = vec![
             secrets.app_key.clone(),
             secrets.reverb_app_secret.clone(),
@@ -1814,6 +1817,9 @@ impl Supervisor {
     }
 
     fn respawn(&mut self, role: Role) -> Result<(), StandaloneError> {
+        if self.opts.server.is_some() {
+            server::require_owner(&self.paths, &self.installation_id)?;
+        }
         let stored = self
             .role_configs
             .iter()
@@ -5913,6 +5919,7 @@ mod tests {
         fail_http: bool,
         fail_recover: bool,
         unready_role: Option<Role>,
+        recover_calls: usize,
     }
 
     struct FakeLauncher {
@@ -6017,7 +6024,9 @@ mod tests {
             _liveness: Option<&Liveness>,
             _register: &child::RegisterFn,
         ) -> Result<(), StandaloneError> {
-            if self.shared.lock().expect("fake lock").fail_recover {
+            let mut shared = self.shared.lock().expect("fake lock");
+            shared.recover_calls += 1;
+            if shared.fail_recover {
                 Err(StandaloneError::BootFailed)
             } else {
                 Ok(())
@@ -6086,49 +6095,79 @@ mod tests {
             .collect()
     }
 
-    fn assert_server_role_configs(role_configs: &[(Role, ChildConfig)], installation_id: &str) {
+    fn assert_server_env_matrix(env: &std::collections::HashMap<&str, &str>, installation_id: &str, subject: &str) {
         let suffix: String = installation_id.chars().take(16).collect();
         let cookie = format!("__Host-cv_{suffix}");
+        assert_eq!(env["STANDALONE_SERVER"], "true", "{subject}");
+        assert_eq!(env["APP_URL"], "https://cv.example.com", "{subject}");
+        assert_eq!(env["APP_ENV"], "production", "{subject}");
+        assert_eq!(env["APP_DEBUG"], "false", "{subject}");
+        assert_eq!(env["SERVER_HOST"], "127.0.0.1", "{subject}");
+        assert_eq!(env["SERVER_PORT"], "49737", "{subject}");
+        assert_eq!(env["REVERB_SERVER_HOST"], "127.0.0.1", "{subject}");
+        assert_eq!(env["REVERB_SERVER_PORT"], "49738", "{subject}");
+        assert_eq!(env["REVERB_HOST"], "127.0.0.1", "{subject}");
+        assert_eq!(env["REVERB_PORT"], "49738", "{subject}");
+        assert_eq!(env["REVERB_SCHEME"], "http", "{subject}");
+        assert_eq!(env["REVERB_APP_ALLOWED_ORIGINS"], "cv.example.com", "{subject}");
+        assert_eq!(env["BROWSER_DEBUG_PORT"], "49739", "{subject}");
+        assert_eq!(env["SESSION_SECURE_COOKIE"], "true", "{subject}");
+        assert_eq!(env["SESSION_COOKIE"], cookie, "{subject}");
+        assert_eq!(env["SESSION_HTTP_ONLY"], "true", "{subject}");
+        assert_eq!(env["SESSION_PATH"], "/", "{subject}");
+        assert_eq!(env["SESSION_SAME_SITE"], "strict", "{subject}");
+        assert_eq!(env["SESSION_EXPIRE_ON_CLOSE"], "true", "{subject}");
+        assert_eq!(env["SESSION_LIFETIME"], "120", "{subject}");
+        assert_eq!(env["SESSION_DRIVER"], "database", "{subject}");
+        assert_eq!(env["CACHE_STORE"], "database", "{subject}");
+        assert_eq!(env["QUEUE_CONNECTION"], "database", "{subject}");
+        assert_eq!(env["WORKFLOW_STORE"], "database", "{subject}");
+        assert_eq!(env["BROADCAST_CONNECTION"], "reverb", "{subject}");
+        assert_eq!(
+            env["STANDALONE_REMOTE_BROWSER_URL"], "https://browser.example.com",
+            "{subject}"
+        );
+        assert_eq!(env["STANDALONE_ATTEMPT"], "0", "{subject}");
+        assert!(env.contains_key("STANDALONE_GENERATION"), "{subject}");
+        assert!(!env.contains_key("SESSION_DOMAIN"), "{subject}");
+    }
+
+    fn assert_server_role_configs(role_configs: &[(Role, ChildConfig)], installation_id: &str) {
         assert_eq!(role_configs.len(), 4);
         for (role, config) in role_configs {
             let env = env_of(config);
-            assert_eq!(env["STANDALONE_SERVER"], "true", "{role:?}");
-            assert_eq!(env["APP_URL"], "https://cv.example.com", "{role:?}");
-            assert_eq!(env["APP_ENV"], "production", "{role:?}");
-            assert_eq!(env["APP_DEBUG"], "false", "{role:?}");
-            assert_eq!(env["SERVER_HOST"], "127.0.0.1", "{role:?}");
-            assert_eq!(env["SERVER_PORT"], "49737", "{role:?}");
-            assert_eq!(env["REVERB_SERVER_HOST"], "127.0.0.1", "{role:?}");
-            assert_eq!(env["REVERB_SERVER_PORT"], "49738", "{role:?}");
-            assert_eq!(env["REVERB_HOST"], "127.0.0.1", "{role:?}");
-            assert_eq!(env["REVERB_PORT"], "49738", "{role:?}");
-            assert_eq!(env["REVERB_SCHEME"], "http", "{role:?}");
-            assert_eq!(env["REVERB_APP_ALLOWED_ORIGINS"], "cv.example.com", "{role:?}");
-            assert_eq!(env["BROWSER_DEBUG_PORT"], "49739", "{role:?}");
-            assert_eq!(env["SESSION_SECURE_COOKIE"], "true", "{role:?}");
-            assert_eq!(env["SESSION_COOKIE"], cookie, "{role:?}");
-            assert_eq!(env["SESSION_HTTP_ONLY"], "true", "{role:?}");
-            assert_eq!(env["SESSION_PATH"], "/", "{role:?}");
-            assert_eq!(env["SESSION_SAME_SITE"], "strict", "{role:?}");
-            assert_eq!(env["SESSION_EXPIRE_ON_CLOSE"], "true", "{role:?}");
-            assert_eq!(env["SESSION_LIFETIME"], "120", "{role:?}");
-            assert_eq!(env["SESSION_DRIVER"], "database", "{role:?}");
-            assert_eq!(env["CACHE_STORE"], "database", "{role:?}");
-            assert_eq!(env["QUEUE_CONNECTION"], "database", "{role:?}");
-            assert_eq!(env["WORKFLOW_STORE"], "database", "{role:?}");
-            assert_eq!(env["BROADCAST_CONNECTION"], "reverb", "{role:?}");
-            assert_eq!(
-                env["STANDALONE_REMOTE_BROWSER_URL"], "https://browser.example.com",
-                "{role:?}"
-            );
-            assert_eq!(env["STANDALONE_ATTEMPT"], "0", "{role:?}");
-            assert!(!env.contains_key("SESSION_DOMAIN"), "{role:?}");
+            assert_server_env_matrix(&env, installation_id, &format!("{role:?}"));
             assert_eq!(
                 config.overrides.len(),
                 unique_override_keys(config),
                 "no duplicate overrides for {role:?}"
             );
         }
+    }
+
+    fn assert_persisted_server_locator(path: &Path, installation_id: &str) {
+        let text = std::fs::read_to_string(path).expect("persisted locator");
+        let json: serde_json::Value = serde_json::from_str(&text).expect("locator json");
+        let overrides = json["overrides"].as_array().expect("locator overrides");
+        let env: std::collections::HashMap<&str, &str> = overrides
+            .iter()
+            .map(|pair| {
+                let pair = pair.as_array().expect("override pair");
+                (
+                    pair[0].as_str().expect("override key"),
+                    pair[1].as_str().expect("override value"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            env.len(),
+            overrides.len(),
+            "locator has duplicate keys: {}",
+            path.display()
+        );
+        assert_server_env_matrix(&env, installation_id, &path.display().to_string());
+        assert!(!env.contains_key("AI_API_KEY"), "{}", path.display());
+        assert!(!env.contains_key(child::READY_FILE_ENV), "{}", path.display());
     }
 
     fn unique_override_keys(config: &ChildConfig) -> usize {
@@ -7290,11 +7329,7 @@ grep -q "\"role\":\"queue:restart\",\"pid\":$$," pids.json
         assert_eq!(supervisor.ports, Ports::default());
         assert_server_role_configs(&supervisor.role_configs, &installation_id);
         let attempt_dir = supervisor.generation_dir.join("attempts/0");
-        let locator = std::fs::read_to_string(attempt_dir.join("child.json")).expect("descendant locator");
-        assert!(!locator.contains("AI_API_KEY"), "{locator}");
-        assert!(!locator.contains("STANDALONE_READY_FILE"), "{locator}");
-        assert!(locator.contains("STANDALONE_SERVER"), "{locator}");
-        assert!(locator.contains("https://cv.example.com"), "{locator}");
+        assert_persisted_server_locator(&attempt_dir.join("child.json"), &installation_id);
 
         let http_pid = shared
             .lock()
@@ -7323,22 +7358,157 @@ grep -q "\"role\":\"queue:restart\",\"pid\":$$," pids.json
             std::thread::sleep(Duration::from_millis(25));
         }
         assert_server_role_configs(&supervisor.role_configs, &installation_id);
-        let respawned = std::fs::read_to_string(attempt_dir.join("web-child.json")).expect("web locator");
-        assert!(!respawned.contains("AI_API_KEY"), "{respawned}");
-        assert!(respawned.contains("STANDALONE_SERVER"), "{respawned}");
-        assert!(respawned.contains("https://cv.example.com"), "{respawned}");
+        assert_persisted_server_locator(&attempt_dir.join("web-child.json"), &installation_id);
+
+        // Queue respawn runs recovery first, then a worker; both stay in
+        // server mode and the recovery helper is invoked for the dead worker.
+        let recover_before = shared.lock().expect("lock").recover_calls;
+        let queue_pid = shared
+            .lock()
+            .expect("lock")
+            .spawned
+            .iter()
+            .find(|(role, _, _, _)| *role == Role::Queue)
+            .map(|(_, pid, _, _)| *pid)
+            .expect("queue spawned");
+        sigterm(queue_pid);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let degraded = supervisor.monitor_children().expect("monitor");
+            assert!(degraded.is_empty(), "queue respawned within budget");
+            let queue_spawns = shared
+                .lock()
+                .expect("lock")
+                .spawned
+                .iter()
+                .filter(|(role, _, _, _)| *role == Role::Queue)
+                .count();
+            if queue_spawns > 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "queue respawned after exit");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            shared.lock().expect("lock").recover_calls,
+            recover_before + 1,
+            "queue respawn ran queue recovery"
+        );
+        assert_persisted_server_locator(&attempt_dir.join("child.json"), &installation_id);
 
         supervisor.dispatch(Action::Restart).expect("restart");
         drive_drain(&mut supervisor);
         assert!(!supervisor.stopped, "replacement server generation is serving");
         assert_server_role_configs(&supervisor.role_configs, &installation_id);
-        let replacement = supervisor.generation_dir.join("attempts/0/child.json");
-        let replacement_payload = std::fs::read_to_string(replacement).expect("replacement locator");
-        assert!(!replacement_payload.contains("AI_API_KEY"), "{replacement_payload}");
-        assert!(
-            replacement_payload.contains("https://cv.example.com"),
-            "{replacement_payload}"
+        assert_persisted_server_locator(
+            &supervisor.generation_dir.join("attempts/0/child.json"),
+            &installation_id,
         );
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn server_respawn_revalidates_owner_before_services_and_queue_recovery() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let installation_id = prepare_server_owner(&roots);
+        let owner_path = roots.config.join(server::OWNER_FILE);
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake_opts(roots.clone(), launcher, opts).expect("server fake start");
+        assert_eq!(shared.lock().expect("lock").recover_calls, 1);
+        std::fs::remove_file(&owner_path).expect("remove owner marker");
+
+        let queue_pid = shared
+            .lock()
+            .expect("lock")
+            .spawned
+            .iter()
+            .find(|(role, _, _, _)| *role == Role::Queue)
+            .map(|(_, pid, _, _)| *pid)
+            .expect("queue spawned");
+        let queue_spawns_before = shared
+            .lock()
+            .expect("lock")
+            .spawned
+            .iter()
+            .filter(|(role, _, _, _)| *role == Role::Queue)
+            .count();
+        let recover_before = shared.lock().expect("lock").recover_calls;
+        sigterm(queue_pid);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let degraded = loop {
+            let degraded = supervisor.monitor_children().expect("monitor queue");
+            if !degraded.is_empty() {
+                break degraded;
+            }
+            assert!(Instant::now() < deadline, "queue exit not observed");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(degraded, [Role::Queue], "queue respawn refused without owner marker");
+        assert_eq!(
+            shared.lock().expect("lock").recover_calls,
+            recover_before,
+            "queue recovery helper must not run without owner marker"
+        );
+        assert_eq!(
+            shared
+                .lock()
+                .expect("lock")
+                .spawned
+                .iter()
+                .filter(|(role, _, _, _)| *role == Role::Queue)
+                .count(),
+            queue_spawns_before,
+            "queue worker not respawned"
+        );
+
+        let http_pid = shared
+            .lock()
+            .expect("lock")
+            .spawned
+            .iter()
+            .find(|(role, _, _, _)| *role == Role::Http)
+            .map(|(_, pid, _, _)| *pid)
+            .expect("http spawned");
+        let http_spawns_before = shared
+            .lock()
+            .expect("lock")
+            .spawned
+            .iter()
+            .filter(|(role, _, _, _)| *role == Role::Http)
+            .count();
+        sigterm(http_pid);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let degraded = loop {
+            let degraded = supervisor.monitor_children().expect("monitor http");
+            if !degraded.is_empty() {
+                break degraded;
+            }
+            assert!(Instant::now() < deadline, "http exit not observed");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(
+            degraded,
+            [Role::Http],
+            "serving role respawn refused without owner marker"
+        );
+        assert_eq!(
+            shared
+                .lock()
+                .expect("lock")
+                .spawned
+                .iter()
+                .filter(|(role, _, _, _)| *role == Role::Http)
+                .count(),
+            http_spawns_before,
+            "http role not respawned"
+        );
+        // Restore the marker for clean teardown semantics and verify the
+        // fixture had a matching marker before removal.
+        server::write_owner(&roots.config, &installation_id).expect("restore owner marker");
         supervisor.shutdown().expect("shutdown");
     }
 
@@ -7408,6 +7578,66 @@ grep -q "\"role\":\"queue:restart\",\"pid\":$$," pids.json
         assert!(matches!(result, Err(StandaloneError::InvalidServerConfig)));
         assert!(shared.lock().expect("lock").spawned.is_empty());
         assert!(!roots.config.join(control::ACTIVE_GENERATION_FILE).exists());
+    }
+
+    #[test]
+    fn server_boot_rejects_bad_owner_marker_before_initialization_writes() {
+        let _guard = unit_guard();
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+
+        // Owner marker present but installation is not established: no
+        // settings, secrets, installation marker or runtime assets may be
+        // created on the server boot attempt.
+        let (_dir, roots) = temp_roots();
+        std::fs::create_dir_all(&roots.config).expect("config dir");
+        server::write_owner(&roots.config, "uninitialized-owner").expect("owner marker");
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let result = start_fake_opts(roots.clone(), launcher, opts.clone());
+        assert!(matches!(result, Err(StandaloneError::InvalidServerConfig)));
+        for forbidden in [
+            roots.config.join(settings::MARKER_FILE),
+            roots.config.join(settings::SECRETS_FILE),
+            roots.config.join(settings::SETTINGS_FILE),
+            roots.data.join("runtime"),
+            roots.config.join(control::ACTIVE_GENERATION_FILE),
+        ] {
+            assert!(
+                !forbidden.exists(),
+                "unexpected initialization write: {}",
+                forbidden.display()
+            );
+        }
+        assert!(shared.lock().expect("lock").spawned.is_empty());
+
+        // Ready installation with mismatched owner marker: assets are not
+        // prepared and existing settings/secrets bytes are untouched.
+        let (_dir2, roots2) = temp_roots();
+        prepare_server_owner(&roots2);
+        server::write_owner(&roots2.config, "mismatched-owner").expect("mismatched owner marker");
+        let settings_before = std::fs::read(roots2.config.join(settings::SETTINGS_FILE)).expect("settings bytes");
+        let secrets_before = std::fs::read(roots2.config.join(settings::SECRETS_FILE)).expect("secrets bytes");
+        let marker_before = std::fs::read(roots2.config.join(settings::MARKER_FILE)).expect("marker bytes");
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let result = start_fake_opts(roots2.clone(), launcher, opts);
+        assert!(matches!(result, Err(StandaloneError::InvalidServerConfig)));
+        assert_eq!(
+            std::fs::read(roots2.config.join(settings::SETTINGS_FILE)).expect("settings bytes"),
+            settings_before
+        );
+        assert_eq!(
+            std::fs::read(roots2.config.join(settings::SECRETS_FILE)).expect("secrets bytes"),
+            secrets_before
+        );
+        assert_eq!(
+            std::fs::read(roots2.config.join(settings::MARKER_FILE)).expect("marker bytes"),
+            marker_before
+        );
+        assert!(!roots2.data.join("runtime").exists(), "assets::prepare must not run");
+        assert!(!roots2.config.join(control::ACTIVE_GENERATION_FILE).exists());
+        assert!(shared.lock().expect("lock").spawned.is_empty());
     }
 
     #[test]
