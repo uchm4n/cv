@@ -408,7 +408,6 @@ pub async fn store(
             Some(Action::InstallUpdate(key))
         }
         "quit" => Some(Action::Quit),
-        "force-quit" => Some(Action::ForceQuit),
         "open-dashboard" => Some(Action::OpenDashboard),
         "open-logs" => Some(Action::OpenLogs),
         "export-workspace" => Some(Action::ExportWorkspace),
@@ -455,12 +454,13 @@ pub async fn store(
             laravel::abort!(403);
         }
         if control_action == Action::Restart {
-            let Some(password) = input.current_password.as_ref() else {
+            let Some(password) = input.current_password.as_deref() else {
                 let mut errors = InvalidInput::new();
                 errors.add("current_password", "Enter your current password to restart services.");
                 return Err(errors.into());
             };
-            crate::http::middleware::confirm_owner_password(&user, password).await?;
+            let password = laravel::hash::Password::from(password);
+            crate::http::middleware::confirm_owner_password(&user, &password).await?;
         }
     }
 

@@ -256,7 +256,7 @@ export function serverWebsocketEndpoint(origin: string): string {
 export function browserStateLabel(state?: string | null): string {
     switch (state) {
         case 'ready':
-            return 'Running';
+            return 'Detected';
         case 'missing':
             return 'Not detected';
         case 'unavailable':

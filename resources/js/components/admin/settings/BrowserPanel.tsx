@@ -63,7 +63,7 @@ export default function BrowserPanel({ settings, serverMode = false, remoteBrows
                 <CardTitle>Browser &amp; scanner</CardTitle>
                 <CardDescription>
                     {serverMode
-                        ? 'The server runs one visible Chrome profile on its configured display. Fetch mode, timeout and settle time remain adjustable; if Chrome is unavailable, HTTP scanning and the editor still work.'
+                        ? 'The server uses one visible Chrome profile on its configured display when available. Fetch mode, timeout and settle time remain adjustable; if Chrome is unavailable, HTTP scanning and the editor still work.'
                         : 'The dedicated automation browser is separate from this dashboard browser. If no browser is installed, HTTP scanning and the editor still work. Headless mode is rejected for interactive Apply.'}
                 </CardDescription>
             </CardHeader>
@@ -84,7 +84,8 @@ export default function BrowserPanel({ settings, serverMode = false, remoteBrows
                             </p>
                         )}
                         <p className="text-muted-foreground">
-                            Server-managed: visible window on the server display, port 49739, fixed profile.
+                            Server-managed: visible window on the server display, port 49739, fixed profile. Live
+                            browser health is checked separately.
                         </p>
                         {remoteBrowserUrl ? (
                             <p>
@@ -97,10 +98,14 @@ export default function BrowserPanel({ settings, serverMode = false, remoteBrows
                                     Open remote browser ↗
                                 </a>
                             </p>
-                        ) : (
+                        ) : browser.display ? (
                             <p className="text-muted-foreground">
                                 Only the local display is configured; no remote browser URL was provided at server
                                 launch.
+                            </p>
+                        ) : (
+                            <p className="text-muted-foreground">
+                                No remote browser URL was provided at server launch.
                             </p>
                         )}
                     </div>

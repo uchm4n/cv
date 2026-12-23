@@ -34,18 +34,28 @@ export function BrowserStepIntro({
     browserDetected,
     serverMode,
     remoteBrowserUrl,
+    browserDisplay = null,
+    browserState = null,
 }: {
     browserDetected: boolean;
     serverMode: boolean;
     remoteBrowserUrl: string | null;
+    browserDisplay?: string | null;
+    browserState?: string | null;
 }) {
     if (serverMode) {
+        const displayMissing = !browserDisplay;
+        const chromeMissing = browserState === 'missing' || (!browserState && !browserDetected);
         return (
             <div role="status" className="space-y-2 text-sm text-muted-foreground">
                 <p>
-                    {browserDetected
-                        ? 'Chrome runs on the server display for scanning and Apply.'
-                        : 'No Chrome or Chromium was detected on the server. HTTP scanning and the editor still work; browser-only scans and Apply need Chrome later.'}
+                    {chromeMissing && displayMissing
+                        ? 'No Chrome or Chromium was detected, and no server display is configured. HTTP scanning and the editor still work; browser-only scans and Apply need both later.'
+                        : chromeMissing
+                          ? 'No Chrome or Chromium was detected on the server. HTTP scanning and the editor still work; browser-only scans and Apply need Chrome later.'
+                          : displayMissing
+                            ? 'Chrome is installed on the server, but no server display is configured. Start the display service before browser scans and Apply; HTTP scanning and the editor still work.'
+                            : 'Chrome is configured for the server display for scanning and Apply.'}
                 </p>
                 {remoteBrowserUrl ? (
                     <p>
@@ -59,10 +69,15 @@ export function BrowserStepIntro({
                             Open remote browser ↗
                         </a>
                     </p>
+                ) : browserDisplay ? (
+                    <p>
+                        Only the server display is configured; no remote browser URL was provided at server launch. Sign
+                        in to sites on the server display, then return here to run browser scans.
+                    </p>
                 ) : (
                     <p>
-                        The server display only is configured; no remote browser URL was provided at server launch. Sign
-                        in to sites on the server display, then return here to run browser scans.
+                        No remote browser URL was provided at server launch. Configure the server display and a remote
+                        browser URL before relying on browser scans.
                     </p>
                 )}
             </div>
@@ -324,6 +339,8 @@ function Wizard({
                             browserDetected={browserDetected}
                             serverMode={serverMode}
                             remoteBrowserUrl={remoteBrowserUrl}
+                            browserDisplay={panels.settings.browser.display ?? null}
+                            browserState={panels.settings.browser.state ?? null}
                         />
                         <BrowserPanel
                             key={panels.settings.revision}

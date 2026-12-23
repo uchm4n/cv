@@ -73,8 +73,9 @@ pub struct ServiceAction {
     pub digest: Option<String>,
     pub revision: Option<u64>,
     /// Current-password confirmation for workspace replacement or
-    /// server service restart, never flashed to the session.
-    pub current_password: Option<Password>,
+    /// server service restart (desktop keeps the 256-char shape limit).
+    #[validate(max_length(256))]
+    pub current_password: Option<String>,
     /// Displayed update version for version-bound update commands
     /// (`download-update`, `install-update`, `dismiss-update`); parsed as
     /// an unprefixed stable release key.

@@ -85,8 +85,8 @@ describe('server diagnostics labels', () => {
         expect(serverWebsocketEndpoint('not a url')).toBe('');
     });
 
-    it('labels browser states truthfully', () => {
-        expect(browserStateLabel('ready')).toBe('Running');
+    it('labels browser states truthfully without claiming live Running', () => {
+        expect(browserStateLabel('ready')).toBe('Detected');
         expect(browserStateLabel('missing')).toBe('Not detected');
         expect(browserStateLabel('unavailable')).toBe('Unavailable');
         expect(browserStateLabel(null)).toBe('Not checked');

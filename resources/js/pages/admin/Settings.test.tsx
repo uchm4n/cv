@@ -136,7 +136,9 @@ describe('server Settings surface', () => {
         );
 
         expect(html).toContain('Chrome');
-        expect(html).toContain('Running');
+        expect(html).toContain('Detected');
+        expect(html).not.toContain('Running');
+        expect(html).toContain('Live browser health is checked separately');
         expect(html).toContain('Display :1');
         expect(html).toContain('Open remote browser ↗');
         expect(html).toMatch(/href="https:\/\/browser\.example\.com"[^>]*target="_blank"/);
@@ -149,7 +151,7 @@ describe('server Settings surface', () => {
         expect(html).not.toContain('Configured executable');
     });
 
-    it('hides display and remote link when they are not configured', () => {
+    it('hides display and remote link without contradicting absent-display copy', () => {
         const html = renderToStaticMarkup(
             <BrowserPanel
                 settings={settingsView({
@@ -163,8 +165,26 @@ describe('server Settings surface', () => {
         expect(html).toContain('Unavailable');
         expect(html).not.toContain('Display :1');
         expect(html).not.toContain('Open remote browser');
-        expect(html).toContain('Only the local display is configured');
+        expect(html).not.toContain('Only the local display is configured');
         expect(html).toContain('No server display is configured');
+        expect(html).toContain('No remote browser URL was provided');
+    });
+
+    it('explains local display only when a display is configured without a remote link', () => {
+        const html = renderToStaticMarkup(
+            <BrowserPanel
+                settings={settingsView({
+                    browser: { state: 'ready', display: ':1' },
+                })}
+                serverMode
+                remoteBrowserUrl={null}
+            />,
+        );
+
+        expect(html).toContain('Display :1');
+        expect(html).toContain('Only the local display is configured');
+        expect(html).not.toContain('No server display is configured');
+        expect(html).not.toContain('Open remote browser');
     });
 
     it('shows canonical endpoints, role health and password-confirmed restart', () => {
@@ -256,9 +276,16 @@ describe('server Settings surface', () => {
 describe('server onboarding browser step', () => {
     it('describes remote sign-in when a remote browser URL exists', () => {
         const html = renderToStaticMarkup(
-            <BrowserStepIntro browserDetected serverMode remoteBrowserUrl="https://browser.example.com" />,
+            <BrowserStepIntro
+                browserDetected
+                serverMode
+                remoteBrowserUrl="https://browser.example.com"
+                browserDisplay=":1"
+                browserState="ready"
+            />,
         );
 
+        expect(html).toContain('Chrome is configured for the server display');
         expect(html).toContain('Sign in');
         expect(html).toContain('remote browser');
         expect(html).toContain('https://browser.example.com');
@@ -267,10 +294,52 @@ describe('server onboarding browser step', () => {
 
     it('explains local-display-only access when no remote URL exists', () => {
         const html = renderToStaticMarkup(
-            <BrowserStepIntro browserDetected={false} serverMode remoteBrowserUrl={null} />,
+            <BrowserStepIntro
+                browserDetected={false}
+                serverMode
+                remoteBrowserUrl={null}
+                browserDisplay=":1"
+                browserState="missing"
+            />,
         );
 
-        expect(html).toContain('server display only');
+        expect(html).toContain('No Chrome or Chromium was detected');
+        expect(html).toContain('Only the server display is configured');
         expect(html).not.toContain('Open remote browser');
+    });
+
+    it('reports absent display instead of claiming Chrome runs on the server display', () => {
+        const html = renderToStaticMarkup(
+            <BrowserStepIntro
+                browserDetected={false}
+                serverMode
+                remoteBrowserUrl={null}
+                browserDisplay={null}
+                browserState="unavailable"
+            />,
+        );
+
+        expect(html).toContain('Chrome is installed on the server, but no server display is configured');
+        expect(html).toContain('No remote browser URL was provided');
+        expect(html).not.toContain('Chrome runs on the server display');
+        expect(html).not.toContain('Chrome is configured for the server display');
+        expect(html).not.toContain('Only the server display is configured');
+        expect(html).not.toContain('Open remote browser');
+    });
+
+    it('distinguishes missing Chrome from missing display', () => {
+        const html = renderToStaticMarkup(
+            <BrowserStepIntro
+                browserDetected={false}
+                serverMode
+                remoteBrowserUrl={null}
+                browserDisplay={null}
+                browserState="missing"
+            />,
+        );
+
+        expect(html).toContain('No Chrome or Chromium was detected, and no server display is configured');
+        expect(html).not.toContain('Chrome is installed on the server');
+        expect(html).not.toContain('Chrome is configured for the server display');
     });
 });

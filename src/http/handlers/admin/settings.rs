@@ -722,10 +722,7 @@ async fn update_ai(
         .map_err(|_| laravel::Error::new(503, std::io::Error::other("credential store unavailable")))?;
 
     if crate::config::services::server_mode() && input.allow_session.unwrap_or(false) {
-        return Err(field_error(
-            "allow_session",
-            "Session-only credential storage is not available on this server.",
-        ));
+        laravel::abort!(403);
     }
 
     let provider = match input.provider.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
@@ -858,10 +855,13 @@ fn server_mutation_forbidden(section: &str, input: &UpdateSettings) -> bool {
                 || input.chrome_port.is_some()
                 || input.port_fallback.is_some()
         }
-        "ai" => input
-            .session_id
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty()),
+        "ai" => {
+            input.allow_session == Some(true)
+                || input
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+        }
         _ => false,
     }
 }

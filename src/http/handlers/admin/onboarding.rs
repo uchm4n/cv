@@ -107,7 +107,9 @@ pub async fn show(Authenticated(user): Authenticated<User>, session: Session) ->
     let wizard_attempt = (!workspace.onboarding_step.is_complete()).then(|| ensure_attempt(&session));
     let panels = crate::http::handlers::admin::settings::panels_for(&user).await?;
     let browser_detected = if crate::config::services::server_mode() {
-        panels.settings.browser.state.as_deref() != Some("missing")
+        // On the server, only Chrome with a configured display is usable; the
+        // browser panel/onboarding copy separately reports missing Chrome vs display.
+        panels.settings.browser.state.as_deref() == Some("ready")
     } else {
         panels.settings.browser.executable.is_some() || panels.settings.browser.detected_executable.is_some()
     };

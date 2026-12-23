@@ -832,6 +832,28 @@ async fn service_actions_are_allowlisted(app: Application) -> laravel::Result<()
         .await
         .assert_status(422);
 
+    // Desktop behavior stays unchanged: force-quit is not an HTTP action and
+    // an oversized current_password keeps the original 256-character limit.
+    let before_invalid = inbox_actions(&dir).len();
+    app.post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .json(json!({ "action": "force-quit" }))
+        .await
+        .assert_status(422);
+    app.post("/admin/service-actions")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .json(json!({ "action": "restart", "current_password": "x".repeat(257) }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["current_password"]);
+    assert_eq!(
+        inbox_actions(&dir).len(),
+        before_invalid,
+        "invalid desktop actions never enqueue"
+    );
+
     app.post("/admin/service-actions")
         .header("origin", ORIGIN)
         .json(json!({ "action": "restart" }))
@@ -1629,7 +1651,7 @@ async fn key_change_requires_owner_password(app: Application) -> laravel::Result
             "current_password": SERVER_PASSWORD
         }))
         .await;
-    session_fallback.assert_status(422).assert_invalid(&["allow_session"]);
+    session_fallback.assert_status(403);
     assert_eq!(settings_text(&dir), before_session_refusal);
     assert_eq!(
         std::fs::read_to_string(&files[0]).expect("credential unchanged"),
@@ -2112,6 +2134,7 @@ async fn server_settings_show_controls_and_hide_desktop_only(app: Application) -
         .equals("remoteBrowserUrl", "https://browser.example.com")
         .equals("serverOriginUrl", SERVER_ORIGIN)
         .equals("step", "browser")
+        .equals("browserDetected", false)
         .equals("panels.settings.browser.display", ":1")
         .equals("panels.settings.browser.window", "visible")
         .equals("panels.settings.browser.executable", json!(null));
@@ -2238,6 +2261,18 @@ async fn server_rejects_desktop_mutations_even_when_submitted_directly(app: Appl
             "provider": "openrouter",
             "model": "openai/gpt-4o-mini",
             "session_id": "session-override-canary"
+        }))
+        .await
+        .assert_status(403);
+    server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({
+            "revision": before_revision,
+            "provider": "openrouter",
+            "model": "openai/gpt-4o-mini",
+            "allow_session": true
         }))
         .await
         .assert_status(403);
@@ -2499,6 +2534,15 @@ async fn browser_actions_use_fixed_server_profile(app: Application) -> laravel::
 async fn browser_actions_absent_display_returns_recoverable_status(app: Application) -> laravel::Result<()> {
     let owner = server_owner().await?;
     let dir = dir_of();
+    let onboarding = server_ingress(app.get("/admin/onboarding")).acting_as(&owner).await;
+    onboarding
+        .assert_ok()
+        .assert_inertia()
+        .component("admin/Onboarding")
+        .equals("serverMode", true)
+        .equals("browserDetected", false)
+        .equals("panels.settings.browser.display", json!(null))
+        .equals("panels.settings.browser.state", "unavailable");
     for action in ["detect-browser", "test-browser", "open-browser"] {
         let response = server_ingress(app.post("/admin/service-actions"))
             .header("origin", SERVER_ORIGIN)
