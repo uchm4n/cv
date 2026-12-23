@@ -115,9 +115,16 @@ fn server_browser_unavailable() -> String {
     SERVER_BROWSER_UNAVAILABLE.to_owned()
 }
 
+fn browser_error(server: bool, message: String) -> String {
+    if server { server_browser_unavailable() } else { message }
+}
+
 /// Server-built settings may be used outside a Laravel context (the
 /// supervisor owns browser health without an application scope), so the
-/// profile marks its server origin in addition to `server_mode()`.
+/// profile marks its server origin in addition to `server_mode()`. The
+/// marker is only honored while the settings still have the server shape;
+/// a desktop-shaped setting for the same path evicts it so modes cannot
+/// bleed across reused profile paths.
 static SERVER_PROFILES: OnceLock<StdMutex<HashSet<PathBuf>>> = OnceLock::new();
 
 fn mark_server_profile(profile_dir: &Path) {
@@ -130,11 +137,22 @@ fn is_server_browser(settings: &BrowserSettings) -> bool {
     if crate::config::services::server_mode() {
         return true;
     }
-    SERVER_PROFILES
-        .get_or_init(|| StdMutex::new(HashSet::new()))
-        .lock()
-        .map(|profiles| profiles.contains(&settings.profile_dir))
-        .unwrap_or(false)
+    let Ok(mut profiles) = SERVER_PROFILES.get_or_init(|| StdMutex::new(HashSet::new())).lock() else {
+        return false;
+    };
+    if !profiles.contains(&settings.profile_dir) {
+        return false;
+    }
+    let server_shaped = settings.window == BrowserWindow::Visible
+        && settings.debug_port == SERVER_DEBUG_PORT
+        && settings.ws_url.is_none()
+        && !settings.no_sandbox;
+    if server_shaped {
+        true
+    } else {
+        profiles.remove(&settings.profile_dir);
+        false
+    }
 }
 
 /// Chrome flags that do not advertise automation or use a mock keychain.
@@ -316,17 +334,18 @@ pub async fn owned_browser(settings: &BrowserSettings) -> Result<Option<BrowserI
         return Ok(None);
     }
 
-    let Some(identity) = load_identity(&settings.profile_dir)? else {
+    let server = is_server_browser(settings);
+    let Some(identity) = load_identity(&settings.profile_dir).map_err(|error| browser_error(server, error))? else {
         return Ok(None);
     };
-    if is_server_browser(settings) && identity.port != SERVER_DEBUG_PORT {
+    if server && identity.port != SERVER_DEBUG_PORT {
         return Err(server_browser_unavailable());
     }
 
     Ok(match check_identity(settings, &identity).await {
         OwnedState::Verified(identity) => Some(identity),
         OwnedState::Missing | OwnedState::Stale => None,
-        OwnedState::Uncertain(_) => return Err(UNCERTAIN_BROWSER.to_owned()),
+        OwnedState::Uncertain(message) => return Err(browser_error(server, message)),
     })
 }
 
@@ -930,6 +949,13 @@ async fn connect(settings: &BrowserSettings, endpoint: impl Into<String>) -> Res
 }
 
 async fn open_browser(settings: &BrowserSettings) -> Result<(Browser, Handler), String> {
+    let server = is_server_browser(settings);
+    open_browser_inner(settings)
+        .await
+        .map_err(|error| browser_error(server, error))
+}
+
+async fn open_browser_inner(settings: &BrowserSettings) -> Result<(Browser, Handler), String> {
     if let Some(ws_url) = &settings.ws_url {
         return tokio::time::timeout(settings.timeout, connect(settings, ws_url.clone()))
             .await
@@ -957,13 +983,16 @@ async fn owned_endpoint(settings: &BrowserSettings) -> Result<String, String> {
         let profile = settings.profile_dir.clone();
         let _lock = tokio::task::spawn_blocking(move || lock_identity_file(&profile))
             .await
-            .map_err(|error| error.to_string())??;
+            .map_err(|error| browser_error(server, error.to_string()))?
+            .map_err(|error| browser_error(server, error))?;
         let mut last_error: Option<String> = None;
         let mut recorded = None;
 
         let mut endpoint = None;
         for _attempt in 0..2 {
-            if let Some(identity) = load_identity(&settings.profile_dir)? {
+            if let Some(identity) =
+                load_identity(&settings.profile_dir).map_err(|error| browser_error(server, error))?
+            {
                 recorded = Some(identity.clone());
                 match check_identity(settings, &identity).await {
                     OwnedState::Verified(identity) => {
@@ -973,15 +1002,9 @@ async fn owned_endpoint(settings: &BrowserSettings) -> Result<String, String> {
                         endpoint = Some(ws_endpoint(identity.port, &identity.browser_id));
                         break;
                     }
-                    OwnedState::Uncertain(message) => {
-                        return Err(if server { server_browser_unavailable() } else { message });
-                    }
+                    OwnedState::Uncertain(message) => return Err(browser_error(server, message)),
                     OwnedState::Missing => {
-                        return Err(if server {
-                            server_browser_unavailable()
-                        } else {
-                            UNCERTAIN_BROWSER.to_owned()
-                        });
+                        return Err(browser_error(server, UNCERTAIN_BROWSER.to_owned()));
                     }
                     OwnedState::Stale => {}
                 }
@@ -989,10 +1012,10 @@ async fn owned_endpoint(settings: &BrowserSettings) -> Result<String, String> {
 
             let adopted = adopt_running_browser(settings, server, recorded.as_ref())
                 .await
-                .map_err(|message| if server { server_browser_unavailable() } else { message })?;
+                .map_err(|message| browser_error(server, message))?;
             if let Some(identity) = adopted {
                 let found = ws_endpoint(identity.port, &identity.browser_id);
-                store_identity(&identity)?;
+                store_identity(&identity).map_err(|error| browser_error(server, error))?;
                 endpoint = Some(found);
                 break;
             }
@@ -1008,8 +1031,7 @@ async fn owned_endpoint(settings: &BrowserSettings) -> Result<String, String> {
                 });
             };
 
-            let pid = spawn_chrome(settings, candidate)
-                .map_err(|error| if server { server_browser_unavailable() } else { error })?;
+            let pid = spawn_chrome(settings, candidate).map_err(|error| browser_error(server, error))?;
             let Some(browser_id) = observed_browser_id_waiting(candidate, settings.timeout).await else {
                 last_error = Some(if server {
                     server_browser_unavailable()
@@ -1039,7 +1061,8 @@ async fn owned_endpoint(settings: &BrowserSettings) -> Result<String, String> {
                 port: candidate,
                 profile: settings.profile_dir.clone(),
                 browser_id: browser_id.clone(),
-            })?;
+            })
+            .map_err(|error| browser_error(server, error))?;
             endpoint = Some(ws_endpoint(candidate, &browser_id));
             break;
         }
@@ -1331,8 +1354,9 @@ mod tests {
             assert!(!names.iter().any(|name| name == forbidden), "{forbidden} leaked");
         }
 
+        let dir = tempfile::tempdir().unwrap();
         let settings = BrowserSettings::for_server(
-            PathBuf::from("/tmp/cv-test-profile"),
+            dir.path().join("profile"),
             Some(PathBuf::from("/usr/bin/chrome")),
             Duration::from_secs(5),
             Duration::from_millis(10),
@@ -1385,6 +1409,83 @@ mod tests {
             .collect();
         assert!(!args.iter().any(|arg| arg == "--headless"));
         assert!(!args.iter().any(|arg| arg == "--no-sandbox"));
+    }
+
+    #[tokio::test]
+    async fn server_identity_errors_are_generic_and_desktop_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("server-profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let started = process_info(std::process::id()).unwrap().started;
+        store_identity(&BrowserIdentity {
+            pid: std::process::id(),
+            started,
+            port: SERVER_DEBUG_PORT,
+            profile: profile.clone(),
+            browser_id: "recorded".into(),
+        })
+        .unwrap();
+        let server =
+            BrowserSettings::for_server(profile, None, Duration::from_secs(5), Duration::from_millis(10), None);
+        let error = owned_browser(&server).await.unwrap_err();
+        assert_eq!(error, SERVER_BROWSER_UNAVAILABLE);
+        for forbidden in [
+            "49739",
+            "close",
+            "reopen",
+            "BROWSER_WS_URL",
+            "headless",
+            "could not",
+            &dir.path().to_string_lossy(),
+        ] {
+            assert!(
+                !error.contains(forbidden),
+                "server identity error leaked {forbidden}: {error}"
+            );
+        }
+
+        let desktop_profile = dir.path().join("desktop-profile");
+        std::fs::create_dir_all(&desktop_profile).unwrap();
+        store_identity(&BrowserIdentity {
+            pid: std::process::id(),
+            started,
+            port: 7002,
+            profile: desktop_profile.clone(),
+            browser_id: "recorded".into(),
+        })
+        .unwrap();
+        let desktop = BrowserSettings {
+            window: BrowserWindow::Minimized,
+            profile_dir: desktop_profile,
+            executable: None,
+            ws_url: None,
+            debug_port: 7002,
+            timeout: Duration::from_secs(5),
+            settle: Duration::from_millis(10),
+            no_sandbox: false,
+            user_agent: None,
+        };
+        let error = owned_browser(&desktop).await.unwrap_err();
+        assert_eq!(error, UNCERTAIN_BROWSER);
+        assert!(error.contains("close and reopen"), "{error}");
+    }
+
+    #[test]
+    fn server_profile_marker_does_not_bleed_to_desktop_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("shared-profile");
+        let server =
+            BrowserSettings::for_server(profile, None, Duration::from_secs(5), Duration::from_millis(10), None);
+        assert!(is_server_browser(&server));
+        let desktop = BrowserSettings {
+            window: BrowserWindow::Minimized,
+            debug_port: 7002,
+            ..server.clone()
+        };
+        assert!(
+            !is_server_browser(&desktop),
+            "desktop settings reusing a path must not inherit server mode"
+        );
     }
 
     #[test]

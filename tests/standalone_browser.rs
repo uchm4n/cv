@@ -323,6 +323,18 @@ fn kill(pid: u32) {
     let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
 }
 
+#[cfg(all(unix, feature = "standalone"))]
+fn process_started(pid: u32) -> u64 {
+    let system = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+    )
+    .expect("sysinfo");
+    system
+        .process(sysinfo::Pid::from(pid as usize))
+        .expect("decoy process")
+        .start_time()
+}
+
 #[cfg(unix)]
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
@@ -846,4 +858,172 @@ async fn server_never_kills_or_adopts_foreign_listener() {
     let stored: BrowserIdentity = serde_json::from_str(&std::fs::read_to_string(&recorded_path).unwrap()).unwrap();
     assert_eq!(stored, recorded, "the recorded ownership record must stay untouched");
     outcome.unwrap();
+
+    // A previously verified owned endpoint whose connect fails must still be
+    // reported generically in server mode; desktop keeps its actionable text.
+    let third_profile = dir.path().join("profile-3");
+    std::fs::create_dir_all(&third_profile).unwrap();
+    let third = BrowserSettings {
+        profile_dir: third_profile.clone(),
+        ..settings.clone()
+    };
+    let mut decoy = std::process::Command::new("python3")
+        .args(["-c", "import time; time.sleep(30)"])
+        .arg(third.executable.clone().unwrap())
+        .arg(format!("--user-data-dir={}", third_profile.display()))
+        .arg("--remote-debugging-port=49739")
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = process_started(decoy.id());
+    let owned = BrowserIdentity {
+        pid: decoy.id(),
+        started,
+        port: 49_739,
+        profile: third_profile.clone(),
+        browser_id: FOREIGN_ID.into(),
+    };
+    std::fs::write(
+        dir.path().join(".profile-3.browser-identity.json"),
+        serde_json::to_vec_pretty(&owned).unwrap(),
+    )
+    .unwrap();
+
+    let result = std::sync::Arc::new(std::sync::Mutex::new(None::<Result<(), String>>));
+    let slot = result.clone();
+    let third_for_scope = third.clone();
+    app.scope(async move || {
+        let outcome = match BrowserHandle::open(&third_for_scope).await {
+            Ok(_) => {
+                BrowserHandle::shutdown().await.ok();
+                Err("owned endpoint connect failure must not succeed".to_string())
+            }
+            Err(message) => {
+                assert!(
+                    message.contains("browser") && message.contains("unavailable"),
+                    "server connect error should be generic: {message}"
+                );
+                for forbidden in [
+                    "49739",
+                    "could not start Chrome",
+                    "BROWSER_WINDOW=headless",
+                    "BROWSER_WS_URL",
+                    "close and reopen",
+                ] {
+                    assert!(
+                        !message.contains(forbidden),
+                        "server connect error leaked {forbidden}: {message}"
+                    );
+                }
+                Ok(())
+            }
+        };
+        *slot.lock().expect("result slot") = Some(outcome);
+    })
+    .await;
+    let outcome = result.lock().expect("result slot").take().expect("outcome");
+    let desktop_error = match BrowserHandle::open(&third).await {
+        Ok(_) => {
+            BrowserHandle::shutdown().await.ok();
+            panic!("desktop connect unexpectedly succeeded");
+        }
+        Err(error) => error,
+    };
+    let _ = decoy.kill();
+    let _ = decoy.wait();
+    assert!(
+        desktop_error.contains("could not start Chrome on port 49739"),
+        "desktop owned-endpoint connect failure keeps its diagnostic: {desktop_error}"
+    );
+    assert!(desktop_error.contains("BROWSER_WINDOW=headless"), "{desktop_error}");
+    assert!(desktop_error.contains("BROWSER_WS_URL"), "{desktop_error}");
+    assert_eq!(
+        launched_browsers(&dir.path().join("launches")),
+        0,
+        "connect failures must not launch a browser"
+    );
+    outcome.unwrap();
+}
+
+#[cfg(all(unix, feature = "standalone"))]
+#[tokio::test]
+async fn server_browser_connect_timeout_is_generic_and_desktop_unchanged() {
+    let _serial = SERIAL.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                drop(stream);
+            });
+        }
+    });
+    let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/secret-cdp-token");
+    let timeout = Duration::from_millis(120);
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut server_settings = BrowserSettings::for_server(
+        dir.path().join("profile"),
+        None,
+        timeout,
+        Duration::from_millis(10),
+        None,
+    );
+    server_settings.ws_url = Some(ws_url.clone());
+    let app = server_browser_app();
+    let result = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let slot = result.clone();
+    app.scope(async move || {
+        let error = match BrowserHandle::open(&server_settings).await {
+            Ok(_) => {
+                BrowserHandle::shutdown().await.ok();
+                "connect unexpectedly succeeded".to_string()
+            }
+            Err(error) => error,
+        };
+        *slot.lock().expect("result slot") = Some(error);
+    })
+    .await;
+    let server_error = result.lock().expect("result slot").take().expect("error");
+    assert_eq!(
+        server_error,
+        "the automation browser is unavailable; check the server display and retry"
+    );
+    for forbidden in [
+        "49739",
+        &port.to_string(),
+        "secret-cdp-token",
+        "BROWSER_WS_URL",
+        "headless",
+        "timed out",
+    ] {
+        assert!(
+            !server_error.contains(forbidden),
+            "server timeout leaked {forbidden}: {server_error}"
+        );
+    }
+
+    let desktop_settings = BrowserSettings {
+        window: BrowserWindow::Visible,
+        profile_dir: dir.path().join("desktop-profile"),
+        executable: None,
+        ws_url: Some(ws_url),
+        debug_port: 7002,
+        timeout,
+        settle: Duration::from_millis(10),
+        no_sandbox: false,
+        user_agent: None,
+    };
+    let desktop_error = match BrowserHandle::open(&desktop_settings).await {
+        Ok(_) => {
+            BrowserHandle::shutdown().await.ok();
+            panic!("desktop timeout unexpectedly succeeded");
+        }
+        Err(error) => error,
+    };
+    assert_eq!(
+        desktop_error,
+        "The automation browser timed out. Check BROWSER_WS_URL and retry."
+    );
 }
