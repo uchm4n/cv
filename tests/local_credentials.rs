@@ -6,15 +6,17 @@ use std::time::Duration;
 
 use app::config::services::{AiProvider, RuntimePaths};
 use app::models::User;
+use app::standalone::Backend;
 use app::standalone::credentials::{
-    AiSubmission, CredentialOps, CredentialStore, FakeBackend, KeyStorage, ai_child_env, apply_submission,
-    current_ai_revision, pin_mismatch,
+    AiSubmission, CredentialBackend, CredentialError, CredentialOps, CredentialStore, FakeBackend, FileBackend,
+    KeyStorage, ai_child_env, apply_submission, current_ai_revision, pin_mismatch,
 };
 use app::standalone::settings::Settings;
 use app::standalone::supervisor::Role;
 use laravel::db;
 use laravel::testing::prelude::*;
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 
 mod support;
 
@@ -79,6 +81,403 @@ fn submission(provider: AiProvider, model: &str, revision: u64) -> AiSubmission 
 
 fn settings_text(dir: &Path) -> String {
     std::fs::read_to_string(dir.join("settings.json")).expect("settings json")
+}
+
+fn private_config_dir() -> PathBuf {
+    let dir = config_dir();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("private fixture config dir");
+    }
+    dir
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn tree_contains_bytes(dir: &Path, needle: &[u8]) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.is_dir() {
+                stack.push(path);
+            } else if metadata.is_file()
+                && let Ok(bytes) = std::fs::read(&path)
+                && bytes.windows(needle.len()).any(|window| window == needle)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn assert_mode(path: &Path, expected: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::symlink_metadata(path).expect("metadata").permissions().mode() & 0o777;
+    assert_eq!(mode, expected, "unexpected mode for {}", path.display());
+}
+
+#[test]
+fn file_credentials_require_private_account_paths() {
+    let dir = private_config_dir();
+    let root = dir.join("credentials");
+    let backend = FileBackend::new(root.clone()).expect("file backend");
+    #[cfg(unix)]
+    assert_mode(&root, 0o700);
+
+    let account = "cv-rust:install-test:custom:https://provider.example/v1:ref-one";
+    let secret = "file-secret-canary-value";
+    backend.set(account, secret).expect("write credential");
+    let expected_name = sha256_hex(account.as_bytes());
+    let names = names_in(&root);
+    assert_eq!(names, vec![expected_name.clone()], "one hashed account file");
+    assert!(names.iter().all(|name| name.len() == 64
+        && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && !name.contains("cv-rust")
+        && !name.contains("provider.example")));
+    let path = root.join(&expected_name);
+    #[cfg(unix)]
+    assert_mode(&path, 0o600);
+    assert_eq!(std::fs::read_to_string(&path).expect("secret file"), secret);
+
+    // Reads survive constructing another store over the same root.
+    let reopened = FileBackend::new(root.clone()).expect("reopen file backend");
+    assert_eq!(
+        reopened.get(account).expect("read after reopen").as_deref(),
+        Some(secret)
+    );
+
+    // Deleting one account leaves every other account intact.
+    let other = "cv-rust:install-test:openrouter:https://openrouter.ai/api/v1:ref-two";
+    reopened.set(other, "other-secret-canary").expect("second credential");
+    reopened.delete(account).expect("delete first credential");
+    assert_eq!(reopened.get(account).expect("deleted account"), None);
+    assert_eq!(
+        reopened.get(other).expect("other account").as_deref(),
+        Some("other-secret-canary")
+    );
+    reopened.delete(other).expect("delete second credential");
+
+    // A failed replacement leaves the previous bytes untouched and the
+    // diagnostic never carries the secret or account string.
+    reopened.set(account, "old-bytes-canary").expect("old credential");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).expect("lock root");
+            let error = reopened
+                .set(account, "new-secret-canary")
+                .expect_err("failure keeps old");
+            assert!(!error.to_string().contains("new-secret-canary"), "{error}");
+            assert!(!error.to_string().contains(account), "{error}");
+            assert_eq!(
+                std::fs::read_to_string(&path).expect("old bytes"),
+                "old-bytes-canary",
+                "atomic replacement must preserve old bytes until rename"
+            );
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("unlock root");
+            assert_eq!(
+                reopened.get(account).expect("old credential").as_deref(),
+                Some("old-bytes-canary")
+            );
+        }
+    }
+
+    // Loose file permissions are refused for read, write and delete.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("loose mode");
+        assert!(reopened.get(account).is_err(), "loose file read must fail");
+        assert!(
+            reopened.set(account, "replacement").is_err(),
+            "loose file write must fail"
+        );
+        assert!(reopened.delete(account).is_err(), "loose file delete must fail");
+        assert_eq!(std::fs::read_to_string(&path).expect("untouched"), "old-bytes-canary");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("private mode");
+    }
+
+    // Symlinks at the credential path are refused and never followed.
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&path).expect("remove credential");
+        let outside = dir.join("outside-sentinel");
+        std::fs::write(&outside, b"outside-canary").expect("outside file");
+        std::os::unix::fs::symlink(&outside, &path).expect("credential symlink");
+        assert!(reopened.get(account).is_err());
+        assert!(reopened.set(account, "symlink-write").is_err());
+        assert!(reopened.delete(account).is_err());
+        assert_eq!(std::fs::read(&outside).expect("outside untouched"), b"outside-canary");
+        std::fs::remove_file(&path).expect("remove symlink");
+    }
+
+    // A directory planted at the account path is a foreign file and is refused.
+    std::fs::create_dir(&path).expect("planted directory");
+    assert!(reopened.get(account).is_err());
+    assert!(reopened.set(account, "directory-write").is_err());
+    assert!(reopened.delete(account).is_err());
+    std::fs::remove_dir(&path).expect("remove planted directory");
+
+    // A hard-linked foreign file at the account path is refused.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let outside = dir.join("hardlink-target");
+        std::fs::write(&outside, b"hardlink-canary").expect("hardlink target");
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).expect("private target");
+        std::fs::hard_link(&outside, &path).expect("foreign hardlink");
+        assert!(reopened.get(account).is_err());
+        assert!(reopened.set(account, "hardlink-write").is_err());
+        assert!(reopened.delete(account).is_err());
+        assert_eq!(std::fs::read(&outside).expect("target untouched"), b"hardlink-canary");
+        std::fs::remove_file(&path).expect("remove hardlink");
+        std::fs::remove_file(&outside).expect("remove target");
+    }
+
+    // Loose or linked roots are refused at construction.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let loose_root = dir.join("loose-root");
+        std::fs::create_dir(&loose_root).expect("loose root");
+        std::fs::set_permissions(&loose_root, std::fs::Permissions::from_mode(0o755)).expect("loose dir mode");
+        assert!(FileBackend::new(loose_root).is_err(), "loose directory must be refused");
+        let linked_root = dir.join("linked-root");
+        std::os::unix::fs::symlink(&root, &linked_root).expect("linked root");
+        assert!(FileBackend::new(linked_root).is_err(), "symlink root must be refused");
+        let linked_parent = dir.join("linked-parent");
+        std::os::unix::fs::symlink(&dir, &linked_parent).expect("linked parent");
+        assert!(
+            FileBackend::new(linked_parent.join("credentials")).is_err(),
+            "symlink parent must not be traversed"
+        );
+    }
+
+    // Concurrent writers are serialized and leave no temporary files.
+    let shared = Arc::new(FileBackend::new(root.clone()).expect("concurrent backend"));
+    let mut handles = Vec::new();
+    for index in 0..8 {
+        let shared = shared.clone();
+        let account = account.to_string();
+        handles.push(std::thread::spawn(move || {
+            shared
+                .set(&account, &format!("thread-secret-{index}"))
+                .expect("threaded write");
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("writer thread");
+    }
+    let final_secret = shared.get(account).expect("read final").expect("credential present");
+    assert!(final_secret.starts_with("thread-secret-"), "{final_secret}");
+    assert!(names_in(&root).iter().all(|name| name.len() == 64));
+}
+
+#[test]
+fn server_store_never_uses_session_fallback() {
+    let dir = private_config_dir();
+    let store = CredentialStore::open_server(&dir, Backend::File);
+    let account = "cv-rust:server-session-test:custom:https://provider.example/v1:ref";
+    let state = store.state(account).expect("initial state");
+    assert!(!state.has_key && !state.unavailable && state.storage == KeyStorage::None);
+
+    // Session-only fallback is refused before anything is stored.
+    let refused = store
+        .set(account, "session-secret-canary", true)
+        .expect_err("session refused");
+    assert!(!refused.to_string().contains("session-secret-canary"));
+    assert!(!dir.join("server-credentials.json").exists());
+    assert!(!dir.join("credentials").exists() || names_in(&dir.join("credentials")).is_empty());
+    assert_eq!(store.get(account).expect("get empty"), None);
+
+    // The file backend persists the key and only then records the backend marker.
+    let storage = store.set(account, "file-secret-canary", false).expect("file save");
+    assert_eq!(storage, KeyStorage::File);
+    let marker_path = dir.join("server-credentials.json");
+    #[cfg(unix)]
+    assert_mode(&marker_path, 0o600);
+    let marker: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&marker_path).expect("marker")).expect("marker json");
+    assert_eq!(marker["version"], 1);
+    assert_eq!(marker["backend"], "file");
+    let state = store.state(account).expect("file state");
+    assert!(state.has_key);
+    assert_eq!(state.storage, KeyStorage::File);
+    assert!(!state.unavailable);
+
+    // Process restart retains the persisted credential, never a session value.
+    drop(store);
+    let reopened = CredentialStore::open_server(&dir, Backend::File);
+    let state = reopened.state(account).expect("restarted state");
+    assert!(state.has_key);
+    assert_eq!(state.storage, KeyStorage::File);
+    assert_eq!(
+        reopened.get(account).expect("restarted read").as_deref(),
+        Some("file-secret-canary")
+    );
+    assert!(reopened.set("cv-rust:other", "other-session", true).is_err());
+    assert_eq!(reopened.get("cv-rust:other").expect("other absent"), None);
+
+    // A failing/unavailable server backend fails writes without plaintext,
+    // success reporting, marker creation or session fallback.
+    let fail_dir = private_config_dir();
+    let failing = Arc::new(FakeBackend::new());
+    failing.set_available(false);
+    let failing_store = CredentialStore::with_server_backend(&fail_dir, Backend::File, failing.clone());
+    let error = failing_store
+        .set("cv-rust:fail", "plaintext-canary", false)
+        .expect_err("unavailable write must fail");
+    assert!(!error.to_string().contains("plaintext-canary"));
+    assert!(failing_store.set("cv-rust:fail", "plaintext-canary", true).is_err());
+    assert_eq!(failing.len(), 0);
+    assert!(!fail_dir.join("server-credentials.json").exists());
+    assert!(!tree_contains_bytes(&fail_dir, b"plaintext-canary"));
+    assert!(
+        failing_store.get("cv-rust:fail").is_err(),
+        "retrieval failure must not masquerade as absence"
+    );
+    assert!(
+        failing_store.state("cv-rust:fail").is_err(),
+        "state failure must not masquerade as no key"
+    );
+}
+
+#[test]
+fn credential_backend_change_is_not_absence() {
+    let dir = private_config_dir();
+    let _ = init_settings(&dir);
+    let store = CredentialStore::open_server(&dir, Backend::File);
+    let endpoint = "https://provider.example/v1";
+    let mut first = submission(AiProvider::Custom, "model-a", 1);
+    first.endpoint = Some(endpoint.into());
+    first.api_key = Some("secret-file-canary".into());
+    let saved = apply_submission(&dir, INSTALLATION, &store, first).expect("save file credential");
+    assert_eq!(saved.credential.storage, KeyStorage::File);
+    let reference = saved.preferences.credential_ref.clone().expect("credential ref");
+    let account = app::standalone::credentials::account_for(INSTALLATION, AiProvider::Custom, endpoint, &reference);
+    let credential_path = dir.join("credentials").join(sha256_hex(account.as_bytes()));
+    let credential_bytes = std::fs::read(&credential_path).expect("credential bytes");
+    let marker_path = dir.join("server-credentials.json");
+    let marker_bytes = std::fs::read(&marker_path).expect("marker bytes");
+    let entries_before = names_in(&dir.join("credentials"));
+    let settings_before = settings_text(&dir);
+
+    // Restarting with the other backend selection must not inspect that
+    // backend and must never report the stored reference as absent.
+    let unselected = Arc::new(FakeBackend::new());
+    let mismatched = CredentialStore::with_server_backend(&dir, Backend::Os, unselected.clone());
+    let state = mismatched.state(&account).expect("mismatch state");
+    assert!(state.unavailable);
+    assert!(!state.has_key);
+    let recovery = state.recovery.expect("recovery instruction");
+    let lower = recovery.to_ascii_lowercase();
+    assert!(lower.contains("restore"), "{recovery}");
+    assert!(lower.contains("remove"), "{recovery}");
+    assert_eq!(unselected.get_calls(), 0, "unselected backend must not be read");
+    assert_eq!(unselected.len(), 0, "unselected backend must not be written");
+    assert!(matches!(mismatched.get(&account), Err(CredentialError::Unavailable)));
+    assert!(matches!(
+        mismatched.set(&account, "new-secret-canary", false),
+        Err(CredentialError::Unavailable)
+    ));
+    assert!(matches!(mismatched.delete(&account), Err(CredentialError::Unavailable)));
+    assert_eq!(unselected.get_calls(), 0);
+    assert_eq!(unselected.len(), 0);
+
+    // Ordinary key omission and explicit clear both preserve the settings
+    // reference and both stores while the selected backend is mismatched.
+    let mut model_change = submission(AiProvider::Custom, "model-b", saved.revision);
+    model_change.endpoint = Some(endpoint.into());
+    let error = apply_submission(&dir, INSTALLATION, &mismatched, model_change).expect_err("unavailable");
+    assert!(matches!(error, CredentialError::Unavailable), "{error}");
+    assert_eq!(settings_text(&dir), settings_before);
+    let mut clear = submission(AiProvider::Custom, "model-b", saved.revision);
+    clear.endpoint = Some(endpoint.into());
+    clear.clear_key = true;
+    let error = apply_submission(&dir, INSTALLATION, &mismatched, clear).expect_err("unavailable clear");
+    assert!(matches!(error, CredentialError::Unavailable), "{error}");
+    assert_eq!(settings_text(&dir), settings_before);
+    assert_eq!(
+        Settings::load(&dir)
+            .expect("settings")
+            .ai
+            .expect("ai")
+            .credential_ref
+            .as_deref(),
+        Some(reference.as_str())
+    );
+    assert_eq!(
+        std::fs::read(&credential_path).expect("credential untouched"),
+        credential_bytes
+    );
+    assert_eq!(names_in(&dir.join("credentials")), entries_before);
+    assert_eq!(std::fs::read(&marker_path).expect("marker untouched"), marker_bytes);
+    assert_eq!(unselected.len(), 0);
+
+    // The real open_server path with the other selection is unavailable too.
+    let real_mismatch = CredentialStore::open_server(&dir, Backend::Os);
+    let state = real_mismatch.state(&account).expect("real mismatch state");
+    assert!(state.unavailable);
+    assert_eq!(
+        std::fs::read(&credential_path).expect("credential untouched"),
+        credential_bytes
+    );
+    assert_eq!(std::fs::read(&marker_path).expect("marker untouched"), marker_bytes);
+
+    // Restoring the original selection lets the owner retire the key.
+    let restored = CredentialStore::open_server(&dir, Backend::File);
+    let mut retire = submission(AiProvider::Custom, "model-b", saved.revision);
+    retire.endpoint = Some(endpoint.into());
+    retire.clear_key = true;
+    let cleared = apply_submission(&dir, INSTALLATION, &restored, retire).expect("retire after restore");
+    assert_eq!(cleared.preferences.credential_ref, None);
+    assert_eq!(restored.get(&account).expect("deleted key"), None);
+    assert!(!credential_path.exists(), "retired credential file removed");
+}
+
+#[test]
+fn invalid_backend_marker_is_unavailable_without_touching_stores() {
+    let dir = private_config_dir();
+    let backend = FileBackend::new(dir.join("credentials")).expect("file backend");
+    backend.set("acct", "secret-marker-canary").expect("write");
+    let marker = dir.join("server-credentials.json");
+    std::fs::write(&marker, b"{ not json").expect("corrupt marker");
+    let credential_path = dir.join("credentials").join(sha256_hex(b"acct"));
+    let before = std::fs::read(&credential_path).expect("credential bytes");
+    let store = CredentialStore::open_server(&dir, Backend::File);
+    let state = store.state("acct").expect("corrupt marker state");
+    assert!(state.unavailable);
+    assert!(matches!(store.get("acct"), Err(CredentialError::Unavailable)));
+    assert!(matches!(
+        store.set("acct", "new", false),
+        Err(CredentialError::Unavailable)
+    ));
+    assert_eq!(std::fs::read(&credential_path).expect("untouched"), before);
 }
 
 #[test]
@@ -791,6 +1190,11 @@ async fn ai_test_endpoint_probes_draft_without_saving(app: Application) -> larav
     assert!(!response.text().contains("draft-secret-canary"));
     assert_eq!(settings_text(&dir), before, "probe must never persist a draft");
     let captured = requests.try_recv().expect("probe request");
+    assert!(
+        !captured.path.contains("draft-secret-canary"),
+        "provider key must never enter the request URL/path: {}",
+        captured.path
+    );
     assert_eq!(
         captured.headers["authorization"].to_ascii_lowercase(),
         "bearer draft-secret-canary"

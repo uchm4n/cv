@@ -11,6 +11,7 @@ use app::models::{Intent, JobPayload, Observation, PageType, Passage};
 use app::services::knowledge::handbook::{Content, Example, Lesson, Outline};
 use app::services::knowledge::{Field, fingerprint, key};
 use app::standalone::backup::{self, BackupSummary, Counts, Manifest, MemberDigest, Records};
+use app::standalone::credentials::CredentialBackend;
 use app::standalone::knowledge::{self, KnowledgeAliasRecord, KnowledgeCounts, KnowledgeRelationRecord};
 use app::standalone::restore::{self, Limits, PendingPreview};
 use app::standalone::settings::Settings;
@@ -2458,8 +2459,29 @@ fn cross_account_restore_preserves_destination_security() -> Result<(), Box<dyn 
     let source_dir = tempfile::tempdir()?;
     let archive = source_archive(source_dir.path())?;
 
+    // A destination file credential must survive provisional cutover and
+    // restore unchanged (Plan 04 owns deliberate post-restore cleanup).
+    let destination_backend = app::standalone::credentials::FileBackend::new(fixture.paths.config.join("credentials"))?;
+    let destination_account = "cv-rust:dest:anthropic:https://dest-endpoint.example/v1:dest-credential-ref";
+    destination_backend.set(destination_account, "destination-credential-canary")?;
+    let destination_credential = fixture
+        .paths
+        .config
+        .join("credentials")
+        .join(sha256_hex(destination_account.as_bytes()));
+    let destination_credential_before = std::fs::read(&destination_credential)?;
+
     let live_before = std::fs::read(&fixture.paths.database)?;
     let resolved = apply_and_commit(&fixture, &archive)?;
+    assert_eq!(
+        std::fs::read(&destination_credential)?,
+        destination_credential_before,
+        "restore must neither copy nor delete the destination credential"
+    );
+    assert_eq!(
+        destination_backend.get(destination_account)?.as_deref(),
+        Some("destination-credential-canary")
+    );
 
     // The live destination database file itself was never rewritten by
     // the import: the switch is a settings generation pointer swap.

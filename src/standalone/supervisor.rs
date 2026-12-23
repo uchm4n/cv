@@ -677,12 +677,29 @@ impl Supervisor {
             secrets.reverb_app_secret.clone(),
             secrets.reverb_app_key.clone(),
         ];
-        // The supervisor owns credential storage: the OS store when
-        // available, otherwise session-only material in this process.
-        // Child AI environment is derived from current settings and
-        // this store on every spawn/respawn, never cached into the
-        // base child config.
-        let credentials = std::sync::Arc::new(CredentialStore::new_os());
+        // The supervisor owns credential storage. Server mode selects the
+        // explicit persistent backend before any child or credential IPC
+        // starts; desktop keeps the OS store with optional session fallback.
+        // Child AI environment is derived from current settings and this
+        // store on every spawn/respawn, never cached into base child config.
+        let credentials = match &opts.server {
+            Some(server_cfg) => {
+                let store = CredentialStore::open_server(&paths.config, server_cfg.credentials);
+                // A saved-backend mismatch stays serving with credentials
+                // unavailable; an unavailable selected backend stops startup.
+                if !store.is_server_ready() && !store.is_server_mismatch() {
+                    append_log(
+                        &paths.logs,
+                        &secret_values,
+                        "credential backend unavailable; startup aborted",
+                    );
+                    clear_active_generation(&roots.config, &generation);
+                    return Err(StandaloneError::BootFailed);
+                }
+                std::sync::Arc::new(store)
+            }
+            None => std::sync::Arc::new(CredentialStore::new_os()),
+        };
         let ai_env = credentials::ai_child_env(&settings, &*credentials, &marker.installation_id, Role::Queue);
         if let Some((_, key)) = ai_env.iter().find(|(name, _)| name == "AI_API_KEY") {
             secret_values.push(key.clone());
@@ -6370,7 +6387,12 @@ mod tests {
     }
 
     fn server_config() -> ServerConfig {
-        ServerConfig::parse("https://cv.example.com", Some("https://browser.example.com"), None).expect("server config")
+        ServerConfig::parse(
+            "https://cv.example.com",
+            Some("https://browser.example.com"),
+            Some("file"),
+        )
+        .expect("server config")
     }
 
     /// Ready installation + matching owner marker + minimal healthy owner DB,

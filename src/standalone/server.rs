@@ -303,7 +303,8 @@ pub fn usage() -> &'static str {
 
 /// Where server-mode AI provider credentials come from. The choice is
 /// explicit at startup; there is no silent fallback between backends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Backend {
     Os,
     File,

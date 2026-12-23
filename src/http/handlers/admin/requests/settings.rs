@@ -1,3 +1,5 @@
+use laravel::hash::Password;
+
 /// One section-scoped settings update. Every section rides the same
 /// shape: `revision` is the precondition the caller last saw, and only
 /// the fields that section owns are applied — absent fields keep the
@@ -7,6 +9,9 @@
 #[validate(authenticated)]
 pub struct UpdateSettings {
     pub revision: Option<u64>,
+    /// Server-mode owner reconfirmation for AI provider/endpoint/key
+    /// changes; typed as `Password` so it never flashes to the session.
+    pub current_password: Option<Password>,
     // General / applicant contact (persisted on the workspace row).
     #[validate(max_length(255))]
     pub contact_name: Option<String>,

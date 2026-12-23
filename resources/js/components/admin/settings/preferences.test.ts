@@ -83,6 +83,23 @@ describe('credentialStatusLabel', () => {
         expect(credentialStatusLabel({ has_key: true, storage: 'os', unavailable: false })).toContain('saved');
         expect(credentialStatusLabel({ has_key: false, storage: 'none', unavailable: false })).toContain('No key');
     });
+
+    it('uses the owner-only file copy on the server without exposing a path', () => {
+        const label = credentialStatusLabel({ has_key: true, storage: 'file', unavailable: false });
+        expect(label).toContain('Saved on this server with owner-only file permissions');
+        expect(label).not.toContain('/');
+        expect(label).not.toContain('credential');
+        expect(credentialStatusLabel({ has_key: true, storage: 'session', unavailable: false })).toContain(
+            'session only',
+        );
+    });
+
+    it('shows the backend recovery instruction when credentials are unavailable', () => {
+        const recovery = 'Restore the original backend selection and remove the old saved key before switching.';
+        expect(credentialStatusLabel({ has_key: false, storage: 'none', unavailable: true, recovery })).toContain(
+            recovery,
+        );
+    });
 });
 
 const notice = {

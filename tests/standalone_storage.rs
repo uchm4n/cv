@@ -2,6 +2,7 @@
 
 use app::standalone::{
     Action, Paths, Roots, Settings,
+    credentials::{CredentialBackend, FileBackend},
     storage::{self, StorageKind, relocate},
 };
 use rusqlite::Connection;
@@ -191,6 +192,27 @@ fn forged_journal_never_selects_a_path() -> Result {
     assert!(storage::recover(&roots.config).is_err());
     assert_eq!(Settings::load(&roots.config)?.paths.cache, Some(target));
     assert!(paths.documents.exists());
+    Ok(())
+}
+
+#[test]
+fn storage_relocation_never_touches_credentials() -> Result {
+    let (_dir, roots, paths) = fixture()?;
+    let backend = FileBackend::new(roots.config.join("credentials"))?;
+    let account = "cv-rust:storage-test:custom:https://provider.example/v1:ref";
+    backend.set(account, "storage-secret-canary")?;
+    let entries: Vec<_> = fs::read_dir(roots.config.join("credentials"))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let credential_path = entries[0].clone();
+    let before = fs::read(&credential_path)?;
+    let target = paths.data.with_file_name("moved-data");
+    relocate(StorageKind::Data, &target, &paths)?;
+    storage::recover(&roots.config)?;
+    assert_eq!(fs::read(&credential_path)?, before);
+    assert_eq!(backend.get(account)?.as_deref(), Some("storage-secret-canary"));
     Ok(())
 }
 

@@ -20,16 +20,20 @@ export function clearDraftForProvider(draft: AiDraft, provider: string): AiDraft
 
 export interface CredentialView {
     has_key: boolean;
-    storage: 'os' | 'session' | 'none';
+    storage: 'os' | 'session' | 'file' | 'none';
     unavailable: boolean;
+    recovery?: string | null;
 }
 
 export function credentialStatusLabel(credential: CredentialView): string {
     if (credential.unavailable) {
-        return 'Credential store unavailable — retry before saving a key.';
+        return credential.recovery || 'Credential store unavailable — retry before saving a key.';
     }
     if (!credential.has_key) {
         return 'No key saved.';
+    }
+    if (credential.storage === 'file') {
+        return 'Saved on this server with owner-only file permissions';
     }
     return credential.storage === 'session'
         ? 'Key saved for this session only.'

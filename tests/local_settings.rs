@@ -5,10 +5,13 @@ use std::sync::Arc;
 
 use app::config::services::{AiProvider, RuntimePaths};
 use app::models::{ApplyRun, ApplyRunStatus, Confidence, Cv, CvType, Decision, Pipeline, PipelineStatus, Scan, User};
+use app::standalone::Backend;
 use app::standalone::credentials::{CredentialOps, CredentialStore, FakeBackend};
 use app::standalone::settings::{InstallationSecrets, Settings};
 use laravel::db;
-use laravel::model::create;
+use laravel::hash;
+use laravel::model::{create, update};
+use laravel::testing::TestRequest;
 use laravel::testing::prelude::*;
 use serde_json::json;
 
@@ -101,6 +104,10 @@ fn settings() -> Settings {
     Settings::load(&dir_of()).expect("load settings")
 }
 
+fn settings_text(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("settings.json")).expect("settings json")
+}
+
 fn plant_generation(dir: &Path) {
     let gen_dir = dir.join("generations").join(GENERATION);
     std::fs::create_dir_all(gen_dir.join("inbox")).expect("generation inbox");
@@ -143,6 +150,87 @@ fn start_credentials(backend: Arc<FakeBackend>) -> app::standalone::credentials:
     let store = Arc::new(CredentialStore::with_backend(backend));
     let locator = fixture_locator(&dir);
     app::standalone::credentials::serve(store, "http-token".into(), locator).expect("credential server")
+}
+
+const SERVER_HOST: &str = "cv.example.com";
+const SERVER_ORIGIN: &str = "https://cv.example.com";
+const SERVER_CLIENT_IP: &str = "203.0.113.7";
+const SERVER_GENERATION: &str = "server-settings-generation-0001";
+const SERVER_PASSWORD: &str = "correct horse battery staple";
+
+fn server_config_dir() -> PathBuf {
+    let dir = config_dir();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("private server config dir");
+    }
+    dir
+}
+
+fn server_app() -> Application {
+    server_app_at(server_config_dir())
+}
+
+fn server_app_at(dir: PathBuf) -> Application {
+    Settings::default().write(&dir, 0).expect("initial settings");
+    app::standalone::settings::ensure_installation(&dir).expect("installation marker fixture");
+    let generation = dir.join("generations").join(SERVER_GENERATION);
+    std::fs::create_dir_all(&generation).expect("server generation dir");
+    std::fs::write(dir.join("active-generation"), SERVER_GENERATION).expect("active server generation");
+    std::fs::write(generation.join("active-attempt"), "1").expect("active server attempt");
+    let locator = fixture_locator(&dir);
+    let apply_dir = dir.join("apply-fixture");
+    std::fs::create_dir_all(&apply_dir).expect("apply fixture dir");
+    app::testing::configure()
+        .with_env("APP_URL", SERVER_ORIGIN)
+        .with_env("STANDALONE_SERVER", "true")
+        .with_env("STANDALONE_SERVER_ORIGIN", SERVER_ORIGIN)
+        .with_env("STANDALONE_CONFIG_DIR", dir.to_string_lossy().into_owned())
+        .with_env("STANDALONE_GENERATION", SERVER_GENERATION)
+        .with_env("STANDALONE_ATTEMPT", "1")
+        .with_env("CV_DISABLE_STARTUP_REGISTRATION", "1")
+        .with_env("STANDALONE_CREDENTIAL_LOCATOR", locator)
+        .with_env("STANDALONE_CREDENTIAL_TOKEN", "http-token")
+        .with_env("STANDALONE_APPLY_DIR", apply_dir.to_string_lossy().into_owned())
+        .with_env("SESSION_COOKIE", "__Host-cv_testfixture")
+        .with_env("SESSION_SECURE_COOKIE", "true")
+        .with_env("SESSION_HTTP_ONLY", "true")
+        .with_env("SESSION_PATH", "/")
+        .with_env("SESSION_SAME_SITE", "strict")
+        .with_env("SESSION_EXPIRE_ON_CLOSE", "true")
+        .with_env("SESSION_DRIVER", "database")
+        .create()
+}
+
+fn server_ingress(request: TestRequest) -> TestRequest {
+    request
+        .header("host", SERVER_HOST)
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-for", SERVER_CLIENT_IP)
+}
+
+async fn server_owner() -> laravel::Result<User> {
+    let mut owner = User::factory().admin().create().await?;
+    let password_hash = hash::make(SERVER_PASSWORD).await?;
+    update!(owner {
+        password: password_hash
+    })
+    .await?;
+    let user_id = owner.id;
+    let now = laravel::now();
+    db::query!(
+        "INSERT INTO local_workspaces (id, user_id, password_enabled, session_epoch, onboarding_step, created_at, updated_at) VALUES (1, {user_id}, true, 0, 'welcome', {now}, {now})"
+    )
+    .insert()
+    .await?;
+    Ok(owner)
+}
+
+fn start_server_file_credentials(dir: &Path) -> app::standalone::credentials::ServerHandle {
+    let store = Arc::new(CredentialStore::open_server(dir, Backend::File));
+    let locator = fixture_locator(dir);
+    app::standalone::credentials::serve(store, "http-token".into(), locator).expect("server credential channel")
 }
 
 #[laravel::test(app = local_app)]
@@ -1203,6 +1291,373 @@ async fn evaluated_cv() -> laravel::Result<Cv> {
         .filter(Cv::cv_type.eq(CvType::FullStackDeveloper))
         .first_or_fail()
         .await
+}
+
+#[laravel::test(app = server_app)]
+async fn key_change_requires_owner_password(app: Application) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let dir = dir_of();
+    let credential_server = start_server_file_credentials(&dir);
+    let endpoint_one = "https://provider-one.example/v1";
+    let endpoint_two = "https://provider-two.example/v1";
+    let revision = settings().revision;
+
+    // First key save is a provider/key change and requires the owner password.
+    let response = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": revision,
+            "provider": "custom",
+            "model": "model-a",
+            "endpoint": endpoint_one,
+            "api_key": "secret-file-one",
+            "clear_key": false,
+            "allow_session": false
+        }))
+        .await;
+    response.assert_status(422).assert_invalid(&["current_password"]);
+    assert_eq!(settings().revision, revision);
+    assert!(settings().ai.is_none());
+    assert!(!dir.join("server-credentials.json").exists());
+    assert!(!dir.join("credentials").exists() || std::fs::read_dir(dir.join("credentials")).unwrap().next().is_none());
+    assert!(!response.text().contains("secret-file-one"));
+
+    let wrong = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": revision,
+            "provider": "custom",
+            "model": "model-a",
+            "endpoint": endpoint_one,
+            "api_key": "secret-file-one",
+            "clear_key": false,
+            "allow_session": false,
+            "current_password": "wrong horse battery staple"
+        }))
+        .await;
+    wrong.assert_status(422).assert_invalid(&["current_password"]);
+    assert_eq!(settings().revision, revision);
+    assert!(settings().ai.is_none());
+    assert!(!wrong.text().contains("secret-file-one"));
+
+    let saved_response = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": revision,
+            "provider": "custom",
+            "model": "model-a",
+            "endpoint": endpoint_one,
+            "api_key": "secret-file-one",
+            "clear_key": false,
+            "allow_session": false,
+            "current_password": SERVER_PASSWORD
+        }))
+        .await;
+    saved_response.assert_status(303).assert_redirect_to("/admin/settings");
+    let saved = settings();
+    assert_eq!(saved.revision, revision + 1);
+    let saved_ai = saved.ai.clone().expect("ai saved");
+    assert_eq!(saved_ai.provider, AiProvider::Custom);
+    assert_eq!(saved_ai.model, "model-a");
+    assert_eq!(saved_ai.endpoint.as_deref(), Some(endpoint_one));
+    let first_ref = saved_ai.credential_ref.clone().expect("credential reference");
+    assert!(!settings_text(&dir).contains("secret-file-one"));
+    assert!(!settings_text(&dir).contains(SERVER_PASSWORD));
+    let marker: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("server-credentials.json")).expect("backend marker"))
+            .expect("backend marker json");
+    assert_eq!(marker["version"], 1);
+    assert_eq!(marker["backend"], "file");
+    let credential_files: Vec<PathBuf> = std::fs::read_dir(dir.join("credentials"))
+        .expect("credentials dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(credential_files.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&credential_files[0]).expect("stored credential"),
+        "secret-file-one"
+    );
+
+    let page = server_ingress(app.get("/admin/settings")).acting_as(&owner).await;
+    page.assert_ok()
+        .assert_inertia()
+        .component("admin/Settings")
+        .equals("credential.has_key", true)
+        .equals("credential.storage", "file")
+        .equals("credential.unavailable", false);
+    assert!(!page.text().contains("secret-file-one"));
+    let onboarding = server_ingress(app.get("/admin/onboarding")).acting_as(&owner).await;
+    onboarding
+        .assert_ok()
+        .assert_inertia()
+        .component("admin/Onboarding")
+        .equals("panels.credential.storage", "file");
+
+    // Absent endpoint preserves the saved endpoint, and an omitted key keeps
+    // the saved key only at that same destination (a model-only change).
+    let retained_response = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": saved.revision,
+            "provider": "custom",
+            "model": "model-b",
+            "effort": "",
+            "session_id": "",
+            "clear_key": false,
+            "allow_session": false
+        }))
+        .await;
+    retained_response.assert_status(303);
+    let retained = settings();
+    assert_eq!(retained.revision, saved.revision + 1);
+    let retained_ai = retained.ai.clone().expect("ai retained");
+    assert_eq!(retained_ai.model, "model-b");
+    assert_eq!(
+        retained_ai.endpoint.as_deref(),
+        Some(endpoint_one),
+        "absent endpoint must preserve the saved endpoint"
+    );
+    assert_eq!(retained_ai.credential_ref.as_deref(), Some(first_ref.as_str()));
+
+    // Replacing the key at the same destination requires the password.
+    let before_key_change = settings_text(&dir);
+    let key_change_without_password = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": retained.revision,
+            "provider": "custom",
+            "model": "model-b",
+            "endpoint": endpoint_one,
+            "api_key": "secret-file-two",
+            "clear_key": false,
+            "allow_session": false
+        }))
+        .await;
+    key_change_without_password
+        .assert_status(422)
+        .assert_invalid(&["current_password"]);
+    assert_eq!(settings_text(&dir), before_key_change);
+    assert_eq!(std::fs::read_dir(dir.join("credentials")).unwrap().count(), 1);
+    let key_change = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": retained.revision,
+            "provider": "custom",
+            "model": "model-b",
+            "endpoint": endpoint_one,
+            "api_key": "secret-file-two",
+            "clear_key": false,
+            "allow_session": false,
+            "current_password": SERVER_PASSWORD
+        }))
+        .await;
+    key_change.assert_status(303);
+    let replaced = settings();
+    let replaced_ai = replaced.ai.clone().expect("replaced ai");
+    assert_eq!(replaced_ai.model, "model-b");
+    assert_ne!(replaced_ai.credential_ref.as_deref(), Some(first_ref.as_str()));
+    let files: Vec<PathBuf> = std::fs::read_dir(dir.join("credentials"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(files.len(), 1, "superseded credential cleared after commit");
+    assert_eq!(
+        std::fs::read_to_string(&files[0]).expect("replacement credential"),
+        "secret-file-two"
+    );
+    assert!(!settings_text(&dir).contains("secret-file-two"));
+    assert!(!settings_text(&dir).contains("secret-file-one"));
+
+    // Session fallback is refused in server mode without mutating anything.
+    let before_session_refusal = settings_text(&dir);
+    let session_fallback = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": replaced.revision,
+            "provider": "custom",
+            "model": "model-b",
+            "endpoint": endpoint_one,
+            "api_key": "secret-session-canary",
+            "clear_key": false,
+            "allow_session": true,
+            "current_password": SERVER_PASSWORD
+        }))
+        .await;
+    session_fallback.assert_status(422).assert_invalid(&["allow_session"]);
+    assert_eq!(settings_text(&dir), before_session_refusal);
+    assert_eq!(
+        std::fs::read_to_string(&files[0]).expect("credential unchanged"),
+        "secret-file-two"
+    );
+    assert!(!session_fallback.text().contains("secret-session-canary"));
+
+    // A same-provider model change with a new endpoint requires the password;
+    // an empty key never carries the old credential to the new destination.
+    let before_endpoint = settings_text(&dir);
+    let endpoint_without_password = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": replaced.revision,
+            "provider": "custom",
+            "model": "model-c",
+            "endpoint": endpoint_two,
+            "api_key": "",
+            "clear_key": false,
+            "allow_session": false
+        }))
+        .await;
+    endpoint_without_password
+        .assert_status(422)
+        .assert_invalid(&["current_password"]);
+    assert_eq!(settings_text(&dir), before_endpoint);
+    let endpoint_with_wrong_password = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": replaced.revision,
+            "provider": "custom",
+            "model": "model-c",
+            "endpoint": endpoint_two,
+            "api_key": "",
+            "clear_key": false,
+            "allow_session": false,
+            "current_password": "wrong horse battery staple"
+        }))
+        .await;
+    endpoint_with_wrong_password
+        .assert_status(422)
+        .assert_invalid(&["current_password"]);
+    assert_eq!(settings_text(&dir), before_endpoint);
+    let endpoint_with_password = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": replaced.revision,
+            "provider": "custom",
+            "model": "model-c",
+            "endpoint": endpoint_two,
+            "api_key": "",
+            "clear_key": false,
+            "allow_session": false,
+            "current_password": SERVER_PASSWORD
+        }))
+        .await;
+    endpoint_with_password.assert_status(303);
+    let moved = settings();
+    let moved_ai = moved.ai.expect("moved ai");
+    assert_eq!(moved_ai.model, "model-c");
+    assert_eq!(moved_ai.endpoint.as_deref(), Some(endpoint_two));
+    assert_eq!(
+        moved_ai.credential_ref, None,
+        "empty key retains only the same destination"
+    );
+    assert!(
+        std::fs::read_dir(dir.join("credentials"))
+            .expect("credentials dir")
+            .next()
+            .is_none(),
+        "superseded credential removed after destination commit"
+    );
+
+    credential_server.stop();
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn server_backend_mismatch_keeps_reference_and_shows_recovery(app: Application) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let dir = dir_of();
+    let credential_server = start_server_file_credentials(&dir);
+    let endpoint = "https://provider-one.example/v1";
+    let revision = settings().revision;
+    let saved = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": revision,
+            "provider": "custom",
+            "model": "model-a",
+            "endpoint": endpoint,
+            "api_key": "secret-mismatch-canary",
+            "clear_key": false,
+            "allow_session": false,
+            "current_password": SERVER_PASSWORD
+        }))
+        .await;
+    saved.assert_status(303);
+    let before_settings = settings_text(&dir);
+    let before_marker = std::fs::read(dir.join("server-credentials.json")).expect("marker");
+    let credential_paths: Vec<PathBuf> = std::fs::read_dir(dir.join("credentials"))
+        .expect("credentials")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(credential_paths.len(), 1);
+    let before_credential = std::fs::read(&credential_paths[0]).expect("credential bytes");
+    credential_server.stop();
+    drop(credential_server);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    // The process restarts with the other backend selection.
+    let mismatched = Arc::new(CredentialStore::open_server(&dir, Backend::Os));
+    let mismatch_server = app::standalone::credentials::serve(mismatched, "http-token".into(), fixture_locator(&dir))
+        .expect("mismatched credential channel");
+
+    let page_response = server_ingress(app.get("/admin/settings")).acting_as(&owner).await;
+    let ok = page_response.assert_ok();
+    let inertia = ok.assert_inertia();
+    let page = inertia.component("admin/Settings");
+    page.equals("credential.unavailable", true)
+        .equals("credential.has_key", false)
+        .equals("credential.storage", "none");
+    let recovery = page.page().props["credential"]["recovery"]
+        .as_str()
+        .expect("recovery instruction");
+    assert!(recovery.to_ascii_lowercase().contains("restore"), "{recovery}");
+    assert!(recovery.to_ascii_lowercase().contains("remove"), "{recovery}");
+
+    let current = settings();
+    let model_change = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": current.revision,
+            "provider": "custom",
+            "model": "model-b",
+            "endpoint": endpoint,
+            "clear_key": false,
+            "allow_session": false
+        }))
+        .await;
+    model_change.assert_status(503);
+    assert_eq!(settings_text(&dir), before_settings);
+    assert_eq!(
+        Settings::load(&dir)
+            .expect("settings")
+            .ai
+            .and_then(|ai| ai.credential_ref),
+        current.ai.and_then(|ai| ai.credential_ref)
+    );
+    assert_eq!(
+        std::fs::read(&credential_paths[0]).expect("credential untouched"),
+        before_credential
+    );
+    assert_eq!(
+        std::fs::read(dir.join("server-credentials.json")).expect("marker untouched"),
+        before_marker
+    );
+    mismatch_server.stop();
+    Ok(())
 }
 
 #[laravel::test(app = local_app)]

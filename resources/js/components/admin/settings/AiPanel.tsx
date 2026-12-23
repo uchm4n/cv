@@ -1,4 +1,4 @@
-import { router } from '@inertiajs/react';
+import { router, usePage } from '@inertiajs/react';
 import { useState } from 'react';
 
 import { Button } from '@/components/ui/button';
@@ -7,6 +7,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { xsrfToken } from '@/lib/utils';
+import type { SharedData } from '@/types';
 
 import {
     clearDraftForProvider,
@@ -31,6 +32,7 @@ interface AiPanelProps {
 }
 
 export default function AiPanel({ settings, providers, credential }: AiPanelProps) {
+    const { serverMode } = usePage<SharedData>().props;
     const saved = settings.ai;
     const [draft, setDraft] = useState<AiDraft>({
         provider: saved?.provider ?? 'openrouter',
@@ -42,6 +44,7 @@ export default function AiPanel({ settings, providers, credential }: AiPanelProp
     });
     const [clearKey, setClearKey] = useState(false);
     const [allowSession, setAllowSession] = useState(false);
+    const [currentPassword, setCurrentPassword] = useState('');
     const [processing, setProcessing] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [probe, setProbe] = useState<ProbeReportView | null>(null);
@@ -98,7 +101,8 @@ export default function AiPanel({ settings, providers, credential }: AiPanelProp
                     session_id: draft.session_id,
                     api_key: draft.key,
                     clear_key: clearKey,
-                    allow_session: allowSession,
+                    allow_session: serverMode ? false : allowSession,
+                    ...(serverMode && currentPassword ? { current_password: currentPassword } : {}),
                 }),
             });
             if (!response.ok) {
@@ -115,6 +119,7 @@ export default function AiPanel({ settings, providers, credential }: AiPanelProp
                 throw new Error(payload?.message ?? `Saving AI settings failed (${response.status}).`);
             }
             setDraft((current) => ({ ...current, key: '' }));
+            setCurrentPassword('');
             router.reload();
         } catch (reason) {
             setError(reason instanceof Error ? reason.message : 'Saving AI settings failed.');
@@ -171,8 +176,12 @@ export default function AiPanel({ settings, providers, credential }: AiPanelProp
                 <CardTitle>AI provider</CardTitle>
                 <CardDescription>
                     One active model. The provider receives the prompts and documents you choose to send to it (for
-                    example job postings during a scan, or CV text only after you consent to extraction). Your key is
-                    stored by the supervisor in the OS credential store and is never shown again.
+                    example job postings during a scan, or CV text only after you consent to extraction).{' '}
+                    {credential.storage === 'file'
+                        ? 'Your key is saved on this server with owner-only file permissions and is never shown again.'
+                        : serverMode
+                          ? 'Your key is stored by the selected server credential backend and is never shown again.'
+                          : 'Your key is stored by the supervisor in the OS credential store and is never shown again.'}
                 </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -344,17 +353,47 @@ export default function AiPanel({ settings, providers, credential }: AiPanelProp
                     <span>Remove the saved key</span>
                 </label>
 
-                <label className="flex items-start gap-2 text-sm" htmlFor="ai-allow-session">
-                    <Checkbox
-                        id="ai-allow-session"
-                        checked={allowSession}
-                        onCheckedChange={(checked) => setAllowSession(checked === true)}
-                    />
-                    <span>
-                        If the OS credential store is unavailable, keep the key in supervisor memory for this session
-                        only (it is forgotten when the app quits).
-                    </span>
-                </label>
+                {!serverMode && (
+                    <label className="flex items-start gap-2 text-sm" htmlFor="ai-allow-session">
+                        <Checkbox
+                            id="ai-allow-session"
+                            checked={allowSession}
+                            onCheckedChange={(checked) => setAllowSession(checked === true)}
+                        />
+                        <span>
+                            If the OS credential store is unavailable, keep the key in supervisor memory for this
+                            session only (it is forgotten when the app quits).
+                        </span>
+                    </label>
+                )}
+
+                {serverMode && (
+                    <div className="space-y-2">
+                        <label className="text-sm font-medium" htmlFor="ai-current-password">
+                            Current password
+                        </label>
+                        <Input
+                            id="ai-current-password"
+                            type="password"
+                            value={currentPassword}
+                            onChange={(event) => {
+                                clearFieldError('current_password');
+                                setCurrentPassword(event.target.value);
+                            }}
+                            autoComplete="current-password"
+                            aria-invalid={Boolean(fieldErrors.current_password)}
+                            aria-describedby={fieldErrors.current_password ? 'ai-current-password-error' : undefined}
+                        />
+                        <p className="text-xs text-muted-foreground">
+                            Required when changing the AI provider, endpoint, or key.
+                        </p>
+                        {fieldErrors.current_password && (
+                            <p id="ai-current-password-error" className="text-xs text-destructive">
+                                {fieldErrors.current_password}
+                            </p>
+                        )}
+                    </div>
+                )}
 
                 {error && (
                     <p role="alert" className="text-sm text-destructive">

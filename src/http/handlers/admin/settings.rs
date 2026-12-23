@@ -5,8 +5,9 @@ use laravel::prelude::*;
 use laravel::validation::InvalidInput;
 use serde::Serialize;
 
-use crate::config::services::{AiProtocol, AiProvider, RuntimePaths};
+use crate::config::services::{AiProtocol, AiProvider, RuntimePaths, validate_standalone_endpoint};
 use crate::http::handlers::admin::requests::settings::UpdateSettings;
+use crate::http::middleware::confirm_owner_password;
 use crate::models::{LocalWorkspace, User};
 use crate::standalone::control::{Action, Control, RuntimeStatus, ServiceStatus};
 use crate::standalone::credentials::{self, CredentialError, CredentialOps, CredentialState};
@@ -614,6 +615,38 @@ fn sequence_restart(config: &Path) -> bool {
     }
 }
 
+/// Server-mode confirmation policy for AI credential changes: provider,
+/// endpoint destination, key replacement and key removal all require the
+/// current owner password. Model, effort and session-only changes do not.
+pub async fn confirm_change(
+    user: &User,
+    current: &Settings,
+    input: &UpdateSettings,
+    provider: AiProvider,
+    endpoint: &str,
+    replacement_key: Option<&str>,
+    clear_key: bool,
+) -> laravel::Result<()> {
+    if !crate::config::services::server_mode() {
+        return Ok(());
+    }
+    let destination_changed = current
+        .ai
+        .as_ref()
+        .is_none_or(|old| old.provider != provider || old.endpoint.as_deref() != Some(endpoint));
+    let key_changed = replacement_key.is_some() || clear_key;
+    if !destination_changed && !key_changed {
+        return Ok(());
+    }
+    let Some(password) = input.current_password.as_ref() else {
+        return Err(field_error(
+            "current_password",
+            "Enter your current password to change the AI provider, endpoint, or key.",
+        ));
+    };
+    confirm_owner_password(user, password).await
+}
+
 async fn update_ai(
     user: &User,
     config: &Path,
@@ -631,6 +664,13 @@ async fn update_ai(
     };
     let installation = crate::standalone::settings::installation_id(config)
         .map_err(|_| laravel::Error::new(503, std::io::Error::other("credential store unavailable")))?;
+
+    if crate::config::services::server_mode() && input.allow_session.unwrap_or(false) {
+        return Err(field_error(
+            "allow_session",
+            "Session-only credential storage is not available on this server.",
+        ));
+    }
 
     let provider = match input.provider.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
         Some(raw) => match raw.parse::<AiProvider>() {
@@ -651,17 +691,38 @@ async fn update_ai(
         .or_else(|| current.ai.as_ref().map(|ai| ai.model.clone()))
         .unwrap_or_default();
 
+    // Missing/empty endpoint preserves the saved destination for the same
+    // provider; a provider switch resolves against the new provider preset.
+    let saved_endpoint = current
+        .ai
+        .as_ref()
+        .filter(|ai| ai.provider == provider)
+        .and_then(|ai| ai.endpoint.as_deref());
+    let endpoint =
+        validate_standalone_endpoint(provider, trimmed(input.endpoint.clone()).as_deref().or(saved_endpoint))
+            .map_err(|message| field_error("endpoint", &message))?;
+    let replacement = trimmed(input.api_key.clone());
+    let clear_key = input.clear_key.unwrap_or(false);
+    confirm_change(
+        user,
+        current,
+        input,
+        provider,
+        &endpoint,
+        replacement.as_deref(),
+        clear_key,
+    )
+    .await?;
+
     let client = credentials::IpcClient::new(locator, token);
     let submission = credentials::AiSubmission {
         provider,
         model,
-        // Missing/empty endpoint means the selected provider's preset
-        // (forms always send the field; empty clears to the preset).
-        endpoint: trimmed(input.endpoint.clone()),
+        endpoint: Some(endpoint),
         effort: trimmed(input.effort.clone()),
         session_id: trimmed(input.session_id.clone()),
-        api_key: trimmed(input.api_key.clone()),
-        clear_key: input.clear_key.unwrap_or(false),
+        api_key: replacement,
+        clear_key,
         allow_session: input.allow_session.unwrap_or(false),
         expected_revision,
     };
@@ -684,6 +745,12 @@ async fn update_ai(
                 "provider"
             };
             return Err(field_error(field, &message));
+        }
+        Err(CredentialError::SessionForbidden) => {
+            return Err(field_error(
+                "allow_session",
+                "Session-only credential storage is not available on this server.",
+            ));
         }
         Err(CredentialError::Unavailable | CredentialError::Store) => laravel::abort!(503),
         Err(CredentialError::Io(source)) => return Err(laravel::Error::new(500, source)),

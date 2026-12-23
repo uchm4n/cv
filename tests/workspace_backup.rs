@@ -8,6 +8,7 @@ use app::services::cv_import;
 use app::services::knowledge::handbook::{Content, Example, Lesson};
 use app::services::knowledge::{Field, fingerprint, key};
 use app::standalone::backup::{self, Manifest, Records};
+use app::standalone::credentials::CredentialBackend;
 use app::standalone::knowledge::KnowledgeCounts;
 use app::standalone::settings::{AiPreferences, InstallationSecrets, Settings};
 use app::standalone::{Paths, Roots, update_install};
@@ -259,6 +260,27 @@ fn fixture() -> Fixture {
 
     let destination = home.join("exports").join("cv-workspace-2026-12-14.zip");
     std::fs::create_dir_all(destination.parent().expect("parent")).expect("export dir");
+
+    // Server file credentials live beneath config and must never enter the archive.
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let config_mode = std::fs::metadata(&paths.config)
+            .expect("config metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        if config_mode != 0o700 {
+            std::fs::set_permissions(&paths.config, std::fs::Permissions::from_mode(0o700))
+                .expect("private config mode");
+        }
+    }
+    let credential_backend =
+        app::standalone::credentials::FileBackend::new(paths.config.join("credentials")).expect("file backend");
+    let credential_account = "cv-rust:backup-canary:custom:https://provider.example/v1:ref";
+    credential_backend
+        .set(credential_account, "credential-secret-canary")
+        .expect("file credential fixture");
+    canaries.push("credential-secret-canary".to_string());
 
     Fixture {
         _dir: dir,
@@ -617,6 +639,18 @@ fn workspace_archive_is_logical_and_secret_free() {
     assert_eq!(inspected.digest.len(), 64);
 
     let (entries, all_bytes, manifest, exported) = read_archive(&fixture.destination);
+    assert!(
+        entries
+            .iter()
+            .all(|name| !name.contains("credential") && !name.contains("server-credentials")),
+        "credential files never enter the workspace archive: {entries:?}"
+    );
+    assert!(
+        !all_bytes
+            .windows(b"credential-secret-canary".len())
+            .any(|window| window == b"credential-secret-canary"),
+        "credential secret never enters the workspace archive"
+    );
     assert_eq!(manifest.format, "cv.workspace");
     assert_eq!(manifest.version, 3);
     assert_eq!(

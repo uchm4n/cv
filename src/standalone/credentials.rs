@@ -1,16 +1,19 @@
 use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write as _};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use interprocess::local_socket::prelude::*;
 use interprocess::local_socket::{ConnectOptions, GenericFilePath, ListenerNonblockingMode, ListenerOptions};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::config::services::{AiProvider, RuntimePaths, validate_standalone_endpoint};
 
+use super::server::Backend;
 use super::settings::{AiPreferences, Settings};
 use super::supervisor::Role;
 
@@ -18,22 +21,28 @@ const SERVICE: &str = "cv-rust-standalone-ai";
 const IPC_VERSION: u32 = 1;
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_SECRET_BYTES: usize = 16 * 1024;
+const MAX_MARKER_BYTES: usize = 4096;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const SERVER_CREDENTIALS_FILE: &str = "server-credentials.json";
+const RECOVERY_MISMATCH: &str = "Credential storage is unavailable because the selected backend differs from the saved backend. Restore the original backend selection, remove the old credential, and only then select the other backend.";
+const RECOVERY_MARKER: &str = "Credential storage is unavailable because the saved backend marker cannot be read. Restore the original backend selection, remove the old credential, and only then select the other backend.";
 
 /// Where a stored AI key actually lives. Serializes as `os`, `session`,
-/// or `none` — the only storage facts the UI ever sees, never the key.
+/// `file` or `none` — the only storage facts the UI ever sees, never the key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum KeyStorage {
     Os,
     Session,
+    File,
     #[default]
     None,
 }
 
 /// Safe credential status for the settings UI: presence and storage
 /// kind only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialState {
     pub has_key: bool,
     pub storage: KeyStorage,
@@ -41,6 +50,10 @@ pub struct CredentialState {
     /// unknown, so the UI must show a retryable state, never "no key".
     #[serde(default)]
     pub unavailable: bool,
+    /// Owner-facing recovery instruction for a mismatched or unreadable
+    /// server backend marker; never contains a path or secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<String>,
 }
 
 impl CredentialState {
@@ -48,17 +61,20 @@ impl CredentialState {
         has_key: false,
         storage: KeyStorage::None,
         unavailable: false,
+        recovery: None,
     };
 
     pub const UNAVAILABLE: Self = Self {
         has_key: false,
         storage: KeyStorage::None,
         unavailable: true,
+        recovery: None,
     };
 }
 
 /// Credential failures. Messages are static: they never contain the
-/// submitted endpoint (which may carry userinfo) or any key material.
+/// submitted endpoint (which may carry userinfo), account strings or
+/// any key material.
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialError {
     #[error("invalid AI endpoint: {0}")]
@@ -71,20 +87,27 @@ pub enum CredentialError {
     RevisionConflict,
     #[error("credential store is unavailable")]
     Unavailable,
+    #[error("session credential storage is not available in server mode")]
+    SessionForbidden,
     #[error("credential store operation failed")]
     Store,
     #[error("standalone settings operation failed")]
     Io(#[from] io::Error),
 }
 
-/// A secure-storage backend. Production uses [`OsBackend`]; tests use
-/// [`FakeBackend`] and nothing else.
+/// A secure-storage backend. Production uses [`OsBackend`] and
+/// [`FileBackend`]; tests use [`FakeBackend`] only.
 pub trait CredentialBackend: Send + Sync {
     fn get(&self, account: &str) -> Result<Option<String>, CredentialError>;
     fn set(&self, account: &str, secret: &str) -> Result<(), CredentialError>;
     fn delete(&self, account: &str) -> Result<(), CredentialError>;
     fn available(&self) -> bool {
         true
+    }
+    /// Validated storage kind reported to the UI when this backend
+    /// holds the credential.
+    fn storage(&self) -> KeyStorage {
+        KeyStorage::Os
     }
 }
 
@@ -228,6 +251,241 @@ impl CredentialBackend for OsBackend {
     }
 }
 
+fn validated_dir_metadata(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o777 == 0o700
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn validated_file_metadata(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o777 == 0o600 && metadata.nlink() == 1
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn ensure_private_root(root: &Path) -> Result<(), CredentialError> {
+    if let Some(parent) = root.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        match fs::symlink_metadata(parent) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                return Err(CredentialError::Store);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(CredentialError::Store),
+        }
+    }
+    match fs::symlink_metadata(root) {
+        Ok(metadata) => {
+            if validated_dir_metadata(&metadata) {
+                Ok(())
+            } else {
+                Err(CredentialError::Store)
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(root).map_err(|_| CredentialError::Store)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(root, fs::Permissions::from_mode(0o700)).map_err(|_| CredentialError::Store)?;
+            }
+            let metadata = fs::symlink_metadata(root).map_err(|_| CredentialError::Store)?;
+            if validated_dir_metadata(&metadata) {
+                Ok(())
+            } else {
+                Err(CredentialError::Store)
+            }
+        }
+        Err(_) => Err(CredentialError::Store),
+    }
+}
+
+fn validate_private_root(root: &Path) -> Result<(), CredentialError> {
+    let metadata = fs::symlink_metadata(root).map_err(|_| CredentialError::Unavailable)?;
+    if validated_dir_metadata(&metadata) {
+        Ok(())
+    } else {
+        Err(CredentialError::Store)
+    }
+}
+
+fn sync_directory(path: &Path) {
+    #[cfg(unix)]
+    if let Ok(directory) = fs::File::open(path) {
+        let _ = directory.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn account_filename(account: &str) -> String {
+    Sha256::digest(account.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Owner-only plaintext file backend for explicit server mode. The root
+/// and every credential file are private, symlinks are never followed,
+/// account strings never appear in file names, and writes replace the
+/// target atomically from a synchronized same-directory temporary file.
+pub struct FileBackend {
+    root: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl FileBackend {
+    pub fn new(root: PathBuf) -> Result<Self, CredentialError> {
+        ensure_private_root(&root)?;
+        Ok(Self {
+            root,
+            lock: Mutex::new(()),
+        })
+    }
+
+    fn path_for(&self, account: &str) -> PathBuf {
+        self.root.join(account_filename(account))
+    }
+
+    fn validate_existing_target(&self, path: &Path) -> Result<(), CredentialError> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if validated_file_metadata(&metadata) => Ok(()),
+            Ok(_) => Err(CredentialError::Store),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(CredentialError::Unavailable),
+        }
+    }
+}
+
+impl CredentialBackend for FileBackend {
+    fn storage(&self) -> KeyStorage {
+        KeyStorage::File
+    }
+
+    fn available(&self) -> bool {
+        validate_private_root(&self.root).is_ok()
+    }
+
+    fn get(&self, account: &str) -> Result<Option<String>, CredentialError> {
+        let _guard = self.lock.lock().map_err(|_| CredentialError::Store)?;
+        validate_private_root(&self.root)?;
+        let path = self.path_for(account);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(CredentialError::Unavailable),
+        };
+        if !validated_file_metadata(&metadata) {
+            return Err(CredentialError::Store);
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = match options.open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(CredentialError::Unavailable),
+        };
+        let opened = file.metadata().map_err(|_| CredentialError::Unavailable)?;
+        if !validated_file_metadata(&opened) {
+            return Err(CredentialError::Store);
+        }
+        let mut bytes = Vec::new();
+        file.take((MAX_SECRET_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| CredentialError::Unavailable)?;
+        if bytes.len() > MAX_SECRET_BYTES {
+            return Err(CredentialError::Store);
+        }
+        String::from_utf8(bytes).map(Some).map_err(|_| CredentialError::Store)
+    }
+
+    fn set(&self, account: &str, secret: &str) -> Result<(), CredentialError> {
+        let _guard = self.lock.lock().map_err(|_| CredentialError::Store)?;
+        validate_private_root(&self.root)?;
+        let target = self.path_for(account);
+        self.validate_existing_target(&target)?;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let temp = self.root.join(format!(
+            ".credentials-tmp-{}-{nanos}-{}",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| -> Result<(), CredentialError> {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+                options.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = options.open(&temp).map_err(|_| CredentialError::Store)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                file.set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|_| CredentialError::Store)?;
+            }
+            file.write_all(secret.as_bytes()).map_err(|_| CredentialError::Store)?;
+            file.sync_all().map_err(|_| CredentialError::Store)?;
+            drop(file);
+            fs::rename(&temp, &target).map_err(|_| CredentialError::Store)?;
+            sync_directory(&self.root);
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    }
+
+    fn delete(&self, account: &str) -> Result<(), CredentialError> {
+        let _guard = self.lock.lock().map_err(|_| CredentialError::Store)?;
+        validate_private_root(&self.root)?;
+        let path = self.path_for(account);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(CredentialError::Unavailable),
+        };
+        if !validated_file_metadata(&metadata) {
+            return Err(CredentialError::Store);
+        }
+        fs::remove_file(&path).map_err(|_| CredentialError::Unavailable)?;
+        sync_directory(&self.root);
+        Ok(())
+    }
+}
+
 /// Credential operations, implemented by the supervisor-owned
 /// [`CredentialStore`] and by [`IpcClient`] (which forwards to the
 /// supervisor over the private local socket). Settings handlers only
@@ -237,15 +495,96 @@ pub trait CredentialOps: Send + Sync {
     fn set(&self, account: &str, secret: &str, allow_session: bool) -> Result<KeyStorage, CredentialError>;
     fn delete(&self, account: &str) -> Result<(), CredentialError>;
     fn state(&self, account: &str) -> Result<CredentialState, CredentialError>;
+    /// Whether the legacy session-only fallback may be accepted.
+    fn session_fallback_allowed(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerMarker {
+    version: u32,
+    backend: Backend,
+}
+
+fn read_server_marker(config: &Path) -> Result<Option<ServerMarker>, CredentialError> {
+    let path = config.join(SERVER_CREDENTIALS_FILE);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(CredentialError::Store),
+    };
+    if metadata.len() > MAX_MARKER_BYTES as u64 || !validated_file_metadata(&metadata) {
+        return Err(CredentialError::Store);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(&path).map_err(|_| CredentialError::Store)?;
+    let opened = file.metadata().map_err(|_| CredentialError::Store)?;
+    if !validated_file_metadata(&opened) {
+        return Err(CredentialError::Store);
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_MARKER_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| CredentialError::Store)?;
+    if bytes.len() > MAX_MARKER_BYTES {
+        return Err(CredentialError::Store);
+    }
+    let marker: ServerMarker = serde_json::from_slice(&bytes).map_err(|_| CredentialError::Store)?;
+    if marker.version != 1 {
+        return Err(CredentialError::Store);
+    }
+    Ok(Some(marker))
+}
+
+fn write_server_marker(config: &Path, selected: Backend) -> Result<(), CredentialError> {
+    let marker = ServerMarker {
+        version: 1,
+        backend: selected,
+    };
+    let mut bytes = serde_json::to_vec_pretty(&marker).map_err(|_| CredentialError::Store)?;
+    bytes.push(b'\n');
+    super::settings::write_private_atomic(&config.join(SERVER_CREDENTIALS_FILE), &bytes)
+        .map_err(|_| CredentialError::Store)
+}
+
+struct ServerUnavailable {
+    mismatch: bool,
+    recovery: Option<&'static str>,
+}
+
+struct ServerStore {
+    config: PathBuf,
+    selected: Backend,
+    unavailable: Option<ServerUnavailable>,
+    marker_present: Mutex<bool>,
 }
 
 /// Supervisor-owned credential store: the OS backend when available,
 /// plus session-only material kept in supervisor memory until quit.
-/// Session storage is used only when the caller explicitly allows it
-/// after an OS-store failure — never a plaintext file.
+/// Session storage is used only on desktop when the caller explicitly
+/// allows it. Server mode uses one explicitly selected persistent
+/// backend and never accepts session fallback.
 pub struct CredentialStore {
     backend: Option<Arc<dyn CredentialBackend>>,
     session: Mutex<HashMap<String, String>>,
+    server: Option<ServerStore>,
+}
+
+fn build_server_backend(config: &Path, selected: Backend) -> Option<Arc<dyn CredentialBackend>> {
+    match selected {
+        Backend::Os => OsBackend::connect(),
+        Backend::File => FileBackend::new(config.join("credentials"))
+            .ok()
+            .map(|backend| Arc::new(backend) as Arc<dyn CredentialBackend>),
+    }
 }
 
 impl CredentialStore {
@@ -260,6 +599,7 @@ impl CredentialStore {
         Self {
             backend: Some(backend),
             session: Mutex::new(HashMap::new()),
+            server: None,
         }
     }
 
@@ -267,7 +607,91 @@ impl CredentialStore {
         Self {
             backend: None,
             session: Mutex::new(HashMap::new()),
+            server: None,
         }
+    }
+
+    fn server_ready_store(
+        config: &Path,
+        selected: Backend,
+        backend: Arc<dyn CredentialBackend>,
+        marker_present: bool,
+    ) -> Self {
+        Self {
+            backend: Some(backend),
+            session: Mutex::new(HashMap::new()),
+            server: Some(ServerStore {
+                config: config.to_path_buf(),
+                selected,
+                unavailable: None,
+                marker_present: Mutex::new(marker_present),
+            }),
+        }
+    }
+
+    fn server_unavailable_store(
+        config: &Path,
+        selected: Backend,
+        mismatch: bool,
+        recovery: Option<&'static str>,
+    ) -> Self {
+        Self {
+            backend: None,
+            session: Mutex::new(HashMap::new()),
+            server: Some(ServerStore {
+                config: config.to_path_buf(),
+                selected,
+                unavailable: Some(ServerUnavailable { mismatch, recovery }),
+                marker_present: Mutex::new(false),
+            }),
+        }
+    }
+
+    /// Open the explicit server credential store. A persisted marker is
+    /// checked before either backend is constructed: a different
+    /// selection yields an unavailable store with recovery guidance and
+    /// never reads or writes the unselected backend.
+    pub fn open_server(config: &Path, selected: Backend) -> Self {
+        match read_server_marker(config) {
+            Err(_) => Self::server_unavailable_store(config, selected, true, Some(RECOVERY_MARKER)),
+            Ok(Some(marker)) if marker.backend != selected => {
+                Self::server_unavailable_store(config, selected, true, Some(RECOVERY_MISMATCH))
+            }
+            Ok(marker) => {
+                let marker_present = marker.is_some();
+                match build_server_backend(config, selected) {
+                    Some(backend) => Self::server_ready_store(config, selected, backend, marker_present),
+                    None => Self::server_unavailable_store(config, selected, false, None),
+                }
+            }
+        }
+    }
+
+    /// Test-only construction seam for synthesizing failing or
+    /// unavailable server backends without touching production stores.
+    pub fn with_server_backend(config: &Path, selected: Backend, backend: Arc<dyn CredentialBackend>) -> Self {
+        match read_server_marker(config) {
+            Err(_) => Self::server_unavailable_store(config, selected, true, Some(RECOVERY_MARKER)),
+            Ok(Some(marker)) if marker.backend != selected => {
+                Self::server_unavailable_store(config, selected, true, Some(RECOVERY_MISMATCH))
+            }
+            Ok(marker) => Self::server_ready_store(config, selected, backend, marker.is_some()),
+        }
+    }
+
+    pub fn is_server_ready(&self) -> bool {
+        self.server
+            .as_ref()
+            .is_some_and(|server| server.unavailable.is_none() && self.backend.is_some())
+    }
+
+    pub fn is_server_mismatch(&self) -> bool {
+        self.server.as_ref().is_some_and(|server| {
+            server
+                .unavailable
+                .as_ref()
+                .is_some_and(|unavailable| unavailable.mismatch)
+        })
     }
 
     fn os_available(&self) -> bool {
@@ -277,6 +701,17 @@ impl CredentialStore {
 
 impl CredentialOps for CredentialStore {
     fn get(&self, account: &str) -> Result<Option<String>, CredentialError> {
+        if let Some(server) = &self.server {
+            if server.unavailable.is_some() {
+                return Err(CredentialError::Unavailable);
+            }
+            let backend = self.backend.as_ref().ok_or(CredentialError::Unavailable)?;
+            if !backend.available() {
+                return Err(CredentialError::Unavailable);
+            }
+            // Any retrieval failure is unavailable, never a confirmed absence.
+            return backend.get(account).map_err(|_| CredentialError::Unavailable);
+        }
         if let Some(secret) = self.session.lock().expect("session store lock").get(account) {
             return Ok(Some(secret.clone()));
         }
@@ -291,11 +726,33 @@ impl CredentialOps for CredentialStore {
     }
 
     fn set(&self, account: &str, secret: &str, allow_session: bool) -> Result<KeyStorage, CredentialError> {
+        if let Some(server) = &self.server {
+            if allow_session {
+                return Err(CredentialError::SessionForbidden);
+            }
+            if server.unavailable.is_some() {
+                return Err(CredentialError::Unavailable);
+            }
+            let mut marker_present = server.marker_present.lock().map_err(|_| CredentialError::Store)?;
+            let backend = self.backend.as_ref().ok_or(CredentialError::Unavailable)?;
+            if !backend.available() {
+                return Err(CredentialError::Unavailable);
+            }
+            backend.set(account, secret)?;
+            if !*marker_present {
+                if write_server_marker(&server.config, server.selected).is_err() {
+                    let _ = backend.delete(account);
+                    return Err(CredentialError::Store);
+                }
+                *marker_present = true;
+            }
+            return Ok(backend.storage());
+        }
         if self.os_available() {
             match self.backend.as_ref().expect("checked").set(account, secret) {
                 Ok(()) => {
                     self.session.lock().expect("session store lock").remove(account);
-                    return Ok(KeyStorage::Os);
+                    return Ok(self.backend.as_ref().expect("checked").storage());
                 }
                 Err(error) => {
                     if !allow_session {
@@ -314,6 +771,16 @@ impl CredentialOps for CredentialStore {
     }
 
     fn delete(&self, account: &str) -> Result<(), CredentialError> {
+        if let Some(server) = &self.server {
+            if server.unavailable.is_some() {
+                return Err(CredentialError::Unavailable);
+            }
+            let backend = self.backend.as_ref().ok_or(CredentialError::Unavailable)?;
+            if !backend.available() {
+                return Err(CredentialError::Unavailable);
+            }
+            return backend.delete(account);
+        }
         self.session.lock().expect("session store lock").remove(account);
         if self.os_available() {
             self.backend.as_ref().expect("checked").delete(account)?;
@@ -322,11 +789,35 @@ impl CredentialOps for CredentialStore {
     }
 
     fn state(&self, account: &str) -> Result<CredentialState, CredentialError> {
+        if let Some(server) = &self.server {
+            if let Some(unavailable) = &server.unavailable {
+                return Ok(CredentialState {
+                    has_key: false,
+                    storage: KeyStorage::None,
+                    unavailable: true,
+                    recovery: unavailable.recovery.map(str::to_string),
+                });
+            }
+            let backend = self.backend.as_ref().ok_or(CredentialError::Unavailable)?;
+            if !backend.available() {
+                return Err(CredentialError::Unavailable);
+            }
+            return match backend.get(account).map_err(|_| CredentialError::Unavailable)? {
+                Some(_) => Ok(CredentialState {
+                    has_key: true,
+                    storage: backend.storage(),
+                    unavailable: false,
+                    recovery: None,
+                }),
+                None => Ok(CredentialState::EMPTY),
+            };
+        }
         if self.session.lock().expect("session store lock").contains_key(account) {
             return Ok(CredentialState {
                 has_key: true,
                 storage: KeyStorage::Session,
                 unavailable: false,
+                recovery: None,
             });
         }
         match &self.backend {
@@ -334,8 +825,9 @@ impl CredentialOps for CredentialStore {
                 if backend.get(account)?.is_some() {
                     return Ok(CredentialState {
                         has_key: true,
-                        storage: KeyStorage::Os,
+                        storage: backend.storage(),
                         unavailable: false,
+                        recovery: None,
                     });
                 }
                 Ok(CredentialState::EMPTY)
@@ -345,6 +837,10 @@ impl CredentialOps for CredentialStore {
             Some(_) => Err(CredentialError::Unavailable),
             None => Ok(CredentialState::EMPTY),
         }
+    }
+
+    fn session_fallback_allowed(&self) -> bool {
+        self.server.is_none()
     }
 }
 
@@ -475,6 +971,10 @@ struct Response {
     secret: Option<String>,
     has_key: bool,
     storage: KeyStorage,
+    #[serde(default)]
+    unavailable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<String>,
 }
 
 impl Response {
@@ -484,6 +984,8 @@ impl Response {
             secret: None,
             has_key: false,
             storage: KeyStorage::None,
+            unavailable: false,
+            recovery: None,
         }
     }
 }
@@ -608,6 +1110,8 @@ fn dispatch(store: &CredentialStore, request: &Request) -> Response {
             secret,
             has_key: false,
             storage: KeyStorage::None,
+            unavailable: false,
+            recovery: None,
         }),
         "set" => match &request.secret {
             Some(secret) => store
@@ -617,6 +1121,8 @@ fn dispatch(store: &CredentialStore, request: &Request) -> Response {
                     secret: None,
                     has_key: true,
                     storage,
+                    unavailable: false,
+                    recovery: None,
                 }),
             None => Err(CredentialError::InvalidKey),
         },
@@ -625,16 +1131,23 @@ fn dispatch(store: &CredentialStore, request: &Request) -> Response {
             secret: None,
             has_key: false,
             storage: KeyStorage::None,
+            unavailable: false,
+            recovery: None,
         }),
         "state" => store.state(&request.account).map(|state| Response {
             ok: true,
             secret: None,
             has_key: state.has_key,
             storage: state.storage,
+            unavailable: state.unavailable,
+            recovery: state.recovery,
         }),
         _ => Err(CredentialError::Store),
     };
-    outcome.unwrap_or_else(|_| Response::failure())
+    outcome.unwrap_or_else(|error| Response {
+        unavailable: matches!(error, CredentialError::Unavailable),
+        ..Response::failure()
+    })
 }
 
 #[cfg(unix)]
@@ -695,6 +1208,8 @@ impl IpcClient {
         let response: Response = serde_json::from_slice(&line).map_err(|_| CredentialError::Store)?;
         if response.ok {
             Ok(response)
+        } else if response.unavailable {
+            Err(CredentialError::Unavailable)
         } else {
             Err(CredentialError::Store)
         }
@@ -720,8 +1235,13 @@ impl CredentialOps for IpcClient {
         Ok(CredentialState {
             has_key: response.has_key,
             storage: response.storage,
-            unavailable: false,
+            unavailable: response.unavailable,
+            recovery: response.recovery,
         })
+    }
+
+    fn session_fallback_allowed(&self) -> bool {
+        !crate::config::services::server_mode()
     }
 }
 
@@ -780,9 +1300,30 @@ pub fn apply_submission(
     ops: &dyn CredentialOps,
     input: AiSubmission,
 ) -> Result<AiChangeOutcome, CredentialError> {
+    if input.allow_session && !ops.session_fallback_allowed() {
+        return Err(CredentialError::SessionForbidden);
+    }
+
+    let current = load_current(config)?;
+    if current.revision != input.expected_revision {
+        return Err(CredentialError::RevisionConflict);
+    }
+
+    // Absent endpoint preserves the current destination only for the same
+    // provider; a provider switch resolves against the new provider policy.
+    let old = current.ai.clone();
+    let endpoint_input = input
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let preserved_endpoint = old
+        .as_ref()
+        .filter(|old| old.provider == input.provider)
+        .and_then(|old| old.endpoint.as_deref());
     // Endpoint policy runs before resolving or storing any key.
-    let endpoint =
-        validate_standalone_endpoint(input.provider, input.endpoint.as_deref()).map_err(CredentialError::Endpoint)?;
+    let endpoint = validate_standalone_endpoint(input.provider, endpoint_input.or(preserved_endpoint))
+        .map_err(CredentialError::Endpoint)?;
 
     let model = input.model.trim().to_string();
     if model.is_empty() || model.chars().count() > 200 {
@@ -834,12 +1375,6 @@ pub fn apply_submission(
         None => None,
     };
 
-    let current = load_current(config)?;
-    if current.revision != input.expected_revision {
-        return Err(CredentialError::RevisionConflict);
-    }
-
-    let old = current.ai.clone();
     let destination_changed = old
         .as_ref()
         .is_none_or(|old| old.provider != input.provider || old.endpoint.as_deref() != Some(endpoint.as_str()));
@@ -857,6 +1392,11 @@ pub fn apply_submission(
     });
 
     let (credential_ref, key_changed, staged_account) = if input.clear_key {
+        // Explicit clear still requires a readable store so an
+        // unavailable/mismatched backend never silently drops the reference.
+        if let Some(account) = &old_account {
+            let _ = ops.get(account)?;
+        }
         (None, old_account.is_some(), None)
     } else if let Some(key) = &replacement {
         let reference = opaque_ref()?;
@@ -875,6 +1415,11 @@ pub fn apply_submission(
         let changed = old.credential_ref.is_some() && retained.is_none();
         (retained, changed, None)
     } else {
+        // Dropping a reference for a new destination also requires a
+        // readable store; never treat an unavailable backend as absence.
+        if let Some(account) = &old_account {
+            let _ = ops.get(account)?;
+        }
         (None, old_account.is_some(), None)
     };
 
