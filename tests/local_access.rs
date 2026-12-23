@@ -132,7 +132,8 @@ async fn server_proof_before_admission_only(app: Application) -> laravel::Result
     app.get("/local/boot-proof")
         .header("host", "evil.example")
         .await
-        .assert_status(503);
+        .assert_status(503)
+        .assert_header("cache-control", "no-store");
     for (name, value) in [
         ("x-forwarded-host", "cv.example.com"),
         ("x-forwarded-proto", "https"),
@@ -144,33 +145,45 @@ async fn server_proof_before_admission_only(app: Application) -> laravel::Result
         app.get("/local/boot-proof")
             .header(name, value)
             .await
-            .assert_status(503);
+            .assert_status(503)
+            .assert_header("cache-control", "no-store");
     }
     app.get("/local/boot-proof")
         .with_ip([203, 0, 113, 7])
         .await
-        .assert_status(503);
+        .assert_status(503)
+        .assert_header("cache-control", "no-store");
 
     // The whole server web boundary stays closed before Plan 02.
     for path in ["/", "/admin/login", "/up", "/api/version", "/local/launch"] {
-        let response = app.get(path).await;
-        assert_eq!(response.status(), 503, "{path}: {}", response.text());
+        app.get(path)
+            .await
+            .assert_status(503)
+            .assert_header("cache-control", "no-store");
     }
     app.post("/local/session")
         .json(json!({"ticket": "bogus"}))
         .await
-        .assert_status(503);
+        .assert_status(503)
+        .assert_header("cache-control", "no-store");
     app.assert_database_count("sessions", 0).await;
 
     // Proof is only valid before this generation is admitted; ordinary
     // traffic remains closed with 503 after publication too.
     std::fs::write(generation.join("active-attempt"), "1").unwrap();
-    app.get("/local/boot-proof").await.assert_status(404);
-    app.get("/admin/login").await.assert_status(503);
+    app.get("/local/boot-proof")
+        .await
+        .assert_status(404)
+        .assert_header("cache-control", "no-store");
+    app.get("/admin/login")
+        .await
+        .assert_status(503)
+        .assert_header("cache-control", "no-store");
     app.post("/local/session")
         .json(json!({"ticket": "bogus"}))
         .await
-        .assert_status(503);
+        .assert_status(503)
+        .assert_header("cache-control", "no-store");
     app.assert_database_count("sessions", 0).await;
     Ok(())
 }
@@ -182,8 +195,14 @@ async fn server_proof_requires_active_boot_nonce(app: Application) -> laravel::R
     std::fs::create_dir_all(&generation).unwrap();
     std::fs::write(dir.join("active-generation"), GENERATION).unwrap();
 
-    app.get("/local/boot-proof").await.assert_status(404);
-    app.get("/admin/login").await.assert_status(503);
+    app.get("/local/boot-proof")
+        .await
+        .assert_status(404)
+        .assert_header("cache-control", "no-store");
+    app.get("/admin/login")
+        .await
+        .assert_status(503)
+        .assert_header("cache-control", "no-store");
     app.assert_database_count("sessions", 0).await;
     Ok(())
 }
@@ -199,15 +218,21 @@ async fn provisional_and_draining_web_reject_concurrent_admissions(app: Applicat
     let ticket = ticket_for(Destination::Dashboard);
     app.get("/local/boot-proof").await.assert_ok();
     let (a, b) = tokio::join!(redeem(&app, &ticket), app.get("/admin/login"));
-    a.assert_status(503);
-    b.assert_status(503);
+    a.assert_status(503).assert_header("cache-control", "no-store");
+    b.assert_status(503).assert_header("cache-control", "no-store");
     std::fs::write(&marker, "0").unwrap();
-    redeem(&app, &ticket).await.assert_status(503);
+    redeem(&app, &ticket)
+        .await
+        .assert_status(503)
+        .assert_header("cache-control", "no-store");
     app.assert_database_count("sessions", 0).await;
     std::fs::write(&marker, "1").unwrap();
     redeem(&app, &ticket).await.assert_ok();
     std::fs::remove_file(marker).unwrap();
-    app.get("/admin/login").await.assert_status(503);
+    app.get("/admin/login")
+        .await
+        .assert_status(503)
+        .assert_header("cache-control", "no-store");
     Ok(())
 }
 

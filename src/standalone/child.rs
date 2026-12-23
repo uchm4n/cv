@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::StandaloneError;
 use super::ports::Ports;
-use super::server::ServerConfig;
+use super::server::{SESSION_LIFETIME_MINUTES, ServerConfig};
 use super::settings;
 
 /// Environment marker only a supervisor-spawned child (or a framework
@@ -279,6 +279,7 @@ impl ChildConfig {
         let host = cfg.origin.host_str().unwrap_or_default().to_owned();
         let suffix: String = installation_id.chars().take(16).collect();
         let session_cookie = format!("__Host-cv_{suffix}");
+        let session_lifetime = SESSION_LIFETIME_MINUTES.to_string();
         self.overrides.retain(|(name, _)| name != "SESSION_DOMAIN");
         self = self
             .with_env("STANDALONE_SERVER", "true")
@@ -291,7 +292,7 @@ impl ChildConfig {
             .with_env("SESSION_HTTP_ONLY", "true")
             .with_env("SESSION_SAME_SITE", "strict")
             .with_env("SESSION_EXPIRE_ON_CLOSE", "true")
-            .with_env("SESSION_LIFETIME", "120")
+            .with_env("SESSION_LIFETIME", &session_lifetime)
             .with_env("SESSION_DRIVER", "database")
             .with_env("CACHE_STORE", "database")
             .with_env("QUEUE_CONNECTION", "database")

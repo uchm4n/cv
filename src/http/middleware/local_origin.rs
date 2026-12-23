@@ -45,6 +45,10 @@ fn loopback_boot_proof(request: &Request) -> bool {
     request.ip().is_loopback()
 }
 
+fn closed(status: StatusCode) -> Response {
+    status.into_response().with_header("cache-control", "no-store")
+}
+
 // Run before sessions, including on GETs: even a rejected session-bearing
 // request could otherwise write to a provisional database.
 #[middleware]
@@ -55,17 +59,17 @@ pub async fn local_admission(request: Request, next: Next) -> laravel::Result<Re
     }
     if loopback_boot_proof(&request) {
         if server && crate::standalone::control::web_admitted() {
-            return Ok(StatusCode::NOT_FOUND.into_response());
+            return Ok(closed(StatusCode::NOT_FOUND));
         }
         if crate::config::services::boot_nonce().is_none() {
-            return Ok(StatusCode::NOT_FOUND.into_response());
+            return Ok(closed(StatusCode::NOT_FOUND));
         }
         return Ok(crate::routes::web::boot_proof()
             .await?
             .into_response()
             .with_header("cache-control", "no-store"));
     }
-    Ok(StatusCode::SERVICE_UNAVAILABLE.into_response())
+    Ok(closed(StatusCode::SERVICE_UNAVAILABLE))
 }
 
 /// Standalone browser boundary: the request must arrive at the exact

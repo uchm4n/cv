@@ -931,6 +931,11 @@ mod pty_support {
             }
         }
 
+        pub fn send_signal(&self, signal: libc::c_int) {
+            let rc = unsafe { libc::kill(self.child.id() as i32, signal) };
+            assert_eq!(rc, 0, "send signal {signal}: {}", io::Error::last_os_error());
+        }
+
         pub fn echo_enabled(&self) -> bool {
             let mut termios: libc::termios = unsafe { std::mem::zeroed() };
             let rc = unsafe { libc::tcgetattr(self.slave.as_raw_fd(), &mut termios) };
@@ -1180,6 +1185,26 @@ mod server_password_flow {
             assert!(!status.success(), "{label} must fail");
             assert!(process.echo_enabled(), "{label} restores echo");
             assert!(!process.output().contains(first), "{label} output has no password");
+            let (_, paths) = paths_for(&home);
+            assert!(!paths.config.join("server-owner.json").exists(), "{label} not enrolled");
+            assert!(
+                !paths.config.join("server-enrolling.json").exists(),
+                "{label} leaves no intent"
+            );
+            assert!(!paths.database.exists(), "{label} creates no database");
+        }
+        for (label, signal) in [("sigquit", libc::SIGQUIT), ("sighup", libc::SIGHUP)] {
+            let (_dir, home) = fresh_home();
+            let mut process = starter(&home, &[]);
+            wait_prompt(&mut process, PROMPT);
+            process.send_signal(signal);
+            let status = process.wait_exit(Duration::from_secs(15)).expect("signal exits");
+            assert!(!status.success(), "{label} must fail");
+            assert!(process.echo_enabled(), "{label} restores echo");
+            assert!(
+                !process.output().contains(FIRST_PASSWORD),
+                "{label} output has no password"
+            );
             let (_, paths) = paths_for(&home);
             assert!(!paths.config.join("server-owner.json").exists(), "{label} not enrolled");
             assert!(
@@ -1452,10 +1477,13 @@ mod server_password_flow {
         );
     }
 
-    const SERVER_ENVS: [(&str, &str); 3] = [
+    const SERVER_ENVS: [(&str, &str); 4] = [
         ("CV_SERVER_URL", "https://cv.example.com"),
         ("CV_REMOTE_BROWSER_URL", "https://browser.example.com"),
         ("CV_SERVER_CREDENTIALS", "file"),
+        // Ambient launcher value must not override the pinned 120-minute
+        // server session lifetime in supervisor lock checks or children.
+        ("SESSION_LIFETIME", "1"),
     ];
     const ROLE_NAMES: [&str; 4] = ["reverb", "http", "queue", "scheduler"];
 
@@ -1704,10 +1732,39 @@ mod server_password_flow {
                 rusqlite::params![
                     "server-foreground-lifecycle",
                     format!("{{\"local_session_epoch\":{epoch}}}"),
-                    now
+                    now - 300
                 ],
             )
             .expect("insert owner session");
+    }
+
+    #[test]
+    fn server_rejects_privileged_launch_before_boot_state() {
+        let _guard = serial_guard();
+        if unsafe { libc::geteuid() } != 0 {
+            // Real euid cannot be changed in an unprivileged test process;
+            // the deterministic unit seam covers the check and root Docker
+            // evidence executes this branch against the real binary.
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let envs = [
+            ("CV_SERVER_URL", "https://cv.example.com"),
+            ("CV_SERVER_CREDENTIALS", "file"),
+        ];
+        let (status, stderr) = launcher_status(&["--server"], &home, &envs);
+        assert_eq!(status.code(), Some(1), "root server launch exits 1: {stderr}");
+        assert!(
+            stderr.contains("unprivileged"),
+            "root refusal explains the policy: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&home).expect("home").count(),
+            0,
+            "root rejection touches no account or boot state"
+        );
     }
 
     #[test]

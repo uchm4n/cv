@@ -34,6 +34,11 @@ pub(super) const OWNER_FILE: &str = "server-owner.json";
 const SERVER_MARKER_VERSION: u32 = 1;
 const MAX_MARKER_BYTES: u64 = 4096;
 
+/// Canonical standalone server-mode database session idle lifetime.
+pub(crate) const SESSION_LIFETIME_MINUTES: i64 = 120;
+/// Same lifetime in seconds for supervisor lock/session checks.
+pub(crate) const SESSION_LIFETIME_SECS: i64 = SESSION_LIFETIME_MINUTES * 60;
+
 /// Server-mode password policy: 15 Unicode characters minimum, bcrypt's
 /// 72-byte ceiling, no NUL/newline, and no leading/trailing whitespace or
 /// NUL that framework input normalization would silently change.

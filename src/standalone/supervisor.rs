@@ -260,6 +260,8 @@ pub(crate) struct SupervisorOpts {
     shutdown_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(test)]
     executable: Option<PathBuf>,
+    #[cfg(test)]
+    privileged: Option<bool>,
 }
 
 impl SupervisorOpts {
@@ -267,6 +269,44 @@ impl SupervisorOpts {
         self.shutdown_signal
             .as_ref()
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+fn process_is_privileged() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn server_is_privileged(opts: &SupervisorOpts) -> bool {
+    #[cfg(test)]
+    if let Some(privileged) = opts.privileged {
+        return privileged;
+    }
+    #[cfg(not(test))]
+    let _ = opts;
+    process_is_privileged()
+}
+
+/// Wait out a restart backoff unless a shutdown signal arrives; returns
+/// true when the caller must skip the respawn.
+fn wait_for_backoff_or_signal(opts: &SupervisorOpts, delay: Duration) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        if opts.signal_requested() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
     }
 }
 
@@ -294,6 +334,8 @@ impl Default for SupervisorOpts {
             shutdown_signal: None,
             #[cfg(test)]
             executable: None,
+            #[cfg(test)]
+            privileged: None,
         }
     }
 }
@@ -483,6 +525,9 @@ impl Supervisor {
         opener: Box<dyn BrowserOpener>,
         opts: SupervisorOpts,
     ) -> Result<Self, StandaloneError> {
+        if opts.server.is_some() && server_is_privileged(&opts) {
+            return Err(StandaloneError::PrivilegedServer);
+        }
         if opts.server.is_none() && server::server_root_marked(&roots.config) {
             return Err(StandaloneError::InvalidServerConfig);
         }
@@ -881,11 +926,22 @@ impl Supervisor {
         load_settings(&self.paths.config).unwrap_or_default()
     }
 
+    fn session_lifetime_secs(&self) -> i64 {
+        match self.opts.server {
+            Some(_) => server::SESSION_LIFETIME_SECS,
+            None => tray::session_lifetime_secs(),
+        }
+    }
+
+    fn workspace_unlocked(&self, database: &Path) -> bool {
+        workspace_unlocked_with_lifetime(database, self.session_lifetime_secs())
+    }
+
     /// Refresh lock facts from the workspace DB: locked means no
     /// owner session exists while password protection is on. A failed
     /// read keeps the last known state.
     fn poll_lock_state(&mut self) {
-        match tray::read_lock_state(&self.paths.database) {
+        match tray::read_lock_state_with_lifetime(&self.paths.database, self.session_lifetime_secs()) {
             Some(state) => {
                 self.password_enabled = state.password_enabled;
                 self.locked = state.valid_owner_sessions == 0 && state.password_enabled;
@@ -1072,7 +1128,7 @@ impl Supervisor {
                     || self.is_draining()
                     || self.pending_restart
                     || !super::updates::settings_enabled(&self.paths.config)
-                    || !workspace_unlocked(&self.paths.database)
+                    || !self.workspace_unlocked(&self.paths.database)
                 {
                     return Ok(());
                 }
@@ -1240,7 +1296,7 @@ impl Supervisor {
         {
             return false;
         }
-        if self.locked || !workspace_unlocked(&self.paths.database) {
+        if self.locked || !self.workspace_unlocked(&self.paths.database) {
             return false;
         }
         if self.update_check_running.swap(true, Ordering::SeqCst) {
@@ -1273,6 +1329,7 @@ impl Supervisor {
         let task = DownloadTask {
             config: config_dir,
             database: self.paths.database.clone(),
+            session_lifetime_secs: self.session_lifetime_secs(),
             exe: self.base_child.executable.clone(),
             key,
             id,
@@ -1323,7 +1380,7 @@ impl Supervisor {
             return;
         }
         self.poll_lock_state();
-        if self.locked || !workspace_unlocked(&self.paths.database) {
+        if self.locked || !self.workspace_unlocked(&self.paths.database) {
             append_log(
                 &self.paths.logs,
                 &self.secrets,
@@ -1452,7 +1509,7 @@ impl Supervisor {
             return Err(StandaloneError::BootFailed);
         }
         self.poll_lock_state();
-        if self.locked || !workspace_unlocked(&self.paths.database) {
+        if self.locked || !self.workspace_unlocked(&self.paths.database) {
             self.record_install_failure(super::updates::Failure::Install, "lock", "workspace owner is locked");
             return self.resume_after_failed_update();
         }
@@ -1791,7 +1848,7 @@ impl Supervisor {
     /// bounded restart budget, otherwise report the service degraded.
     /// Returns the roles that are no longer running.
     pub fn monitor_children(&mut self) -> Result<Vec<Role>, StandaloneError> {
-        if self.stopped || self.drain.is_some() {
+        if self.stopped || self.drain.is_some() || self.opts.signal_requested() {
             return Ok(Vec::new());
         }
         let mut degraded = Vec::new();
@@ -1807,9 +1864,14 @@ impl Supervisor {
         let had_exits = !exited.is_empty();
         for role in exited {
             self.services.retain(|(present, _)| *present != role);
+            if self.opts.signal_requested() {
+                continue;
+            }
             match self.budgets[role.index()].next_delay(Instant::now()) {
                 Some(delay) => {
-                    std::thread::sleep(delay);
+                    if wait_for_backoff_or_signal(&self.opts, delay) || self.opts.signal_requested() {
+                        continue;
+                    }
                     match self.respawn(role) {
                         Ok(()) => append_log(
                             &self.paths.logs,
@@ -1844,7 +1906,6 @@ impl Supervisor {
         Ok(degraded)
     }
 
-    #[cfg(target_os = "linux")]
     fn cancel_pending_restart(&mut self) {
         self.pending_storage = None;
         self.pending_restore = false;
@@ -2161,7 +2222,14 @@ impl Supervisor {
     /// Drain completion: stop, then respawn iff a Restart queued behind
     /// the drain. Returns true when fully stopped.
     fn finish_or_restart(&mut self) -> Result<bool, StandaloneError> {
+        if self.opts.signal_requested() {
+            self.cancel_pending_restart();
+        }
         self.finish_stop();
+        if self.opts.signal_requested() {
+            self.cancel_pending_restart();
+            return Ok(true);
+        }
         if let Some(stage) = self.pending_update.take() {
             self.pending_restart = false;
             return self.finish_update(stage);
@@ -2206,7 +2274,7 @@ impl Supervisor {
             } else {
                 self.spawn_next_generation()?;
             }
-            Ok(false)
+            Ok(self.stopped)
         } else {
             Ok(true)
         }
@@ -2355,6 +2423,10 @@ impl Supervisor {
     /// generation is fully stopped (drain completed or already stopped);
     /// descendant exit is positively confirmed before publishing.
     fn spawn_next_generation(&mut self) -> Result<(), StandaloneError> {
+        if self.opts.signal_requested() {
+            self.cancel_pending_restart();
+            return Ok(());
+        }
         // Positive descendant-exit evidence before a replacement
         // generation may serve: no same-executable process started
         // since this supervisor may remain (the old channel is closed).
@@ -2366,6 +2438,10 @@ impl Supervisor {
                 &self.secrets.clone(),
                 StandaloneError::BootFailed,
             ));
+        }
+        if self.opts.signal_requested() {
+            self.cancel_pending_restart();
+            return Ok(());
         }
         let generation = random_hex(16)?;
         let generation_dir = match publish_generation(&self.roots.config, &generation) {
@@ -2770,6 +2846,7 @@ impl Drop for UpdateCheckGuard {
 struct DownloadTask {
     config: PathBuf,
     database: PathBuf,
+    session_lifetime_secs: i64,
     exe: PathBuf,
     key: super::updates::ReleaseKey,
     id: String,
@@ -2782,8 +2859,9 @@ enum DownloadOutcome {
     Ignored,
 }
 
-fn workspace_unlocked(database: &Path) -> bool {
-    tray::read_lock_state(database).is_some_and(|state| !state.password_enabled || state.valid_owner_sessions > 0)
+fn workspace_unlocked_with_lifetime(database: &Path, lifetime_secs: i64) -> bool {
+    tray::read_lock_state_with_lifetime(database, lifetime_secs)
+        .is_some_and(|state| !state.password_enabled || state.valid_owner_sessions > 0)
 }
 
 fn probe_writable_dir(dir: &Path) -> Result<(), String> {
@@ -2861,16 +2939,27 @@ extern "C" fn restore_echo_and_exit(signal: libc::c_int) {
 }
 
 #[cfg(unix)]
+const TERMIOS_SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT, libc::SIGHUP];
+
+#[cfg(unix)]
 struct TermiosRestore {
     fd: libc::c_int,
     original: libc::termios,
-    previous_int: libc::sighandler_t,
-    previous_term: libc::sighandler_t,
+    previous: [(libc::c_int, libc::sighandler_t); 4],
 }
 
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl TermiosRestore {
+    fn restore_handlers(previous: &[(libc::c_int, libc::sighandler_t)]) {
+        // SAFETY: restores handlers previously returned by libc::signal.
+        unsafe {
+            for &(signal, handler) in previous {
+                libc::signal(signal, handler);
+            }
+        }
+    }
+
     fn disable_echo() -> Result<Self, StandaloneError> {
         use std::sync::atomic::Ordering;
         let mut original: libc::termios = unsafe { std::mem::zeroed() };
@@ -2880,35 +2969,30 @@ impl TermiosRestore {
         unsafe {
             (*SIGNAL_TERMIOS.0.get()) = std::mem::MaybeUninit::new(original);
         }
-        SIGNAL_TERMIOS_ARMED.store(true, Ordering::SeqCst);
         let handler = restore_echo_and_exit as extern "C" fn(libc::c_int) as usize as libc::sighandler_t;
-        let previous_int = unsafe { libc::signal(libc::SIGINT, handler) };
-        let previous_term = unsafe { libc::signal(libc::SIGTERM, handler) };
-        if previous_int == libc::SIG_ERR || previous_term == libc::SIG_ERR {
-            let error = io::Error::last_os_error();
-            SIGNAL_TERMIOS_ARMED.store(false, Ordering::SeqCst);
-            unsafe {
-                libc::signal(libc::SIGINT, previous_int);
-                libc::signal(libc::SIGTERM, previous_term);
+        let mut previous = [(0, libc::SIG_DFL); 4];
+        for (index, signal) in TERMIOS_SIGNALS.into_iter().enumerate() {
+            let previous_handler = unsafe { libc::signal(signal, handler) };
+            if previous_handler == libc::SIG_ERR {
+                let error = io::Error::last_os_error();
+                Self::restore_handlers(&previous[..index]);
+                return Err(StandaloneError::Io(error));
             }
-            return Err(StandaloneError::Io(error));
+            previous[index] = (signal, previous_handler);
         }
+        SIGNAL_TERMIOS_ARMED.store(true, Ordering::SeqCst);
         let mut noecho = original;
         noecho.c_lflag &= !(libc::ECHO | libc::ECHONL);
         if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &noecho) } != 0 {
             let error = io::Error::last_os_error();
             SIGNAL_TERMIOS_ARMED.store(false, Ordering::SeqCst);
-            unsafe {
-                libc::signal(libc::SIGINT, previous_int);
-                libc::signal(libc::SIGTERM, previous_term);
-            }
+            Self::restore_handlers(&previous);
             return Err(StandaloneError::Io(error));
         }
         Ok(Self {
             fd: libc::STDIN_FILENO,
             original,
-            previous_int,
-            previous_term,
+            previous,
         })
     }
 }
@@ -2917,12 +3001,14 @@ impl TermiosRestore {
 impl Drop for TermiosRestore {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering;
-        SIGNAL_TERMIOS_ARMED.store(false, Ordering::SeqCst);
+        // Restore the terminal while the restoring handlers are still
+        // armed: no signal can kill the prompt with echo still disabled.
+        // Only then disarm and restore the previous handlers.
         unsafe {
-            libc::signal(libc::SIGINT, self.previous_int);
-            libc::signal(libc::SIGTERM, self.previous_term);
             libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
         }
+        SIGNAL_TERMIOS_ARMED.store(false, Ordering::SeqCst);
+        Self::restore_handlers(&self.previous);
     }
 }
 
@@ -3423,6 +3509,7 @@ fn bootstrap_and_set_password(
     let executable = std::env::current_exe().map_err(StandaloneError::Io)?;
     let settings = load_settings(&roots.config)?;
     let paths = Paths::resolve(roots, &settings).map_err(StandaloneError::Io)?;
+    let session_lifetime = server::SESSION_LIFETIME_MINUTES.to_string();
     let base_child = ChildConfig {
         executable,
         runtime,
@@ -3434,7 +3521,8 @@ fn bootstrap_and_set_password(
             &marker.installation_id,
             &settings,
         ),
-    };
+    }
+    .with_env("SESSION_LIFETIME", &session_lifetime);
     database::initialize(&paths, &base_child)?;
     drop(guard);
 
@@ -3582,7 +3670,7 @@ fn run_update_download_via_app(
 async fn download_update(task: DownloadTask) -> DownloadOutcome {
     use super::updates::{self, Failure};
 
-    if !workspace_unlocked(&task.database)
+    if !workspace_unlocked_with_lifetime(&task.database, task.session_lifetime_secs)
         || !updates::download_authorized(&task.config, task.key, &task.id, &task.job.version)
     {
         let _ = updates::cancel_download(&task.config, &task.id);
@@ -4961,6 +5049,9 @@ fn supervise_server(mut supervisor: Supervisor, signal: std::sync::Arc<std::sync
                 break;
             }
         }
+        if signal.load(Ordering::SeqCst) {
+            stop_requested = true;
+        }
         if stop_requested {
             // A Restart queued during the drain must not outlive the signal.
             supervisor.cancel_pending_restart();
@@ -5007,15 +5098,24 @@ fn supervise_server(mut supervisor: Supervisor, signal: std::sync::Arc<std::sync
     if failed { ExitCode::from(1) } else { ExitCode::from(0) }
 }
 
-/// Foreground standalone server entry point (Linux only): register
-/// atomic SIGINT/SIGTERM flags before boot, run one generation on the
-/// main thread, and exit 0 for an intentional signal drain, 1 for
-/// startup/runtime failure or an already-running server.
+/// Foreground standalone server entry point (Linux only): reject a
+/// privileged launch before any boot work, register atomic SIGINT/SIGTERM
+/// flags before boot, run one generation on the main thread, and exit 0
+/// for an intentional signal drain, 1 for startup/runtime failure including
+/// a root launch or an already-running server, and 2 for usage or server
+/// configuration errors before this entry point.
 pub fn run_server(roots: Roots, cfg: ServerConfig) -> ExitCode {
     #[cfg(target_os = "linux")]
     {
         use std::sync::atomic::Ordering;
 
+        if process_is_privileged() {
+            eprintln!(
+                "standalone server startup failed: {}",
+                StandaloneError::PrivilegedServer
+            );
+            return ExitCode::from(1);
+        }
         let signal = match server::install_signal_flags() {
             Ok(signal) => signal,
             Err(error) => {
@@ -6264,6 +6364,7 @@ mod tests {
             server: None,
             shutdown_signal: None,
             executable: None,
+            privileged: None,
         }
     }
 
@@ -6839,6 +6940,190 @@ mod tests {
             "no service spawns after a signal was observed"
         );
         assert!(!roots.config.join(control::ACTIVE_GENERATION_FILE).exists());
+    }
+
+    #[test]
+    fn server_boot_rejects_privileged_launch_before_touching_account_state() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        opts.privileged = Some(true);
+        let result = start_fake_opts(roots.clone(), launcher, opts);
+        assert!(matches!(result, Err(StandaloneError::PrivilegedServer)));
+        for dir in [&roots.config, &roots.data, &roots.cache, &roots.logs] {
+            assert!(
+                !dir.exists(),
+                "privileged rejection must precede account/boot work: {}",
+                dir.display()
+            );
+        }
+        assert!(shared.lock().expect("lock").spawned.is_empty());
+
+        // An already-enrolled root is rejected just as early: no lock,
+        // generation marker, runtime assets or status writes.
+        let (_dir2, roots2) = temp_roots();
+        prepare_server_owner(&roots2);
+        let owner_before = std::fs::read(roots2.config.join(server::OWNER_FILE)).expect("owner marker");
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        opts.privileged = Some(true);
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let result = start_fake_opts(roots2.clone(), launcher, opts);
+        assert!(matches!(result, Err(StandaloneError::PrivilegedServer)));
+        assert!(!roots2.config.join("supervisor.lock").exists(), "lock untouched");
+        assert!(!roots2.config.join(control::ACTIVE_GENERATION_FILE).exists());
+        assert!(!roots2.data.join("runtime").exists(), "assets not prepared");
+        assert_eq!(
+            std::fs::read(roots2.config.join(server::OWNER_FILE)).expect("owner marker"),
+            owner_before
+        );
+        assert!(shared.lock().expect("lock").spawned.is_empty());
+    }
+
+    #[test]
+    fn server_lock_checks_use_canonical_session_lifetime() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        prepare_server_owner(&roots);
+        let paths = Paths::resolve(&roots, &Settings::default()).expect("paths");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64;
+        let db = rusqlite::Connection::open(&paths.database).expect("db");
+        db.execute(
+            "INSERT INTO sessions (id, user_id, last_activity, payload) \
+             VALUES ('fresh', 1, ?1, '{\"local_session_epoch\":0}')",
+            [now - 300],
+        )
+        .expect("fresh session");
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        let mut supervisor = start_fake_opts(roots, FakeLauncher::new(), opts).expect("server fake start");
+        assert_eq!(supervisor.session_lifetime_secs(), server::SESSION_LIFETIME_SECS);
+        assert_eq!(supervisor.session_lifetime_secs(), 120 * 60);
+        assert!(!supervisor.locked, "5-minute-old session is valid at 120 minutes");
+        assert!(supervisor.workspace_unlocked(&supervisor.paths.database));
+
+        db.execute("DELETE FROM sessions", []).expect("clear sessions");
+        db.execute(
+            "INSERT INTO sessions (id, user_id, last_activity, payload) \
+             VALUES ('expired', 1, ?1, '{\"local_session_epoch\":0}')",
+            [now - 121 * 60],
+        )
+        .expect("expired session");
+        supervisor.poll_lock_state();
+        assert!(
+            supervisor.locked,
+            "session older than the canonical 120 minutes is expired"
+        );
+        assert!(!supervisor.workspace_unlocked(&supervisor.paths.database));
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn server_signal_before_drain_completion_cancels_pending_restart() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        prepare_server_owner(&roots);
+        let signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        opts.shutdown_signal = Some(signal.clone());
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake_opts(roots.clone(), launcher, opts).expect("server fake start");
+        let old_generation = supervisor.generation.clone();
+        assert_eq!(shared.lock().expect("lock").spawned.len(), 4);
+
+        supervisor.dispatch(Action::Restart).expect("restart starts drain");
+        assert!(supervisor.is_draining());
+        // The signal arrives after the supervision loop's check, while
+        // the drain is still completing.
+        signal.store(true, std::sync::atomic::Ordering::SeqCst);
+        drive_drain(&mut supervisor);
+        assert!(
+            supervisor.stopped,
+            "signal set before drain completion must cancel the pending restart"
+        );
+        assert_eq!(
+            supervisor.generation, old_generation,
+            "no replacement generation was published"
+        );
+        assert_eq!(
+            shared.lock().expect("lock").spawned.len(),
+            4,
+            "no replacement services were spawned"
+        );
+        assert!(!roots.config.join(control::ACTIVE_GENERATION_FILE).exists());
+
+        // Even an immediate Restart after stop must not spawn while the
+        // stop signal remains set.
+        supervisor.dispatch(Action::Restart).expect("restart while stopped");
+        assert!(supervisor.stopped, "signal keeps the supervisor stopped");
+        assert_eq!(
+            shared.lock().expect("lock").spawned.len(),
+            4,
+            "no generation spawned after stop signal"
+        );
+    }
+
+    #[test]
+    fn server_signal_during_child_backoff_skips_respawn() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        prepare_server_owner(&roots);
+        let signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        opts.shutdown_signal = Some(signal.clone());
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake_opts(roots, launcher, opts).expect("server fake start");
+        assert_eq!(shared.lock().expect("lock").spawned.len(), 4);
+
+        {
+            let (_, http) = supervisor
+                .services
+                .iter_mut()
+                .find(|(role, _)| *role == Role::Http)
+                .expect("http service");
+            http.kill().expect("kill http child");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while matches!(http.try_wait(), Ok(None)) {
+                assert!(Instant::now() < deadline, "killed http child exits");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let setter = {
+            let signal = signal.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                signal.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let started = Instant::now();
+        let degraded = supervisor.monitor_children().expect("monitor");
+        let elapsed = started.elapsed();
+        setter.join().expect("signal setter");
+        assert!(
+            degraded.is_empty(),
+            "shutdown skip is not a degraded service: {degraded:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "backoff sleep is interrupted by the stop signal: {elapsed:?}"
+        );
+        assert_eq!(
+            shared.lock().expect("lock").spawned.len(),
+            4,
+            "no child respawns once shutdown is requested"
+        );
+        supervisor.shutdown().expect("shutdown");
     }
 
     #[test]

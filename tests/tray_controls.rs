@@ -522,6 +522,28 @@ fn lock_state_counts_only_unexpired_sessions_at_current_epoch() {
     );
 }
 
+#[test]
+fn lock_state_honors_explicit_session_lifetime() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = dir.path().join("config");
+    let database = config.join("database.sqlite");
+    let db = lock_database(&database, true);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("now")
+        .as_secs() as i64;
+    db.execute(
+        "INSERT INTO sessions VALUES ('recent', 7, ?1, '{\"local_session_epoch\":3}')",
+        rusqlite::params![now - 90 * 60],
+    )
+    .expect("session");
+
+    let live = tray::read_lock_state_with_lifetime(&database, 120 * 60).expect("live lock state");
+    assert_eq!(live.valid_owner_sessions, 1, "90-minute session valid at 120 minutes");
+    let stale = tray::read_lock_state_with_lifetime(&database, 60 * 60).expect("stale lock state");
+    assert_eq!(stale.valid_owner_sessions, 0, "90-minute session stale at 60 minutes");
+}
+
 fn lock_database(path: &Path, password_enabled: bool) -> rusqlite::Connection {
     std::fs::create_dir_all(path.parent().expect("parent")).expect("db dir");
     let db = rusqlite::Connection::open(path).expect("db");

@@ -247,10 +247,10 @@ pub struct LockState {
     pub valid_owner_sessions: usize,
 }
 
-/// Server-side session lifetime in seconds: `SESSION_LIFETIME`
-/// (minutes) when the environment provides it, else the framework
-/// default of 120 minutes.
-fn session_lifetime_secs() -> i64 {
+/// Ambient session lifetime in seconds: `SESSION_LIFETIME` (minutes)
+/// when the environment provides it, else the framework default of 120
+/// minutes. Server mode pins its canonical lifetime instead.
+pub(crate) fn session_lifetime_secs() -> i64 {
     std::env::var("SESSION_LIFETIME")
         .ok()
         .and_then(|value| value.trim().parse::<i64>().ok())
@@ -259,6 +259,10 @@ fn session_lifetime_secs() -> i64 {
 }
 
 pub fn read_lock_state(database: &Path) -> Option<LockState> {
+    read_lock_state_with_lifetime(database, session_lifetime_secs())
+}
+
+pub fn read_lock_state_with_lifetime(database: &Path, lifetime_secs: i64) -> Option<LockState> {
     let connection =
         rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     connection.busy_timeout(Duration::from_millis(200)).ok()?;
@@ -273,7 +277,7 @@ pub fn read_lock_state(database: &Path) -> Option<LockState> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or_default();
-    let valid_after = now_secs - session_lifetime_secs();
+    let valid_after = now_secs - lifetime_secs;
     // The framework database driver stores the session attributes as
     // a plain JSON map (encryption off by default), including the
     // `local_session_epoch` stamp minted at login. Only sessions

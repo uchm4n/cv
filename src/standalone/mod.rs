@@ -93,6 +93,8 @@ pub enum StandaloneError {
     InvalidLaunch,
     #[error("standalone server configuration is invalid")]
     InvalidServerConfig,
+    #[error("standalone server mode must run as an unprivileged user")]
+    PrivilegedServer,
 }
 
 impl From<std::io::Error> for StandaloneError {
@@ -166,6 +168,10 @@ impl From<StandaloneError> for std::io::Error {
             StandaloneError::InvalidServerConfig => std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "invalid standalone server configuration",
+            ),
+            StandaloneError::PrivilegedServer => std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "standalone server mode requires an unprivileged user",
             ),
         }
     }
