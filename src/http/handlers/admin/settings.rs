@@ -498,24 +498,34 @@ fn runtime_status(settings: &Settings, runtime: &RuntimePaths) -> RuntimeStatus 
 }
 
 fn credential_view(settings: &Settings, config: &Path, runtime: &RuntimePaths) -> CredentialState {
-    let Some(preferences) = &settings.ai else {
-        return CredentialState::EMPTY;
-    };
-    let Some(reference) = &preferences.credential_ref else {
-        return CredentialState::EMPTY;
-    };
+    let preferences = settings.ai.as_ref();
+    let reference = preferences.and_then(|preferences| preferences.credential_ref.as_deref());
     let (Some(locator), Some(token)) = (
         runtime.standalone_credential_locator.clone(),
         runtime.standalone_credential_token.clone(),
     ) else {
-        return CredentialState::UNAVAILABLE;
+        return if reference.is_some() || crate::config::services::server_mode() {
+            CredentialState::UNAVAILABLE
+        } else {
+            CredentialState::EMPTY
+        };
+    };
+    let client = credentials::IpcClient::new(locator, token);
+    let Some(reference) = reference else {
+        // Even without a saved reference, surface server backend mismatch or
+        // unavailable state (with recovery copy) rather than claiming empty.
+        return client
+            .state("cv-rust:store-status")
+            .unwrap_or(CredentialState::UNAVAILABLE);
     };
     let Ok(installation) = crate::standalone::settings::installation_id(config) else {
         return CredentialState::UNAVAILABLE;
     };
+    let Some(preferences) = preferences else {
+        return CredentialState::EMPTY;
+    };
     let endpoint = preferences.endpoint.clone().unwrap_or_default();
     let account = credentials::account_for(installation.as_str(), preferences.provider, &endpoint, reference);
-    let client = credentials::IpcClient::new(locator, token);
     // A store/channel error is retryable-unavailable, never "no key".
     client.state(&account).unwrap_or(CredentialState::UNAVAILABLE)
 }
@@ -752,7 +762,14 @@ async fn update_ai(
                 "Session-only credential storage is not available on this server.",
             ));
         }
-        Err(CredentialError::Unavailable | CredentialError::Store) => laravel::abort!(503),
+        Err(CredentialError::Unavailable | CredentialError::Store) => {
+            let message = client
+                .state("cv-rust:store-status")
+                .ok()
+                .and_then(|state| state.recovery)
+                .unwrap_or_else(|| "Credential store is unavailable.".to_string());
+            return Err(laravel::abort_with(503, message));
+        }
         Err(CredentialError::Io(source)) => return Err(laravel::Error::new(500, source)),
     };
 

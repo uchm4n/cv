@@ -233,6 +233,18 @@ fn start_server_file_credentials(dir: &Path) -> app::standalone::credentials::Se
     app::standalone::credentials::serve(store, "http-token".into(), locator).expect("server credential channel")
 }
 
+fn write_private_server_marker(dir: &Path, backend: &str) {
+    let path = dir.join("server-credentials.json");
+    let mut bytes = serde_json::to_vec_pretty(&json!({ "version": 1, "backend": backend })).expect("marker json");
+    bytes.push(b'\n');
+    std::fs::write(&path, bytes).expect("marker write");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("marker mode");
+    }
+}
+
 #[laravel::test(app = local_app)]
 async fn settings_are_private_and_revisioned(app: Application) -> laravel::Result<()> {
     let owner = owner().await?;
@@ -1568,6 +1580,118 @@ async fn key_change_requires_owner_password(app: Application) -> laravel::Result
             .is_none(),
         "superseded credential removed after destination commit"
     );
+    assert!(
+        !dir.join("server-credentials.json").exists(),
+        "marker retired when the last credential is removed"
+    );
+
+    // Saving a new key after retirement works and records the marker again.
+    let saved_again = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": moved.revision,
+            "provider": "custom",
+            "model": "model-d",
+            "endpoint": endpoint_two,
+            "api_key": "secret-file-three",
+            "clear_key": false,
+            "allow_session": false,
+            "current_password": SERVER_PASSWORD
+        }))
+        .await;
+    saved_again.assert_status(303);
+    let with_key = settings();
+    let with_key_ai = with_key.ai.clone().expect("ai with new key");
+    assert_eq!(with_key_ai.model, "model-d");
+    assert_eq!(with_key_ai.endpoint.as_deref(), Some(endpoint_two));
+    assert!(with_key_ai.credential_ref.is_some());
+    assert!(dir.join("server-credentials.json").exists());
+    let new_files: Vec<PathBuf> = std::fs::read_dir(dir.join("credentials"))
+        .expect("credentials dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(new_files.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&new_files[0]).expect("new credential"),
+        "secret-file-three"
+    );
+
+    // Explicit key removal requires the owner password and retires the marker.
+    let before_clear = settings_text(&dir);
+    let clear_without_password = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": with_key.revision,
+            "provider": "custom",
+            "model": "model-d",
+            "endpoint": endpoint_two,
+            "clear_key": true,
+            "allow_session": false
+        }))
+        .await;
+    clear_without_password
+        .assert_status(422)
+        .assert_invalid(&["current_password"]);
+    assert_eq!(settings_text(&dir), before_clear);
+    assert_eq!(
+        std::fs::read_to_string(&new_files[0]).expect("credential unchanged"),
+        "secret-file-three"
+    );
+    let clear_with_wrong_password = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": with_key.revision,
+            "provider": "custom",
+            "model": "model-d",
+            "endpoint": endpoint_two,
+            "clear_key": true,
+            "allow_session": false,
+            "current_password": "wrong horse battery staple"
+        }))
+        .await;
+    clear_with_wrong_password
+        .assert_status(422)
+        .assert_invalid(&["current_password"]);
+    assert_eq!(settings_text(&dir), before_clear);
+    let clear_with_password = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": with_key.revision,
+            "provider": "custom",
+            "model": "model-d",
+            "endpoint": endpoint_two,
+            "clear_key": true,
+            "allow_session": false,
+            "current_password": SERVER_PASSWORD
+        }))
+        .await;
+    clear_with_password.assert_status(303);
+    let cleared = settings();
+    let cleared_ai = cleared.ai.expect("ai after clear");
+    assert_eq!(cleared_ai.credential_ref, None);
+    assert!(
+        std::fs::read_dir(dir.join("credentials"))
+            .expect("credentials dir")
+            .next()
+            .is_none(),
+        "cleared credential removed"
+    );
+    assert!(
+        !dir.join("server-credentials.json").exists(),
+        "clear_key retires the backend marker"
+    );
+    let cleared_page = server_ingress(app.get("/admin/settings")).acting_as(&owner).await;
+    cleared_page
+        .assert_ok()
+        .assert_inertia()
+        .equals("credential.has_key", false)
+        .equals("credential.unavailable", false)
+        .equals("credential.storage", "none");
 
     credential_server.stop();
     Ok(())
@@ -1640,6 +1764,10 @@ async fn server_backend_mismatch_keeps_reference_and_shows_recovery(app: Applica
         }))
         .await;
     model_change.assert_status(503);
+    let failure_text = model_change.text();
+    assert!(failure_text.to_ascii_lowercase().contains("restore"), "{failure_text}");
+    assert!(failure_text.to_ascii_lowercase().contains("remove"), "{failure_text}");
+    assert!(!failure_text.contains("secret-mismatch-canary"));
     assert_eq!(settings_text(&dir), before_settings);
     assert_eq!(
         Settings::load(&dir)
@@ -1655,6 +1783,88 @@ async fn server_backend_mismatch_keeps_reference_and_shows_recovery(app: Applica
     assert_eq!(
         std::fs::read(dir.join("server-credentials.json")).expect("marker untouched"),
         before_marker
+    );
+    mismatch_server.stop();
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn server_backend_mismatch_without_reference_is_visible_and_save_reports_recovery(
+    app: Application,
+) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let dir = dir_of();
+    // A saved marker exists without any saved AI preferences or reference.
+    write_private_server_marker(&dir, "file");
+    let marker_bytes = std::fs::read(dir.join("server-credentials.json")).expect("marker");
+    let mismatched = Arc::new(CredentialStore::open_server(&dir, Backend::Os));
+    let locator = fixture_locator(&dir);
+    let mismatch_server = app::standalone::credentials::serve(mismatched, "http-token".into(), locator)
+        .expect("mismatched credential channel");
+
+    let page_response = server_ingress(app.get("/admin/settings")).acting_as(&owner).await;
+    let ok = page_response.assert_ok();
+    let inertia = ok.assert_inertia();
+    let page = inertia.component("admin/Settings");
+    page.equals("credential.unavailable", true)
+        .equals("credential.has_key", false)
+        .equals("credential.storage", "none");
+    let recovery = page.page().props["credential"]["recovery"]
+        .as_str()
+        .expect("recovery copy without reference");
+    assert!(recovery.to_ascii_lowercase().contains("restore"), "{recovery}");
+    assert!(recovery.to_ascii_lowercase().contains("remove"), "{recovery}");
+
+    let onboarding_response = server_ingress(app.get("/admin/onboarding")).acting_as(&owner).await;
+    onboarding_response
+        .assert_ok()
+        .assert_inertia()
+        .component("admin/Onboarding")
+        .equals("panels.credential.unavailable", true);
+
+    let before_settings = settings_text(&dir);
+    let revision = settings().revision;
+    let save = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": revision,
+            "provider": "custom",
+            "model": "model-a",
+            "endpoint": "https://provider-two.example/v1",
+            "api_key": "secret-mismatch-canary",
+            "clear_key": false,
+            "allow_session": false,
+            "current_password": SERVER_PASSWORD
+        }))
+        .await;
+    save.assert_status(503);
+    let failure = save.text();
+    assert!(failure.to_ascii_lowercase().contains("restore"), "{failure}");
+    assert!(failure.to_ascii_lowercase().contains("remove"), "{failure}");
+    assert!(!failure.contains("secret-mismatch-canary"), "{failure}");
+    assert!(!failure.contains(&dir.to_string_lossy().into_owned()), "{failure}");
+    assert_eq!(settings_text(&dir), before_settings);
+    assert!(settings().ai.is_none(), "failed save writes no preferences");
+    assert_eq!(
+        std::fs::read(dir.join("server-credentials.json")).expect("marker unchanged"),
+        marker_bytes
+    );
+    assert!(!dir.join("credentials").exists(), "mismatched backend never touched");
+
+    let after_response = server_ingress(app.get("/admin/settings")).acting_as(&owner).await;
+    let after_ok = after_response.assert_ok();
+    let after_inertia = after_ok.assert_inertia();
+    let after_page = after_inertia.component("admin/Settings");
+    after_page
+        .equals("credential.unavailable", true)
+        .equals("credential.has_key", false);
+    let after_recovery = after_page.page().props["credential"]["recovery"]
+        .as_str()
+        .expect("recovery copy remains visible");
+    assert!(
+        after_recovery.to_ascii_lowercase().contains("restore"),
+        "{after_recovery}"
     );
     mismatch_server.stop();
     Ok(())

@@ -6,7 +6,7 @@ use crate::config::services::{Ai, AiProvider, RuntimePaths, validate_standalone_
 use crate::http::handlers::admin::requests::ai_tests::AiTestDraft;
 use crate::models::{LocalWorkspace, User};
 use crate::services::job_scan::ai::{AiClient, AiError, ProbeDetail, ProbeReason, ProbeReport, ProbeStatus};
-use crate::standalone::credentials::{self, CredentialOps};
+use crate::standalone::credentials::{self, CredentialError, CredentialOps};
 use crate::standalone::settings::Settings;
 
 /// Probe a draft AI destination without saving anything. JSON-only and
@@ -62,7 +62,14 @@ pub async fn store(auth: Auth<User>, input: ValidRequest<AiTestDraft>) -> larave
 
     let api_key = match draft_key {
         Some(key) => Some(key.to_string()),
-        None => stored_key(&endpoint, provider).await,
+        None => match stored_key(&endpoint, provider).await {
+            Ok(key) => key,
+            Err(_) => {
+                return Ok(Json(unavailable_before_probe(
+                    "The credential store is unavailable. Restore the original backend selection and remove the old credential before switching backends, then retry.",
+                )));
+            }
+        },
     };
 
     let config = Ai {
@@ -107,24 +114,52 @@ fn failed_before_probe(reason: ProbeReason, message: Option<&str>) -> ProbeRepor
     }
 }
 
+fn unavailable_before_probe(message: &str) -> ProbeReport {
+    ProbeReport {
+        structured: ProbeStatus::Unavailable,
+        tools: ProbeStatus::Skipped,
+        structured_reason: Some(ProbeReason::ServiceUnavailable),
+        tools_reason: Some(ProbeReason::ServiceUnavailable),
+        structured_detail: Some(ProbeDetail {
+            message: Some(message.to_string()),
+            ..Default::default()
+        }),
+        tools_detail: None,
+    }
+}
+
 /// The stored key for exactly the saved destination, resolved through
-/// the supervisor-owned credential channel. Any destination drift (or
-/// a missing channel) yields no key — a saved secret is never offered
-/// to another origin.
-async fn stored_key(endpoint: &str, provider: AiProvider) -> Option<String> {
+/// the supervisor-owned credential channel. Destination drift or no
+/// saved reference yields `Ok(None)` (generic absence); a store or
+/// channel failure propagates as unavailable and is never reported as
+/// "no key".
+async fn stored_key(endpoint: &str, provider: AiProvider) -> Result<Option<String>, CredentialError> {
     let paths = laravel::config().section::<RuntimePaths>().clone();
-    let dir = paths.standalone_config_dir.clone()?;
-    let settings = Settings::load(std::path::Path::new(&dir)).ok()?;
-    let preferences = settings.ai?;
+    let Some(dir) = paths.standalone_config_dir.clone() else {
+        return Ok(None);
+    };
+    let Ok(settings) = Settings::load(std::path::Path::new(&dir)) else {
+        return Ok(None);
+    };
+    let Some(preferences) = settings.ai else {
+        return Ok(None);
+    };
     if preferences.provider != provider
         || preferences.endpoint.as_deref() != Some(endpoint)
         || preferences.credential_ref.is_none()
     {
-        return None;
+        return Ok(None);
     }
-    let locator = paths.standalone_credential_locator.clone()?;
-    let token = paths.standalone_credential_token.clone()?;
-    let installation = crate::standalone::settings::installation_id(std::path::Path::new(&dir)).ok()?;
+    let locator = paths
+        .standalone_credential_locator
+        .clone()
+        .ok_or(CredentialError::Unavailable)?;
+    let token = paths
+        .standalone_credential_token
+        .clone()
+        .ok_or(CredentialError::Unavailable)?;
+    let installation = crate::standalone::settings::installation_id(std::path::Path::new(&dir))
+        .map_err(|_| CredentialError::Unavailable)?;
     let account = credentials::account_for(
         &installation,
         provider,
@@ -134,5 +169,5 @@ async fn stored_key(endpoint: &str, provider: AiProvider) -> Option<String> {
     let client = credentials::IpcClient::new(locator, token);
     // The channel is a blocking local socket; this handler runs on the
     // framework runtime, and the supervisor answers in milliseconds.
-    client.get(&account).ok().flatten()
+    client.get(&account)
 }

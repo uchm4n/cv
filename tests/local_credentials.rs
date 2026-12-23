@@ -181,9 +181,20 @@ fn file_credentials_require_private_account_paths() {
     );
     reopened.delete(other).expect("delete second credential");
 
+    // An oversized secret is rejected before creating or replacing any file.
+    reopened.set(account, "old-bytes-canary").expect("old credential");
+    let names_before_oversized = names_in(&root);
+    let oversized = "x".repeat(16 * 1024 + 1);
+    let error = reopened.set(account, &oversized).expect_err("oversized secret refused");
+    assert!(matches!(error, CredentialError::InvalidKey), "{error}");
+    assert_eq!(names_in(&root), names_before_oversized);
+    assert_eq!(
+        reopened.get(account).expect("old remains").as_deref(),
+        Some("old-bytes-canary")
+    );
+
     // A failed replacement leaves the previous bytes untouched and the
     // diagnostic never carries the secret or account string.
-    reopened.set(account, "old-bytes-canary").expect("old credential");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -365,6 +376,21 @@ fn server_store_never_uses_session_fallback() {
         failing_store.state("cv-rust:fail").is_err(),
         "state failure must not masquerade as no key"
     );
+
+    // A marker persistence failure happens before the secret is written, so
+    // it cannot strand plaintext.
+    let blocked_dir = private_config_dir();
+    let blocked_store = CredentialStore::open_server(&blocked_dir, Backend::File);
+    std::fs::create_dir(blocked_dir.join("server-credentials.json")).expect("block marker path");
+    let error = blocked_store
+        .set("cv-rust:blocked", "blocked-secret-canary", false)
+        .expect_err("marker write failure");
+    assert!(!error.to_string().contains("blocked-secret-canary"), "{error}");
+    assert!(
+        !blocked_dir.join("credentials").exists() || names_in(&blocked_dir.join("credentials")).is_empty(),
+        "failed marker write must not store plaintext"
+    );
+    assert!(!tree_contains_bytes(&blocked_dir, b"blocked-secret-canary"));
 }
 
 #[test]
@@ -458,6 +484,50 @@ fn credential_backend_change_is_not_absence() {
     assert_eq!(cleared.preferences.credential_ref, None);
     assert_eq!(restored.get(&account).expect("deleted key"), None);
     assert!(!credential_path.exists(), "retired credential file removed");
+    assert!(
+        !marker_path.exists(),
+        "removing the last credential retires the backend marker"
+    );
+    assert!(names_in(&dir.join("credentials")).is_empty());
+
+    // After retirement, selecting the other backend works and writes a new
+    // backend marker without resurrecting the old credential.
+    let switched_backend = Arc::new(FakeBackend::new());
+    let switched = CredentialStore::with_server_backend(&dir, Backend::Os, switched_backend.clone());
+    assert!(switched.is_server_ready(), "switch must not remain mismatched");
+    assert_eq!(
+        switched
+            .set("cv-rust:switched", "new-backend-secret", false)
+            .expect("switch save"),
+        KeyStorage::Os
+    );
+    assert_eq!(
+        switched_backend
+            .get("cv-rust:switched")
+            .expect("new backend read")
+            .as_deref(),
+        Some("new-backend-secret")
+    );
+    let switched_marker: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&marker_path).expect("new marker")).expect("new marker json");
+    assert_eq!(switched_marker["version"], 1);
+    assert_eq!(switched_marker["backend"], "os");
+    assert!(!credential_path.exists(), "old credential never recreated");
+
+    // Direct removal of the last file credential also retires the marker.
+    let direct_dir = private_config_dir();
+    let _ = init_settings(&direct_dir);
+    let direct = CredentialStore::open_server(&direct_dir, Backend::File);
+    direct
+        .set("cv-rust:direct", "direct-secret", false)
+        .expect("direct save");
+    let direct_marker = direct_dir.join("server-credentials.json");
+    assert!(direct_marker.exists());
+    direct.delete("cv-rust:direct").expect("direct delete");
+    assert!(!direct_marker.exists(), "last direct delete retires marker");
+    assert!(
+        CredentialStore::with_server_backend(&direct_dir, Backend::Os, Arc::new(FakeBackend::new())).is_server_ready()
+    );
 }
 
 #[test]
@@ -467,6 +537,11 @@ fn invalid_backend_marker_is_unavailable_without_touching_stores() {
     backend.set("acct", "secret-marker-canary").expect("write");
     let marker = dir.join("server-credentials.json");
     std::fs::write(&marker, b"{ not json").expect("corrupt marker");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).expect("private marker mode");
+    }
     let credential_path = dir.join("credentials").join(sha256_hex(b"acct"));
     let before = std::fs::read(&credential_path).expect("credential bytes");
     let store = CredentialStore::open_server(&dir, Backend::File);
@@ -1200,6 +1275,146 @@ async fn ai_test_endpoint_probes_draft_without_saving(app: Application) -> larav
         "bearer draft-secret-canary"
     );
     let _ = Duration::from_secs(1);
+    server.stop();
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
+async fn connection_test_distinguishes_unavailable_store_from_absent_key(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let dir = laravel::config()
+        .section::<RuntimePaths>()
+        .standalone_config_dir
+        .clone()
+        .map(PathBuf::from)
+        .expect("config dir");
+    let endpoint = "https://provider.example/v1";
+
+    // Absent saved reference: generic no-key result.
+    let absent = app
+        .post("/admin/settings/ai-tests")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "provider": "custom",
+            "model": "model-a",
+            "endpoint": endpoint,
+        }))
+        .await;
+    absent
+        .assert_ok()
+        .assert_json_path("structured", "failed")
+        .assert_json_path("structured_reason", "unauthorized");
+    assert!(absent.text().contains("No API key is available"));
+
+    // Persist a reference and file credential, then restart the credential
+    // channel with the other backend selection.
+    let installation = app::standalone::settings::ensure_installation(&dir)
+        .expect("installation")
+        .0
+        .installation_id;
+    let file_store = CredentialStore::open_server(&dir, Backend::File);
+    let current = Settings::load(&dir).expect("settings");
+    let mut sub = submission(AiProvider::Custom, "model-a", current.revision);
+    sub.endpoint = Some(endpoint.into());
+    sub.api_key = Some("stored-secret-canary".into());
+    let saved = apply_submission(&dir, &installation, &file_store, sub).expect("save stored key");
+    let reference = saved.preferences.credential_ref.expect("credential ref");
+    let account = app::standalone::credentials::account_for(&installation, AiProvider::Custom, endpoint, &reference);
+    let credential_path = dir.join("credentials").join(sha256_hex(account.as_bytes()));
+    assert!(credential_path.exists());
+    let marker_path = dir.join("server-credentials.json");
+    let marker_bytes = std::fs::read(&marker_path).expect("marker bytes");
+
+    let fake_os = Arc::new(FakeBackend::new());
+    let mismatched = Arc::new(CredentialStore::with_server_backend(&dir, Backend::Os, fake_os.clone()));
+    let locator = fixture_locator(&dir);
+    let server = app::standalone::credentials::serve(mismatched, "http-token".into(), locator.clone())
+        .expect("mismatched credential channel");
+    let unavailable = app
+        .post("/admin/settings/ai-tests")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "provider": "custom",
+            "model": "model-a",
+            "endpoint": endpoint,
+        }))
+        .await;
+    unavailable
+        .assert_ok()
+        .assert_json_path("structured", "unavailable")
+        .assert_json_path("tools", "skipped")
+        .assert_json_path("structured_reason", "service_unavailable");
+    let unavailable_text = unavailable.text();
+    assert!(
+        !unavailable_text.contains("No API key is available"),
+        "unavailable store must not collapse into absence: {unavailable_text}"
+    );
+    assert!(!unavailable_text.contains("stored-secret-canary"));
+    assert!(!unavailable_text.contains(&dir.to_string_lossy().into_owned()));
+    assert!(
+        unavailable_text.to_ascii_lowercase().contains("restore"),
+        "{unavailable_text}"
+    );
+    assert!(
+        unavailable_text.to_ascii_lowercase().contains("remove"),
+        "{unavailable_text}"
+    );
+    assert_eq!(fake_os.get_calls(), 0, "unselected backend must not be inspected");
+    assert_eq!(std::fs::read(&marker_path).expect("marker unchanged"), marker_bytes);
+    assert!(!settings_text(&dir).contains("stored-secret-canary"));
+    server.stop();
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
+async fn connection_test_missing_referenced_key_stays_absence(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let dir = laravel::config()
+        .section::<RuntimePaths>()
+        .standalone_config_dir
+        .clone()
+        .map(PathBuf::from)
+        .expect("config dir");
+    let endpoint = "https://provider.example/v1";
+    let installation = app::standalone::settings::ensure_installation(&dir)
+        .expect("installation")
+        .0
+        .installation_id;
+    let file_store = CredentialStore::open_server(&dir, Backend::File);
+    let current = Settings::load(&dir).expect("settings");
+    let mut sub = submission(AiProvider::Custom, "model-a", current.revision);
+    sub.endpoint = Some(endpoint.into());
+    sub.api_key = Some("stored-secret-canary".into());
+    let saved = apply_submission(&dir, &installation, &file_store, sub).expect("save stored key");
+    let reference = saved.preferences.credential_ref.expect("credential ref");
+    let account = app::standalone::credentials::account_for(&installation, AiProvider::Custom, endpoint, &reference);
+    let credential_path = dir.join("credentials").join(sha256_hex(account.as_bytes()));
+    std::fs::remove_file(&credential_path).expect("remove credential file");
+
+    let ready = Arc::new(CredentialStore::open_server(&dir, Backend::File));
+    assert!(ready.is_server_ready(), "file backend marker must match");
+    assert_eq!(ready.get(&account).expect("readable missing key"), None);
+    let locator = fixture_locator(&dir);
+    let server =
+        app::standalone::credentials::serve(ready, "http-token".into(), locator).expect("file credential channel");
+    let missing = app
+        .post("/admin/settings/ai-tests")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "provider": "custom",
+            "model": "model-a",
+            "endpoint": endpoint,
+        }))
+        .await;
+    missing
+        .assert_ok()
+        .assert_json_path("structured", "failed")
+        .assert_json_path("structured_reason", "unauthorized");
+    assert!(missing.text().contains("No API key is available"));
+    assert!(!missing.text().contains("stored-secret-canary"));
     server.stop();
     Ok(())
 }

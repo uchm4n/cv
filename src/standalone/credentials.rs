@@ -109,6 +109,11 @@ pub trait CredentialBackend: Send + Sync {
     fn storage(&self) -> KeyStorage {
         KeyStorage::Os
     }
+    /// Whether the backend provably contains no stored credentials.
+    /// `None` means the backend cannot be enumerated safely.
+    fn is_empty(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// In-memory fake credential backend for tests only. Never constructed
@@ -182,6 +187,10 @@ impl CredentialBackend for FakeBackend {
 
     fn available(&self) -> bool {
         self.available.load(Ordering::SeqCst)
+    }
+
+    fn is_empty(&self) -> Option<bool> {
+        Some(self.map.lock().expect("fake backend lock").is_empty())
     }
 }
 
@@ -345,6 +354,51 @@ fn account_filename(account: &str) -> String {
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+fn write_secret_atomic(
+    root: &Path,
+    target: &Path,
+    secret: &str,
+    before_rename: impl FnOnce() -> Result<(), CredentialError>,
+) -> Result<(), CredentialError> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let temp = root.join(format!(
+        ".credentials-tmp-{}-{nanos}-{}",
+        std::process::id(),
+        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let result = (|| -> Result<(), CredentialError> {
+        let mut file = options.open(&temp).map_err(|_| CredentialError::Store)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|_| CredentialError::Store)?;
+        }
+        file.write_all(secret.as_bytes()).map_err(|_| CredentialError::Store)?;
+        file.sync_all().map_err(|_| CredentialError::Store)?;
+        drop(file);
+        before_rename()?;
+        fs::rename(&temp, target).map_err(|_| CredentialError::Store)?;
+        sync_directory(root);
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
 /// Owner-only plaintext file backend for explicit server mode. The root
 /// and every credential file are private, symlinks are never followed,
 /// account strings never appear in file names, and writes replace the
@@ -425,47 +479,14 @@ impl CredentialBackend for FileBackend {
     }
 
     fn set(&self, account: &str, secret: &str) -> Result<(), CredentialError> {
+        if secret.len() > MAX_SECRET_BYTES {
+            return Err(CredentialError::InvalidKey);
+        }
         let _guard = self.lock.lock().map_err(|_| CredentialError::Store)?;
         validate_private_root(&self.root)?;
         let target = self.path_for(account);
         self.validate_existing_target(&target)?;
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or_default();
-        let temp = self.root.join(format!(
-            ".credentials-tmp-{}-{nanos}-{}",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let result = (|| -> Result<(), CredentialError> {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                options.mode(0o600);
-                options.custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut file = options.open(&temp).map_err(|_| CredentialError::Store)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                file.set_permissions(fs::Permissions::from_mode(0o600))
-                    .map_err(|_| CredentialError::Store)?;
-            }
-            file.write_all(secret.as_bytes()).map_err(|_| CredentialError::Store)?;
-            file.sync_all().map_err(|_| CredentialError::Store)?;
-            drop(file);
-            fs::rename(&temp, &target).map_err(|_| CredentialError::Store)?;
-            sync_directory(&self.root);
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        result
+        write_secret_atomic(&self.root, &target, secret, || Ok(()))
     }
 
     fn delete(&self, account: &str) -> Result<(), CredentialError> {
@@ -483,6 +504,13 @@ impl CredentialBackend for FileBackend {
         fs::remove_file(&path).map_err(|_| CredentialError::Unavailable)?;
         sync_directory(&self.root);
         Ok(())
+    }
+
+    fn is_empty(&self) -> Option<bool> {
+        let _guard = self.lock.lock().ok()?;
+        validate_private_root(&self.root).ok()?;
+        let entries = fs::read_dir(&self.root).ok()?;
+        Some(entries.filter_map(Result::ok).next().is_none())
     }
 }
 
@@ -553,6 +581,17 @@ fn write_server_marker(config: &Path, selected: Backend) -> Result<(), Credentia
     bytes.push(b'\n');
     super::settings::write_private_atomic(&config.join(SERVER_CREDENTIALS_FILE), &bytes)
         .map_err(|_| CredentialError::Store)
+}
+
+fn remove_server_marker(config: &Path) -> Result<(), CredentialError> {
+    match fs::remove_file(config.join(SERVER_CREDENTIALS_FILE)) {
+        Ok(()) => {
+            sync_directory(config);
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(CredentialError::Store),
+    }
 }
 
 struct ServerUnavailable {
@@ -726,6 +765,9 @@ impl CredentialOps for CredentialStore {
     }
 
     fn set(&self, account: &str, secret: &str, allow_session: bool) -> Result<KeyStorage, CredentialError> {
+        if secret.len() > MAX_SECRET_BYTES {
+            return Err(CredentialError::InvalidKey);
+        }
         if let Some(server) = &self.server {
             if allow_session {
                 return Err(CredentialError::SessionForbidden);
@@ -738,36 +780,55 @@ impl CredentialOps for CredentialStore {
             if !backend.available() {
                 return Err(CredentialError::Unavailable);
             }
-            backend.set(account, secret)?;
-            if !*marker_present {
-                if write_server_marker(&server.config, server.selected).is_err() {
-                    let _ = backend.delete(account);
-                    return Err(CredentialError::Store);
-                }
-                *marker_present = true;
-            }
-            return Ok(backend.storage());
-        }
-        if self.os_available() {
-            match self.backend.as_ref().expect("checked").set(account, secret) {
+            // Marker-then-secret on first save avoids writing plaintext
+            // when the marker cannot be persisted. A failed backend write
+            // rolls the marker back; a crash between the two steps leaves
+            // only a marker with no plaintext (safe to retry).
+            let wrote_marker = if !*marker_present {
+                write_server_marker(&server.config, server.selected)?;
+                true
+            } else {
+                false
+            };
+            match backend.set(account, secret) {
                 Ok(()) => {
-                    self.session.lock().expect("session store lock").remove(account);
-                    return Ok(self.backend.as_ref().expect("checked").storage());
+                    if wrote_marker {
+                        *marker_present = true;
+                    }
+                    Ok(backend.storage())
                 }
                 Err(error) => {
-                    if !allow_session {
-                        return Err(error);
+                    if wrote_marker {
+                        match remove_server_marker(&server.config) {
+                            Ok(()) => *marker_present = false,
+                            Err(_) => *marker_present = true,
+                        }
                     }
+                    Err(error)
                 }
             }
-        } else if !allow_session {
-            return Err(CredentialError::Unavailable);
+        } else {
+            if self.os_available() {
+                match self.backend.as_ref().expect("checked").set(account, secret) {
+                    Ok(()) => {
+                        self.session.lock().expect("session store lock").remove(account);
+                        return Ok(self.backend.as_ref().expect("checked").storage());
+                    }
+                    Err(error) => {
+                        if !allow_session {
+                            return Err(error);
+                        }
+                    }
+                }
+            } else if !allow_session {
+                return Err(CredentialError::Unavailable);
+            }
+            self.session
+                .lock()
+                .expect("session store lock")
+                .insert(account.to_string(), secret.to_string());
+            Ok(KeyStorage::Session)
         }
-        self.session
-            .lock()
-            .expect("session store lock")
-            .insert(account.to_string(), secret.to_string());
-        Ok(KeyStorage::Session)
     }
 
     fn delete(&self, account: &str) -> Result<(), CredentialError> {
@@ -775,11 +836,25 @@ impl CredentialOps for CredentialStore {
             if server.unavailable.is_some() {
                 return Err(CredentialError::Unavailable);
             }
+            let mut marker_present = server.marker_present.lock().map_err(|_| CredentialError::Store)?;
             let backend = self.backend.as_ref().ok_or(CredentialError::Unavailable)?;
             if !backend.available() {
                 return Err(CredentialError::Unavailable);
             }
-            return backend.delete(account);
+            backend.delete(account)?;
+            let retire = match backend.is_empty() {
+                Some(empty) => empty,
+                None => match Settings::load(&server.config) {
+                    Ok(settings) => settings.ai.and_then(|ai| ai.credential_ref).is_none(),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                },
+            };
+            if retire && *marker_present {
+                remove_server_marker(&server.config)?;
+                *marker_present = false;
+            }
+            return Ok(());
         }
         self.session.lock().expect("session store lock").remove(account);
         if self.os_available() {
@@ -1583,5 +1658,33 @@ pub fn pin_mismatch(pinned: Option<u64>) -> Option<String> {
         Some(current) if current != pinned => blocked(),
         Some(_) if spawn_ai_revision() != Some(pinned) => blocked(),
         Some(_) => None,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod file_atomic_tests {
+    use super::{CredentialBackend as _, CredentialError, FileBackend, write_secret_atomic};
+
+    #[test]
+    fn atomic_write_interruption_after_temp_write_preserves_old_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("credentials");
+        let backend = FileBackend::new(root.clone()).expect("file backend");
+        backend.set("account", "old-secret").expect("old credential");
+        let target = root.join(super::account_filename("account"));
+        let error = write_secret_atomic(&root, &target, "new-secret", || Err(CredentialError::Store))
+            .expect_err("interruption must fail");
+        assert!(matches!(error, CredentialError::Store), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("old credential bytes"),
+            "old-secret"
+        );
+        let names: Vec<String> = std::fs::read_dir(&root)
+            .expect("root entries")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![super::account_filename("account")]);
+        assert!(names.iter().all(|name| !name.starts_with(".credentials-tmp")));
     }
 }
