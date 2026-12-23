@@ -62,6 +62,7 @@ fn server_app() -> Application {
     app::testing::configure()
         .with_env("APP_URL", "https://cv.example.com")
         .with_env("STANDALONE_SERVER", "true")
+        .with_env("STANDALONE_SERVER_ORIGIN", "https://cv.example.com")
         .with_env("STANDALONE_REMOTE_BROWSER_URL", "https://browser.example.com")
         .with_env("STANDALONE_CONFIG_DIR", config_dir().to_string_lossy().into_owned())
         .with_env("STANDALONE_GENERATION", GENERATION)
@@ -75,6 +76,7 @@ fn server_app_without_nonce() -> Application {
     app::testing::configure()
         .with_env("APP_URL", "https://cv.example.com")
         .with_env("STANDALONE_SERVER", "true")
+        .with_env("STANDALONE_SERVER_ORIGIN", "https://cv.example.com")
         .with_env("STANDALONE_CONFIG_DIR", config_dir().to_string_lossy().into_owned())
         .with_env("STANDALONE_GENERATION", GENERATION)
         .with_env("STANDALONE_ATTEMPT", "1")
@@ -90,6 +92,7 @@ fn production_server_app() -> Application {
             ("APP_URL", "https://cv.example.com"),
             ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
             ("STANDALONE_SERVER", "true"),
+            ("STANDALONE_SERVER_ORIGIN", "https://cv.example.com"),
             ("STANDALONE_ATTEMPT", "1"),
             ("STANDALONE_BOOT_NONCE", "trust-host-nonce"),
             ("SESSION_DRIVER", "database"),

@@ -57,6 +57,7 @@ pub fn configure() -> ApplicationBuilder {
             {
                 if server {
                     middleware.trust_proxies(["127.0.0.1"]);
+                    middleware.remove::<laravel::http::middleware::HandleCors>();
                     match crate::http::middleware::ServerIngress::from_config(config) {
                         Some(ingress) => {
                             middleware.trust_hosts([ingress.host]);
@@ -88,11 +89,13 @@ pub fn configure() -> ApplicationBuilder {
                 "vault_lesson.*",
             ]));
             middleware.web(|web| {
-                web.append(inertia::middleware(HandleInertiaRequests));
                 #[cfg(feature = "standalone")]
                 if server {
-                    web.append(crate::http::middleware::server_response);
-                } else {
+                    web.prepend(crate::http::middleware::server_response);
+                }
+                web.append(inertia::middleware(HandleInertiaRequests));
+                #[cfg(feature = "standalone")]
+                if !server {
                     web.append(crate::http::middleware::ensure_local_origin);
                 }
                 #[cfg(feature = "standalone")]

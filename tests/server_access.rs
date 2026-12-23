@@ -28,21 +28,21 @@ fn config_dir() -> PathBuf {
     dir
 }
 
-fn server_app_admitted(admitted: bool) -> Application {
+fn server_app_with(admitted: bool, attempt: Option<&str>, origin: Option<&str>) -> Application {
     let dir = config_dir();
+    std::fs::create_dir_all(dir.join("cache")).expect("server access cache dir");
     if admitted {
         let generation = dir.join("generations").join(GENERATION);
         std::fs::create_dir_all(&generation).expect("generation dir");
         std::fs::write(dir.join("active-generation"), GENERATION).expect("active generation");
         std::fs::write(generation.join("active-attempt"), "1").expect("active attempt");
     }
-    app::testing::configure()
+    let mut builder = app::testing::configure()
         .with_env("APP_URL", ORIGIN)
         .with_env("STANDALONE_SERVER", "true")
-        .with_env("STANDALONE_SERVER_ORIGIN", ORIGIN)
         .with_env("STANDALONE_CONFIG_DIR", dir.to_string_lossy().into_owned())
+        .with_env("STANDALONE_CACHE_DIR", dir.join("cache").to_string_lossy().into_owned())
         .with_env("STANDALONE_GENERATION", GENERATION)
-        .with_env("STANDALONE_ATTEMPT", "1")
         .with_env("STANDALONE_BOOT_NONCE", "server-access-nonce")
         .with_env("SESSION_DRIVER", "database")
         .with_env("SESSION_COOKIE", SESSION_COOKIE)
@@ -50,16 +50,34 @@ fn server_app_admitted(admitted: bool) -> Application {
         .with_env("SESSION_HTTP_ONLY", "true")
         .with_env("SESSION_PATH", "/")
         .with_env("SESSION_SAME_SITE", "strict")
-        .with_env("SESSION_EXPIRE_ON_CLOSE", "true")
-        .create()
+        .with_env("SESSION_EXPIRE_ON_CLOSE", "true");
+    if let Some(attempt) = attempt {
+        builder = builder.with_env("STANDALONE_ATTEMPT", attempt);
+    }
+    if let Some(origin) = origin {
+        builder = builder.with_env("STANDALONE_SERVER_ORIGIN", origin);
+    }
+    builder.create()
 }
 
 fn admitted_app() -> Application {
-    server_app_admitted(true)
+    server_app_with(true, Some("1"), Some(ORIGIN))
 }
 
 fn unadmitted_app() -> Application {
-    server_app_admitted(false)
+    server_app_with(false, Some("1"), Some(ORIGIN))
+}
+
+fn missing_attempt_app() -> Application {
+    server_app_with(true, None, Some(ORIGIN))
+}
+
+fn missing_origin_app() -> Application {
+    server_app_with(true, Some("1"), None)
+}
+
+fn empty_origin_app() -> Application {
+    server_app_with(true, Some("1"), Some(""))
 }
 
 fn ingress(request: TestRequest) -> TestRequest {
@@ -214,7 +232,91 @@ async fn unadmitted_server_stays_closed_before_session_writes(app: Application) 
     assert_rejected_without_cookie(&response, 503);
     let response = ingress(app.post("/admin/logout")).header("origin", ORIGIN).await;
     assert_rejected_without_cookie(&response, 503);
+    let preflight = ingress(app.request(laravel::http::Method::OPTIONS, "/api/version"))
+        .header("origin", ORIGIN)
+        .header("access-control-request-method", "GET");
+    assert_rejected_without_cookie(&preflight.await, 503);
     app.assert_database_count("sessions", 0).await;
+
+    // The headerless loopback supervisor probe stays separate from proxied traffic.
+    app.get("/local/boot-proof").await.assert_ok();
+    Ok(())
+}
+
+#[laravel::test(app = missing_attempt_app)]
+async fn missing_attempt_fails_closed_before_session_writes(app: Application) -> laravel::Result<()> {
+    let response = ingress(app.get("/admin/login")).await;
+    assert_rejected_without_cookie(&response, 503);
+    app.assert_database_count("sessions", 0).await;
+    Ok(())
+}
+
+#[laravel::test(app = missing_origin_app)]
+async fn missing_server_origin_fails_closed_before_session_writes(app: Application) -> laravel::Result<()> {
+    let response = ingress(app.get("/admin/login")).await;
+    assert_rejected_without_cookie(&response, 503);
+    app.assert_database_count("sessions", 0).await;
+    Ok(())
+}
+
+#[laravel::test(app = empty_origin_app)]
+async fn empty_server_origin_fails_closed_before_session_writes(app: Application) -> laravel::Result<()> {
+    let response = ingress(app.get("/admin/login")).await;
+    assert_rejected_without_cookie(&response, 503);
+    app.assert_database_count("sessions", 0).await;
+    Ok(())
+}
+
+#[laravel::test(app = admitted_app)]
+async fn proxied_local_endpoints_are_unreachable(app: Application) -> laravel::Result<()> {
+    for path in ["/local/boot-proof", "/local/launch"] {
+        let response = ingress(app.get(path)).await;
+        assert_rejected_without_cookie(&response, 404);
+    }
+    let response = ingress(app.post("/local/session"))
+        .header("origin", ORIGIN)
+        .json(json!({ "ticket": "bogus" }))
+        .await;
+    assert_rejected_without_cookie(&response, 404);
+    app.assert_database_count("sessions", 0).await;
+    Ok(())
+}
+
+#[laravel::test(app = admitted_app)]
+async fn cors_preflight_cannot_bypass_server_admission(app: Application) -> laravel::Result<()> {
+    for request in [
+        ingress(app.request(laravel::http::Method::OPTIONS, "/api/version"))
+            .header("origin", "https://evil.example")
+            .header("access-control-request-method", "GET")
+            .header("host", "evil.example"),
+        ingress(app.request(laravel::http::Method::OPTIONS, "/api/version"))
+            .header("origin", ORIGIN)
+            .header("access-control-request-method", "GET")
+            .header("x-forwarded-proto", "http"),
+    ] {
+        let response = request.await;
+        assert_rejected_without_cookie(&response, 400);
+        response.assert_header_missing("access-control-allow-origin");
+    }
+    app.assert_database_count("sessions", 0).await;
+
+    // CORS is removed in server mode (same-origin only); a valid admitted
+    // preflight reaches the router and cannot be answered as a bypass.
+    let valid = ingress(app.request(laravel::http::Method::OPTIONS, "/api/version"))
+        .header("origin", ORIGIN)
+        .header("access-control-request-method", "GET")
+        .await;
+    valid
+        .assert_ok()
+        .assert_header("allow", "GET, HEAD")
+        .assert_header("cache-control", "private, no-store")
+        .assert_header("x-content-type-options", "nosniff")
+        .assert_header_missing("access-control-allow-origin")
+        .assert_header_missing("set-cookie");
+    ingress(app.get("/api/version"))
+        .await
+        .assert_ok()
+        .assert_header("cache-control", "private, no-store");
     Ok(())
 }
 
@@ -276,6 +378,20 @@ async fn origin_mutations_and_safe_methods(app: Application) -> laravel::Result<
 async fn private_responses_uncacheable_and_unframeable(app: Application) -> laravel::Result<()> {
     let owner = owner().await?;
 
+    fn assert_cacheable_without_session(response: &TestResponse) {
+        if response
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.contains("public"))
+        {
+            assert!(
+                response.headers().get("set-cookie").is_none(),
+                "public-cache response must not emit Set-Cookie"
+            );
+        }
+    }
+
     let login = ingress(app.get("/admin/login")).await;
     login
         .assert_ok()
@@ -319,14 +435,45 @@ async fn private_responses_uncacheable_and_unframeable(app: Application) -> lara
         .assert_header_contains("content-security-policy", "frame-ancestors 'none'")
         .assert_header("x-content-type-options", "nosniff");
 
-    let public = ingress(app.get("/")).acting_as(&owner).await;
-    public
+    let sessioned_cv = ingress(app.get("/")).acting_as(&owner).await;
+    sessioned_cv
         .assert_ok()
-        .assert_header_contains("cache-control", "public")
-        .assert_header_contains("cache-control", "must-revalidate")
+        .assert_header("cache-control", "private, no-store")
         .assert_header_contains("content-security-policy", "frame-ancestors 'none'")
         .assert_header("x-content-type-options", "nosniff")
         .assert_header_missing("strict-transport-security");
+    assert!(
+        sessioned_cv.headers().get("set-cookie").is_some(),
+        "current / is still session-bearing; it must stay private until Task 2"
+    );
+    assert_cacheable_without_session(&sessioned_cv);
+
+    let picker_id = format!("test{}", laravel::str::random(20));
+    let picker_dir = app::config::services::picker_dir();
+    std::fs::create_dir_all(&picker_dir)?;
+    std::fs::write(
+        picker_dir.join(format!("{picker_id}.json")),
+        json!({
+            "kind": "html",
+            "final_url": "https://example.com/listings",
+            "created_at": laravel::now().timestamp().as_second(),
+            "used_browser": false,
+        })
+        .to_string(),
+    )?;
+    std::fs::write(
+        picker_dir.join(format!("{picker_id}.body")),
+        "<html><body><article><h2><a href=\"/jobs/1\">One</a></h2></article></body></html>",
+    )?;
+    let picker = ingress(app.get(format!("/admin/scheduled-scans/picker-sessions/{picker_id}/page")))
+        .acting_as(&owner)
+        .await;
+    let _ = std::fs::remove_file(picker_dir.join(format!("{picker_id}.json")));
+    let _ = std::fs::remove_file(picker_dir.join(format!("{picker_id}.body")));
+    picker
+        .assert_ok()
+        .assert_header("cache-control", "private, no-store")
+        .assert_header_contains("content-security-policy", "frame-ancestors 'self'");
 
     let error = ingress(app.get("/admin/cv/999999/export")).acting_as(&owner).await;
     error
@@ -338,6 +485,19 @@ async fn private_responses_uncacheable_and_unframeable(app: Application) -> lara
     assert!(!text.contains("src/models"), "error leaked source: {text}");
     assert!(!text.contains("debug"), "error leaked debug view: {text}");
 
+    for response in [
+        &login,
+        &admin,
+        &preview,
+        &api,
+        &export,
+        &pdf,
+        &sessioned_cv,
+        &picker,
+        &error,
+    ] {
+        assert_cacheable_without_session(response);
+    }
     Ok(())
 }
 
@@ -368,4 +528,67 @@ async fn ingress_rejects_duplicate_host_and_forwarding_headers(_app: Application
     assert!(!ingress.admits_headers(&headers(|headers| {
         headers.append("x-forwarded-for", CLIENT_IP.parse().unwrap());
     })));
+    let mut origins = HeaderMap::new();
+    origins.append("origin", ORIGIN.parse().unwrap());
+    origins.append("origin", ORIGIN.parse().unwrap());
+    assert!(!ingress.permits_origin(&origins));
+}
+
+#[laravel::test(app = admitted_app)]
+async fn raw_duplicate_headers_are_rejected_over_tcp(app: Application) -> laravel::Result<()> {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    app.boot().await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let router = app.clone().into_router();
+    let server = tokio::spawn(async move {
+        let _ = laravel::axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
+    });
+
+    let request = async |bytes: &str| -> laravel::Result<String> {
+        let exchange = async {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream.write_all(bytes.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            String::from_utf8_lossy(&response).into_owned()
+        };
+        Ok(tokio::time::timeout(Duration::from_secs(5), exchange)
+            .await
+            .expect("raw HTTP exchange timed out"))
+    };
+
+    let duplicate_host = "GET /admin/login HTTP/1.1\r\nHost: cv.example.com\r\nHost: cv.example.com\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 203.0.113.7\r\nConnection: close\r\n\r\n";
+    let response = request(duplicate_host).await?;
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+
+    let duplicate_proto = "GET /admin/login HTTP/1.1\r\nHost: cv.example.com\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 203.0.113.7\r\nConnection: close\r\n\r\n";
+    let response = request(duplicate_proto).await?;
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    let lower = response.to_ascii_lowercase();
+    assert!(lower.contains("cache-control: private, no-store"), "{response}");
+    assert!(!lower.contains("set-cookie"), "{response}");
+
+    let duplicate_forwarded = "GET /admin/login HTTP/1.1\r\nHost: cv.example.com\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 203.0.113.7\r\nX-Forwarded-For: 203.0.113.7\r\nConnection: close\r\n\r\n";
+    let response = request(duplicate_forwarded).await?;
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    let lower = response.to_ascii_lowercase();
+    assert!(lower.contains("cache-control: private, no-store"), "{response}");
+    assert!(!lower.contains("set-cookie"), "{response}");
+
+    let duplicate_origin = "POST /admin/logout HTTP/1.1\r\nHost: cv.example.com\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 203.0.113.7\r\nOrigin: https://cv.example.com\r\nOrigin: https://cv.example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let response = request(duplicate_origin).await?;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    let lower = response.to_ascii_lowercase();
+    assert!(lower.contains("cache-control: private, no-store"), "{response}");
+    assert!(!lower.contains("set-cookie"), "{response}");
+
+    server.abort();
+    let _ = server.await;
+    app.assert_database_count("sessions", 0).await;
+    Ok(())
 }
