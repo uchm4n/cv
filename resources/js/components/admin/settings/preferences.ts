@@ -96,6 +96,14 @@ export interface SettingsView {
     update: UpdateView;
 }
 
+export type BrowserState = 'ready' | 'missing' | 'unavailable';
+
+export interface BrowserCheckView {
+    running: boolean;
+    state: BrowserState;
+    display: string | null;
+}
+
 export interface RuntimeStatusView {
     generation: string;
     ports: { http: number; reverb: number; chrome: number };
@@ -106,6 +114,7 @@ export interface RuntimeStatusView {
     scheduled_scans: boolean;
     login_startup: boolean;
     update_version?: string | null;
+    browser: BrowserCheckView;
 }
 
 /** Sanitized About/update surface: status plus at most one notice with
@@ -253,6 +262,7 @@ export function serverWebsocketEndpoint(origin: string): string {
     }
 }
 
+/** Detection-only fallback label used when live supervisor health is absent. */
 export function browserStateLabel(state?: string | null): string {
     switch (state) {
         case 'ready':
@@ -264,6 +274,41 @@ export function browserStateLabel(state?: string | null): string {
         default:
             return 'Not checked';
     }
+}
+
+/** Live supervisor browser health label: Running requires running=true/ready. */
+export function browserHealthLabel(browser?: BrowserCheckView | null): string {
+    if (!browser) {
+        return 'Not checked';
+    }
+    switch (browser.state) {
+        case 'ready':
+            return browser.running ? 'Running' : 'Not running';
+        case 'missing':
+            return 'Chrome missing';
+        case 'unavailable':
+            return 'Unavailable';
+        default:
+            return 'Not checked';
+    }
+}
+
+export function browserHealthDetail(browser?: BrowserCheckView | null): string | null {
+    if (!browser) {
+        return null;
+    }
+    if (browser.state === 'missing') {
+        return 'Chrome or Chromium was not found on the server. Install it, then use Test browser.';
+    }
+    if (browser.state === 'unavailable') {
+        return browser.display
+            ? 'Chrome is not running or could not be verified on the server display. Check the display sign-in and use Test browser.'
+            : 'No server display is configured; browser actions will report unavailable.';
+    }
+    if (browser.state === 'ready' && !browser.running) {
+        return 'Chrome was detected but is not running yet. Use Test browser to start it.';
+    }
+    return null;
 }
 
 export interface PathView {

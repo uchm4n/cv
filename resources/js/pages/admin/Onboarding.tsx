@@ -7,7 +7,13 @@ import type { OnboardingStep } from '@/components/admin/onboarding';
 import { ONBOARDING_STEPS, previousStep, setupIncomplete } from '@/components/admin/onboarding';
 import AiPanel from '@/components/admin/settings/AiPanel';
 import BrowserPanel from '@/components/admin/settings/BrowserPanel';
-import type { CredentialView, ProviderView, SettingsView } from '@/components/admin/settings/preferences';
+import type {
+    BrowserCheckView,
+    CredentialView,
+    ProviderView,
+    RuntimeStatusView,
+    SettingsView,
+} from '@/components/admin/settings/preferences';
 import SecurityPanel from '@/components/admin/settings/SecurityPanel';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -27,6 +33,7 @@ interface OnboardingProps {
         providers: ProviderView[];
         credential: CredentialView;
         security: { password_enabled: boolean };
+        runtimeStatus: RuntimeStatusView;
     };
 }
 
@@ -36,16 +43,29 @@ export function BrowserStepIntro({
     remoteBrowserUrl,
     browserDisplay = null,
     browserState = null,
+    browserHealth = null,
 }: {
     browserDetected: boolean;
     serverMode: boolean;
     remoteBrowserUrl: string | null;
     browserDisplay?: string | null;
     browserState?: string | null;
+    browserHealth?: BrowserCheckView | null;
 }) {
     if (serverMode) {
-        const displayMissing = !browserDisplay;
-        const chromeMissing = browserState === 'missing' || (!browserState && !browserDetected);
+        const live = browserHealth ?? null;
+        const effectiveDisplay = live ? live.display : browserDisplay;
+        const effectiveState = live ? live.state : browserState;
+        const displayMissing = !effectiveDisplay;
+        const chromeMissing = effectiveState === 'missing' || (!effectiveState && !browserDetected);
+        const running = live ? live.state === 'ready' && live.running : null;
+        const readyCopy = live
+            ? running
+                ? 'Chrome is running on the server display for scanning and Apply.'
+                : live.state === 'unavailable'
+                  ? 'Chrome is configured for the server display, but it is not running or could not be verified. Check the display sign-in, then use Test browser.'
+                  : 'Chrome is configured for the server display but is not running yet. Use Test browser to start it.'
+            : 'Chrome is configured for the server display for scanning and Apply.';
         return (
             <div role="status" className="space-y-2 text-sm text-muted-foreground">
                 <p>
@@ -55,7 +75,7 @@ export function BrowserStepIntro({
                           ? 'No Chrome or Chromium was detected on the server. HTTP scanning and the editor still work; browser-only scans and Apply need Chrome later.'
                           : displayMissing
                             ? 'Chrome is installed on the server, but no server display is configured. Start the display service before browser scans and Apply; HTTP scanning and the editor still work.'
-                            : 'Chrome is configured for the server display for scanning and Apply.'}
+                            : readyCopy}
                 </p>
                 {remoteBrowserUrl ? (
                     <p>
@@ -69,7 +89,7 @@ export function BrowserStepIntro({
                             Open remote browser ↗
                         </a>
                     </p>
-                ) : browserDisplay ? (
+                ) : effectiveDisplay ? (
                     <p>
                         Only the server display is configured; no remote browser URL was provided at server launch. Sign
                         in to sites on the server display, then return here to run browser scans.
@@ -341,12 +361,14 @@ function Wizard({
                             remoteBrowserUrl={remoteBrowserUrl}
                             browserDisplay={panels.settings.browser.display ?? null}
                             browserState={panels.settings.browser.state ?? null}
+                            browserHealth={panels.runtimeStatus.browser}
                         />
                         <BrowserPanel
                             key={panels.settings.revision}
                             settings={panels.settings}
                             serverMode={serverMode}
                             remoteBrowserUrl={remoteBrowserUrl}
+                            runtimeStatus={panels.runtimeStatus}
                         />
                         {nav()}
                     </div>

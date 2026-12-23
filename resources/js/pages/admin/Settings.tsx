@@ -673,6 +673,7 @@ export default function SettingsPage({
                         settings={settings}
                         serverMode={serverMode}
                         remoteBrowserUrl={remoteBrowserUrl}
+                        runtimeStatus={runtimeStatus}
                     />
                 </TabsContent>
                 <TabsContent value="storage" className="mt-6">

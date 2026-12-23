@@ -7,17 +7,38 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 
-import { browserStateLabel, serviceAction, type ServiceActionResult, type SettingsView } from './preferences';
+import {
+    browserHealthDetail,
+    browserHealthLabel,
+    browserStateLabel,
+    serviceAction,
+    type RuntimeStatusView,
+    type ServiceActionResult,
+    type SettingsView,
+} from './preferences';
 
 interface BrowserPanelProps {
     settings: SettingsView;
     serverMode?: boolean;
     remoteBrowserUrl?: string | null;
+    runtimeStatus?: RuntimeStatusView | null;
 }
 
-export default function BrowserPanel({ settings, serverMode = false, remoteBrowserUrl = null }: BrowserPanelProps) {
+export default function BrowserPanel({
+    settings,
+    serverMode = false,
+    remoteBrowserUrl = null,
+    runtimeStatus = null,
+}: BrowserPanelProps) {
     const browser = settings.browser;
     const defaults = settings.defaults;
+    const liveBrowser = serverMode ? (runtimeStatus?.browser ?? null) : null;
+    const browserDisplay = liveBrowser ? liveBrowser.display : browser.display;
+    const browserLabel = liveBrowser ? browserHealthLabel(liveBrowser) : browserStateLabel(browser.state);
+    const browserRunning = liveBrowser
+        ? liveBrowser.state === 'ready' && liveBrowser.running
+        : browser.state === 'ready';
+    const healthDetail = liveBrowser ? browserHealthDetail(liveBrowser) : null;
     const form = useForm({
         revision: settings.revision,
         browser_mode: browser.mode,
@@ -71,21 +92,19 @@ export default function BrowserPanel({ settings, serverMode = false, remoteBrows
                 {serverMode ? (
                     <div className="space-y-2 rounded-md border p-3 text-sm">
                         <p className="flex flex-wrap items-center gap-2">
-                            Chrome{' '}
-                            <Badge variant={browser.state === 'ready' ? 'secondary' : 'outline'}>
-                                {browserStateLabel(browser.state)}
-                            </Badge>
+                            Chrome <Badge variant={browserRunning ? 'secondary' : 'outline'}>{browserLabel}</Badge>
                         </p>
-                        {browser.display ? (
-                            <p>Display {browser.display}</p>
+                        {browserDisplay ? (
+                            <p>Display {browserDisplay}</p>
                         ) : (
                             <p className="text-muted-foreground">
                                 No server display is configured; browser actions will report unavailable.
                             </p>
                         )}
+                        {healthDetail && <p className="text-muted-foreground">{healthDetail}</p>}
                         <p className="text-muted-foreground">
-                            Server-managed: visible window on the server display, port 49739, fixed profile. Live
-                            browser health is checked separately.
+                            Server-managed: visible window on the server display, port 49739, fixed profile. Status
+                            reflects the supervisor browser health check when available.
                         </p>
                         {remoteBrowserUrl ? (
                             <p>
@@ -98,7 +117,7 @@ export default function BrowserPanel({ settings, serverMode = false, remoteBrows
                                     Open remote browser ↗
                                 </a>
                             </p>
-                        ) : browser.display ? (
+                        ) : browserDisplay ? (
                             <p className="text-muted-foreground">
                                 Only the local display is configured; no remote browser URL was provided at server
                                 launch.

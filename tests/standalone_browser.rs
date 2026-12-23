@@ -1092,13 +1092,26 @@ mod server_browser_health {
 
     impl ServerFixture {
         fn new() -> Self {
+            Self::with_executable(true)
+        }
+
+        fn without_executable() -> Self {
+            Self::with_executable(false)
+        }
+
+        fn with_executable(with_executable: bool) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let home = dir.path().join("home dir");
             std::fs::create_dir_all(&home).unwrap();
             let roots = home_roots(&home);
             let script = stub_chrome(dir.path());
+            let configured = if with_executable {
+                script
+            } else {
+                dir.path().join("missing-chrome")
+            };
             let mut prefs = app::standalone::Settings::default();
-            prefs.browser_executable = Some(script.clone());
+            prefs.browser_executable = Some(configured.clone());
             prefs.browser_timeout_seconds = 2;
             prefs.browser_settle_ms = 10;
             prefs.open_browser_on_launch = false;
@@ -1139,7 +1152,7 @@ mod server_browser_health {
                 home,
                 roots,
                 paths,
-                script,
+                script: configured,
             }
         }
 
@@ -1171,8 +1184,10 @@ mod server_browser_health {
         }
 
         fn status(&self) -> Option<Value> {
-            let generation = active_generation(&self.roots.config);
-            let path = generations_dir(&self.roots.config).join(generation).join("status.json");
+            let generation = std::fs::read_to_string(self.roots.config.join("active-generation")).ok()?;
+            let path = generations_dir(&self.roots.config)
+                .join(generation.trim())
+                .join("status.json");
             let text = std::fs::read_to_string(path).ok()?;
             serde_json::from_str(&text).ok()
         }
@@ -1250,10 +1265,10 @@ mod server_browser_health {
     }
 
     fn role_pid(fixture: &ServerFixture, role: &str) -> Option<u32> {
-        let generation = active_generation(&fixture.roots.config);
+        let generation = std::fs::read_to_string(fixture.roots.config.join("active-generation")).ok()?;
         let text = std::fs::read_to_string(
             generations_dir(&fixture.roots.config)
-                .join(generation)
+                .join(generation.trim())
                 .join("pids.json"),
         )
         .ok()?;
@@ -1370,7 +1385,10 @@ mod server_browser_health {
             .send(Action::Restart)
             .expect("request server restart");
         assert!(
-            poll_until(|| active_generation(&fixture.roots.config) != first_generation),
+            poll_until(|| {
+                std::fs::read_to_string(fixture.roots.config.join("active-generation"))
+                    .is_ok_and(|generation| generation.trim() != first_generation)
+            }),
             "restart publishes a new generation; log:\n{}",
             fixture.log()
         );
@@ -1435,6 +1453,7 @@ mod server_browser_health {
                 && status["browser"]["running"].as_bool() == Some(false)
         });
         wait_log(&fixture, "automation browser unavailable");
+        assert_eq!(status["browser"]["state"], "unavailable");
         assert_eq!(status["browser"]["display"], ":1");
         assert_eq!(fixture.launches(), 0, "foreign port never launches Chrome");
         assert_eq!(foreign.page_commands.load(Ordering::SeqCst), 0);
@@ -1461,5 +1480,24 @@ mod server_browser_health {
             "foreign listener survives"
         );
         drop(foreign);
+    }
+
+    #[tokio::test]
+    async fn browser_missing_executable_reports_missing_without_launch() {
+        let _serial = SERIAL.lock().await;
+        let fixture = ServerFixture::without_executable();
+        let mut running = fixture.launch(Some(":1"));
+        wait_server_ready(&fixture);
+        let status = fixture.wait_status("browser missing", |status| {
+            status["browser"]["state"].as_str() == Some("missing")
+                && status["browser"]["running"].as_bool() == Some(false)
+        });
+        wait_log(&fixture, "automation browser missing");
+        assert_eq!(status["browser"]["state"], "missing");
+        assert_eq!(status["browser"]["display"], ":1");
+        assert_eq!(fixture.launches(), 0, "missing executable never launches Chrome");
+        assert_status_safe(&fixture, &status);
+        assert_services_serving(&fixture);
+        stop_server(&mut running, &fixture);
     }
 }

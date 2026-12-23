@@ -2590,11 +2590,79 @@ async fn server_runtime_status_browser_is_live_and_safe_in_props(app: Applicatio
         .component("admin/Settings")
         .equals("runtimeStatus.browser.running", true)
         .equals("runtimeStatus.browser.state", "ready")
-        .equals("runtimeStatus.browser.display", ":1");
+        .equals("runtimeStatus.browser.display", ":1")
+        .equals("settings.browser.state", "ready")
+        .equals("settings.browser.display", ":1");
     let text = page.text();
     for forbidden in ["424242", "secret-canary", "ws://", "/secret/browser-profile"] {
         assert!(!text.contains(forbidden), "runtime props leaked {forbidden}: {text}");
     }
+    let onboarding = server_ingress(app.get("/admin/onboarding")).acting_as(&owner).await;
+    onboarding
+        .assert_ok()
+        .assert_inertia()
+        .component("admin/Onboarding")
+        .equals("panels.runtimeStatus.browser.running", true)
+        .equals("panels.runtimeStatus.browser.state", "ready")
+        .equals("panels.runtimeStatus.browser.display", ":1")
+        .equals("panels.settings.browser.state", "ready");
+    let text = onboarding.text();
+    for forbidden in ["424242", "secret-canary", "ws://", "/secret/browser-profile"] {
+        assert!(!text.contains(forbidden), "onboarding props leaked {forbidden}: {text}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[laravel::test(app = server_browser_app)]
+async fn server_live_browser_status_overrides_static_detection(app: Application) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let dir = dir_of();
+    plant_server_generation(&dir);
+    let generation = dir.join("generations").join(SERVER_GENERATION);
+    std::fs::create_dir_all(&generation).expect("generation dir");
+    let status = json!({
+        "generation": SERVER_GENERATION,
+        "ports": { "http": 49737, "reverb": 49738, "chrome": 49739 },
+        "services": [],
+        "revision": settings().revision,
+        "browser": { "running": false, "state": "unavailable", "display": ":1" }
+    });
+    std::fs::write(generation.join("status.json"), status.to_string()).expect("status json");
+
+    let page = server_ingress(app.get("/admin/settings")).acting_as(&owner).await;
+    page.assert_ok()
+        .assert_inertia()
+        .component("admin/Settings")
+        .equals("settings.browser.state", "unavailable")
+        .equals("settings.browser.display", ":1")
+        .equals("runtimeStatus.browser.running", false)
+        .equals("runtimeStatus.browser.state", "unavailable")
+        .equals("runtimeStatus.browser.display", ":1");
+    let text = page.text();
+    let config_root = dir.to_string_lossy().into_owned();
+    for forbidden in [
+        "stub-chrome",
+        "browser-launch.log",
+        "browser-launch.pid",
+        config_root.as_str(),
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "live server props leaked {forbidden}: {text}"
+        );
+    }
+
+    let onboarding = server_ingress(app.get("/admin/onboarding")).acting_as(&owner).await;
+    onboarding
+        .assert_ok()
+        .assert_inertia()
+        .component("admin/Onboarding")
+        .equals("browserDetected", false)
+        .equals("panels.settings.browser.state", "unavailable")
+        .equals("panels.runtimeStatus.browser.running", false)
+        .equals("panels.runtimeStatus.browser.state", "unavailable")
+        .equals("panels.runtimeStatus.browser.display", ":1");
     Ok(())
 }
 

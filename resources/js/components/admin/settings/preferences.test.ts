@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vite-plus/test';
 
 import {
+    browserHealthDetail,
+    browserHealthLabel,
     browserStateLabel,
     clearDraftForProvider,
     confirmRestorePayload,
@@ -85,11 +87,32 @@ describe('server diagnostics labels', () => {
         expect(serverWebsocketEndpoint('not a url')).toBe('');
     });
 
-    it('labels browser states truthfully without claiming live Running', () => {
+    it('labels detection fallback without claiming live Running', () => {
         expect(browserStateLabel('ready')).toBe('Detected');
         expect(browserStateLabel('missing')).toBe('Not detected');
         expect(browserStateLabel('unavailable')).toBe('Unavailable');
         expect(browserStateLabel(null)).toBe('Not checked');
+    });
+
+    it('labels live browser health truthfully', () => {
+        expect(browserHealthLabel({ running: true, state: 'ready', display: ':1' })).toBe('Running');
+        expect(browserHealthLabel({ running: false, state: 'ready', display: ':1' })).toBe('Not running');
+        expect(browserHealthLabel({ running: false, state: 'missing', display: ':1' })).toBe('Chrome missing');
+        expect(browserHealthLabel({ running: false, state: 'unavailable', display: ':1' })).toBe('Unavailable');
+        expect(browserHealthLabel(null)).toBe('Not checked');
+    });
+
+    it('explains missing, unavailable and ready-but-stopped live states clearly', () => {
+        expect(browserHealthDetail({ running: false, state: 'missing', display: ':1' })).toContain('not found');
+        expect(browserHealthDetail({ running: false, state: 'unavailable', display: ':1' })).toContain(
+            'not running or could not be verified',
+        );
+        expect(browserHealthDetail({ running: false, state: 'unavailable', display: null })).toContain(
+            'No server display is configured',
+        );
+        expect(browserHealthDetail({ running: false, state: 'ready', display: ':1' })).toContain('not running yet');
+        expect(browserHealthDetail({ running: true, state: 'ready', display: ':1' })).toBeNull();
+        expect(browserHealthDetail(null)).toBeNull();
     });
 });
 

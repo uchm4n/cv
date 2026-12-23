@@ -603,7 +603,6 @@ pub struct Supervisor {
     server_display: Option<String>,
     browser_check_running: bool,
     browser_failures: u32,
-    browser_last_check: Option<Instant>,
     browser_retry_at: Option<Instant>,
     browser_reset_pending: bool,
     browser_result_seen: bool,
@@ -1059,7 +1058,6 @@ impl Supervisor {
             server_display,
             browser_check_running: false,
             browser_failures: 0,
-            browser_last_check: None,
             browser_retry_at: None,
             browser_reset_pending: false,
             browser_result_seen: false,
@@ -2223,7 +2221,6 @@ impl Supervisor {
             display: self.server_display.clone(),
         };
         self.browser_failures = 0;
-        self.browser_last_check = None;
         self.browser_result_seen = false;
     }
 
@@ -2261,6 +2258,30 @@ impl Supervisor {
         self.poll_browser_health_at(Instant::now());
     }
 
+    fn mark_browser_unavailable(&mut self) -> bool {
+        let previous = self.browser_check.clone();
+        self.browser_check = BrowserCheck {
+            running: false,
+            state: BrowserState::Unavailable,
+            display: self.server_display.clone(),
+        };
+        previous != self.browser_check
+    }
+
+    fn stop_browser_probe_with_failure(&mut self) -> bool {
+        self.browser_probe = None;
+        self.browser_check_running = false;
+        self.browser_reset_pending = false;
+        self.browser_retry_at = None;
+        let changed = self.mark_browser_unavailable();
+        append_log(
+            &self.paths.logs,
+            &self.secrets,
+            "automation browser health probe stopped",
+        );
+        changed
+    }
+
     fn poll_browser_health_at(&mut self, now: Instant) {
         if self.browser_probe.is_none() {
             return;
@@ -2279,7 +2300,7 @@ impl Supervisor {
                 }
             }
         }
-        let mut changed = false;
+        let mut status_changed = false;
         for check in received {
             let previous = self.browser_check.clone();
             self.browser_check = check;
@@ -2302,56 +2323,37 @@ impl Supervisor {
                     &self.secrets,
                     browser_check_log_line(&self.browser_check),
                 );
-                changed = true;
+                status_changed = true;
             }
             self.browser_result_seen = true;
         }
         if disconnected && self.browser_probe.is_some() {
-            self.browser_probe = None;
-            self.browser_check_running = false;
-            self.browser_reset_pending = false;
-            self.browser_retry_at = None;
-            append_log(
-                &self.paths.logs,
-                &self.secrets,
-                "automation browser health probe stopped",
-            );
-            changed = true;
+            status_changed |= self.stop_browser_probe_with_failure();
         }
-        if changed {
+        if !self.stopped
+            && !self.is_draining()
+            && !self.pending_restart
+            && self.browser_probe.is_some()
+            && !self.browser_check_running
+            && self.browser_retry_at.is_some_and(|retry| retry <= now)
+        {
+            let request = BrowserProbeRequest {
+                settings: self.loaded_settings(),
+                profile: self.paths.browser_profile.clone(),
+                port: self.ports.chrome,
+                display: self.server_display.clone(),
+            };
+            let sent = self.browser_probe.as_ref().is_some_and(|probe| probe.submit(request));
+            if sent {
+                self.browser_check_running = true;
+                self.browser_reset_pending = false;
+                self.browser_retry_at = None;
+            } else {
+                status_changed |= self.stop_browser_probe_with_failure();
+            }
+        }
+        if status_changed {
             let _ = self.write_status();
-        }
-        if self.stopped || self.is_draining() || self.pending_restart {
-            return;
-        }
-        if self.browser_probe.is_none() || self.browser_check_running {
-            return;
-        }
-        if !self.browser_retry_at.is_some_and(|retry| retry <= now) {
-            return;
-        }
-        let request = BrowserProbeRequest {
-            settings: self.loaded_settings(),
-            profile: self.paths.browser_profile.clone(),
-            port: self.ports.chrome,
-            display: self.server_display.clone(),
-        };
-        let sent = self.browser_probe.as_ref().is_some_and(|probe| probe.submit(request));
-        if sent {
-            self.browser_check_running = true;
-            self.browser_reset_pending = false;
-            self.browser_last_check = Some(now);
-            self.browser_retry_at = None;
-        } else {
-            self.browser_probe = None;
-            self.browser_check_running = false;
-            self.browser_reset_pending = false;
-            self.browser_retry_at = None;
-            append_log(
-                &self.paths.logs,
-                &self.secrets,
-                "automation browser health probe stopped",
-            );
         }
     }
 
@@ -7109,6 +7111,73 @@ mod tests {
         assert!(status.locked);
         supervisor.shutdown().expect("shutdown");
         assert!(supervisor.browser_probe.is_none(), "probe thread joined on shutdown");
+    }
+
+    #[test]
+    fn browser_probe_worker_loss_resets_status_to_unavailable() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        prepare_server_owner(&roots);
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        opts.display = Some(Some(":1".into()));
+        let mut supervisor = start_fake_opts(roots, FakeLauncher::new(), opts).expect("server fake start");
+        let (probe, commands, results) = manual_browser_probe();
+        supervisor.browser_probe = Some(probe);
+        supervisor.browser_check_running = false;
+        supervisor.browser_retry_at = Some(Instant::now());
+        let start = Instant::now();
+        supervisor.poll_browser_health_at(start);
+        let _ = commands.try_recv().expect("initial check");
+        results
+            .send(BrowserCheck {
+                running: true,
+                state: BrowserState::Ready,
+                display: Some(":1".into()),
+            })
+            .expect("ready result");
+        supervisor.poll_browser_health_at(start + Duration::from_secs(1));
+        assert!(supervisor.status().browser.running);
+
+        // Worker result channel loss must not leave a stale ready/running status.
+        drop(results);
+        supervisor.poll_browser_health_at(start + Duration::from_secs(2));
+        assert!(supervisor.browser_probe.is_none());
+        let status = supervisor.status();
+        assert!(!status.browser.running);
+        assert_eq!(status.browser.state, BrowserState::Unavailable);
+        assert_eq!(status.browser.display.as_deref(), Some(":1"));
+        let status_path = supervisor.generation_dir.join(crate::standalone::control::STATUS_FILE);
+        let text = std::fs::read_to_string(&status_path).expect("status json");
+        assert!(text.contains("\"state\":\"unavailable\""), "{text}");
+        assert!(text.contains("\"running\":false"), "{text}");
+
+        // Command submit failure must also clear stale ready/running status.
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel();
+        let (results_tx, results_rx) = std::sync::mpsc::channel();
+        drop(commands_rx);
+        supervisor.browser_probe = Some(BrowserProbe {
+            commands: commands_tx,
+            results: results_rx,
+            handle: None,
+        });
+        supervisor.browser_check = BrowserCheck {
+            running: true,
+            state: BrowserState::Ready,
+            display: Some(":1".into()),
+        };
+        supervisor.browser_check_running = false;
+        supervisor.browser_retry_at = Some(Instant::now());
+        supervisor.poll_browser_health_at(Instant::now());
+        assert!(supervisor.browser_probe.is_none());
+        assert!(!supervisor.status().browser.running);
+        assert_eq!(supervisor.status().browser.state, BrowserState::Unavailable);
+        let text = std::fs::read_to_string(&status_path).expect("status json after submit failure");
+        assert!(text.contains("\"state\":\"unavailable\""), "{text}");
+        assert!(text.contains("\"running\":false"), "{text}");
+        drop(results_tx);
+        drop(commands);
+        supervisor.shutdown().expect("shutdown");
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::config::services::{AiProtocol, AiProvider, RuntimePaths, validate_sta
 use crate::http::handlers::admin::requests::settings::UpdateSettings;
 use crate::http::middleware::confirm_owner_password;
 use crate::models::{LocalWorkspace, User};
-use crate::standalone::control::{Action, Control, RuntimeStatus, ServiceStatus};
+use crate::standalone::control::{Action, BrowserCheck, BrowserState, Control, RuntimeStatus, ServiceStatus};
 use crate::standalone::credentials::{self, CredentialError, CredentialOps, CredentialState};
 use crate::standalone::paths::{Paths, Roots};
 use crate::standalone::settings::{
@@ -209,6 +209,8 @@ pub(crate) struct PanelsView {
     pub providers: Vec<ProviderView>,
     pub credential: CredentialState,
     pub security: SecurityView,
+    #[serde(rename = "runtimeStatus")]
+    pub runtime_status: RuntimeStatus,
 }
 
 fn server_browser_state(settings: &Settings, display: Option<&str>) -> &'static str {
@@ -225,11 +227,36 @@ fn server_browser_state(settings: &Settings, display: Option<&str>) -> &'static 
     }
 }
 
-fn settings_view(workspace: &LocalWorkspace, settings: &Settings, update: UpdateView) -> SettingsView {
+fn browser_state_name(state: BrowserState) -> &'static str {
+    match state {
+        BrowserState::Ready => "ready",
+        BrowserState::Missing => "missing",
+        BrowserState::Unavailable => "unavailable",
+    }
+}
+
+fn settings_view(
+    workspace: &LocalWorkspace,
+    settings: &Settings,
+    update: UpdateView,
+    live_browser: Option<&BrowserCheck>,
+) -> SettingsView {
     let defaults = Settings::default();
     let server = crate::config::services::server_mode();
     let server_display = server.then(crate::config::services::server_display).flatten();
     let fixed_ports = crate::standalone::ports::Ports::default();
+    let browser_state = server.then(|| match live_browser {
+        Some(check) => browser_state_name(check.state).to_owned(),
+        None => server_browser_state(settings, server_display.as_deref()).to_owned(),
+    });
+    let browser_display = if server {
+        match live_browser {
+            Some(check) => check.display.clone(),
+            None => server_display,
+        }
+    } else {
+        None
+    };
 
     SettingsView {
         revision: settings.revision,
@@ -273,8 +300,8 @@ fn settings_view(workspace: &LocalWorkspace, settings: &Settings, update: Update
             } else {
                 detected_executable().map(|path| path.to_string_lossy().into_owned())
             },
-            state: server.then(|| server_browser_state(settings, server_display.as_deref()).to_string()),
-            display: server_display,
+            state: browser_state,
+            display: browser_display,
         },
         network: NetworkView {
             http_port: if server { fixed_ports.http } else { settings.ports.http },
@@ -334,14 +361,21 @@ pub(crate) async fn panels_for(user: &User) -> laravel::Result<PanelsView> {
     let config = config_dir()?;
     let settings = load_settings(&config)?;
     let runtime = laravel::config().section::<RuntimePaths>().clone();
+    let (runtime_status, live_browser) = runtime_status_snapshot(&settings, &runtime);
 
     Ok(PanelsView {
-        settings: settings_view(&workspace, &settings, update_view(&settings, &config, &runtime)),
+        settings: settings_view(
+            &workspace,
+            &settings,
+            update_view(&settings, &config, &runtime),
+            live_browser.as_ref(),
+        ),
         providers: all_providers(),
         credential: credential_view(&settings, &config, &runtime),
         security: SecurityView {
             password_enabled: workspace.password_enabled,
         },
+        runtime_status,
     })
 }
 
@@ -509,21 +543,22 @@ fn paths_view(paths: &Paths) -> Vec<PathView> {
         .collect()
 }
 
-fn runtime_status(settings: &Settings, runtime: &RuntimePaths) -> RuntimeStatus {
-    if let (Some(config), Some(generation)) = (
+fn stored_runtime_status(runtime: &RuntimePaths) -> Option<RuntimeStatus> {
+    let (Some(config), Some(generation)) = (
         runtime.standalone_config_dir.as_deref(),
         runtime.standalone_generation.as_deref(),
-    ) {
-        let status_path = Path::new(config)
-            .join("generations")
-            .join(generation)
-            .join(crate::standalone::control::STATUS_FILE);
-        if let Ok(text) = std::fs::read_to_string(&status_path)
-            && let Ok(status) = serde_json::from_str::<RuntimeStatus>(&text)
-        {
-            return status;
-        }
-    }
+    ) else {
+        return None;
+    };
+    let status_path = Path::new(config)
+        .join("generations")
+        .join(generation)
+        .join(crate::standalone::control::STATUS_FILE);
+    let text = std::fs::read_to_string(&status_path).ok()?;
+    serde_json::from_str::<RuntimeStatus>(&text).ok()
+}
+
+fn fallback_runtime_status(settings: &Settings, runtime: &RuntimePaths) -> RuntimeStatus {
     RuntimeStatus {
         generation: runtime.standalone_generation.clone().unwrap_or_default(),
         ports: settings.ports.clone(),
@@ -535,10 +570,20 @@ fn runtime_status(settings: &Settings, runtime: &RuntimePaths) -> RuntimeStatus 
         login_startup: settings.login_startup,
         update_version: None,
         last_scan_checked_at: None,
-        browser: crate::standalone::control::BrowserCheck {
+        browser: BrowserCheck {
             display: crate::config::services::server_display(),
             ..Default::default()
         },
+    }
+}
+
+fn runtime_status_snapshot(settings: &Settings, runtime: &RuntimePaths) -> (RuntimeStatus, Option<BrowserCheck>) {
+    match stored_runtime_status(runtime) {
+        Some(status) => {
+            let live_browser = Some(status.browser.clone());
+            (status, live_browser)
+        }
+        None => (fallback_runtime_status(settings, runtime), None),
     }
 }
 
@@ -585,7 +630,13 @@ pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<
     let settings = load_settings(&config)?;
     let runtime = laravel::config().section::<RuntimePaths>().clone();
     let paths = resolved_paths(&settings, &runtime);
-    let view = settings_view(&workspace, &settings, update_view(&settings, &config, &runtime));
+    let (runtime_status, live_browser) = runtime_status_snapshot(&settings, &runtime);
+    let view = settings_view(
+        &workspace,
+        &settings,
+        update_view(&settings, &config, &runtime),
+        live_browser.as_ref(),
+    );
     let onboarding_step = workspace.onboarding_step;
     let paths = if crate::config::services::server_mode() {
         Vec::new()
@@ -597,7 +648,7 @@ pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<
         "admin/Settings",
         inertia::props! {
             settings => view,
-            runtimeStatus => runtime_status(&settings, &runtime),
+            runtimeStatus => runtime_status,
             paths => paths,
             providers => all_providers(),
             credential => credential_view(&settings, &config, &runtime),

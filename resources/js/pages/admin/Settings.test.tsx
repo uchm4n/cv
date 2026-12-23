@@ -115,6 +115,7 @@ const runtimeStatus: RuntimeStatusView = {
     busy: false,
     scheduled_scans: true,
     login_startup: false,
+    browser: { running: true, state: 'ready', display: ':1' },
 };
 
 describe('server Settings surface', () => {
@@ -130,7 +131,7 @@ describe('server Settings surface', () => {
         expect(html).not.toContain('Reset preferences');
     });
 
-    it('shows truthful browser state, configured display, remote link and manual action', () => {
+    it('shows detection fallback as Detected without claiming live Running', () => {
         const html = renderToStaticMarkup(
             <BrowserPanel settings={settingsView()} serverMode remoteBrowserUrl="https://browser.example.com" />,
         );
@@ -138,7 +139,7 @@ describe('server Settings surface', () => {
         expect(html).toContain('Chrome');
         expect(html).toContain('Detected');
         expect(html).not.toContain('Running');
-        expect(html).toContain('Live browser health is checked separately');
+        expect(html).toContain('Status reflects the supervisor browser health check when available');
         expect(html).toContain('Display :1');
         expect(html).toContain('Open remote browser ↗');
         expect(html).toMatch(/href="https:\/\/browser\.example\.com"[^>]*target="_blank"/);
@@ -151,12 +152,79 @@ describe('server Settings surface', () => {
         expect(html).not.toContain('Configured executable');
     });
 
+    it('shows live Running only when RuntimeStatus.browser is running and ready', () => {
+        const html = renderToStaticMarkup(
+            <BrowserPanel
+                settings={settingsView()}
+                serverMode
+                remoteBrowserUrl="https://browser.example.com"
+                runtimeStatus={{ ...runtimeStatus, browser: { running: true, state: 'ready', display: ':1' } }}
+            />,
+        );
+
+        expect(html).toContain('Running');
+        expect(html).not.toContain('Detected');
+        expect(html).toContain('Display :1');
+        expect(html).toContain('Open remote browser ↗');
+        expect(html).not.toContain('secret-chrome-canary');
+        expect(html).not.toContain('/secret/');
+    });
+
+    it('shows unavailable live health even when static detection looked ready', () => {
+        const html = renderToStaticMarkup(
+            <BrowserPanel
+                settings={settingsView({ browser: { state: 'ready', display: ':1' } })}
+                serverMode
+                runtimeStatus={{ ...runtimeStatus, browser: { running: false, state: 'unavailable', display: ':1' } }}
+            />,
+        );
+
+        expect(html).toContain('Unavailable');
+        expect(html).toContain('not running or could not be verified');
+        expect(html).not.toContain('Running');
+        expect(html).not.toContain('Detected');
+        expect(html).toContain('Display :1');
+    });
+
+    it('shows missing Chrome from live health without overstating detection', () => {
+        const html = renderToStaticMarkup(
+            <BrowserPanel
+                settings={settingsView({ browser: { state: 'ready', display: ':1' } })}
+                serverMode
+                runtimeStatus={{ ...runtimeStatus, browser: { running: false, state: 'missing', display: ':1' } }}
+            />,
+        );
+
+        expect(html).toContain('Chrome missing');
+        expect(html).toContain('was not found on the server');
+        expect(html).not.toContain('Running');
+        expect(html).not.toContain('Detected');
+    });
+
+    it('never shows Running or a stale display when live health is unavailable without a display', () => {
+        const html = renderToStaticMarkup(
+            <BrowserPanel
+                settings={settingsView({ browser: { state: 'unavailable', display: ':1' } })}
+                serverMode
+                runtimeStatus={{ ...runtimeStatus, browser: { running: false, state: 'unavailable', display: null } }}
+            />,
+        );
+
+        expect(html).toContain('Unavailable');
+        expect(html).toContain('No server display is configured');
+        expect(html).not.toContain('Display :1');
+        expect(html).not.toContain('Running');
+        expect(html).not.toContain('Detected');
+        expect(html).not.toContain('Open remote browser');
+    });
+
     it('hides display and remote link without contradicting absent-display copy', () => {
         const html = renderToStaticMarkup(
             <BrowserPanel
                 settings={settingsView({
                     browser: { state: 'unavailable', display: null },
                 })}
+                runtimeStatus={{ ...runtimeStatus, browser: { running: false, state: 'unavailable', display: null } }}
                 serverMode
                 remoteBrowserUrl={null}
             />,
@@ -176,11 +244,13 @@ describe('server Settings surface', () => {
                 settings={settingsView({
                     browser: { state: 'ready', display: ':1' },
                 })}
+                runtimeStatus={{ ...runtimeStatus, browser: { running: true, state: 'ready', display: ':1' } }}
                 serverMode
                 remoteBrowserUrl={null}
             />,
         );
 
+        expect(html).toContain('Running');
         expect(html).toContain('Display :1');
         expect(html).toContain('Only the local display is configured');
         expect(html).not.toContain('No server display is configured');
@@ -341,5 +411,31 @@ describe('server onboarding browser step', () => {
         expect(html).toContain('No Chrome or Chromium was detected, and no server display is configured');
         expect(html).not.toContain('Chrome is installed on the server');
         expect(html).not.toContain('Chrome is configured for the server display');
+    });
+
+    it('uses live browser health in onboarding copy', () => {
+        const running = renderToStaticMarkup(
+            <BrowserStepIntro
+                browserDetected
+                serverMode
+                remoteBrowserUrl="https://browser.example.com"
+                browserHealth={{ running: true, state: 'ready', display: ':1' }}
+            />,
+        );
+        expect(running).toContain('Chrome is running on the server display');
+        expect(running).not.toContain('Chrome is configured for the server display for scanning');
+
+        const unavailable = renderToStaticMarkup(
+            <BrowserStepIntro
+                browserDetected
+                serverMode
+                remoteBrowserUrl={null}
+                browserHealth={{ running: false, state: 'unavailable', display: ':1' }}
+            />,
+        );
+        expect(unavailable).toContain('not running or could not be verified');
+        expect(unavailable).toContain('Test browser');
+        expect(unavailable).not.toContain('Chrome is running');
+        expect(unavailable).not.toContain('Chrome is configured for the server display for scanning');
     });
 });
