@@ -1880,6 +1880,7 @@ dependencies = [
  "auto-launch",
  "base64 0.22.1",
  "chromiumoxide",
+ "console",
  "directories",
  "ego-tree",
  "futures",

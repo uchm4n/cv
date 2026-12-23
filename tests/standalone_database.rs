@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use app::models::LocalWorkspace;
 use app::standalone::StandaloneError;
 use app::standalone::child::{CHILD_CONFIG_ENV, CHILD_MARKER_ENV, ChildConfig, GENERATION_ENV};
 use app::standalone::database;
+use app::standalone::server;
 use app::standalone::settings::ensure_installation;
 use app::standalone::{Paths, Roots, Settings};
 
@@ -721,6 +723,240 @@ fn fresh_file_bootstrap_migrates_a_staging_database_without_touching_live() {
     );
     assert_eq!(owner_id(&staging_paths.database), 1, "fresh bootstrap owner");
     assert_eq!(std::fs::read(&paths.database).expect("live bytes after"), live_before);
+}
+
+fn run_app_scope<T>(
+    paths: &Paths,
+    child: &ChildConfig,
+    action: impl AsyncFnOnce() -> laravel::Result<T>,
+) -> laravel::Result<T> {
+    let mut env = child.overrides.clone();
+    env.extend([
+        ("APP_ENV".to_owned(), "production".to_owned()),
+        ("APP_DEBUG".to_owned(), "false".to_owned()),
+        ("DB_CONNECTION".to_owned(), "sqlite".to_owned()),
+        (
+            "DATABASE_URL".to_owned(),
+            database::url(&paths.database, false).expect("database url"),
+        ),
+        ("APP_BASE_PATH".to_owned(), child.runtime.to_string_lossy().into_owned()),
+        ("SESSION_DRIVER".to_owned(), "database".to_owned()),
+        ("CACHE_STORE".to_owned(), "database".to_owned()),
+        ("QUEUE_CONNECTION".to_owned(), "database".to_owned()),
+        ("WORKFLOW_STORE".to_owned(), "database".to_owned()),
+        ("BROADCAST_CONNECTION".to_owned(), "discard".to_owned()),
+        ("BCRYPT_ROUNDS".to_owned(), "4".to_owned()),
+        ("LOG_CHANNEL".to_owned(), "stderr".to_owned()),
+        ("OTEL_SDK_DISABLED".to_owned(), "true".to_owned()),
+        ("INERTIA_SSR".to_owned(), "false".to_owned()),
+    ]);
+    let app = app::configure().replace_env(env.into_iter().collect()).create();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    runtime.block_on(app.scope(action))
+}
+
+#[test]
+fn server_password_rotates_epoch_clears_remember_and_sessions_atomically() {
+    let (_dir, paths, child) = fixture();
+    database::initialize(&paths, &child).expect("first boot");
+
+    let old_password = "old-server-password-12345";
+    let new_password = "new-server-password-12345";
+    let blocked_password = "blocked-server-password-12345";
+    let seeded = run_app_scope(&paths, &child, async || -> laravel::Result<()> {
+        LocalWorkspace::set_server_password(&laravel::hash::Password::from(old_password)).await?;
+        let user_id: u64 = laravel::db::query!("SELECT user_id FROM local_workspaces WHERE id = 1")
+            .scalar()
+            .await?
+            .unwrap_or_default();
+        let now = laravel::now();
+        laravel::db::query!(
+            "UPDATE users SET remember_token = 'remember-token-seed', updated_at = {now} WHERE id = {user_id}"
+        )
+        .update()
+        .await?;
+        laravel::db::query!(
+            "INSERT INTO sessions (id, user_id, ip_address, user_agent, payload, last_activity) VALUES ('old-session', {user_id}, '127.0.0.1', 'test', '{{\"local_session_epoch\":1}}', '2026-12-23 00:00:00')"
+        )
+        .insert()
+        .await?;
+        Ok(())
+    });
+    seeded.expect("seed old password and session");
+
+    let conn = open_db(&paths.database);
+    let user_id: i64 = conn
+        .query_row("SELECT user_id FROM local_workspaces WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .expect("workspace owner");
+    let old_hash: String = conn
+        .query_row(
+            "SELECT password FROM users WHERE id = ?1",
+            rusqlite::params![user_id],
+            |row| row.get(0),
+        )
+        .expect("old hash");
+    let old_epoch: i64 = conn
+        .query_row("SELECT session_epoch FROM local_workspaces WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .expect("old epoch");
+    drop(conn);
+
+    let changed = run_app_scope(&paths, &child, async || -> laravel::Result<()> {
+        LocalWorkspace::set_server_password(&laravel::hash::Password::from(new_password)).await?;
+        let owner = app::models::User::find_or_fail(user_id as u64).await?;
+        assert!(laravel::hash::check(new_password, &owner.password).await);
+        assert!(!laravel::hash::check(old_password, &owner.password).await);
+        assert!(owner.remember_token.is_none(), "remember state cleared");
+        Ok(())
+    });
+    changed.expect("password reset succeeds");
+
+    let conn = open_db(&paths.database);
+    let new_hash: String = conn
+        .query_row(
+            "SELECT password FROM users WHERE id = ?1",
+            rusqlite::params![user_id],
+            |row| row.get(0),
+        )
+        .expect("new hash");
+    assert_ne!(new_hash, old_hash);
+    let (password_enabled, session_epoch): (i64, i64) = conn
+        .query_row(
+            "SELECT password_enabled, session_epoch FROM local_workspaces WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("workspace state");
+    assert_eq!(password_enabled, 1);
+    assert_eq!(session_epoch, old_epoch + 1);
+    let remaining_sessions: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE user_id = ?1",
+            rusqlite::params![user_id],
+            |row| row.get(0),
+        )
+        .expect("remaining sessions");
+    assert_eq!(remaining_sessions, 0);
+
+    // A failed transaction must roll back user, remember state, epoch and
+    // sessions together (the session delete aborts last).
+    conn.execute(
+        "INSERT INTO sessions (id, user_id, ip_address, user_agent, payload, last_activity) VALUES ('old-session-2', ?1, '127.0.0.1', 'test', '{}', '2026-12-23 00:00:00')",
+        rusqlite::params![user_id],
+    )
+    .expect("insert session");
+    conn.execute(
+        "UPDATE users SET remember_token = 'remember-token-again' WHERE id = ?1",
+        rusqlite::params![user_id],
+    )
+    .expect("remember token");
+    conn.execute(
+        "CREATE TRIGGER reject_session_delete BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'forced failure'); END",
+        [],
+    )
+    .expect("trigger");
+    drop(conn);
+
+    let failed = run_app_scope(&paths, &child, async || {
+        LocalWorkspace::set_server_password(&laravel::hash::Password::from(blocked_password)).await
+    });
+    assert!(failed.is_err(), "failed transaction returns an error");
+
+    let conn = open_db(&paths.database);
+    let hash_after: String = conn
+        .query_row(
+            "SELECT password FROM users WHERE id = ?1",
+            rusqlite::params![user_id],
+            |row| row.get(0),
+        )
+        .expect("hash after failed reset");
+    assert_eq!(hash_after, new_hash, "old password survives failed reset");
+    let (enabled_after, epoch_after): (i64, i64) = conn
+        .query_row(
+            "SELECT password_enabled, session_epoch FROM local_workspaces WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("workspace after failed reset");
+    assert_eq!(enabled_after, 1);
+    assert_eq!(epoch_after, session_epoch);
+    let remember_after: Option<String> = conn
+        .query_row(
+            "SELECT remember_token FROM users WHERE id = ?1",
+            rusqlite::params![user_id],
+            |row| row.get(0),
+        )
+        .expect("remember after failed reset");
+    assert_eq!(remember_after.as_deref(), Some("remember-token-again"));
+    let sessions_after: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE user_id = ?1",
+            rusqlite::params![user_id],
+            |row| row.get(0),
+        )
+        .expect("sessions after failed reset");
+    assert_eq!(sessions_after, 1);
+}
+
+#[test]
+fn server_require_owner_verifies_marker_and_singleton_owner_read_only() -> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, paths, child) = fixture();
+    database::initialize(&paths, &child)?;
+    let installation_id = app::standalone::settings::installation_id(&paths.config)?;
+    run_app_scope(&paths, &child, async || {
+        LocalWorkspace::set_server_password(&laravel::hash::Password::from("owner-password-12345")).await
+    })
+    .expect("set owner password");
+
+    let marker_path = paths.config.join("server-owner.json");
+    assert!(
+        server::require_owner(&paths, &installation_id).is_err(),
+        "marker required"
+    );
+    let valid = serde_json::json!({ "version": 1, "installation_id": installation_id });
+    std::fs::write(&marker_path, valid.to_string())?;
+    assert!(server::require_owner(&paths, &installation_id).is_ok());
+
+    let invalid_markers = [
+        serde_json::json!({ "version": 2, "installation_id": installation_id }),
+        serde_json::json!({ "version": 1, "installation_id": "other-installation" }),
+        serde_json::json!({ "version": 1, "installation_id": installation_id, "extra": true }),
+    ];
+    for bad in invalid_markers {
+        std::fs::write(&marker_path, bad.to_string())?;
+        assert!(server::require_owner(&paths, &installation_id).is_err());
+    }
+    std::fs::write(&marker_path, valid.to_string())?;
+
+    let conn = open_db(&paths.database);
+    conn.execute("UPDATE local_workspaces SET password_enabled = 0", [])?;
+    assert!(server::require_owner(&paths, &installation_id).is_err());
+    conn.execute("UPDATE local_workspaces SET password_enabled = 1", [])?;
+    conn.execute("UPDATE users SET role = 'user'", [])?;
+    assert!(server::require_owner(&paths, &installation_id).is_err());
+    conn.execute("UPDATE users SET role = 'admin'", [])?;
+    assert!(server::require_owner(&paths, &installation_id).is_ok());
+    conn.execute("PRAGMA foreign_keys = OFF", [])?;
+    conn.execute("INSERT INTO local_workspaces (id, user_id, password_enabled, session_epoch, onboarding_step, created_at, updated_at) VALUES (2, 2, 1, 0, 'welcome', '2026-12-23 00:00:00', '2026-12-23 00:00:00')", [])?;
+    assert!(server::require_owner(&paths, &installation_id).is_err());
+    conn.execute("DELETE FROM local_workspaces WHERE id = 2", [])?;
+    conn.execute("PRAGMA foreign_keys = ON", [])?;
+    assert!(server::require_owner(&paths, &installation_id).is_ok());
+    conn.execute("DELETE FROM users", [])?;
+    assert!(server::require_owner(&paths, &installation_id).is_err());
+    drop(conn);
+
+    let secrets_path = paths.config.join("secrets.json");
+    std::fs::remove_file(&secrets_path)?;
+    assert!(server::require_owner(&paths, &installation_id).is_err());
+    assert!(!secrets_path.exists(), "missing established key is never regenerated");
+    Ok(())
 }
 
 #[test]

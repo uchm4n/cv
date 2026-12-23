@@ -1,10 +1,246 @@
 use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read as _};
+use std::path::Path;
+use std::time::Duration;
 
+use rusqlite::OpenFlags;
+use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
-use super::StandaloneError;
+use super::{Paths, StandaloneError, settings};
 
 const USAGE: &str = "usage: cv [--login-startup | --server [--set-password]]";
+
+pub(super) const ENROLLING_FILE: &str = "server-enrolling.json";
+pub(super) const OWNER_FILE: &str = "server-owner.json";
+const SERVER_MARKER_VERSION: u32 = 1;
+const MAX_MARKER_BYTES: u64 = 4096;
+
+/// Server-mode password policy: 15 Unicode characters minimum, bcrypt's
+/// 72-byte ceiling, no NUL/newline, and no leading/trailing whitespace or
+/// NUL that framework input normalization would silently change.
+pub fn valid_password(value: &str) -> bool {
+    value.chars().count() >= 15
+        && value.len() <= 72
+        && !value.contains(['\0', '\n', '\r'])
+        && value.trim_matches(|c: char| c.is_whitespace() || c == '\0') == value
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EnrollingIntent {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OwnerMarker {
+    pub version: u32,
+    pub installation_id: String,
+}
+
+fn valid_identifier(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+}
+
+pub(super) fn server_root_marked(config: &Path) -> bool {
+    fs::symlink_metadata(config.join(OWNER_FILE)).is_ok() || fs::symlink_metadata(config.join(ENROLLING_FILE)).is_ok()
+}
+
+fn read_private_json<T: serde::de::DeserializeOwned>(config: &Path, name: &str) -> Result<Option<T>, StandaloneError> {
+    let path = config.join(name);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StandaloneError::Io(error)),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > MAX_MARKER_BYTES {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(&path)
+        .map_err(StandaloneError::Io)?
+        .take(MAX_MARKER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(StandaloneError::Io)?;
+    if bytes.len() as u64 > MAX_MARKER_BYTES {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| StandaloneError::InvalidServerConfig)
+}
+
+pub(super) fn read_enrolling(config: &Path) -> Result<Option<EnrollingIntent>, StandaloneError> {
+    let Some(intent) = read_private_json::<EnrollingIntent>(config, ENROLLING_FILE)? else {
+        return Ok(None);
+    };
+    if intent.version != SERVER_MARKER_VERSION
+        || intent
+            .installation_id
+            .as_deref()
+            .is_some_and(|id| !valid_identifier(id))
+    {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    Ok(Some(intent))
+}
+
+pub(super) fn write_enrolling(config: &Path, installation_id: Option<&str>) -> Result<(), StandaloneError> {
+    if installation_id.is_some_and(|id| !valid_identifier(id)) {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    let intent = EnrollingIntent {
+        version: SERVER_MARKER_VERSION,
+        installation_id: installation_id.map(str::to_owned),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&intent).map_err(|_| StandaloneError::InvalidServerConfig)?;
+    bytes.push(b'\n');
+    settings::write_private_atomic(&config.join(ENROLLING_FILE), &bytes).map_err(StandaloneError::Io)
+}
+
+pub(super) fn remove_enrolling(config: &Path) -> Result<(), StandaloneError> {
+    match fs::remove_file(config.join(ENROLLING_FILE)) {
+        Ok(()) => {
+            #[cfg(unix)]
+            if let Ok(dir) = fs::File::open(config) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(StandaloneError::Io(error)),
+    }
+}
+
+pub(super) fn read_owner(config: &Path) -> Result<Option<OwnerMarker>, StandaloneError> {
+    let Some(marker) = read_private_json::<OwnerMarker>(config, OWNER_FILE)? else {
+        return Ok(None);
+    };
+    if marker.version != SERVER_MARKER_VERSION || !valid_identifier(&marker.installation_id) {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    Ok(Some(marker))
+}
+
+pub(super) fn write_owner(config: &Path, installation_id: &str) -> Result<(), StandaloneError> {
+    if !valid_identifier(installation_id) {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    let marker = OwnerMarker {
+        version: SERVER_MARKER_VERSION,
+        installation_id: installation_id.to_owned(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&marker).map_err(|_| StandaloneError::InvalidServerConfig)?;
+    bytes.push(b'\n');
+    settings::write_private_atomic(&config.join(OWNER_FILE), &bytes).map_err(StandaloneError::Io)
+}
+
+fn map_installation_error(error: io::Error) -> StandaloneError {
+    match error.kind() {
+        io::ErrorKind::NotFound => StandaloneError::MissingSecrets,
+        io::ErrorKind::InvalidData => StandaloneError::InvalidSettings(Box::new(error)),
+        _ => StandaloneError::Io(error),
+    }
+}
+
+fn valid_stored_hash(hash: &str) -> bool {
+    hash.len() == 60 && ["$2y$", "$2b$", "$2a$"].iter().any(|prefix| hash.starts_with(prefix))
+}
+
+/// Read-only serving gate: the owner marker, installation identity and
+/// secrets must agree, and the database must contain exactly the
+/// singleton workspace whose admin credential is enabled and usable.
+/// Nothing is created, migrated or regenerated here.
+pub fn require_owner(paths: &Paths, installation_id: &str) -> Result<(), StandaloneError> {
+    if !valid_identifier(installation_id) {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    let marker = read_owner(&paths.config)?.ok_or(StandaloneError::InvalidServerConfig)?;
+    if marker.installation_id != installation_id {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    let state = settings::installation_state(&paths.config).map_err(map_installation_error)?;
+    if state != settings::InstallationState::Ready {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    let installed_id = settings::installation_id(&paths.config).map_err(map_installation_error)?;
+    if installed_id != installation_id {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    settings::InstallationSecrets::load(&paths.config).map_err(map_installation_error)?;
+
+    let metadata = match fs::symlink_metadata(&paths.database) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(StandaloneError::DatabaseMissing);
+        }
+        Err(error) => return Err(StandaloneError::Io(error)),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(StandaloneError::InvalidDatabase);
+    }
+    let connection = rusqlite::Connection::open_with_flags(
+        &paths.database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| StandaloneError::InvalidDatabase)?;
+    connection
+        .busy_timeout(Duration::from_millis(5000))
+        .map_err(|_| StandaloneError::InvalidDatabase)?;
+
+    let integrity: String = connection
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|_| StandaloneError::InvalidDatabase)?;
+    if integrity != "ok" {
+        return Err(StandaloneError::InvalidDatabase);
+    }
+    {
+        let mut statement = connection
+            .prepare("PRAGMA foreign_key_check")
+            .map_err(|_| StandaloneError::InvalidDatabase)?;
+        let mut rows = statement.query([]).map_err(|_| StandaloneError::InvalidDatabase)?;
+        if rows.next().map_err(|_| StandaloneError::InvalidDatabase)?.is_some() {
+            return Err(StandaloneError::InvalidDatabase);
+        }
+    }
+
+    let workspaces: i64 = connection
+        .query_row("SELECT COUNT(*) FROM local_workspaces", [], |row| row.get(0))
+        .map_err(|_| StandaloneError::InvalidDatabase)?;
+    if workspaces != 1 {
+        return Err(StandaloneError::InvalidDatabase);
+    }
+    let (user_id, password_enabled): (i64, i64) = connection
+        .query_row(
+            "SELECT user_id, password_enabled FROM local_workspaces WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| StandaloneError::InvalidDatabase)?;
+    if password_enabled != 1 || user_id <= 0 {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    let owner: Option<(String, String)> = {
+        use rusqlite::OptionalExtension as _;
+        connection
+            .query_row("SELECT role, password FROM users WHERE id = ?1", [user_id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+            .map_err(|_| StandaloneError::InvalidDatabase)?
+    };
+    let Some((role, hash)) = owner else {
+        return Err(StandaloneError::InvalidServerConfig);
+    };
+    if role != "admin" || !valid_stored_hash(&hash) {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    Ok(())
+}
 
 /// Validated external launcher invocation. Marked child and updater
 /// entry points are dispatched before this parser ever runs.
@@ -191,6 +427,23 @@ mod tests {
             use std::os::windows::ffi::OsStringExt as _;
             OsString::from_wide(&[0xd800])
         }
+    }
+
+    #[test]
+    fn server_password_boundaries() {
+        assert!(!valid_password(&"x".repeat(14)));
+        assert!(valid_password(&"x".repeat(15)));
+        assert!(valid_password(&"é".repeat(36)));
+        assert!(!valid_password(&"é".repeat(37)));
+        assert!(!valid_password(" trailing space "));
+        assert!(!valid_password(" leading"));
+        assert!(!valid_password("trailing "));
+        assert!(!valid_password("has\0nul"));
+        assert!(!valid_password("line\nbreak"));
+        assert!(!valid_password("line\rbreak"));
+        assert!(valid_password("correct horse battery staple"));
+        assert!(!valid_password(""));
+        assert!(!valid_password(&"x".repeat(73)));
     }
 
     #[test]

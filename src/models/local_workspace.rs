@@ -1,11 +1,13 @@
 use laravel::Enum;
 use laravel::broadcast;
 use laravel::db;
-use laravel::model::model;
+use laravel::hash::Password;
+use laravel::model::{model, update};
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::models::User;
 use crate::services::realtime;
 
 /// Session key carrying the workspace epoch a session was authenticated
@@ -145,41 +147,77 @@ impl LocalWorkspace {
         except_session: Option<&str>,
     ) -> laravel::Result<i64> {
         let user_id = self.user_id;
-        let now = laravel::now();
         db::transaction(async move |_| {
-            if let Some(enabled) = password_enabled {
-                db::query!(
-                    "UPDATE local_workspaces SET password_enabled = {enabled}, session_epoch = session_epoch + 1, updated_at = {now} WHERE id = 1"
-                )
-                .update()
-                .await?;
-            } else {
-                db::query!(
-                    "UPDATE local_workspaces SET session_epoch = session_epoch + 1, updated_at = {now} WHERE id = 1"
-                )
-                .update()
-                .await?;
-            }
-            match except_session {
-                Some(current) => {
-                    db::query!(
-                        "DELETE FROM sessions WHERE user_id = {user_id} AND id != {current}"
-                    )
-                    .delete()
-                    .await?;
-                }
-                None => {
-                    db::query!("DELETE FROM sessions WHERE user_id = {user_id}")
-                        .delete()
-                        .await?;
-                }
-            }
-            let epoch: Option<i64> = db::query!("SELECT session_epoch FROM local_workspaces WHERE id = 1")
-                .scalar()
-                .await?;
-            Ok(epoch.unwrap_or_default())
+            Self::rotate_epoch_in_transaction(user_id, password_enabled, except_session).await
         })
         .await
+    }
+
+    async fn rotate_epoch_in_transaction(
+        user_id: u64,
+        password_enabled: Option<bool>,
+        except_session: Option<&str>,
+    ) -> laravel::Result<i64> {
+        let now = laravel::now();
+        if let Some(enabled) = password_enabled {
+            db::query!(
+                "UPDATE local_workspaces SET password_enabled = {enabled}, session_epoch = session_epoch + 1, updated_at = {now} WHERE id = 1"
+            )
+            .update()
+            .await?;
+        } else {
+            db::query!(
+                "UPDATE local_workspaces SET session_epoch = session_epoch + 1, updated_at = {now} WHERE id = 1"
+            )
+            .update()
+            .await?;
+        }
+        match except_session {
+            Some(current) => {
+                db::query!("DELETE FROM sessions WHERE user_id = {user_id} AND id != {current}")
+                    .delete()
+                    .await?;
+            }
+            None => {
+                db::query!("DELETE FROM sessions WHERE user_id = {user_id}")
+                    .delete()
+                    .await?;
+            }
+        }
+        let epoch: Option<i64> = db::query!("SELECT session_epoch FROM local_workspaces WHERE id = 1")
+            .scalar()
+            .await?;
+        Ok(epoch.unwrap_or_default())
+    }
+
+    /// Offline server enrollment/reset: replace the singleton admin's
+    /// password, clear remember state, enable protection, bump the epoch
+    /// and delete every owner session in one transaction. The password is
+    /// hashed before the transaction so a slow bcrypt never holds locks.
+    pub async fn set_server_password(password: &Password) -> laravel::Result<()> {
+        let workspace = Self::owner().await?;
+        let user_id = workspace.user_id;
+        let hash = laravel::hash::make(password).await?;
+        db::transaction(async move |_| {
+            let workspaces: Option<i64> = db::query!("SELECT COUNT(*) FROM local_workspaces").scalar().await?;
+            if workspaces != Some(1) {
+                return Err(laravel::Error::msg("Local workspace is invalid"));
+            }
+            let mut owner = User::find_or_fail(user_id).await?;
+            if !owner.is_admin() {
+                return Err(laravel::Error::msg("Local workspace owner is invalid"));
+            }
+            update!(owner {
+                password: hash,
+                remember_token: None,
+            })
+            .await?;
+            Self::rotate_epoch_in_transaction(user_id, Some(true), None).await?;
+            Ok(())
+        })
+        .await?;
+        Self::purge_tickets();
+        Ok(())
     }
 
     /// Whether a session stamped with `stamp` still belongs to the

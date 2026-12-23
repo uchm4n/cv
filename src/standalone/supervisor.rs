@@ -471,8 +471,14 @@ impl Supervisor {
         opener: Box<dyn BrowserOpener>,
         opts: SupervisorOpts,
     ) -> Result<Self, StandaloneError> {
+        if opts.server.is_none() && server::server_root_marked(&roots.config) {
+            return Err(StandaloneError::InvalidServerConfig);
+        }
         settings::ensure_private_dir(&roots.config).map_err(StandaloneError::Io)?;
         let lock = acquire_account_lock(&roots.config)?;
+        if opts.server.is_none() && server::server_root_marked(&roots.config) {
+            return Err(StandaloneError::InvalidServerConfig);
+        }
         guard_update_handoff(&roots)?;
         if std::env::var_os(super::update_install::UPDATE_ATTEMPT_ENV).is_some() {
             let loaded = load_settings(&roots.config)?;
@@ -2678,6 +2684,711 @@ fn probe_install_write_access(executable: &Path, target: super::updates::Target,
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub fn set_server_password(roots: Roots) -> Result<(), StandaloneError> {
+    set_server_password_inner(roots)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_server_password(roots: Roots) -> Result<(), StandaloneError> {
+    let _ = roots;
+    #[cfg(unix)]
+    let _ = set_server_password_inner as fn(Roots) -> Result<(), StandaloneError>;
+    Err(StandaloneError::InvalidServerConfig)
+}
+
+#[cfg(unix)]
+struct SignalTermios(std::cell::UnsafeCell<std::mem::MaybeUninit<libc::termios>>);
+
+#[cfg(unix)]
+unsafe impl Sync for SignalTermios {}
+
+#[cfg(unix)]
+static SIGNAL_TERMIOS: SignalTermios = SignalTermios(std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()));
+
+#[cfg(unix)]
+static SIGNAL_TERMIOS_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn restore_echo_and_exit(signal: libc::c_int) {
+    use std::sync::atomic::Ordering;
+    if SIGNAL_TERMIOS_ARMED.swap(false, Ordering::SeqCst) {
+        let ptr = SIGNAL_TERMIOS.0.get().cast::<libc::termios>();
+        // SAFETY: the termios value is written before the flag is armed.
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, ptr);
+        }
+    }
+    // SAFETY: _exit is async-signal-safe.
+    unsafe {
+        libc::_exit(128 + signal);
+    }
+}
+
+#[cfg(unix)]
+struct TermiosRestore {
+    fd: libc::c_int,
+    original: libc::termios,
+    previous_int: libc::sighandler_t,
+    previous_term: libc::sighandler_t,
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl TermiosRestore {
+    fn disable_echo() -> Result<Self, StandaloneError> {
+        use std::sync::atomic::Ordering;
+        let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut original) } != 0 {
+            return Err(StandaloneError::Io(io::Error::last_os_error()));
+        }
+        unsafe {
+            (*SIGNAL_TERMIOS.0.get()) = std::mem::MaybeUninit::new(original);
+        }
+        SIGNAL_TERMIOS_ARMED.store(true, Ordering::SeqCst);
+        let handler = restore_echo_and_exit as extern "C" fn(libc::c_int) as usize as libc::sighandler_t;
+        let previous_int = unsafe { libc::signal(libc::SIGINT, handler) };
+        let previous_term = unsafe { libc::signal(libc::SIGTERM, handler) };
+        if previous_int == libc::SIG_ERR || previous_term == libc::SIG_ERR {
+            let error = io::Error::last_os_error();
+            SIGNAL_TERMIOS_ARMED.store(false, Ordering::SeqCst);
+            unsafe {
+                libc::signal(libc::SIGINT, previous_int);
+                libc::signal(libc::SIGTERM, previous_term);
+            }
+            return Err(StandaloneError::Io(error));
+        }
+        let mut noecho = original;
+        noecho.c_lflag &= !(libc::ECHO | libc::ECHONL);
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &noecho) } != 0 {
+            let error = io::Error::last_os_error();
+            SIGNAL_TERMIOS_ARMED.store(false, Ordering::SeqCst);
+            unsafe {
+                libc::signal(libc::SIGINT, previous_int);
+                libc::signal(libc::SIGTERM, previous_term);
+            }
+            return Err(StandaloneError::Io(error));
+        }
+        Ok(Self {
+            fd: libc::STDIN_FILENO,
+            original,
+            previous_int,
+            previous_term,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TermiosRestore {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        SIGNAL_TERMIOS_ARMED.store(false, Ordering::SeqCst);
+        unsafe {
+            libc::signal(libc::SIGINT, self.previous_int);
+            libc::signal(libc::SIGTERM, self.previous_term);
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_password_terminal() -> Result<(), StandaloneError> {
+    use std::io::IsTerminal as _;
+    if !std::io::stdin().is_terminal() || !console::Term::stderr().is_term() {
+        return Err(StandaloneError::BootFailed);
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn ensure_password_terminal() -> Result<(), StandaloneError> {
+    Err(StandaloneError::InvalidServerConfig)
+}
+
+#[cfg(target_os = "linux")]
+fn prompt_server_password() -> Result<laravel::hash::Password, StandaloneError> {
+    let term = console::Term::stderr();
+    if !term.is_term() {
+        return Err(StandaloneError::BootFailed);
+    }
+    let restore = TermiosRestore::disable_echo()?;
+    let result = (|| -> Result<laravel::hash::Password, StandaloneError> {
+        term.write_str("Server owner password: ").map_err(StandaloneError::Io)?;
+        term.flush().map_err(StandaloneError::Io)?;
+        let first = term.read_secure_line().map_err(StandaloneError::Io)?;
+        term.write_str("Confirm server owner password: ")
+            .map_err(StandaloneError::Io)?;
+        term.flush().map_err(StandaloneError::Io)?;
+        let second = term.read_secure_line().map_err(StandaloneError::Io)?;
+        if first != second || !server::valid_password(&first) {
+            return Err(StandaloneError::BootFailed);
+        }
+        Ok(laravel::hash::Password::from(first))
+    })();
+    drop(restore);
+    result
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn prompt_server_password() -> Result<laravel::hash::Password, StandaloneError> {
+    Err(StandaloneError::InvalidServerConfig)
+}
+
+#[cfg(unix)]
+fn optional_settings(config: &Path) -> Result<Option<Settings>, StandaloneError> {
+    match Settings::load(config) {
+        Ok(settings) => Ok(Some(settings)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(StandaloneError::InvalidSettings(Box::new(error))),
+    }
+}
+
+#[cfg(unix)]
+fn refuse_unresolved_maintenance(
+    config: &Path,
+    paths: &Paths,
+    settings: Option<&Settings>,
+) -> Result<(), StandaloneError> {
+    if super::restore::journal_present(config)
+        || std::fs::symlink_metadata(config.join(storage::JOURNAL)).is_ok()
+        || settings.is_some_and(|settings| settings.pending_storage.is_some())
+        || database::recovery_pending(paths)?
+    {
+        return Err(StandaloneError::BootFailed);
+    }
+    let updates_path = config.join(super::updates::UPDATES_FILE);
+    if std::fs::symlink_metadata(&updates_path).is_ok() {
+        let text = std::fs::read_to_string(&updates_path).map_err(StandaloneError::Io)?;
+        let state: super::updates::UpdateState =
+            serde_json::from_str(&text).map_err(|_| StandaloneError::BootFailed)?;
+        if matches!(state.phase, super::updates::Phase::Installing { .. }) || state.cleanup.is_some() {
+            return Err(StandaloneError::BootFailed);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_empty_or_missing_dir(dir: &Path) -> Result<(), StandaloneError> {
+    match std::fs::symlink_metadata(dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(StandaloneError::Io(error)),
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => Err(StandaloneError::BootFailed),
+        Ok(_) => {
+            if std::fs::read_dir(dir).map_err(StandaloneError::Io)?.next().is_some() {
+                return Err(StandaloneError::BootFailed);
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(unix)]
+fn ensure_new_entries(config: &Path, paths: &Paths) -> Result<(), StandaloneError> {
+    for entry in std::fs::read_dir(config).map_err(StandaloneError::Io)? {
+        let entry = entry.map_err(StandaloneError::Io)?;
+        if entry.file_name() != "supervisor.lock" {
+            return Err(StandaloneError::BootFailed);
+        }
+    }
+    ensure_empty_or_missing_dir(&paths.data)
+}
+
+#[cfg(unix)]
+fn ensure_init_generations(dir: &Path) -> Result<(), StandaloneError> {
+    let metadata = std::fs::symlink_metadata(dir).map_err(StandaloneError::Io)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(StandaloneError::BootFailed);
+    }
+    for entry in std::fs::read_dir(dir).map_err(StandaloneError::Io)? {
+        let entry = entry.map_err(StandaloneError::Io)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let allowed = if let Some(staging) = name.strip_prefix(".staging-") {
+            staging.starts_with("init-") && super::control::valid_generation_id(staging)
+        } else {
+            name.starts_with("init-") && super::control::valid_generation_id(&name)
+        };
+        if !allowed {
+            return Err(StandaloneError::BootFailed);
+        }
+        let metadata = std::fs::symlink_metadata(entry.path()).map_err(StandaloneError::Io)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(StandaloneError::BootFailed);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_retry_entries(config: &Path, paths: &Paths) -> Result<(), StandaloneError> {
+    let allowed = [
+        "supervisor.lock",
+        settings::SETTINGS_FILE,
+        "settings.lock",
+        settings::SECRETS_FILE,
+        settings::MARKER_FILE,
+        server::ENROLLING_FILE,
+    ];
+    for entry in std::fs::read_dir(config).map_err(StandaloneError::Io)? {
+        let entry = entry.map_err(StandaloneError::Io)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if allowed.contains(&name.as_str()) {
+            continue;
+        }
+        if name == super::control::GENERATIONS_DIR {
+            ensure_init_generations(&entry.path())?;
+            continue;
+        }
+        return Err(StandaloneError::BootFailed);
+    }
+
+    let data = &paths.data;
+    let metadata = match std::fs::symlink_metadata(data) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(StandaloneError::Io(error)),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(StandaloneError::BootFailed);
+    }
+    for entry in std::fs::read_dir(data).map_err(StandaloneError::Io)? {
+        let entry = entry.map_err(StandaloneError::Io)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path).map_err(StandaloneError::Io)?;
+        match name.as_str() {
+            "runtime" => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(StandaloneError::BootFailed);
+                }
+            }
+            "database.sqlite" | "database.sqlite-wal" | "database.sqlite-shm" | "database.sqlite-journal" => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(StandaloneError::BootFailed);
+                }
+            }
+            "backups" => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(StandaloneError::BootFailed);
+                }
+                for backup in std::fs::read_dir(&path).map_err(StandaloneError::Io)? {
+                    let backup = backup.map_err(StandaloneError::Io)?;
+                    if backup.file_name() != database::RECOVERY_FILE {
+                        return Err(StandaloneError::BootFailed);
+                    }
+                    let metadata = std::fs::symlink_metadata(backup.path()).map_err(StandaloneError::Io)?;
+                    if metadata.file_type().is_symlink() || !metadata.is_file() {
+                        return Err(StandaloneError::BootFailed);
+                    }
+                }
+            }
+            _ => return Err(StandaloneError::BootFailed),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_empty_bootstrap_database(paths: &Paths) -> Result<(), StandaloneError> {
+    use rusqlite::OpenFlags;
+    let database_path = &paths.database;
+    let metadata = match std::fs::symlink_metadata(database_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(StandaloneError::Io(error)),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(StandaloneError::InvalidDatabase);
+    }
+    let connection = rusqlite::Connection::open_with_flags(
+        database_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| StandaloneError::InvalidDatabase)?;
+    connection
+        .busy_timeout(Duration::from_millis(5000))
+        .map_err(|_| StandaloneError::InvalidDatabase)?;
+    let integrity: String = connection
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|_| StandaloneError::InvalidDatabase)?;
+    if integrity != "ok" {
+        return Err(StandaloneError::InvalidDatabase);
+    }
+    let mut statement = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .map_err(|_| StandaloneError::InvalidDatabase)?;
+    let tables: Vec<String> = statement
+        .query_map([], |row| row.get(0))
+        .map_err(|_| StandaloneError::InvalidDatabase)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StandaloneError::InvalidDatabase)?;
+    drop(statement);
+    for table in tables {
+        match table.as_str() {
+            "migrations" => {}
+            "users" => {
+                let count: i64 = connection
+                    .query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
+                    .map_err(|_| StandaloneError::InvalidDatabase)?;
+                if count > 1 {
+                    return Err(StandaloneError::InvalidDatabase);
+                }
+                if count == 1 {
+                    let role: String = connection
+                        .query_row("SELECT role FROM users LIMIT 1", [], |row| row.get(0))
+                        .map_err(|_| StandaloneError::InvalidDatabase)?;
+                    if role != "admin" {
+                        return Err(StandaloneError::InvalidDatabase);
+                    }
+                }
+            }
+            "local_workspaces" => {
+                let count: i64 = connection
+                    .query_row("SELECT COUNT(*) FROM local_workspaces", [], |row| row.get(0))
+                    .map_err(|_| StandaloneError::InvalidDatabase)?;
+                if count > 1 {
+                    return Err(StandaloneError::InvalidDatabase);
+                }
+                if count == 1 {
+                    let id: Option<i64> = connection
+                        .query_row("SELECT id FROM local_workspaces LIMIT 1", [], |row| row.get(0))
+                        .ok();
+                    if id != Some(1) {
+                        return Err(StandaloneError::InvalidDatabase);
+                    }
+                }
+            }
+            // The knowledge catalog seed is part of the migration itself,
+            // not user application content. Only migration-owned rows count
+            // as empty.
+            "knowledge_topics" => {
+                let extra: i64 = connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM knowledge_topics WHERE seed_key IS NULL",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| StandaloneError::InvalidDatabase)?;
+                if extra != 0 {
+                    return Err(StandaloneError::InvalidDatabase);
+                }
+            }
+            "knowledge_topic_aliases" => {
+                let extra: i64 = connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM knowledge_topic_aliases a LEFT JOIN knowledge_topics t ON t.id = a.topic_id \
+                         WHERE t.id IS NULL OR t.seed_key IS NULL",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| StandaloneError::InvalidDatabase)?;
+                if extra != 0 {
+                    return Err(StandaloneError::InvalidDatabase);
+                }
+            }
+            "knowledge_topic_relations" => {
+                let extra: i64 = connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM knowledge_topic_relations r \
+                         LEFT JOIN knowledge_topics p ON p.id = r.parent_id \
+                         LEFT JOIN knowledge_topics c ON c.id = r.child_id \
+                         WHERE p.id IS NULL OR c.id IS NULL OR p.seed_key IS NULL OR c.seed_key IS NULL",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| StandaloneError::InvalidDatabase)?;
+                if extra != 0 {
+                    return Err(StandaloneError::InvalidDatabase);
+                }
+            }
+            "knowledge_resources" => {
+                let extra: i64 = connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM knowledge_resources r LEFT JOIN knowledge_topics t ON t.id = r.topic_id \
+                         WHERE t.id IS NULL OR t.seed_key IS NULL",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| StandaloneError::InvalidDatabase)?;
+                if extra != 0 {
+                    return Err(StandaloneError::InvalidDatabase);
+                }
+            }
+            "knowledge_categories" => {
+                let extra: i64 = connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM knowledge_categories WHERE source_label IS NULL",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| StandaloneError::InvalidDatabase)?;
+                if extra != 0 {
+                    return Err(StandaloneError::InvalidDatabase);
+                }
+            }
+            "knowledge_catalog_state" => {
+                let count: i64 = connection
+                    .query_row("SELECT COUNT(*) FROM knowledge_catalog_state", [], |row| row.get(0))
+                    .map_err(|_| StandaloneError::InvalidDatabase)?;
+                if count > 1 {
+                    return Err(StandaloneError::InvalidDatabase);
+                }
+            }
+            _ => {
+                let quoted = table.replace('"', "\"\"");
+                let count: i64 = connection
+                    .query_row(&format!("SELECT COUNT(*) FROM \"{quoted}\""), [], |row| row.get(0))
+                    .map_err(|_| StandaloneError::InvalidDatabase)?;
+                if count != 0 {
+                    return Err(StandaloneError::InvalidDatabase);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_new_preflight(roots: &Roots) -> Result<(), StandaloneError> {
+    let paths = Paths::resolve(roots, &Settings::default()).map_err(StandaloneError::Io)?;
+    let state = settings::installation_state(&paths.config).map_err(map_installation_error)?;
+    if state != settings::InstallationState::New {
+        return Err(StandaloneError::BootFailed);
+    }
+    refuse_unresolved_maintenance(&roots.config, &paths, None)?;
+    ensure_new_entries(&paths.config, &paths)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_retry_preflight(roots: &Roots, intent: &server::EnrollingIntent) -> Result<(), StandaloneError> {
+    let config = &roots.config;
+    let state = settings::installation_state(config).map_err(map_installation_error)?;
+    let settings = match (state, optional_settings(config)?) {
+        (settings::InstallationState::New, None) => Settings::default(),
+        (settings::InstallationState::New, Some(_)) => return Err(StandaloneError::BootFailed),
+        (_, Some(settings)) => settings,
+        (_, None) => return Err(StandaloneError::MissingSecrets),
+    };
+    if settings.paths != settings::PathOverrides::default() || settings.pending_storage.is_some() {
+        return Err(StandaloneError::BootFailed);
+    }
+    let paths = Paths::resolve(roots, &settings).map_err(StandaloneError::Io)?;
+    let defaults = Paths::resolve(roots, &Settings::default()).map_err(StandaloneError::Io)?;
+    if paths != defaults {
+        return Err(StandaloneError::BootFailed);
+    }
+    refuse_unresolved_maintenance(config, &paths, Some(&settings))?;
+    ensure_retry_entries(config, &paths)?;
+    let marker_id = match settings::installation_id(config) {
+        Ok(id) => Some(id),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(map_installation_error(error)),
+    };
+    if state == settings::InstallationState::New && intent.installation_id.is_some() {
+        return Err(StandaloneError::BootFailed);
+    }
+    if let Some(expected) = intent.installation_id.as_deref()
+        && marker_id.as_deref() != Some(expected)
+    {
+        return Err(StandaloneError::BootFailed);
+    }
+    if marker_id.is_some() && std::fs::symlink_metadata(config.join(settings::SECRETS_FILE)).is_err() {
+        return Err(StandaloneError::MissingSecrets);
+    }
+    verify_empty_bootstrap_database(&paths)
+}
+
+#[cfg(unix)]
+fn validate_reset_preflight(roots: &Roots, marker: &server::OwnerMarker) -> Result<(), StandaloneError> {
+    let config = &roots.config;
+    let state = settings::installation_state(config).map_err(map_installation_error)?;
+    if state != settings::InstallationState::Ready {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    let settings = optional_settings(config)?.ok_or(StandaloneError::MissingSecrets)?;
+    let paths = Paths::resolve(roots, &settings).map_err(StandaloneError::Io)?;
+    let installed_id = settings::installation_id(config).map_err(map_installation_error)?;
+    if installed_id != marker.installation_id {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    settings::InstallationSecrets::load(config).map_err(map_installation_error)?;
+    refuse_unresolved_maintenance(config, &paths, Some(&settings))?;
+    server::require_owner(&paths, &marker.installation_id)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn purge_server_tickets(config: &Path) -> Result<(), StandaloneError> {
+    let generations = config.join(super::control::GENERATIONS_DIR);
+    if let Ok(entries) = std::fs::read_dir(&generations) {
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !super::control::valid_generation_id(&name) {
+                continue;
+            }
+            super::handoff::revoke_all_at(config, &name)?;
+            let handoff = entry.path().join(super::handoff::HANDOFF_DIR);
+            if let Ok(files) = std::fs::read_dir(&handoff) {
+                for file in files.filter_map(Result::ok) {
+                    let path = file.path();
+                    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+    super::handoff::purge_all_handoff_html(config);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn bootstrap_and_set_password(
+    roots: &Roots,
+    paths: Paths,
+    marker: &settings::InstallationMarker,
+    secrets: &InstallationSecrets,
+    password: laravel::hash::Password,
+) -> Result<(), StandaloneError> {
+    let generation = format!("init-{}", random_hex(16)?);
+    verify_previous_generation_exited(&roots.config, &generation, Duration::from_secs(10))?;
+    let generation_dir = finalize_generation(&roots.config, &generation)?;
+    let (liveness, handles) = new_liveness(&generation_dir)?;
+    child::set_liveness(Some(liveness));
+    let pid_records: PidRecords = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    child::set_register_hook(Some(std::rc::Rc::new({
+        let records = pid_records.clone();
+        let dir = generation_dir.clone();
+        let generation_id = generation.clone();
+        move |child: &Child, command: &str| {
+            records.lock().expect("pid records lock").push(PidRecord {
+                role: command.to_string(),
+                pid: child.id(),
+                started: process_started(child.id()),
+            });
+            let snapshot = records.lock().expect("pid records lock").clone();
+            write_pid_records(&dir, &generation_id, &snapshot)
+        }
+    })));
+    struct OfflineChildGuard {
+        _handles: LivenessHandles,
+    }
+    impl Drop for OfflineChildGuard {
+        fn drop(&mut self) {
+            child::set_liveness(None);
+            child::set_register_hook(None);
+        }
+    }
+    let guard = OfflineChildGuard { _handles: handles };
+    let runtime = assets::prepare(&paths.data).map_err(StandaloneError::Io)?;
+    let executable = std::env::current_exe().map_err(StandaloneError::Io)?;
+    let settings = load_settings(&roots.config)?;
+    let paths = Paths::resolve(roots, &settings).map_err(StandaloneError::Io)?;
+    let base_child = ChildConfig {
+        executable,
+        runtime,
+        config_file: generation_dir.join("child.json"),
+        overrides: base_overrides(
+            secrets,
+            &paths,
+            &paths.data.join("apply"),
+            &marker.installation_id,
+            &settings,
+        ),
+    };
+    database::initialize(&paths, &base_child)?;
+    drop(guard);
+
+    let (marker, _secrets) = settings::ensure_installation(&paths.config).map_err(map_installation_error)?;
+    let app_child = base_child
+        .clone()
+        .with_database_url(database::url(&paths.database, false)?);
+    let app = update_app(&app_child);
+    let runtime = update_runtime().ok_or(StandaloneError::BootFailed)?;
+    runtime
+        .block_on(app.scope(async move || crate::models::LocalWorkspace::set_server_password(&password).await))
+        .map_err(|_| StandaloneError::MigrationFailed)?;
+    purge_server_tickets(&paths.config)?;
+    server::write_owner(&paths.config, &marker.installation_id)?;
+    server::remove_enrolling(&paths.config)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn enroll_after_prompt(
+    roots: &Roots,
+    intent: Option<server::EnrollingIntent>,
+    password: laravel::hash::Password,
+) -> Result<(), StandaloneError> {
+    let config = &roots.config;
+    if intent.is_none() {
+        server::write_enrolling(config, None)?;
+    }
+    let state = settings::installation_state(config).map_err(map_installation_error)?;
+    if state != settings::InstallationState::New
+        && std::fs::symlink_metadata(config.join(settings::MARKER_FILE)).is_ok()
+        && std::fs::symlink_metadata(config.join(settings::SECRETS_FILE)).is_err()
+    {
+        return Err(StandaloneError::MissingSecrets);
+    }
+    let (marker, secrets) = settings::ensure_installation(config).map_err(map_installation_error)?;
+    if let Some(expected) = intent.as_ref().and_then(|intent| intent.installation_id.as_deref())
+        && expected != marker.installation_id
+    {
+        return Err(StandaloneError::BootFailed);
+    }
+    server::write_enrolling(config, Some(&marker.installation_id))?;
+    let settings = load_settings(config)?;
+    let paths = Paths::resolve(roots, &settings).map_err(StandaloneError::Io)?;
+    bootstrap_and_set_password(roots, paths, &marker, &secrets, password)
+}
+
+#[cfg(unix)]
+fn reset_after_prompt(roots: &Roots, password: laravel::hash::Password) -> Result<(), StandaloneError> {
+    let (marker, secrets) = settings::ensure_installation(&roots.config).map_err(map_installation_error)?;
+    if marker.state != settings::InstallationState::Ready {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    let settings = load_settings(&roots.config)?;
+    let paths = Paths::resolve(roots, &settings).map_err(StandaloneError::Io)?;
+    bootstrap_and_set_password(roots, paths, &marker, &secrets, password)
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn set_server_password_inner(roots: Roots) -> Result<(), StandaloneError> {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return Err(StandaloneError::BootFailed);
+    }
+    ensure_password_terminal()?;
+    settings::ensure_private_dir(&roots.config).map_err(StandaloneError::Io)?;
+    let lock = acquire_account_lock(&roots.config)?;
+    let owner = server::read_owner(&roots.config)?;
+    let enrolling = server::read_enrolling(&roots.config)?;
+    match (owner, enrolling) {
+        (Some(_), Some(_)) => Err(StandaloneError::BootFailed),
+        (Some(marker), None) => {
+            validate_reset_preflight(&roots, &marker)?;
+            let password = prompt_server_password()?;
+            let result = reset_after_prompt(&roots, password);
+            drop(lock);
+            result
+        }
+        (None, Some(intent)) => {
+            validate_retry_preflight(&roots, &intent)?;
+            let password = prompt_server_password()?;
+            enroll_after_prompt(&roots, Some(intent), password)
+        }
+        (None, None) => {
+            validate_new_preflight(&roots)?;
+            let password = prompt_server_password()?;
+            enroll_after_prompt(&roots, None, password)
+        }
+    }
+}
+
 fn update_app(http_config: &ChildConfig) -> laravel::Application {
     let env = http_config.overrides.iter().cloned().collect();
     crate::configure()
@@ -4024,10 +4735,23 @@ pub fn run() -> ExitCode {
             return ExitCode::from(1);
         }
         Launch::SetPassword => {
-            // Task 2 owns offline enrollment; stay closed without
-            // starting the tray or requiring DNS configuration.
-            eprintln!("standalone server password setup is unavailable");
-            return ExitCode::from(1);
+            let roots = match Roots::discover() {
+                Ok(roots) => roots,
+                Err(_) => {
+                    eprintln!("standalone server password setup failed");
+                    return ExitCode::from(1);
+                }
+            };
+            return match set_server_password(roots) {
+                Ok(()) => {
+                    println!("Server owner password saved.");
+                    ExitCode::from(0)
+                }
+                Err(_) => {
+                    eprintln!("standalone server password setup failed");
+                    ExitCode::from(1)
+                }
+            };
         }
     };
     let roots = match Roots::discover() {
@@ -4058,7 +4782,13 @@ pub fn run() -> ExitCode {
                 }
             }
             Err(error) => {
-                eprintln!("standalone startup failed: {error}");
+                if server::server_root_marked(&roots.config) {
+                    eprintln!(
+                        "this account is enrolled for standalone server mode; use a separate account or config root"
+                    );
+                } else {
+                    eprintln!("standalone startup failed: {error}");
+                }
                 return ExitCode::from(1);
             }
         }

@@ -54,6 +54,12 @@ pub const EMBEDDED_MIGRATIONS: &[&str] = &[
 
 pub const RECOVERY_FILE: &str = "database-recovery.json";
 
+/// Whether an interrupted database upgrade/recovery record is present.
+/// Malformed records fail closed instead of looking absent.
+pub(super) fn recovery_pending(paths: &Paths) -> Result<bool, StandaloneError> {
+    Ok(read_recovery(paths)?.is_some_and(|recovery| recovery.state != "complete"))
+}
+
 pub fn embedded_migrations() -> &'static [&'static str] {
     EMBEDDED_MIGRATIONS
 }

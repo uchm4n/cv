@@ -305,6 +305,29 @@ fn server_invocations_fail_closed_without_launching() {
     }
 }
 
+#[cfg(not(windows))]
+#[test]
+fn server_markers_block_desktop_startup() {
+    for marker in ["server-owner.json", "server-enrolling.json"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let roots = home_roots(&home);
+        std::fs::create_dir_all(&roots.config).expect("config");
+        let path = roots.config.join(marker);
+        std::fs::write(&path, b"not valid json").expect("marker");
+        let (status, stderr) = launcher_status(&[], &home, &[]);
+        assert_eq!(status.code(), Some(1), "{marker} blocks desktop: {stderr}");
+        assert!(stderr.contains("standalone server mode"), "{marker}: {stderr}");
+        assert!(
+            !roots.config.join("supervisor.lock").exists(),
+            "{marker}: refused before lock/state"
+        );
+        assert_eq!(std::fs::read(&path).expect("preserved marker"), b"not valid json");
+        assert!(!roots.config.join("active-generation").exists());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn desktop_ignores_server_environment() {
@@ -748,6 +771,667 @@ fn readonly_cwd_with_hostile_env_and_bare_path_still_serves() {
         "supervisor exits cleanly; log:\n{}",
         supervisor_log(&fixture)
     );
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+mod pty_support {
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+    use std::os::unix::process::CommandExt as _;
+    use std::path::Path;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
+
+    pub struct PtyChild {
+        child: Child,
+        master: File,
+        slave: OwnedFd,
+        output: Vec<u8>,
+    }
+
+    impl PtyChild {
+        pub fn spawn(executable: &Path, args: &[&str], home: &Path, envs: &[(&str, &str)]) -> Self {
+            let mut master: libc::c_int = -1;
+            let mut slave: libc::c_int = -1;
+            let rc = unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, 0, "openpty failed: {}", io::Error::last_os_error());
+            unsafe {
+                let flags = libc::fcntl(master, libc::F_GETFL);
+                libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            let dup_stdio = |fd: RawFd| -> Stdio {
+                let copy = unsafe { libc::dup(fd) };
+                assert!(copy >= 0, "dup pty fd failed: {}", io::Error::last_os_error());
+                Stdio::from(unsafe { File::from_raw_fd(copy) })
+            };
+            let mut command = Command::new(executable);
+            command
+                .args(args)
+                .current_dir(home)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", home)
+                .env("XDG_CONFIG_HOME", home.join("xdg-config"))
+                .env("XDG_DATA_HOME", home.join("xdg-data"))
+                .env("XDG_CACHE_HOME", home.join("xdg-cache"))
+                .env("XDG_STATE_HOME", home.join("xdg-state"))
+                .env("TERM", "xterm")
+                .stdin(dup_stdio(slave))
+                .stdout(dup_stdio(slave))
+                .stderr(dup_stdio(slave));
+            for (key, value) in envs {
+                command.env(key, value);
+            }
+            let controlling = slave;
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::setsid() < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::ioctl(controlling, libc::TIOCSCTTY as _, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = command.spawn().expect("spawn pty child");
+            Self {
+                child,
+                master: unsafe { File::from_raw_fd(master) },
+                slave: unsafe { OwnedFd::from_raw_fd(slave) },
+                output: Vec::new(),
+            }
+        }
+
+        pub fn output(&self) -> String {
+            String::from_utf8_lossy(&self.output).into_owned()
+        }
+
+        fn read_available(&mut self) {
+            let fd = self.master.as_raw_fd();
+            loop {
+                let mut buffer = [0u8; 4096];
+                let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+                if read > 0 {
+                    self.output.extend_from_slice(&buffer[..read as usize]);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        pub fn wait_for_text(&mut self, needle: &str, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            loop {
+                self.read_available();
+                if self.output().contains(needle) {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    self.read_available();
+                    return self.output().contains(needle);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        pub fn write_bytes(&mut self, bytes: &[u8]) {
+            let fd = self.master.as_raw_fd();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut written = 0;
+            while written < bytes.len() {
+                let result = unsafe { libc::write(fd, bytes[written..].as_ptr().cast(), bytes.len() - written) };
+                if result > 0 {
+                    written += result as usize;
+                    continue;
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline {
+                    let mut poll = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    unsafe { libc::poll(&mut poll, 1, 50) };
+                    continue;
+                }
+                panic!("pty write failed: {error}");
+            }
+        }
+
+        pub fn wait_exit(&mut self, timeout: Duration) -> Option<ExitStatus> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                self.read_available();
+                match self.child.try_wait() {
+                    Ok(Some(status)) => {
+                        self.read_available();
+                        return Some(status);
+                    }
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                    _ => {
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                        return None;
+                    }
+                }
+            }
+        }
+
+        pub fn echo_enabled(&self) -> bool {
+            let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::tcgetattr(self.slave.as_raw_fd(), &mut termios) };
+            assert_eq!(rc, 0, "tcgetattr failed: {}", io::Error::last_os_error());
+            termios.c_lflag & libc::ECHO != 0
+        }
+    }
+
+    impl Drop for PtyChild {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod server_password_flow {
+    use super::pty_support::PtyChild;
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    const FIRST_PASSWORD: &str = "unique-test-password";
+    const SECOND_PASSWORD: &str = "new-unique-test-password";
+    const THIRD_PASSWORD: &str = "third-unique-test-password";
+    const PROMPT: &str = "Server owner password: ";
+    const CONFIRM: &str = "Confirm server owner password: ";
+
+    fn fresh_home() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home dir");
+        std::fs::create_dir_all(&home).expect("home dir");
+        (dir, home)
+    }
+
+    fn starter(home: &Path, envs: &[(&str, &str)]) -> PtyChild {
+        PtyChild::spawn(
+            Path::new(env!("CARGO_BIN_EXE_cv-rust")),
+            &["--server", "--set-password"],
+            home,
+            envs,
+        )
+    }
+
+    fn wait_prompt(process: &mut PtyChild, needle: &str) {
+        assert!(
+            process.wait_for_text(needle, Duration::from_secs(20)),
+            "prompt {needle:?} did not appear; output:\n{}",
+            process.output()
+        );
+    }
+
+    fn submit(process: &mut PtyChild, first: &str, second: &str) -> std::process::ExitStatus {
+        wait_prompt(process, PROMPT);
+        process.write_bytes(format!("{first}\n").as_bytes());
+        wait_prompt(process, CONFIRM);
+        process.write_bytes(format!("{second}\n").as_bytes());
+        process
+            .wait_exit(Duration::from_secs(40))
+            .expect("set-password invocation exits")
+    }
+
+    fn enroll(home: &Path, password: &str) -> (app::standalone::Paths, String) {
+        let mut process = starter(home, &[]);
+        let status = submit(&mut process, password, password);
+        assert!(
+            status.success(),
+            "enrollment failed (status {status:?}); output:\n{}",
+            process.output()
+        );
+        assert!(!process.output().contains(password), "password never echoed");
+        let roots = home_roots(home);
+        let settings = app::standalone::Settings::load(&roots.config).expect("settings");
+        let paths = app::standalone::Paths::resolve(&roots, &settings).expect("paths");
+        let installation_id = app::standalone::settings::installation_id(&paths.config).expect("installation id");
+        (paths, installation_id)
+    }
+
+    fn paths_for(home: &Path) -> (app::standalone::Roots, app::standalone::Paths) {
+        let roots = home_roots(home);
+        let settings = app::standalone::Settings::load(&roots.config).unwrap_or_default();
+        let paths = app::standalone::Paths::resolve(&roots, &settings).expect("paths");
+        (roots, paths)
+    }
+
+    fn connect(paths: &app::standalone::Paths) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(&paths.database).expect("open database");
+        conn.busy_timeout(Duration::from_secs(5)).expect("busy timeout");
+        conn
+    }
+
+    fn owner_state(paths: &app::standalone::Paths) -> (String, i64, i64, Option<String>) {
+        connect(paths)
+            .query_row(
+                "SELECT users.password, local_workspaces.session_epoch, local_workspaces.password_enabled, users.remember_token \
+                 FROM local_workspaces JOIN users ON users.id = local_workspaces.user_id WHERE local_workspaces.id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("owner state")
+    }
+
+    fn owner_sessions(paths: &app::standalone::Paths) -> i64 {
+        connect(paths)
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE user_id = (SELECT user_id FROM local_workspaces WHERE id = 1)",
+                [],
+                |row| row.get(0),
+            )
+            .expect("owner sessions")
+    }
+
+    fn insert_old_session(paths: &app::standalone::Paths) {
+        let (_, epoch, _, _) = owner_state(paths);
+        connect(paths)
+            .execute(
+                "INSERT INTO sessions (id, user_id, ip_address, user_agent, payload, last_activity) \
+                 VALUES ('old-owner-session', (SELECT user_id FROM local_workspaces WHERE id = 1), '127.0.0.1', 'test', ?1, '2026-12-23 00:00:00')",
+                rusqlite::params![format!("{{\"local_session_epoch\":{epoch}}}")],
+            )
+            .expect("insert old session");
+    }
+
+    fn password_matches(hash: &str, password: &str) -> bool {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(laravel::hash::check(password, hash))
+    }
+
+    fn search_tree(path: &Path, needle: &[u8]) -> bool {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(_) => return false,
+        };
+        if metadata.file_type().is_symlink() {
+            return false;
+        }
+        if metadata.is_dir() {
+            let Ok(entries) = std::fs::read_dir(path) else {
+                return false;
+            };
+            return entries
+                .filter_map(Result::ok)
+                .any(|entry| search_tree(&entry.path(), needle));
+        }
+        if !metadata.is_file() {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        bytes.windows(needle.len()).any(|window| window == needle)
+    }
+
+    fn partial_enrollment(home: &Path, intent: bool) -> (app::standalone::Roots, app::standalone::Paths, String) {
+        let roots = home_roots(home);
+        let paths = app::standalone::Paths::resolve(&roots, &app::standalone::Settings::default()).expect("paths");
+        let runtime = app::standalone::assets::prepare(&paths.data).expect("assets");
+        let (_, secrets) = app::standalone::settings::ensure_installation(&paths.config).expect("installation");
+        let installation_id = app::standalone::settings::installation_id(&paths.config).expect("installation id");
+        if intent {
+            std::fs::write(
+                paths.config.join("server-enrolling.json"),
+                serde_json::json!({ "version": 1, "installation_id": installation_id }).to_string(),
+            )
+            .expect("enrolling intent");
+        }
+        let child = app::standalone::ChildConfig {
+            executable: PathBuf::from(env!("CARGO_BIN_EXE_cv-rust")),
+            runtime,
+            config_file: paths.data.join("runtime/partial-child.json"),
+            overrides: vec![("APP_KEY".to_owned(), secrets.app_key)],
+        };
+        app::standalone::database::initialize(&paths, &child).expect("partial bootstrap");
+        (roots, paths, installation_id)
+    }
+
+    #[test]
+    fn server_enrollment_is_offline() {
+        let _guard = serial_guard();
+
+        // Fresh root, hostile server environment ignored, password never echoed or stored.
+        let (_dir, home) = fresh_home();
+        let hostile = [
+            ("CV_SERVER_URL", "http://invalid.example"),
+            ("CV_REMOTE_BROWSER_URL", "not a url"),
+            ("CV_SERVER_CREDENTIALS", "invalid"),
+        ];
+        let mut process = starter(&home, &hostile);
+        let status = submit(&mut process, FIRST_PASSWORD, FIRST_PASSWORD);
+        assert!(status.success(), "enrollment exits 0; output:\n{}", process.output());
+        assert!(!process.output().contains(FIRST_PASSWORD));
+        assert!(process.echo_enabled(), "echo restored after enrollment");
+        let (_roots, paths) = paths_for(&home);
+        let installation_id = app::standalone::settings::installation_id(&paths.config).expect("installation id");
+        let owner_marker: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.config.join("server-owner.json")).expect("owner marker"))
+                .expect("owner marker json");
+        assert_eq!(owner_marker["version"], 1);
+        assert_eq!(owner_marker["installation_id"], installation_id);
+        assert!(!paths.config.join("server-enrolling.json").exists());
+        assert!(app::standalone::server::require_owner(&paths, &installation_id).is_ok());
+        let (hash, epoch, enabled, remember) = owner_state(&paths);
+        assert_eq!((epoch, enabled), (1, 1));
+        assert!(remember.is_none());
+        assert!(password_matches(&hash, FIRST_PASSWORD));
+        assert_eq!(owner_sessions(&paths), 0);
+        assert!(
+            !paths.config.join("active-generation").exists(),
+            "no serving generation"
+        );
+        for entry in std::fs::read_dir(paths.config.join("generations")).expect("generations") {
+            let entry = entry.expect("generation entry");
+            assert!(!entry.path().join("status.json").exists(), "no serving status");
+        }
+        assert!(
+            !search_tree(&home, FIRST_PASSWORD.as_bytes()),
+            "password bytes not persisted"
+        );
+
+        // Mismatch, Ctrl+C and EOF leave a new root unenrolled and restore echo.
+        for (label, first, second, cancel) in [
+            ("mismatch", FIRST_PASSWORD, "different-test-password", false),
+            ("ctrl-c", "", "", true),
+            ("eof", "", "", false),
+        ] {
+            let (_dir, home) = fresh_home();
+            let mut process = starter(&home, &[]);
+            let status = if label == "eof" {
+                wait_prompt(&mut process, PROMPT);
+                process.write_bytes(&[0x04]);
+                process.wait_exit(Duration::from_secs(15)).expect("eof exits")
+            } else {
+                wait_prompt(&mut process, PROMPT);
+                if cancel {
+                    process.write_bytes(&[0x03]);
+                    process.wait_exit(Duration::from_secs(15)).expect("ctrl-c exits")
+                } else {
+                    process.write_bytes(format!("{first}\n").as_bytes());
+                    wait_prompt(&mut process, CONFIRM);
+                    process.write_bytes(format!("{second}\n").as_bytes());
+                    process.wait_exit(Duration::from_secs(15)).expect("mismatch exits")
+                }
+            };
+            assert!(!status.success(), "{label} must fail");
+            assert!(process.echo_enabled(), "{label} restores echo");
+            assert!(!process.output().contains(first), "{label} output has no password");
+            let (_, paths) = paths_for(&home);
+            assert!(!paths.config.join("server-owner.json").exists(), "{label} not enrolled");
+            assert!(
+                !paths.config.join("server-enrolling.json").exists(),
+                "{label} leaves no intent"
+            );
+            assert!(!paths.database.exists(), "{label} creates no database");
+        }
+
+        // Redirected stdin fails before touching account state.
+        let (_dir, home) = fresh_home();
+        let (status, stderr) = launcher_status(&["--server", "--set-password"], &home, &[]);
+        assert_eq!(status.code(), Some(1), "redirected stdin refused: {stderr}");
+        assert_eq!(std::fs::read_dir(&home).expect("home").count(), 0);
+
+        // Pre-existing desktop workspace is refused and preserved.
+        let (_dir, home) = fresh_home();
+        let (_roots, paths, _) = partial_enrollment(&home, false);
+        let original_settings = std::fs::read(paths.config.join("settings.json")).expect("settings bytes");
+        let original_marker = std::fs::read(paths.config.join("installation.json")).expect("installation bytes");
+        let mut process = starter(&home, &[]);
+        let status = process
+            .wait_exit(Duration::from_secs(20))
+            .expect("desktop-state refusal exits");
+        assert!(!status.success(), "pre-existing desktop state refused");
+        assert!(!paths.config.join("server-owner.json").exists());
+        assert!(!paths.config.join("server-enrolling.json").exists());
+        assert_eq!(
+            std::fs::read(paths.config.join("settings.json")).expect("settings"),
+            original_settings
+        );
+        assert_eq!(
+            std::fs::read(paths.config.join("installation.json")).expect("marker"),
+            original_marker
+        );
+
+        // Interrupted enrollment retry succeeds from the matching intent and empty bootstrap.
+        let (_dir, home) = fresh_home();
+        let (_roots, paths, installation_id) = partial_enrollment(&home, true);
+        let mut process = starter(&home, &[]);
+        let status = submit(&mut process, FIRST_PASSWORD, FIRST_PASSWORD);
+        assert!(
+            status.success(),
+            "interrupted retry succeeds; output:\n{}",
+            process.output()
+        );
+        assert!(!process.output().contains(FIRST_PASSWORD));
+        assert!(!paths.config.join("server-enrolling.json").exists());
+        assert_eq!(
+            app::standalone::settings::installation_id(&paths.config).expect("id"),
+            installation_id
+        );
+        assert!(app::standalone::server::require_owner(&paths, &installation_id).is_ok());
+
+        // A retry with application content is refused and all files are preserved.
+        let (_dir, home) = fresh_home();
+        let (_roots, paths, _) = partial_enrollment(&home, true);
+        connect(&paths)
+            .execute(
+                "INSERT INTO scan_sources (user_id, url, enabled, created_at, updated_at) VALUES ((SELECT user_id FROM local_workspaces WHERE id = 1), 'http://127.0.0.1:1/feed', 0, '2026-12-23 00:00:00', '2026-12-23 00:00:00')",
+                [],
+            )
+            .expect("application content");
+        let mut process = starter(&home, &[]);
+        let status = process
+            .wait_exit(Duration::from_secs(20))
+            .expect("non-empty retry exits");
+        assert!(!status.success(), "non-empty interrupted retry refused");
+        assert!(!paths.config.join("server-owner.json").exists());
+        assert!(paths.config.join("server-enrolling.json").exists(), "intent preserved");
+        let count: i64 = connect(&paths)
+            .query_row("SELECT COUNT(*) FROM scan_sources", [], |row| row.get(0))
+            .expect("contents preserved");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn server_reset_revokes_old_sessions() {
+        let _guard = serial_guard();
+        let (_dir, home) = fresh_home();
+        let (paths, installation_id) = enroll(&home, FIRST_PASSWORD);
+        let (roots, _) = paths_for(&home);
+        let (old_hash, old_epoch, _, _) = owner_state(&paths);
+        assert_eq!(old_epoch, 1);
+        insert_old_session(&paths);
+        assert_eq!(owner_sessions(&paths), 1);
+        {
+            let conn = connect(&paths);
+            conn.execute("UPDATE users SET remember_token = 'remember-me'", [])
+                .expect("remember token");
+        }
+        // Old handoff ticket material in the enrollment generation.
+        let generation = std::fs::read_dir(roots.config.join("generations"))
+            .expect("generations")
+            .filter_map(Result::ok)
+            .find(|entry| entry.path().is_dir())
+            .expect("enrollment generation")
+            .path();
+        let handoff = generation.join("handoff");
+        std::fs::create_dir_all(&handoff).expect("handoff");
+        std::fs::write(handoff.join("old-ticket.json"), b"{}").expect("old ticket");
+        std::fs::write(handoff.join("old-ticket.html"), b"ticket").expect("old html");
+
+        // Failed resets preserve the old credential and restore echo.
+        let try_failed_reset = |home: &Path, first: &str, second: &str| -> String {
+            let mut process = starter(home, &[]);
+            let status = submit(&mut process, first, second);
+            assert!(!status.success(), "failed reset must exit nonzero");
+            assert!(!process.output().contains(first));
+            assert!(!process.output().contains(second));
+            assert!(process.echo_enabled(), "echo restored after failed reset");
+            process.output()
+        };
+
+        let output = try_failed_reset(&home, SECOND_PASSWORD, THIRD_PASSWORD);
+        assert!(!output.contains(SECOND_PASSWORD));
+        assert_eq!(owner_state(&paths).0, old_hash, "mismatch preserves old password");
+
+        let mut process = starter(&home, &[]);
+        wait_prompt(&mut process, PROMPT);
+        process.write_bytes(&[0x03]);
+        let status = process.wait_exit(Duration::from_secs(15)).expect("ctrl-c reset exits");
+        assert!(!status.success());
+        assert!(process.echo_enabled(), "echo restored after ctrl-c reset");
+        assert_eq!(owner_state(&paths).0, old_hash);
+
+        let mut process = starter(&home, &[]);
+        wait_prompt(&mut process, PROMPT);
+        process.write_bytes(&[0x04]);
+        let status = process.wait_exit(Duration::from_secs(15)).expect("eof reset exits");
+        assert!(!status.success());
+        assert!(process.echo_enabled(), "echo restored after eof reset");
+        assert_eq!(owner_state(&paths).0, old_hash);
+
+        // Wrong marker is refused before touching the credential.
+        let marker_path = paths.config.join("server-owner.json");
+        let valid_marker = std::fs::read(&marker_path).expect("marker");
+        std::fs::write(
+            &marker_path,
+            serde_json::json!({ "version": 2, "installation_id": installation_id }).to_string(),
+        )
+        .expect("wrong marker");
+        let mut process = starter(&home, &[]);
+        let status = process.wait_exit(Duration::from_secs(15)).expect("wrong marker exits");
+        assert!(!status.success(), "wrong marker refused");
+        assert_eq!(owner_state(&paths).0, old_hash);
+        std::fs::write(&marker_path, &valid_marker).expect("restore marker");
+
+        // Invalid owner (non-admin) is refused.
+        connect(&paths)
+            .execute("UPDATE users SET role = 'user'", [])
+            .expect("demote owner");
+        let mut process = starter(&home, &[]);
+        let status = process.wait_exit(Duration::from_secs(15)).expect("invalid owner exits");
+        assert!(!status.success(), "invalid owner refused");
+        assert_eq!(owner_state(&paths).0, old_hash);
+        connect(&paths)
+            .execute("UPDATE users SET role = 'admin'", [])
+            .expect("restore owner");
+
+        // Missing established secrets are refused, never regenerated.
+        let secrets_path = paths.config.join("secrets.json");
+        let secrets = std::fs::read(&secrets_path).expect("secrets");
+        std::fs::remove_file(&secrets_path).expect("remove secrets");
+        let mut process = starter(&home, &[]);
+        let status = process
+            .wait_exit(Duration::from_secs(15))
+            .expect("missing secrets exits");
+        assert!(!status.success(), "missing secrets refused");
+        assert!(!secrets_path.exists(), "missing established key is never regenerated");
+        assert_eq!(owner_state(&paths).0, old_hash);
+        std::fs::write(&secrets_path, secrets).expect("restore secrets");
+
+        // Unresolved maintenance (restore journal) is refused.
+        let journal_path = paths.config.join("restore-journal.json");
+        std::fs::write(&journal_path, b"{}").expect("maintenance journal");
+        let mut process = starter(&home, &[]);
+        let status = process.wait_exit(Duration::from_secs(15)).expect("maintenance exits");
+        assert!(!status.success(), "unresolved maintenance refused");
+        assert_eq!(owner_state(&paths).0, old_hash);
+        std::fs::remove_file(&journal_path).expect("remove journal");
+
+        // Locked account is refused.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(roots.config.join("supervisor.lock"))
+            .expect("lock file");
+        lock.lock().expect("hold account lock");
+        let mut process = starter(&home, &[]);
+        let status = process
+            .wait_exit(Duration::from_secs(15))
+            .expect("locked account exits");
+        assert!(!status.success(), "locked account refused");
+        assert_eq!(owner_state(&paths).0, old_hash);
+        drop(lock);
+
+        // DB write failure rolls back and keeps the old password.
+        connect(&paths)
+            .execute(
+                "CREATE TRIGGER reject_owner_update BEFORE UPDATE ON users BEGIN SELECT RAISE(ABORT, 'forced failure'); END",
+                [],
+            )
+            .expect("failure trigger");
+        let output = try_failed_reset(&home, SECOND_PASSWORD, SECOND_PASSWORD);
+        assert!(!output.contains(SECOND_PASSWORD));
+        assert_eq!(owner_state(&paths).0, old_hash, "DB failure preserves old password");
+        connect(&paths)
+            .execute("DROP TRIGGER reject_owner_update", [])
+            .expect("drop trigger");
+
+        // Successful reset: epoch advances, sessions vanish, tickets purge, marker/identity survive.
+        let mut process = starter(&home, &[]);
+        let status = submit(&mut process, SECOND_PASSWORD, SECOND_PASSWORD);
+        assert!(status.success(), "reset exits 0; output:\n{}", process.output());
+        assert!(!process.output().contains(SECOND_PASSWORD));
+        assert!(!process.output().contains(FIRST_PASSWORD));
+        assert!(process.echo_enabled(), "echo restored after reset");
+        let (new_hash, new_epoch, enabled, remember) = owner_state(&paths);
+        assert_eq!(new_epoch, old_epoch + 1);
+        assert_eq!(enabled, 1);
+        assert!(remember.is_none());
+        assert_ne!(new_hash, old_hash);
+        assert!(password_matches(&new_hash, SECOND_PASSWORD));
+        assert!(!password_matches(&new_hash, FIRST_PASSWORD));
+        assert_eq!(owner_sessions(&paths), 0);
+        assert!(app::standalone::server::require_owner(&paths, &installation_id).is_ok());
+        assert_eq!(
+            app::standalone::settings::installation_id(&paths.config).expect("installation id"),
+            installation_id
+        );
+        let marker: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&marker_path).expect("marker")).expect("marker json");
+        assert_eq!(marker["version"], 1);
+        assert_eq!(marker["installation_id"], installation_id);
+        assert!(!handoff.exists() || std::fs::read_dir(&handoff).expect("handoff").next().is_none());
+        assert!(!paths.config.join("server-enrolling.json").exists());
+        assert!(
+            !paths.config.join("active-generation").exists(),
+            "no serving generation"
+        );
+        for entry in std::fs::read_dir(paths.config.join("generations")).expect("generations") {
+            let entry = entry.expect("generation entry");
+            assert!(!entry.path().join("status.json").exists(), "no serving status");
+        }
+        assert!(
+            !search_tree(&home, SECOND_PASSWORD.as_bytes()),
+            "reset password bytes not persisted"
+        );
+    }
 }
 
 #[cfg(unix)]
