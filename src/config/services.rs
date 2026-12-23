@@ -370,6 +370,9 @@ pub struct StandaloneBoot {
     /// Explicit `--server` mode; absent/false on desktop, exported children.
     #[env("STANDALONE_SERVER", default = false)]
     pub server: bool,
+    /// Canonical HTTPS origin validated once by the server launcher.
+    #[env("STANDALONE_SERVER_ORIGIN")]
+    pub server_origin: Option<String>,
     /// Validated optional remote-browser HTTPS origin for server mode.
     #[env("STANDALONE_REMOTE_BROWSER_URL")]
     pub remote_browser_url: Option<String>,

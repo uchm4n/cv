@@ -69,6 +69,9 @@ pub async fn local_admission(request: Request, next: Next) -> laravel::Result<Re
             .into_response()
             .with_header("cache-control", "no-store"));
     }
+    if server {
+        return Ok(next.run(request).await);
+    }
     Ok(closed(StatusCode::SERVICE_UNAVAILABLE))
 }
 

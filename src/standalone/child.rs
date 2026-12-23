@@ -283,6 +283,7 @@ impl ChildConfig {
         self.overrides.retain(|(name, _)| name != "SESSION_DOMAIN");
         self = self
             .with_env("STANDALONE_SERVER", "true")
+            .with_env("STANDALONE_SERVER_ORIGIN", &origin)
             .with_env("APP_URL", &origin)
             .with_env("APP_ENV", "production")
             .with_env("APP_DEBUG", "false")

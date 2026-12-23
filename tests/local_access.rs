@@ -133,7 +133,7 @@ async fn server_proof_before_admission_only(app: Application) -> laravel::Result
         .header("host", "evil.example")
         .await
         .assert_status(503)
-        .assert_header("cache-control", "no-store");
+        .assert_header("cache-control", "private, no-store");
     for (name, value) in [
         ("x-forwarded-host", "cv.example.com"),
         ("x-forwarded-proto", "https"),
@@ -146,30 +146,31 @@ async fn server_proof_before_admission_only(app: Application) -> laravel::Result
             .header(name, value)
             .await
             .assert_status(503)
-            .assert_header("cache-control", "no-store");
+            .assert_header("cache-control", "private, no-store");
     }
     app.get("/local/boot-proof")
         .with_ip([203, 0, 113, 7])
         .await
         .assert_status(503)
-        .assert_header("cache-control", "no-store");
+        .assert_header("cache-control", "private, no-store");
 
-    // The whole server web boundary stays closed before Plan 02.
+    // The server ingress stays closed before admission.
     for path in ["/", "/admin/login", "/up", "/api/version", "/local/launch"] {
         app.get(path)
             .await
             .assert_status(503)
-            .assert_header("cache-control", "no-store");
+            .assert_header("cache-control", "private, no-store");
     }
     app.post("/local/session")
         .json(json!({"ticket": "bogus"}))
         .await
         .assert_status(503)
-        .assert_header("cache-control", "no-store");
+        .assert_header("cache-control", "private, no-store");
     app.assert_database_count("sessions", 0).await;
 
-    // Proof is only valid before this generation is admitted; ordinary
-    // traffic remains closed with 503 after publication too.
+    // Proof is only valid before this generation is admitted; after
+    // publication the exact loopback proof is gone and ordinary traffic
+    // without the canonical Nginx ingress is rejected before sessions.
     std::fs::write(generation.join("active-attempt"), "1").unwrap();
     app.get("/local/boot-proof")
         .await
@@ -177,13 +178,13 @@ async fn server_proof_before_admission_only(app: Application) -> laravel::Result
         .assert_header("cache-control", "no-store");
     app.get("/admin/login")
         .await
-        .assert_status(503)
-        .assert_header("cache-control", "no-store");
+        .assert_status(400)
+        .assert_header("cache-control", "private, no-store");
     app.post("/local/session")
         .json(json!({"ticket": "bogus"}))
         .await
-        .assert_status(503)
-        .assert_header("cache-control", "no-store");
+        .assert_status(400)
+        .assert_header("cache-control", "private, no-store");
     app.assert_database_count("sessions", 0).await;
     Ok(())
 }
@@ -202,7 +203,7 @@ async fn server_proof_requires_active_boot_nonce(app: Application) -> laravel::R
     app.get("/admin/login")
         .await
         .assert_status(503)
-        .assert_header("cache-control", "no-store");
+        .assert_header("cache-control", "private, no-store");
     app.assert_database_count("sessions", 0).await;
     Ok(())
 }

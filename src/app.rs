@@ -18,6 +18,18 @@ pub fn configure() -> ApplicationBuilder {
     #[cfg(not(feature = "standalone"))]
     let builder = builder.with_schema(laravel::db::schema!("database/schema"));
 
+    // Server mode is production: never render debug/error internals even if
+    // an ambient development environment enabled debug output.
+    #[cfg(feature = "standalone")]
+    let builder = builder.with_config(|config, _| {
+        if config
+            .get::<crate::config::services::StandaloneBoot>()
+            .is_some_and(|boot| boot.server)
+        {
+            config.app.debug = false;
+        }
+    });
+
     let builder = builder
         .with_auth(|auth, _| {
             auth.session::<model::Users<User>>();
@@ -40,24 +52,27 @@ pub fn configure() -> ApplicationBuilder {
         })
         .with_middleware(|middleware, config| {
             #[cfg(feature = "standalone")]
-            if config.section::<crate::config::services::StandaloneBoot>().server {
-                middleware.trust_proxies(["127.0.0.1"]);
-                let host = url::Url::parse(&config.app.url)
-                    .ok()
-                    .and_then(|url| url.host_str().map(str::to_owned));
-                match host {
-                    Some(host) => {
-                        middleware.trust_hosts([host]);
-                    }
-                    None => {
-                        middleware.trust_hosts(Vec::<String>::new());
-                    }
-                }
-            } else {
-                middleware.trust_hosts(["127.0.0.1"]);
-            }
+            let server = config.section::<crate::config::services::StandaloneBoot>().server;
             #[cfg(feature = "standalone")]
-            middleware.append(crate::http::middleware::local_admission);
+            {
+                if server {
+                    middleware.trust_proxies(["127.0.0.1"]);
+                    match crate::http::middleware::ServerIngress::from_config(config) {
+                        Some(ingress) => {
+                            middleware.trust_hosts([ingress.host]);
+                        }
+                        None => {
+                            middleware.trust_hosts(Vec::<String>::new());
+                        }
+                    }
+                } else {
+                    middleware.trust_hosts(["127.0.0.1"]);
+                }
+                middleware.append(crate::http::middleware::local_admission);
+                if server {
+                    middleware.append(crate::http::middleware::server_admission);
+                }
+            }
             #[cfg(not(feature = "standalone"))]
             {
                 let _ = config;
@@ -75,12 +90,22 @@ pub fn configure() -> ApplicationBuilder {
             middleware.web(|web| {
                 web.append(inertia::middleware(HandleInertiaRequests));
                 #[cfg(feature = "standalone")]
-                web.append(crate::http::middleware::ensure_local_origin);
+                if server {
+                    web.append(crate::http::middleware::server_response);
+                } else {
+                    web.append(crate::http::middleware::ensure_local_origin);
+                }
                 #[cfg(feature = "standalone")]
                 web.append(crate::http::middleware::local_owner);
                 #[cfg(not(feature = "standalone"))]
                 web.append(example_middleware);
             });
+            #[cfg(feature = "standalone")]
+            if server {
+                middleware.api(|api| {
+                    api.append(crate::http::middleware::server_response);
+                });
+            }
         })
         .with_views(|views, config| {
             views.share("app_name", config.app.name.clone());
@@ -94,7 +119,13 @@ pub fn configure() -> ApplicationBuilder {
                 environment.add_function("date_range", date_range);
             });
         })
-        .with_errors(|errors, _| {
+        .with_errors(|errors, config| {
+            #[cfg(feature = "standalone")]
+            if config.section::<crate::config::services::StandaloneBoot>().server {
+                errors.respond(|response, _error, _request| crate::http::middleware::harden_error_response(response));
+            }
+            #[cfg(not(feature = "standalone"))]
+            let _ = config;
             errors.render(
                 |conflict: &crate::actions::knowledge_catalog::SpellingConflict, request, _| {
                     use laravel::http::{IntoResponse, Json, Redirect, StatusCode};
