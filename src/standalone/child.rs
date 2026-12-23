@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::StandaloneError;
 use super::ports::Ports;
+use super::server::ServerConfig;
 use super::settings;
 
 /// Environment marker only a supervisor-spawned child (or a framework
@@ -147,6 +148,7 @@ const PLATFORM_ENV: &[&str] = &[
     "TEMP",
     "TMP",
     "DISPLAY",
+    "XAUTHORITY",
     "WAYLAND_DISPLAY",
     "XDG_RUNTIME_DIR",
     "XDG_CONFIG_HOME",
@@ -263,6 +265,53 @@ impl ChildConfig {
         Ok(self)
     }
 
+    /// Persisted descendant locator payload (stdin-only keys stripped).
+    pub(crate) fn persisted_payload(&self) -> Result<Vec<u8>, StandaloneError> {
+        self.payload(false)
+    }
+
+    /// Apply server-mode overrides after [`Self::try_with_ports`] so the
+    /// canonical HTTPS origin, secure host-only cookie, production settings
+    /// and exact Reverb origin replace the loopback desktop values without
+    /// duplicating keys. Bind and publisher stay on loopback.
+    pub fn with_server(mut self, cfg: &ServerConfig, installation_id: &str) -> Self {
+        let origin = cfg.origin.origin().ascii_serialization();
+        let host = cfg.origin.host_str().unwrap_or_default().to_owned();
+        let suffix: String = installation_id.chars().take(16).collect();
+        let session_cookie = format!("__Host-cv_{suffix}");
+        self.overrides.retain(|(name, _)| name != "SESSION_DOMAIN");
+        self = self
+            .with_env("STANDALONE_SERVER", "true")
+            .with_env("APP_URL", &origin)
+            .with_env("APP_ENV", "production")
+            .with_env("APP_DEBUG", "false")
+            .with_env("SESSION_COOKIE", &session_cookie)
+            .with_env("SESSION_PATH", "/")
+            .with_env("SESSION_SECURE_COOKIE", "true")
+            .with_env("SESSION_HTTP_ONLY", "true")
+            .with_env("SESSION_SAME_SITE", "strict")
+            .with_env("SESSION_EXPIRE_ON_CLOSE", "true")
+            .with_env("SESSION_LIFETIME", "120")
+            .with_env("SESSION_DRIVER", "database")
+            .with_env("CACHE_STORE", "database")
+            .with_env("QUEUE_CONNECTION", "database")
+            .with_env("WORKFLOW_STORE", "database")
+            .with_env("BROADCAST_CONNECTION", "reverb")
+            .with_env("REVERB_SERVER_HOST", "127.0.0.1")
+            .with_env("REVERB_HOST", "127.0.0.1")
+            .with_env("REVERB_SCHEME", "http")
+            .with_env("REVERB_APP_ALLOWED_ORIGINS", &host);
+        match &cfg.remote_browser {
+            Some(url) => {
+                self = self.with_env("STANDALONE_REMOTE_BROWSER_URL", &url.origin().ascii_serialization());
+            }
+            None => self
+                .overrides
+                .retain(|(name, _)| name != "STANDALONE_REMOTE_BROWSER_URL"),
+        }
+        self
+    }
+
     pub(crate) fn with_env(mut self, key: &str, value: &str) -> Self {
         self.set_override(key, value);
         self
@@ -361,7 +410,7 @@ fn run_inner(
         config
     };
     let payload = config.payload(true)?;
-    let file_payload = config.payload(false)?;
+    let file_payload = config.persisted_payload()?;
     if let Some(parent) = config.config_file.parent() {
         settings::ensure_private_dir(parent)?;
     }
@@ -857,6 +906,31 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         worker.join().unwrap();
         assert_eq!(count(), 1);
+    }
+
+    #[test]
+    fn server_child_payload_keeps_server_env_and_strips_ai_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = crate::standalone::ServerConfig::parse("https://cv.example.com", None, None).expect("server");
+        let config = ChildConfig {
+            executable: PathBuf::from("/bin/true"),
+            runtime: dir.path().to_path_buf(),
+            config_file: dir.path().join("child.json"),
+            overrides: vec![
+                ("AI_API_KEY".to_string(), "secret-canary".to_string()),
+                ("SESSION_COOKIE".to_string(), "cv_local_old".to_string()),
+            ],
+        }
+        .try_with_ports(&Ports::default())
+        .expect("ports")
+        .with_server(&server, "0123456789abcdef")
+        .with_env("AI_API_KEY", "secret-canary");
+        let locator = String::from_utf8_lossy(&config.payload(false).expect("locator")).into_owned();
+        assert!(locator.contains("STANDALONE_SERVER"), "{locator}");
+        assert!(locator.contains("https://cv.example.com"), "{locator}");
+        assert!(locator.contains("__Host-cv_0123456789abcdef"), "{locator}");
+        assert!(!locator.contains("AI_API_KEY"), "{locator}");
+        assert!(!locator.contains("secret-canary"), "{locator}");
     }
 
     #[test]

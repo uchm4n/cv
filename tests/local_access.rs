@@ -10,6 +10,7 @@ use app::standalone::handoff::{Destination, issue_at};
 use laravel::db;
 use laravel::model::create;
 use laravel::testing::prelude::*;
+use sha2::{Digest as _, Sha256};
 
 const AUTHORITY: &str = "127.0.0.1:7000";
 const ORIGIN: &str = "http://127.0.0.1:7000";
@@ -55,6 +56,136 @@ fn supervised_app() -> Application {
         .with_env("STANDALONE_BOOT_NONCE", "test")
         .with_env("SESSION_DRIVER", "database")
         .create()
+}
+
+fn server_app() -> Application {
+    app::testing::configure()
+        .with_env("APP_URL", "https://cv.example.com")
+        .with_env("STANDALONE_SERVER", "true")
+        .with_env("STANDALONE_REMOTE_BROWSER_URL", "https://browser.example.com")
+        .with_env("STANDALONE_CONFIG_DIR", config_dir().to_string_lossy().into_owned())
+        .with_env("STANDALONE_GENERATION", GENERATION)
+        .with_env("STANDALONE_ATTEMPT", "1")
+        .with_env("STANDALONE_BOOT_NONCE", "server-test-nonce")
+        .with_env("SESSION_DRIVER", "database")
+        .create()
+}
+
+fn server_app_without_nonce() -> Application {
+    app::testing::configure()
+        .with_env("APP_URL", "https://cv.example.com")
+        .with_env("STANDALONE_SERVER", "true")
+        .with_env("STANDALONE_CONFIG_DIR", config_dir().to_string_lossy().into_owned())
+        .with_env("STANDALONE_GENERATION", GENERATION)
+        .with_env("STANDALONE_ATTEMPT", "1")
+        .with_env("SESSION_DRIVER", "database")
+        .create()
+}
+
+fn production_server_app() -> Application {
+    app::configure()
+        .replace_env(laravel::config::Env::from_iter([
+            ("APP_ENV", "production"),
+            ("APP_DEBUG", "false"),
+            ("APP_URL", "https://cv.example.com"),
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("STANDALONE_SERVER", "true"),
+            ("STANDALONE_ATTEMPT", "1"),
+            ("STANDALONE_BOOT_NONCE", "trust-host-nonce"),
+            ("SESSION_DRIVER", "database"),
+        ]))
+        .create()
+}
+
+#[laravel::test(app = production_server_app)]
+async fn server_app_trusts_only_configured_canonical_host(app: Application) -> laravel::Result<()> {
+    assert!(app::config::services::server_mode());
+    app.get("/local/boot-proof")
+        .header("host", "evil.example")
+        .await
+        .assert_status(400);
+    app.get("/local/boot-proof")
+        .header("host", "sub.cv.example.com")
+        .await
+        .assert_status(400);
+    app.get("/local/boot-proof").await.assert_ok();
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn server_proof_before_admission_only(app: Application) -> laravel::Result<()> {
+    let dir = app::config::services::local_config_dir().unwrap();
+    let generation = dir.join("generations").join(GENERATION);
+    std::fs::create_dir_all(&generation).unwrap();
+    std::fs::write(dir.join("active-generation"), GENERATION).unwrap();
+
+    let digest = Sha256::digest(b"server-test-nonce")
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    app.get("/local/boot-proof")
+        .await
+        .assert_ok()
+        .assert_header("cache-control", "no-store")
+        .assert_see(&digest);
+
+    app.get("/local/boot-proof")
+        .header("host", "evil.example")
+        .await
+        .assert_status(503);
+    for (name, value) in [
+        ("x-forwarded-host", "cv.example.com"),
+        ("x-forwarded-proto", "https"),
+        ("x-forwarded-for", "203.0.113.7"),
+        ("x-forwarded-port", "443"),
+        ("x-forwarded-prefix", "/"),
+        ("forwarded", "for=203.0.113.7"),
+    ] {
+        app.get("/local/boot-proof")
+            .header(name, value)
+            .await
+            .assert_status(503);
+    }
+    app.get("/local/boot-proof")
+        .with_ip([203, 0, 113, 7])
+        .await
+        .assert_status(503);
+
+    // The whole server web boundary stays closed before Plan 02.
+    for path in ["/", "/admin/login", "/up", "/api/version", "/local/launch"] {
+        let response = app.get(path).await;
+        assert_eq!(response.status(), 503, "{path}: {}", response.text());
+    }
+    app.post("/local/session")
+        .json(json!({"ticket": "bogus"}))
+        .await
+        .assert_status(503);
+    app.assert_database_count("sessions", 0).await;
+
+    // Proof is only valid before this generation is admitted; ordinary
+    // traffic remains closed with 503 after publication too.
+    std::fs::write(generation.join("active-attempt"), "1").unwrap();
+    app.get("/local/boot-proof").await.assert_status(404);
+    app.get("/admin/login").await.assert_status(503);
+    app.post("/local/session")
+        .json(json!({"ticket": "bogus"}))
+        .await
+        .assert_status(503);
+    app.assert_database_count("sessions", 0).await;
+    Ok(())
+}
+
+#[laravel::test(app = server_app_without_nonce)]
+async fn server_proof_requires_active_boot_nonce(app: Application) -> laravel::Result<()> {
+    let dir = app::config::services::local_config_dir().unwrap();
+    let generation = dir.join("generations").join(GENERATION);
+    std::fs::create_dir_all(&generation).unwrap();
+    std::fs::write(dir.join("active-generation"), GENERATION).unwrap();
+
+    app.get("/local/boot-proof").await.assert_status(404);
+    app.get("/admin/login").await.assert_status(503);
+    app.assert_database_count("sessions", 0).await;
+    Ok(())
 }
 
 #[laravel::test(app = supervised_app)]

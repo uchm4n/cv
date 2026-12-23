@@ -22,25 +22,52 @@ pub fn configure() -> ApplicationBuilder {
         .with_auth(|auth, _| {
             auth.session::<model::Users<User>>();
         })
-        .with_routing(|routing, _| {
+        .with_routing(|routing, config| {
             routing
                 .web(routes::web::routes)
                 .api(routes::api::routes)
-                .channels(routes::channels::routes)
-                .health("/up");
-        })
-        .with_middleware(|middleware, _| {
+                .channels(routes::channels::routes);
             #[cfg(feature = "standalone")]
-            middleware.trust_hosts(["127.0.0.1"]);
+            let server = config.section::<crate::config::services::StandaloneBoot>().server;
+            #[cfg(not(feature = "standalone"))]
+            let server = {
+                let _ = config;
+                false
+            };
+            if !server {
+                routing.health("/up");
+            }
+        })
+        .with_middleware(|middleware, config| {
+            #[cfg(feature = "standalone")]
+            if config.section::<crate::config::services::StandaloneBoot>().server {
+                middleware.trust_proxies(["127.0.0.1"]);
+                let host = url::Url::parse(&config.app.url)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_owned));
+                match host {
+                    Some(host) => {
+                        middleware.trust_hosts([host]);
+                    }
+                    None => {
+                        middleware.trust_hosts(Vec::<String>::new());
+                    }
+                }
+            } else {
+                middleware.trust_hosts(["127.0.0.1"]);
+            }
             #[cfg(feature = "standalone")]
             middleware.append(crate::http::middleware::local_admission);
             #[cfg(not(feature = "standalone"))]
-            middleware.trust_proxies(["127.0.0.1"]).trust_hosts([
-                "cv.nuc.ge",
-                "cv.lamart.ge",
-                "uchm4n.ge",
-                "*.uchm4n.ge",
-            ]);
+            {
+                let _ = config;
+                middleware.trust_proxies(["127.0.0.1"]).trust_hosts([
+                    "cv.nuc.ge",
+                    "cv.lamart.ge",
+                    "uchm4n.ge",
+                    "*.uchm4n.ge",
+                ]);
+            }
             middleware.replace(laravel::http::middleware::TrimStrings::except(["vault_lesson.*"]));
             middleware.replace(laravel::http::middleware::ConvertEmptyStringsToNull::except([
                 "vault_lesson.*",

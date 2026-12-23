@@ -8,6 +8,14 @@ use crate::models::{SESSION_EPOCH_KEY, User};
 /// Paths a guest (or a not-yet-owner session) must reach before the
 /// account guard can apply: the login page and the ticket exchange.
 const GUARD_EXEMPT: [&str; 4] = ["/admin/login", "/local/launch", "/local/session", "/local/boot-proof"];
+const FORWARDED_HEADERS: [&str; 6] = [
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-for",
+    "x-forwarded-port",
+    "x-forwarded-prefix",
+    "forwarded",
+];
 
 fn configured() -> Option<(String, String)> {
     let url = url::Url::parse(&laravel::config().app.url).ok()?;
@@ -18,17 +26,40 @@ fn configured() -> Option<(String, String)> {
     Some((authority.to_owned(), format!("{}://{authority}", url.scheme())))
 }
 
+fn loopback_boot_proof(request: &Request) -> bool {
+    if request.method() != Method::GET || request.path() != "/local/boot-proof" {
+        return false;
+    }
+    let Some((authority, _)) = configured() else {
+        return false;
+    };
+    if request.headers().get_all("host").iter().count() != 1 || request.header("host") != Some(authority.as_str()) {
+        return false;
+    }
+    if FORWARDED_HEADERS
+        .iter()
+        .any(|name| request.headers().contains_key(*name))
+    {
+        return false;
+    }
+    request.ip().is_loopback()
+}
+
 // Run before sessions, including on GETs: even a rejected session-bearing
 // request could otherwise write to a provisional database.
 #[middleware]
 pub async fn local_admission(request: Request, next: Next) -> laravel::Result<Response> {
-    if crate::standalone::control::web_admitted() {
+    let server = crate::config::services::server_mode();
+    if !server && crate::standalone::control::web_admitted() {
         return Ok(next.run(request).await);
     }
-    if request.method() == Method::GET
-        && request.path() == "/local/boot-proof"
-        && configured().is_some_and(|(host, _)| request.header("host") == Some(host.as_str()))
-    {
+    if loopback_boot_proof(&request) {
+        if server && crate::standalone::control::web_admitted() {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
+        if crate::config::services::boot_nonce().is_none() {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
         return Ok(crate::routes::web::boot_proof()
             .await?
             .into_response()
@@ -49,14 +80,7 @@ pub async fn local_origin(request: Request, next: Next) -> laravel::Result<Respo
         laravel::abort!(400);
     };
 
-    for name in [
-        "x-forwarded-host",
-        "x-forwarded-proto",
-        "x-forwarded-for",
-        "x-forwarded-port",
-        "x-forwarded-prefix",
-        "forwarded",
-    ] {
+    for name in FORWARDED_HEADERS {
         if request.header(name).is_some() {
             laravel::abort!(400);
         }

@@ -367,6 +367,12 @@ pub struct StandaloneBoot {
     /// absent everywhere else (see `child::worker_booted`).
     #[env("STANDALONE_READY_FILE")]
     pub ready_file: Option<String>,
+    /// Explicit `--server` mode; absent/false on desktop, exported children.
+    #[env("STANDALONE_SERVER", default = false)]
+    pub server: bool,
+    /// Validated optional remote-browser HTTPS origin for server mode.
+    #[env("STANDALONE_REMOTE_BROWSER_URL")]
+    pub remote_browser_url: Option<String>,
 }
 
 pub fn boot_nonce() -> Option<String> {
@@ -375,6 +381,19 @@ pub fn boot_nonce() -> Option<String> {
         .nonce
         .clone()
         .filter(|nonce| !nonce.is_empty())
+}
+
+/// Whether this process is a server-mode standalone child. Always false in
+/// hosted builds even if an ambient variable is present.
+pub fn server_mode() -> bool {
+    #[cfg(feature = "standalone")]
+    {
+        laravel::config().section::<StandaloneBoot>().server
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        false
+    }
 }
 
 /// Absolute runtime overrides supplied by the standalone supervisor. Absent

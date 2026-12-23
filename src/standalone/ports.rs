@@ -116,6 +116,18 @@ impl Ports {
     }
 }
 
+/// Server mode pins HTTP 49737 and Reverb 49738 with no fallback; a busy
+/// service port aborts startup. Chrome 49739 is preserved for later verified
+/// adoption and never forces an HTTP/Reverb fallback.
+pub fn select_server_ports(excluded: &BTreeSet<u16>) -> Result<Ports, StandaloneError> {
+    let ports = Ports::default();
+    if excluded.contains(&ports.http) || excluded.contains(&ports.reverb) {
+        return Err(StandaloneError::PortsExhausted);
+    }
+    ports.validate()?;
+    Ok(ports)
+}
+
 /// Fallback candidates in assignment order.
 fn fallback_candidates() -> impl Iterator<Item = u16> {
     FIRST..=LAST

@@ -256,8 +256,6 @@ pub(crate) struct SupervisorOpts {
     skip_database_initialize: bool,
     generation_attempts: usize,
     old_children_timeout: Duration,
-    // Read by server-mode boot plumbing added in the next plan task.
-    #[allow(dead_code)]
     server: Option<ServerConfig>,
     #[cfg(test)]
     executable: Option<PathBuf>,
@@ -536,6 +534,15 @@ impl Supervisor {
         let paths = Paths::resolve(&roots, &loaded)
             .map_err(StandaloneError::Io)
             .map_err(fail)?;
+        let server_owner = if opts.server.is_some() {
+            let owner = server::read_owner(&paths.config).map_err(fail)?;
+            match owner {
+                Some(owner) => Some(owner),
+                None => return Err(fail(StandaloneError::InvalidServerConfig)),
+            }
+        } else {
+            None
+        };
         for dir in [&paths.cache, &paths.documents, &paths.browser_profile, &paths.media] {
             std::fs::create_dir_all(dir)
                 .map_err(StandaloneError::Io)
@@ -591,6 +598,13 @@ impl Supervisor {
                 return Err(StandaloneError::Io(error));
             }
         };
+        if let Some(expected) = &server_owner {
+            if marker.state != settings::InstallationState::Ready || marker.installation_id != expected.installation_id
+            {
+                return Err(fail(StandaloneError::InvalidServerConfig));
+            }
+            server::require_owner(&paths, &marker.installation_id).map_err(fail)?;
+        }
         let mut secret_values = vec![
             secrets.app_key.clone(),
             secrets.reverb_app_secret.clone(),
@@ -635,12 +649,15 @@ impl Supervisor {
                 "update state could not be reconciled on startup",
             );
         }
-        let base_child = ChildConfig {
+        let mut base_child = ChildConfig {
             executable,
             runtime,
             config_file: generation_dir.join("child.json"),
             overrides: base_overrides(&secrets, &paths, &apply_dir, &marker.installation_id, &settings),
         };
+        if let Some(server_cfg) = &opts.server {
+            base_child = base_child.with_server(server_cfg, &marker.installation_id);
+        }
         if let Err(error) = super::update_install::retry_pending_cleanup(&paths) {
             append_log(
                 &paths.logs,
@@ -711,6 +728,9 @@ impl Supervisor {
                 return Err(error);
             }
         };
+        if opts.server.is_some() {
+            server::require_owner(&paths, &marker.installation_id).map_err(fail)?;
+        }
         let serving_child = base_child.clone().with_database_url(database_url);
         let deadline = Instant::now() + opts.readiness_timeout;
         let (ports, services, role_configs, att_handles, att_liveness) = match spawn_generation(
@@ -724,6 +744,7 @@ impl Supervisor {
             pid_records.clone(),
             &ai_env,
             &ipc_env,
+            &marker.installation_id,
         ) {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -1804,7 +1825,10 @@ impl Supervisor {
         // queue was running must not resurrect the previous key.
         let fresh = load_settings(&self.paths.config).unwrap_or_default();
         let env = credentials::ai_child_env(&fresh, &*self.credentials, &self.installation_id, role);
-        let config = with_ai_env(&stored, &env);
+        let mut config = with_ai_env(&stored, &env);
+        if let Some(server_cfg) = &self.opts.server {
+            config = config.with_server(server_cfg, &self.installation_id);
+        }
         if role == Role::Queue {
             // A replacement worker resumes durable work only after
             // interrupted work from the dead worker is reconciled.
@@ -2371,6 +2395,30 @@ impl Supervisor {
             fresh_secret_values.reverb_app_secret.clone(),
             fresh_secret_values.reverb_app_key.clone(),
         ];
+        if self.opts.server.is_some() {
+            let fail_owner = |error: StandaloneError| {
+                restart_failed(
+                    &self.roots.config,
+                    &generation,
+                    &fresh_paths.logs,
+                    &secret_values,
+                    error,
+                )
+            };
+            let state = settings::installation_state(&fresh_paths.config)
+                .map_err(map_installation_error)
+                .map_err(fail_owner)?;
+            if state != settings::InstallationState::Ready {
+                return Err(fail_owner(StandaloneError::InvalidServerConfig));
+            }
+            let owner = server::read_owner(&fresh_paths.config).map_err(fail_owner)?;
+            if owner
+                .as_ref()
+                .is_none_or(|owner| owner.installation_id != fresh_installation)
+            {
+                return Err(fail_owner(StandaloneError::InvalidServerConfig));
+            }
+        }
 
         for dir in [
             &fresh_paths.cache,
@@ -2433,6 +2481,9 @@ impl Supervisor {
                 &fresh,
             ),
         };
+        if let Some(server_cfg) = &self.opts.server {
+            child = child.with_server(server_cfg, &fresh_installation);
+        }
         // A relocated database is migrated/initialized before the new
         // generation serves it (production only; test doubles skip).
         if !self.opts.skip_database_initialize && fresh_paths.database != self.paths.database {
@@ -2491,6 +2542,17 @@ impl Supervisor {
         };
         child = child.with_database_url(database_url);
         child = with_ai_env(&child, &[]);
+        if self.opts.server.is_some()
+            && let Err(error) = server::require_owner(&fresh_paths, &fresh_installation)
+        {
+            return Err(restart_failed(
+                &self.roots.config,
+                &generation,
+                &fresh_paths.logs,
+                &secret_values,
+                error,
+            ));
+        }
 
         let deadline = Instant::now() + self.opts.readiness_timeout;
         let spawned = spawn_generation(
@@ -2504,6 +2566,7 @@ impl Supervisor {
             pid_records.clone(),
             &ai_env,
             &ipc_env,
+            &fresh_installation,
         );
         let (ports, services, role_configs, att_handles, att_liveness) = match spawned {
             Ok(spawned) => spawned,
@@ -3745,6 +3808,42 @@ fn select_attempt_ports(preferred: &Ports, fallback: bool, excluded: &BTreeSet<u
     }
 }
 
+/// Server mode probes and re-probes only HTTP 49737 and Reverb 49738.
+/// Chrome 49739 is preserved for later verified adoption and never blocks
+/// service startup or triggers a port fallback. `probe` is false only for
+/// socketless test doubles, which use deterministic exclusions.
+fn select_server_attempt_ports(excluded: &BTreeSet<u16>, probe: bool) -> Result<Ports, StandaloneError> {
+    use super::ports::{probe_unavailable, select_server_ports};
+
+    if !probe {
+        return select_server_ports(excluded);
+    }
+    select_server_attempt_ports_with(excluded, probe_unavailable)
+}
+
+fn select_server_attempt_ports_with(
+    excluded: &BTreeSet<u16>,
+    mut probe: impl FnMut(&[u16]) -> BTreeSet<u16>,
+) -> Result<Ports, StandaloneError> {
+    use super::ports::select_server_ports;
+
+    let fixed = Ports::default();
+    let mut unavailable = excluded.clone();
+    unavailable.extend(probe(&[fixed.http, fixed.reverb]));
+    let mut selected = select_server_ports(&unavailable)?;
+    loop {
+        let raced: BTreeSet<u16> = probe(&[selected.http, selected.reverb])
+            .difference(&unavailable)
+            .copied()
+            .collect();
+        if raced.is_empty() {
+            return Ok(selected);
+        }
+        unavailable.extend(raced);
+        selected = select_server_ports(&unavailable)?;
+    }
+}
+
 /// Spawn one generation with bounded bind-conflict retries under one
 /// absolute post-migration readiness deadline shared by all attempts: a
 /// failed attempt is fully torn down before the next, with its
@@ -3782,6 +3881,7 @@ fn spawn_generation(
     records: PidRecords,
     ai_env: &[(String, String)],
     ipc_env: &[(String, String)],
+    installation_id: &str,
 ) -> Result<SpawnedGeneration, StandaloneError> {
     let mut excluded: BTreeSet<u16> = BTreeSet::new();
     let attempts = opts.generation_attempts.max(1);
@@ -3794,7 +3894,11 @@ fn spawn_generation(
         if Instant::now() >= deadline {
             break;
         }
-        let ports = select_attempt_ports(&settings.ports, settings.port_fallback, &excluded)?;
+        let ports = if opts.server.is_some() {
+            select_server_attempt_ports(&excluded, !opts.skip_network_readiness)?
+        } else {
+            select_attempt_ports(&settings.ports, settings.port_fallback, &excluded)?
+        };
         // Per-attempt identity: a failed attempt keeps its own locator
         // directory and liveness channel, revoked on failure. Nothing
         // from a failed attempt is overwritten by its replacement.
@@ -3803,8 +3907,11 @@ fn spawn_generation(
         let (att_liveness, att_handles) = new_liveness(&attempt_dir)?;
         let mut att_base = base.clone();
         att_base.config_file = attempt_dir.join("child.json");
-        let config = att_base
-            .try_with_ports(&ports)?
+        let mut config = att_base.try_with_ports(&ports)?;
+        if let Some(server_cfg) = &opts.server {
+            config = config.with_server(server_cfg, installation_id);
+        }
+        let config = config
             .with_env("STANDALONE_GENERATION", &generation)
             .with_env("STANDALONE_ATTEMPT", &attempt.to_string());
         // Only the web and queue children receive the derived AI
@@ -3861,8 +3968,20 @@ fn spawn_generation(
             }
         }
         let ready_files = [&queue_ready, &scheduler_ready];
+        let boot_authority = match &opts.server {
+            Some(server_cfg) => server_cfg.origin.authority().to_owned(),
+            None => format!("127.0.0.1:{}", ports.http),
+        };
         if !failed && !opts.skip_network_readiness {
-            failed = !await_readiness(&mut services, &ports, &expected_digest, &ready_files, opts, deadline);
+            failed = !await_readiness(
+                &mut services,
+                &ports,
+                &boot_authority,
+                &expected_digest,
+                &ready_files,
+                opts,
+                deadline,
+            );
         } else if !failed {
             failed = !stability_ok(&mut services, opts, deadline)
                 || !await_ready_files(&mut services, &ready_files, opts, deadline);
@@ -3943,8 +4062,10 @@ fn spawn_generation(
         if !await_descendants_gone(supervisor_started, &[], opts.descendant_grace) {
             return Err(StandaloneError::BootFailed);
         }
-        excluded.insert(ports.http);
-        excluded.insert(ports.reverb);
+        if opts.server.is_none() {
+            excluded.insert(ports.http);
+            excluded.insert(ports.reverb);
+        }
     }
     Err(StandaloneError::BootFailed)
 }
@@ -3999,6 +4120,7 @@ fn await_ready_files(
 fn await_readiness(
     services: &mut [(Role, Child)],
     ports: &Ports,
+    boot_authority: &str,
     expected_digest: &str,
     ready_files: &[&PathBuf],
     opts: &SupervisorOpts,
@@ -4015,7 +4137,8 @@ fn await_readiness(
         if remaining.is_zero() {
             return false;
         }
-        if ready_files.iter().all(|file| file.is_file()) && boot_proof_matches_at(ports.http, expected_digest, deadline)
+        if ready_files.iter().all(|file| file.is_file())
+            && boot_proof_matches_at(ports.http, boot_authority, expected_digest, deadline)
         {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if !remaining.is_zero() && TcpStream::connect_timeout(&port_deadline(ports.reverb), remaining).is_ok() {
@@ -4041,10 +4164,15 @@ fn port_deadline(port: u16) -> std::net::SocketAddr {
 /// listener answering garbage can never satisfy this. All network
 /// operations are bounded by `deadline`.
 pub fn boot_proof_matches(port: u16, expected_digest: &str) -> bool {
-    boot_proof_matches_at(port, expected_digest, Instant::now() + Duration::from_secs(2))
+    boot_proof_matches_at(
+        port,
+        &format!("127.0.0.1:{port}"),
+        expected_digest,
+        Instant::now() + Duration::from_secs(2),
+    )
 }
 
-fn boot_proof_matches_at(port: u16, expected_digest: &str, deadline: Instant) -> bool {
+fn boot_proof_matches_at(port: u16, authority: &str, expected_digest: &str, deadline: Instant) -> bool {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return false;
@@ -4054,7 +4182,7 @@ fn boot_proof_matches_at(port: u16, expected_digest: &str, deadline: Instant) ->
     };
     let _ = stream.set_read_timeout(Some(remaining));
     let _ = stream.set_write_timeout(Some(remaining));
-    let request = format!("GET /local/boot-proof HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let request = format!("GET /local/boot-proof HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
     }
@@ -4081,9 +4209,13 @@ fn boot_proof_matches_at(port: u16, expected_digest: &str, deadline: Instant) ->
         }
     }
     let text = String::from_utf8_lossy(&response);
-    let Some(body) = text.split("\r\n\r\n").nth(1) else {
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
         return false;
     };
+    let status = head.lines().next().and_then(|line| line.split_whitespace().nth(1));
+    if status != Some("200") {
+        return false;
+    }
     body.trim() == expected_digest
 }
 
@@ -5857,7 +5989,8 @@ mod tests {
             if let Some(parent) = config.config_file.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::write(&config.config_file, b"{}");
+            let persisted = config.persisted_payload().unwrap_or_default();
+            let _ = std::fs::write(&config.config_file, persisted);
             self.shared
                 .lock()
                 .expect("fake lock")
@@ -5911,6 +6044,98 @@ mod tests {
             server: None,
             executable: None,
         }
+    }
+
+    fn server_config() -> ServerConfig {
+        ServerConfig::parse("https://cv.example.com", Some("https://browser.example.com"), None).expect("server config")
+    }
+
+    /// Ready installation + matching owner marker + minimal healthy owner DB,
+    /// so server-mode boots can pass the read-only owner gate under FakeLauncher.
+    fn prepare_server_owner(roots: &Roots) -> String {
+        settings::ensure_installation(&roots.config).expect("installation");
+        settings::mark_installation_ready(&roots.config).expect("ready installation");
+        let installation_id = settings::installation_id(&roots.config).expect("installation id");
+        server::write_owner(&roots.config, &installation_id).expect("owner marker");
+        let paths = Paths::resolve(roots, &Settings::default()).expect("paths");
+        std::fs::create_dir_all(paths.database.parent().expect("db parent")).expect("db dir");
+        let db = rusqlite::Connection::open(&paths.database).expect("db");
+        db.execute_batch(
+            "CREATE TABLE local_workspaces (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, \
+             password_enabled INTEGER NOT NULL, session_epoch INTEGER NOT NULL); \
+             CREATE TABLE users (id INTEGER PRIMARY KEY, role TEXT NOT NULL, password TEXT NOT NULL); \
+             CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, \
+             last_activity INTEGER NOT NULL, payload TEXT NOT NULL DEFAULT '{}'); \
+             INSERT INTO local_workspaces VALUES (1, 1, 1, 0);",
+        )
+        .expect("schema");
+        let hash = format!("$2y$10${}", "x".repeat(53));
+        db.execute(
+            "INSERT INTO users (id, role, password) VALUES (1, 'admin', ?1)",
+            [&hash],
+        )
+        .expect("owner row");
+        installation_id
+    }
+
+    fn env_of(config: &ChildConfig) -> std::collections::HashMap<&str, &str> {
+        config
+            .overrides
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect()
+    }
+
+    fn assert_server_role_configs(role_configs: &[(Role, ChildConfig)], installation_id: &str) {
+        let suffix: String = installation_id.chars().take(16).collect();
+        let cookie = format!("__Host-cv_{suffix}");
+        assert_eq!(role_configs.len(), 4);
+        for (role, config) in role_configs {
+            let env = env_of(config);
+            assert_eq!(env["STANDALONE_SERVER"], "true", "{role:?}");
+            assert_eq!(env["APP_URL"], "https://cv.example.com", "{role:?}");
+            assert_eq!(env["APP_ENV"], "production", "{role:?}");
+            assert_eq!(env["APP_DEBUG"], "false", "{role:?}");
+            assert_eq!(env["SERVER_HOST"], "127.0.0.1", "{role:?}");
+            assert_eq!(env["SERVER_PORT"], "49737", "{role:?}");
+            assert_eq!(env["REVERB_SERVER_HOST"], "127.0.0.1", "{role:?}");
+            assert_eq!(env["REVERB_SERVER_PORT"], "49738", "{role:?}");
+            assert_eq!(env["REVERB_HOST"], "127.0.0.1", "{role:?}");
+            assert_eq!(env["REVERB_PORT"], "49738", "{role:?}");
+            assert_eq!(env["REVERB_SCHEME"], "http", "{role:?}");
+            assert_eq!(env["REVERB_APP_ALLOWED_ORIGINS"], "cv.example.com", "{role:?}");
+            assert_eq!(env["BROWSER_DEBUG_PORT"], "49739", "{role:?}");
+            assert_eq!(env["SESSION_SECURE_COOKIE"], "true", "{role:?}");
+            assert_eq!(env["SESSION_COOKIE"], cookie, "{role:?}");
+            assert_eq!(env["SESSION_HTTP_ONLY"], "true", "{role:?}");
+            assert_eq!(env["SESSION_PATH"], "/", "{role:?}");
+            assert_eq!(env["SESSION_SAME_SITE"], "strict", "{role:?}");
+            assert_eq!(env["SESSION_EXPIRE_ON_CLOSE"], "true", "{role:?}");
+            assert_eq!(env["SESSION_LIFETIME"], "120", "{role:?}");
+            assert_eq!(env["SESSION_DRIVER"], "database", "{role:?}");
+            assert_eq!(env["CACHE_STORE"], "database", "{role:?}");
+            assert_eq!(env["QUEUE_CONNECTION"], "database", "{role:?}");
+            assert_eq!(env["WORKFLOW_STORE"], "database", "{role:?}");
+            assert_eq!(env["BROADCAST_CONNECTION"], "reverb", "{role:?}");
+            assert_eq!(
+                env["STANDALONE_REMOTE_BROWSER_URL"], "https://browser.example.com",
+                "{role:?}"
+            );
+            assert_eq!(env["STANDALONE_ATTEMPT"], "0", "{role:?}");
+            assert!(!env.contains_key("SESSION_DOMAIN"), "{role:?}");
+            assert_eq!(
+                config.overrides.len(),
+                unique_override_keys(config),
+                "no duplicate overrides for {role:?}"
+            );
+        }
+    }
+
+    fn unique_override_keys(config: &ChildConfig) -> usize {
+        let mut keys: Vec<&str> = config.overrides.iter().map(|(key, _)| key.as_str()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys.len()
     }
 
     fn temp_roots() -> (tempfile::TempDir, Roots) {
@@ -7050,6 +7275,217 @@ grep -q "\"role\":\"queue:restart\",\"pid\":$$," pids.json
             elapsed < Duration::from_millis(2400),
             "shared deadline bounds total time: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn server_overrides_survive_respawn() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let installation_id = prepare_server_owner(&roots);
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake_opts(roots, launcher, opts).expect("server fake start");
+        assert_eq!(supervisor.ports, Ports::default());
+        assert_server_role_configs(&supervisor.role_configs, &installation_id);
+        let attempt_dir = supervisor.generation_dir.join("attempts/0");
+        let locator = std::fs::read_to_string(attempt_dir.join("child.json")).expect("descendant locator");
+        assert!(!locator.contains("AI_API_KEY"), "{locator}");
+        assert!(!locator.contains("STANDALONE_READY_FILE"), "{locator}");
+        assert!(locator.contains("STANDALONE_SERVER"), "{locator}");
+        assert!(locator.contains("https://cv.example.com"), "{locator}");
+
+        let http_pid = shared
+            .lock()
+            .expect("lock")
+            .spawned
+            .iter()
+            .find(|(role, _, _, _)| *role == Role::Http)
+            .map(|(_, pid, _, _)| *pid)
+            .expect("http spawned");
+        sigterm(http_pid);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let degraded = supervisor.monitor_children().expect("monitor");
+            assert!(degraded.is_empty(), "http respawned within budget");
+            let http_spawns = shared
+                .lock()
+                .expect("lock")
+                .spawned
+                .iter()
+                .filter(|(role, _, _, _)| *role == Role::Http)
+                .count();
+            if http_spawns > 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "http respawned after exit");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_server_role_configs(&supervisor.role_configs, &installation_id);
+        let respawned = std::fs::read_to_string(attempt_dir.join("web-child.json")).expect("web locator");
+        assert!(!respawned.contains("AI_API_KEY"), "{respawned}");
+        assert!(respawned.contains("STANDALONE_SERVER"), "{respawned}");
+        assert!(respawned.contains("https://cv.example.com"), "{respawned}");
+
+        supervisor.dispatch(Action::Restart).expect("restart");
+        drive_drain(&mut supervisor);
+        assert!(!supervisor.stopped, "replacement server generation is serving");
+        assert_server_role_configs(&supervisor.role_configs, &installation_id);
+        let replacement = supervisor.generation_dir.join("attempts/0/child.json");
+        let replacement_payload = std::fs::read_to_string(replacement).expect("replacement locator");
+        assert!(!replacement_payload.contains("AI_API_KEY"), "{replacement_payload}");
+        assert!(
+            replacement_payload.contains("https://cv.example.com"),
+            "{replacement_payload}"
+        );
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn server_services_ignore_busy_cdp() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let installation_id = prepare_server_owner(&roots);
+        let _busy_chrome = std::net::TcpListener::bind(("127.0.0.1", 49739)).ok();
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut supervisor = start_fake_opts(roots, launcher, opts).expect("busy CDP must not block services");
+        assert_eq!(supervisor.ports, Ports::default());
+        assert_server_role_configs(&supervisor.role_configs, &installation_id);
+        assert!(
+            shared
+                .lock()
+                .expect("lock")
+                .spawned
+                .iter()
+                .all(|(_, _, port, _)| *port == Some(49737)),
+            "all roles pin HTTP 49737"
+        );
+
+        // Probe/re-probe touches only HTTP and Reverb, never Chrome; a busy
+        // service port aborts instead of falling back.
+        let probed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = probed.clone();
+        let selected = select_server_attempt_ports_with(&BTreeSet::new(), move |ports| {
+            seen.lock().expect("probed").push(ports.to_vec());
+            BTreeSet::new()
+        })
+        .expect("fixed ports");
+        assert_eq!(selected, Ports::default());
+        assert_eq!(
+            *probed.lock().expect("probed"),
+            vec![vec![49737, 49738], vec![49737, 49738]]
+        );
+        assert!(
+            select_server_attempt_ports_with(&BTreeSet::new(), |_| BTreeSet::from([49739])).is_ok(),
+            "busy CDP is ignored by selection"
+        );
+        assert!(matches!(
+            select_server_attempt_ports_with(&BTreeSet::new(), |_| BTreeSet::from([49737])),
+            Err(StandaloneError::PortsExhausted)
+        ));
+        assert!(matches!(
+            select_server_attempt_ports_with(&BTreeSet::new(), |_| BTreeSet::from([49738])),
+            Err(StandaloneError::PortsExhausted)
+        ));
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn server_boot_requires_owner_marker_before_initialization() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        settings::ensure_installation(&roots.config).expect("installation");
+        settings::mark_installation_ready(&roots.config).expect("ready");
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let result = start_fake_opts(roots.clone(), launcher, opts);
+        assert!(matches!(result, Err(StandaloneError::InvalidServerConfig)));
+        assert!(shared.lock().expect("lock").spawned.is_empty());
+        assert!(!roots.config.join(control::ACTIVE_GENERATION_FILE).exists());
+    }
+
+    #[test]
+    fn server_boot_proof_uses_canonical_authority_and_rejects_redirects() {
+        use std::net::TcpListener as Listener;
+
+        let listener = Listener::bind(("127.0.0.1", 0)).expect("listener");
+        let port = listener.local_addr().expect("addr").port();
+        let digest = sha256_hex(b"server-nonce");
+        let wrong_digest = sha256_hex(b"other-nonce");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let thread = {
+            let digest = digest.clone();
+            let wrong_digest = wrong_digest.clone();
+            let requests = requests.clone();
+            std::thread::spawn(move || {
+                for step in 0..4 {
+                    let (mut stream, _) = listener.accept().expect("accept");
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 512];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let read = stream.read(&mut chunk).unwrap_or(0);
+                        if read == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&chunk[..read]);
+                    }
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    requests.lock().expect("requests").push(text.clone());
+                    let canonical = text.lines().any(|line| line == "Host: cv.example.com");
+                    let (status, body) = match step {
+                        0 if canonical => ("200 OK", digest.as_str()),
+                        1 if canonical => ("200 OK", digest.as_str()),
+                        2 if canonical => ("302 Found", digest.as_str()),
+                        3 => ("200 OK", wrong_digest.as_str()),
+                        _ => ("400 Bad Request", ""),
+                    };
+                    let response = if step == 2 {
+                        format!(
+                            "HTTP/1.1 {status}\r\nLocation: /elsewhere\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            })
+        };
+        let deadline = || Instant::now() + Duration::from_secs(2);
+        assert!(boot_proof_matches_at(port, "cv.example.com", &digest, deadline()));
+        assert!(!boot_proof_matches_at(
+            port,
+            &format!("127.0.0.1:{port}"),
+            &digest,
+            deadline()
+        ));
+        assert!(!boot_proof_matches_at(port, "cv.example.com", &digest, deadline()));
+        assert!(!boot_proof_matches_at(port, "cv.example.com", &digest, deadline()));
+        thread.join().expect("server thread");
+        let requests = requests.lock().expect("requests");
+        assert!(requests[0].contains("Host: cv.example.com\r\n"), "{}", requests[0]);
+        for request in requests.iter() {
+            let lower = request.to_ascii_lowercase();
+            for forbidden in [
+                "x-forwarded-host",
+                "x-forwarded-proto",
+                "x-forwarded-for",
+                "x-forwarded-port",
+                "x-forwarded-prefix",
+                "\r\nforwarded:",
+            ] {
+                assert!(!lower.contains(forbidden), "no forwarded fields: {request}");
+            }
+        }
     }
 
     #[test]
