@@ -193,6 +193,28 @@ async fn insert_session(id: &str, user_id: u64, payload: &str, last_activity: Ti
     Ok(())
 }
 
+#[derive(db::FromRow)]
+struct StoredSession {
+    id: String,
+    payload: String,
+}
+
+async fn stored_sessions(user_id: u64) -> laravel::Result<Vec<StoredSession>> {
+    db::query!("SELECT id, payload FROM sessions WHERE user_id = {user_id} ORDER BY id")
+        .select_as::<StoredSession>()
+        .await
+}
+
+async fn session_id_for_audience(user_id: u64, audience: &str) -> laravel::Result<String> {
+    for session in stored_sessions(user_id).await? {
+        let payload: serde_json::Value = serde_json::from_str(&session.payload)?;
+        if payload[LOCAL_AUDIENCE_KEY].as_str() == Some(audience) {
+            return Ok(session.id);
+        }
+    }
+    Err(laravel::Error::msg("session with audience is missing"))
+}
+
 #[laravel::test(app = server_app)]
 async fn server_login_limits_attempts_before_hashing(app: Application) -> laravel::Result<()> {
     let _owner = owner().await?;
@@ -882,6 +904,92 @@ async fn audience_query_fails_closed(app: Application) -> laravel::Result<()> {
     workspace(owner.id, true).await?;
     db::query!("DROP TABLE sessions").statement().await?;
     assert!(LocalSession::active_audiences(owner.id).await.is_err());
+
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn audience_query_excludes_revocation_committed_between_reads(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let first = login(&app, PASSWORD).await;
+    first.assert_redirect_to("/admin");
+    let second = login(&app, PASSWORD).await;
+    second.assert_redirect_to("/admin");
+    let first_audience = admin_page_audience(&app, &first).await;
+    let second_audience = admin_page_audience(&app, &second).await;
+    assert_ne!(first_audience, second_audience);
+    let current_id = session_id_for_audience(owner.id, &first_audience).await?;
+    let epoch_before = current_epoch().await;
+
+    let owner_id = owner.id;
+    let hook_session = current_id.clone();
+    let active = app::testing::active_audiences_with_hook(owner_id, move || async move {
+        // Simulate the password-change transaction commit atomically: bump the
+        // epoch and delete other owner sessions, leaving the current row's old
+        // payload in place until the response finishes.
+        db::transaction(async move |_| {
+            db::query!("UPDATE local_workspaces SET session_epoch = session_epoch + 1 WHERE id = 1")
+                .update()
+                .await?;
+            db::query!("DELETE FROM sessions WHERE user_id = {owner_id} AND id != {hook_session}")
+                .delete()
+                .await?;
+            Ok(())
+        })
+        .await
+    })
+    .await?;
+
+    assert_eq!(current_epoch().await, epoch_before + 1);
+    assert!(
+        active.is_empty(),
+        "revocation committed between reads leaked an old audience: {active:?}"
+    );
+
+    // Prove the straddle actually left only the pre-change current session row.
+    let remaining = stored_sessions(owner_id).await?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, current_id);
+    let payload: serde_json::Value = serde_json::from_str(&remaining[0].payload)?;
+    assert_eq!(payload[LOCAL_AUDIENCE_KEY].as_str(), Some(first_audience.as_str()));
+    assert_eq!(payload[SESSION_EPOCH_KEY].as_i64(), Some(epoch_before));
+    assert!(LocalSession::active_audiences(owner_id).await?.is_empty());
+
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn logout_fails_closed_when_revocation_fails(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let session = login(&app, PASSWORD).await;
+    session.assert_redirect_to("/admin");
+    let audience = admin_page_audience(&app, &session).await;
+    let epoch = current_epoch().await;
+
+    db::query!(
+        "CREATE TRIGGER reject_workspace_epoch BEFORE UPDATE OF session_epoch ON local_workspaces BEGIN SELECT RAISE(ABORT, 'forced failure'); END"
+    )
+    .statement()
+    .await?;
+    let failed = ingress(app.post("/admin/logout"))
+        .header("origin", ORIGIN)
+        .with_cookies_from(&session)
+        .await;
+    failed.assert_status(500);
+    assert!(!failed.text().contains("Signed out"));
+    db::query!("DROP TRIGGER reject_workspace_epoch").statement().await?;
+
+    assert_eq!(current_epoch().await, epoch);
+    assert_eq!(owner_session_count(owner.id).await, 1);
+    assert_eq!(LocalSession::active_audiences(owner.id).await?, vec![audience]);
+    ingress(app.get("/admin")).with_cookies_from(&session).await.assert_ok();
+
+    ingress(app.post("/admin/logout"))
+        .header("origin", ORIGIN)
+        .with_cookies_from(&session)
+        .await
+        .assert_redirect_to("/admin/login");
+    assert!(LocalSession::active_audiences(owner.id).await?.is_empty());
 
     Ok(())
 }

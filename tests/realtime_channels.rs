@@ -423,15 +423,6 @@ async fn race_login(app: &Application) -> TestResponse {
 }
 
 #[cfg(feature = "standalone")]
-async fn race_epoch() -> i64 {
-    db::query!("SELECT session_epoch FROM local_workspaces WHERE id = 1")
-        .scalar()
-        .await
-        .expect("epoch query")
-        .expect("workspace")
-}
-
-#[cfg(feature = "standalone")]
 async fn race_admin_audience(app: &Application, session: &TestResponse) -> String {
     let response = race_ingress(app.get("/admin")).with_cookies_from(session).await;
     let page = response.assert_ok().assert_inertia();
@@ -442,10 +433,9 @@ async fn race_admin_audience(app: &Application, session: &TestResponse) -> Strin
 }
 
 #[cfg(feature = "standalone")]
-async fn publish_to_active_audiences(user_id: u64, event: &str) -> laravel::Result<()> {
+async fn publish_to_audiences(audiences: &[String], event: &str) -> laravel::Result<()> {
     use laravel::broadcast;
 
-    let audiences = LocalSession::active_audiences(user_id).await.unwrap_or_default();
     for audience in audiences {
         broadcast::private(format!("server.scan-runs.{audience}"))
             .send_now(event, json!({ "type": "published" }))
@@ -454,11 +444,21 @@ async fn publish_to_active_audiences(user_id: u64, event: &str) -> laravel::Resu
     Ok(())
 }
 
+#[cfg(feature = "standalone")]
+async fn publish_to_active_audiences(user_id: u64, event: &str) -> laravel::Result<()> {
+    let audiences = LocalSession::active_audiences(user_id).await?;
+    publish_to_audiences(&audiences, event).await
+}
+
 /// A publication racing a password change or logout must never address an
-/// old login audience once the epoch/session revocation has committed.
+/// old login audience once the epoch/session revocation has committed. The
+/// controlled hook pauses `active_audiences` between its row and epoch reads
+/// while the real HTTP revocation runs, replacing timing-based polling.
 #[cfg(feature = "standalone")]
 #[laravel::test(app = race_server_app)]
 async fn concurrent_password_change_and_logout_publish_without_old_audiences(app: Application) -> laravel::Result<()> {
+    use std::sync::{Arc, Mutex};
+
     use laravel::broadcast;
 
     let owner = race_owner().await?;
@@ -470,36 +470,37 @@ async fn concurrent_password_change_and_logout_publish_without_old_audiences(app
     let first_audience = race_admin_audience(&app, &first).await;
     let second_audience = race_admin_audience(&app, &second).await;
     assert_ne!(first_audience, second_audience);
-    let baseline_epoch = race_epoch().await;
 
-    let revoke = async {
-        race_ingress(app.put("/admin/settings/password"))
+    let changed_slot = Arc::new(Mutex::new(None::<TestResponse>));
+    let slot = Arc::clone(&changed_slot);
+    let app_ref = &app;
+    let first_ref = &first;
+    let during_change = app::testing::active_audiences_with_hook(owner_id, move || async move {
+        let changed = race_ingress(app_ref.put("/admin/settings/password"))
             .header("origin", RACE_ORIGIN)
-            .with_cookies_from(&first)
+            .with_cookies_from(first_ref)
             .from("/admin/settings")
             .form([
                 ("current_password", RACE_PASSWORD),
                 ("password", RACE_NEW_PASSWORD),
                 ("password_confirmation", RACE_NEW_PASSWORD),
             ])
-            .await
-    };
-    let observe = async {
-        let mut observed = false;
-        for _ in 0..10_000 {
-            if race_epoch().await > baseline_epoch {
-                publish_to_active_audiences(owner_id, "DuringPasswordChange").await?;
-                observed = true;
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(observed, "password change epoch rotation was not observed");
-        Ok::<(), laravel::Error>(())
-    };
-    let (changed, observed) = futures::join!(revoke, observe);
-    observed?;
-    changed.assert_redirect_back();
+            .await;
+        changed.assert_redirect_back();
+        *slot.lock().expect("changed slot") = Some(changed);
+        Ok(())
+    })
+    .await?;
+    assert!(
+        during_change.is_empty(),
+        "publication racing password change saw revoked audiences: {during_change:?}"
+    );
+    publish_to_audiences(&during_change, "DuringPasswordChange").await?;
+    let changed = changed_slot
+        .lock()
+        .expect("changed slot")
+        .take()
+        .expect("password change response");
 
     let rotated_audience = race_admin_audience(&app, &changed).await;
     assert_ne!(rotated_audience, first_audience);
@@ -528,28 +529,30 @@ async fn concurrent_password_change_and_logout_publish_without_old_audiences(app
         vec![format!("private-server.scan-runs.{rotated_audience}")]
     );
 
-    let baseline_epoch = race_epoch().await;
-    let logout = async {
-        race_ingress(app.post("/admin/logout"))
+    let logged_out_slot = Arc::new(Mutex::new(None::<TestResponse>));
+    let slot = Arc::clone(&logged_out_slot);
+    let app_ref = &app;
+    let changed_ref = &changed;
+    let during_logout = app::testing::active_audiences_with_hook(owner_id, move || async move {
+        let logged_out = race_ingress(app_ref.post("/admin/logout"))
             .header("origin", RACE_ORIGIN)
-            .with_cookies_from(&changed)
-            .await
-    };
-    let observe_logout = async {
-        let mut observed = false;
-        for _ in 0..10_000 {
-            if race_epoch().await > baseline_epoch {
-                publish_to_active_audiences(owner_id, "DuringLogout").await?;
-                observed = true;
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(observed, "logout epoch rotation was not observed");
-        Ok::<(), laravel::Error>(())
-    };
-    let (logged_out, observed) = futures::join!(logout, observe_logout);
-    observed?;
+            .with_cookies_from(changed_ref)
+            .await;
+        logged_out.assert_redirect_to("/admin/login");
+        *slot.lock().expect("logged out slot") = Some(logged_out);
+        Ok(())
+    })
+    .await?;
+    assert!(
+        during_logout.is_empty(),
+        "publication racing logout saw revoked audiences: {during_logout:?}"
+    );
+    publish_to_audiences(&during_logout, "DuringLogout").await?;
+    let logged_out = logged_out_slot
+        .lock()
+        .expect("logged out slot")
+        .take()
+        .expect("logout response");
     logged_out.assert_redirect_to("/admin/login");
     assert!(LocalSession::active_audiences(owner_id).await?.is_empty());
     publish_to_active_audiences(owner_id, "AfterLogout").await?;

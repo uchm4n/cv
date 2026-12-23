@@ -31,11 +31,23 @@ impl LocalSession {
     /// current epoch. Missing schema or owner state is an error the publisher
     /// treats as zero recipients.
     pub async fn active_audiences(user_id: u64) -> laravel::Result<Vec<String>> {
-        let workspace = LocalWorkspace::owner().await?;
-        if workspace.user_id != user_id {
-            return Ok(Vec::new());
-        }
+        Self::active_audiences_with_hook(user_id, || async { Ok(()) }).await
+    }
 
+    /// Read session rows before the workspace epoch: an epoch rotation that
+    /// commits between the reads is observed by the later workspace read and
+    /// rejects every pre-change payload, including the current session row
+    /// whose old payload is not overwritten until the response finishes. A
+    /// rotation that commits after both reads leaves this publication on the
+    /// pre-revocation snapshot, which is already in flight.
+    pub(crate) async fn active_audiences_with_hook<F, Fut>(
+        user_id: u64,
+        between_reads: F,
+    ) -> laravel::Result<Vec<String>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = laravel::Result<()>>,
+    {
         let lifetime_ns = i128::try_from(laravel::config().session.lifetime.as_nanos()).unwrap_or(i128::MAX);
         let cutoff = laravel::now().timestamp().as_nanosecond().saturating_sub(lifetime_ns);
 
@@ -48,6 +60,12 @@ impl LocalSession {
         let rows: Vec<SessionRow> = db::query!("SELECT payload, last_activity FROM sessions WHERE user_id = {user_id}")
             .select_as::<SessionRow>()
             .await?;
+        between_reads().await?;
+
+        let workspace = LocalWorkspace::owner().await?;
+        if workspace.user_id != user_id {
+            return Ok(Vec::new());
+        }
 
         let mut audiences = BTreeSet::new();
         for row in rows {

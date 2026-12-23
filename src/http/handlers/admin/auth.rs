@@ -170,7 +170,10 @@ fn password_credentials_error() -> laravel::Error {
 pub async fn logout(auth: Auth<User>, inertia: Inertia) -> laravel::Result<Redirect> {
     // Standalone logout revokes every other tab too, not just this one.
     #[cfg(feature = "standalone")]
-    let _ = LocalWorkspace::lock_owner().await;
+    if let Err(error) = LocalWorkspace::lock_owner().await {
+        tracing::warn!(%error, "local logout revocation failed");
+        return Err(error);
+    }
 
     auth.logout().await?;
 

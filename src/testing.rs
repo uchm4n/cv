@@ -39,6 +39,17 @@ pub fn unseeded() -> ApplicationBuilder {
     .refresh_database()
 }
 
+/// Test-only seam for exercising a revocation that commits between the
+/// session-row read and the workspace-epoch read in `active_audiences`.
+#[cfg(feature = "standalone")]
+pub async fn active_audiences_with_hook<F, Fut>(user_id: u64, between_reads: F) -> laravel::Result<Vec<String>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = laravel::Result<()>>,
+{
+    crate::models::LocalSession::active_audiences_with_hook(user_id, between_reads).await
+}
+
 pub fn postgres_url() -> Option<url::Url> {
     let value = std::env::var("CV_TEST_POSTGRES_URL").ok()?;
     let url = url::Url::parse(&value).expect("Invalid CV_TEST_POSTGRES_URL");
