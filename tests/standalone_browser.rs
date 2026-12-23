@@ -4,7 +4,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use app::services::browser::{BrowserHandle, BrowserIdentity, BrowserSettings, BrowserWindow, owned_browser};
@@ -31,6 +31,17 @@ struct ForeignCdp {
     port: u16,
     version_probes: Arc<AtomicUsize>,
     page_commands: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    accept: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ForeignCdp {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.join();
+        }
+    }
 }
 
 fn start_foreign() -> ForeignCdp {
@@ -39,15 +50,26 @@ fn start_foreign() -> ForeignCdp {
 
 fn start_foreign_on(port: u16) -> ForeignCdp {
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let version_probes = Arc::new(AtomicUsize::new(0));
     let page_commands = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
     let probes = version_probes.clone();
     let commands = page_commands.clone();
+    let stop_thread = stop.clone();
 
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
+    let accept = std::thread::spawn(move || {
+        while !stop_thread.load(Ordering::SeqCst) {
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let mut stream = stream;
             let probes = probes.clone();
             let commands = commands.clone();
             std::thread::spawn(move || {
@@ -87,6 +109,8 @@ fn start_foreign_on(port: u16) -> ForeignCdp {
         port,
         version_probes,
         page_commands,
+        stop,
+        accept: Some(accept),
     }
 }
 
@@ -136,6 +160,7 @@ import base64, hashlib, json, os, socketserver, struct, sys
 
 COUNT_FILE = __COUNT_FILE__
 LOG_FILE = __LOG_FILE__
+PID_FILE = __PID_FILE__
 BROWSER_ID = __BROWSER_ID__
 
 port = 0
@@ -144,6 +169,8 @@ for arg in sys.argv[1:]:
         port = int(arg.split("=", 1)[1])
 with open(COUNT_FILE, "a") as f:
     f.write("launch\n")
+with open(PID_FILE, "a") as f:
+    f.write(str(os.getpid()) + "\n")
 
 def result_for(method):
     if method == "Browser.getVersion":
@@ -279,6 +306,10 @@ fn stub_chrome(dir: &Path) -> PathBuf {
             "__LOG_FILE__",
             &serde_json::to_string(&dir.join("methods").to_string_lossy()).unwrap(),
         )
+        .replace(
+            "__PID_FILE__",
+            &serde_json::to_string(&dir.join("browser-pids").to_string_lossy()).unwrap(),
+        )
         .replace("__BROWSER_ID__", &serde_json::to_string(STUB_ID).unwrap());
     std::fs::write(&script, text).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -320,7 +351,12 @@ fn launched_browsers(count_file: &Path) -> usize {
 
 #[cfg(unix)]
 fn kill(pid: u32) {
-    let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+    let _ = std::process::Command::new("kill")
+        .arg(pid.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 #[cfg(all(unix, feature = "standalone"))]
@@ -1026,4 +1062,404 @@ async fn server_browser_connect_timeout_is_generic_and_desktop_unchanged() {
         desktop_error,
         "The automation browser timed out. Check BROWSER_WS_URL and retry."
     );
+}
+
+#[cfg(all(target_os = "linux", feature = "standalone"))]
+#[allow(dead_code)]
+#[path = "support/standalone.rs"]
+mod standalone;
+
+#[cfg(all(target_os = "linux", feature = "standalone"))]
+mod server_browser_health {
+    use super::*;
+
+    use std::net::TcpStream;
+    use std::time::Instant;
+
+    use app::standalone::control::{Action, Control};
+    use serde_json::Value;
+    use standalone::*;
+
+    struct ServerFixture {
+        _dir: tempfile::TempDir,
+        home: PathBuf,
+        roots: app::standalone::Roots,
+        paths: app::standalone::Paths,
+        script: PathBuf,
+        launches: PathBuf,
+        pids_file: PathBuf,
+    }
+
+    impl ServerFixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home dir");
+            std::fs::create_dir_all(&home).unwrap();
+            let roots = home_roots(&home);
+            let script = stub_chrome(dir.path());
+            let mut prefs = app::standalone::Settings::default();
+            prefs.browser_executable = Some(script.clone());
+            prefs.browser_timeout_seconds = 2;
+            prefs.browser_settle_ms = 10;
+            prefs.open_browser_on_launch = false;
+            prefs.write(&roots.config, 0).expect("fixture settings");
+            let loaded = app::standalone::Settings::load(&roots.config).expect("load settings");
+            let paths = app::standalone::Paths::resolve(&roots, &loaded).expect("paths");
+            let runtime = app::standalone::assets::prepare(&paths.data).expect("assets");
+            let (_, secrets) = app::standalone::settings::ensure_installation(&paths.config).expect("installation");
+            let child = app::standalone::ChildConfig {
+                executable: PathBuf::from(env!("CARGO_BIN_EXE_cv-rust")),
+                runtime,
+                config_file: paths.data.join("runtime/browser-health-init.json"),
+                overrides: vec![("APP_KEY".to_owned(), secrets.app_key)],
+            };
+            app::standalone::database::initialize(&paths, &child).expect("database init");
+            let db = rusqlite::Connection::open(&paths.database).expect("db");
+            db.execute(
+                "UPDATE users SET role = 'admin', password = ?1 WHERE id = 1",
+                ["$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi"],
+            )
+            .expect("owner hash");
+            db.execute(
+                "UPDATE local_workspaces SET password_enabled = 1, session_epoch = 1 WHERE id = 1",
+                [],
+            )
+            .expect("enable owner password");
+            drop(db);
+            let installation_id = app::standalone::settings::installation_id(&paths.config).expect("installation id");
+            std::fs::write(
+                paths.config.join("server-owner.json"),
+                serde_json::json!({ "version": 1, "installation_id": installation_id }).to_string(),
+            )
+            .expect("owner marker");
+            Self {
+                launches: dir.path().join("launches"),
+                pids_file: dir.path().join("browser-pids"),
+                _dir: dir,
+                home,
+                roots,
+                paths,
+                script,
+            }
+        }
+
+        fn launch(&self, display: Option<&str>) -> Running {
+            let envs = [
+                ("CV_SERVER_URL", "https://cv.example.com"),
+                ("CV_SERVER_CREDENTIALS", "file"),
+                ("DISPLAY", display.unwrap_or("")),
+            ];
+            launch_server(Path::new(env!("CARGO_BIN_EXE_cv-rust")), &self.roots, &self.home, &envs)
+        }
+
+        fn launches(&self) -> usize {
+            std::fs::read_to_string(&self.launches)
+                .map(|text| text.lines().filter(|line| !line.is_empty()).count())
+                .unwrap_or(0)
+        }
+
+        fn browser_pids(&self) -> Vec<u32> {
+            std::fs::read_to_string(&self.pids_file)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.trim().parse().ok())
+                .collect()
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.paths.logs.join("supervisor.log")).unwrap_or_default()
+        }
+
+        fn status(&self) -> Option<Value> {
+            let generation = active_generation(&self.roots.config);
+            let path = generations_dir(&self.roots.config).join(generation).join("status.json");
+            let text = std::fs::read_to_string(path).ok()?;
+            serde_json::from_str(&text).ok()
+        }
+
+        fn wait_status(&self, label: &str, mut check: impl FnMut(&Value) -> bool) -> Value {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(status) = self.status()
+                    && check(&status)
+                {
+                    return status;
+                }
+                if Instant::now() >= deadline {
+                    panic!(
+                        "status {label} not reached; last {:?}; log:\n{}",
+                        self.status(),
+                        self.log()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    impl Drop for ServerFixture {
+        fn drop(&mut self) {
+            for pid in self.browser_pids() {
+                if pid_alive(pid) {
+                    kill(pid);
+                }
+            }
+        }
+    }
+
+    fn wait_server_ready(fixture: &ServerFixture) -> (u16, u16) {
+        let mut found = None;
+        let ready = poll_until(|| {
+            found = status_text_at(&fixture.roots.config).and_then(|text| {
+                let http = json_u16_after(&text, "\"http\":")?;
+                let reverb = json_u16_after(&text, "\"reverb\":")?;
+                (connects(http) && connects(reverb)).then_some((http, reverb))
+            });
+            found.is_some()
+        });
+        assert!(ready, "server becomes ready; log:\n{}", fixture.log());
+        found.expect("serving ports")
+    }
+
+    fn stop_server(running: &mut Running, fixture: &ServerFixture) {
+        let rc = unsafe { libc::kill(running.child.id() as i32, libc::SIGTERM) };
+        assert_eq!(rc, 0, "send SIGTERM: {}", std::io::Error::last_os_error());
+        assert!(
+            running.wait_exit(),
+            "server exits after SIGTERM; log:\n{}",
+            fixture.log()
+        );
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(after_name) = stat.rsplit(')').next() else {
+            return false;
+        };
+        !matches!(after_name.trim_start().chars().next(), Some('Z' | 'X'))
+    }
+
+    fn wait_pid_dead(pid: u32) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pid_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!pid_alive(pid), "browser {pid} exits after kill");
+    }
+
+    fn role_pid(fixture: &ServerFixture, role: &str) -> Option<u32> {
+        let generation = active_generation(&fixture.roots.config);
+        let text = std::fs::read_to_string(
+            generations_dir(&fixture.roots.config)
+                .join(generation)
+                .join("pids.json"),
+        )
+        .ok()?;
+        let value: Value = serde_json::from_str(&text).ok()?;
+        value["children"].as_array()?.iter().find_map(|child| {
+            (child["role"].as_str() == Some(role)).then(|| child["pid"].as_u64().map(|pid| pid as u32))?
+        })
+    }
+
+    fn http_responds() -> bool {
+        let Ok(mut stream) = TcpStream::connect(("127.0.0.1", 49737)) else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        if stream
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: cv.example.com\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 203.0.113.7\r\nConnection: close\r\n\r\n",
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let mut buffer = [0_u8; 64];
+        matches!(stream.read(&mut buffer), Ok(read) if read > 0 && buffer.starts_with(b"HTTP/1.1"))
+    }
+
+    fn assert_status_safe(fixture: &ServerFixture, status: &Value) {
+        let browser = status["browser"].as_object().expect("browser status object");
+        let mut keys: Vec<&str> = browser.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["display", "running", "state"]);
+        let text = serde_json::to_string(status).expect("status json");
+        for forbidden in [
+            "ws://",
+            "devtools/browser",
+            STUB_ID,
+            fixture.script.to_string_lossy().as_ref(),
+            fixture.paths.browser_profile.to_string_lossy().as_ref(),
+            "\"pid\"",
+        ] {
+            assert!(!text.contains(forbidden), "status leaked {forbidden}: {text}");
+        }
+    }
+
+    fn wait_log(fixture: &ServerFixture, needle: &str) {
+        assert!(
+            poll_until(|| fixture.log().contains(needle)),
+            "log missing {needle:?}; log:\n{}",
+            fixture.log()
+        );
+    }
+
+    fn assert_services_serving(fixture: &ServerFixture) {
+        let status = fixture.status().expect("status");
+        for role in ["http", "scheduler"] {
+            let running =
+                status["services"].as_array().expect("services").iter().any(|service| {
+                    service["name"].as_str() == Some(role) && service["running"].as_bool() == Some(true)
+                });
+            assert!(running, "{role} stays running: {status}");
+            let pid = role_pid(fixture, role).expect("role pid");
+            assert!(pid_alive(pid), "{role} process {pid} stays alive");
+        }
+        assert!(http_responds(), "HTTP keeps serving");
+    }
+
+    #[tokio::test]
+    async fn browser_health_runs_while_no_owner_is_signed_in() {
+        let _serial = SERIAL.lock().await;
+        let fixture = ServerFixture::new();
+        let mut running = fixture.launch(Some(":1"));
+        wait_server_ready(&fixture);
+        let status = fixture.wait_status("browser ready", |status| {
+            status["browser"]["state"].as_str() == Some("ready") && status["browser"]["running"].as_bool() == Some(true)
+        });
+        assert_eq!(status["locked"], true, "no owner session is signed in");
+        assert_eq!(status["browser"]["display"], ":1");
+        assert_eq!(fixture.launches(), 1, "the fake Chrome launched once");
+        let pid = fixture.browser_pids().first().copied().expect("browser pid");
+        assert!(pid_alive(pid));
+        assert_status_safe(&fixture, &status);
+        assert_services_serving(&fixture);
+        let sessions: i64 = rusqlite::Connection::open(&fixture.paths.database)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sessions, 0);
+
+        stop_server(&mut running, &fixture);
+        assert!(
+            pid_alive(pid),
+            "terminating the server generation leaves the detached verified browser alive"
+        );
+        kill(pid);
+        wait_pid_dead(pid);
+    }
+
+    #[tokio::test]
+    async fn browser_restarts_with_bounded_backoff() {
+        let _serial = SERIAL.lock().await;
+        let fixture = ServerFixture::new();
+        let mut running = fixture.launch(Some(":1"));
+        wait_server_ready(&fixture);
+        fixture.wait_status("browser ready", |status| {
+            status["browser"]["state"].as_str() == Some("ready") && status["browser"]["running"].as_bool() == Some(true)
+        });
+        assert_eq!(fixture.launches(), 1);
+        let first_pid = fixture.browser_pids()[0];
+        let first_generation = active_generation(&fixture.roots.config);
+
+        // Restarting the server generation must not kill the verified Chrome;
+        // the new generation's first check reuses it without launching another.
+        Control::new(fixture.roots.config.clone())
+            .send(Action::Restart)
+            .expect("request server restart");
+        assert!(
+            poll_until(|| active_generation(&fixture.roots.config) != first_generation),
+            "restart publishes a new generation; log:\n{}",
+            fixture.log()
+        );
+        fixture.wait_status("browser adopted after restart", |status| {
+            status["browser"]["state"].as_str() == Some("ready") && status["browser"]["running"].as_bool() == Some(true)
+        });
+        assert!(pid_alive(first_pid), "restart leaves the verified browser alive");
+        assert_eq!(fixture.launches(), 1, "restart adopts instead of relaunching");
+
+        // A killed owned browser is relaunched once; explicit retry resets the
+        // scheduled wait immediately rather than leaving it for the timer.
+        kill(first_pid);
+        wait_pid_dead(first_pid);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(fixture.launches(), 1, "no immediate duplicate relaunch");
+        Control::new(fixture.roots.config.clone())
+            .send(Action::Retry)
+            .expect("explicit retry resets browser backoff");
+        fixture.wait_status("browser relaunched once", |status| {
+            status["browser"]["state"].as_str() == Some("ready")
+                && status["browser"]["running"].as_bool() == Some(true)
+                && fixture.browser_pids().len() == 2
+        });
+        assert_eq!(fixture.launches(), 2, "owned browser relaunched exactly once");
+        let second_pid = fixture.browser_pids()[1];
+        assert_ne!(second_pid, first_pid);
+        assert_status_safe(&fixture, &fixture.status().expect("status"));
+        assert_services_serving(&fixture);
+
+        stop_server(&mut running, &fixture);
+        assert!(pid_alive(second_pid), "detached browser survives server stop");
+        kill(second_pid);
+        wait_pid_dead(second_pid);
+    }
+
+    #[tokio::test]
+    async fn browser_failure_does_not_fail_http_or_scheduler() {
+        let _serial = SERIAL.lock().await;
+        // Missing display: no browser launch, recoverable unavailable state.
+        let fixture = ServerFixture::new();
+        let mut running = fixture.launch(None);
+        wait_server_ready(&fixture);
+        let status = fixture.wait_status("browser unavailable", |status| {
+            status["browser"]["state"].as_str() == Some("unavailable")
+                && status["browser"]["running"].as_bool() == Some(false)
+        });
+        wait_log(&fixture, "automation browser unavailable");
+        assert_eq!(status["browser"]["display"], Value::Null);
+        assert_eq!(fixture.launches(), 0, "no display never launches Chrome");
+        assert_status_safe(&fixture, &status);
+        assert_services_serving(&fixture);
+        stop_server(&mut running, &fixture);
+
+        // A foreign listener on the pinned port is never adopted or killed;
+        // browser health reports recoverable failure while services keep serving.
+        let foreign = start_foreign_on(49_739);
+        let fixture = ServerFixture::new();
+        let mut running = fixture.launch(Some(":1"));
+        wait_server_ready(&fixture);
+        let status = fixture.wait_status("foreign port failure", |status| {
+            status["browser"]["state"].as_str() == Some("unavailable")
+                && status["browser"]["running"].as_bool() == Some(false)
+        });
+        wait_log(&fixture, "automation browser unavailable");
+        assert_eq!(status["browser"]["display"], ":1");
+        assert_eq!(fixture.launches(), 0, "foreign port never launches Chrome");
+        assert_eq!(foreign.page_commands.load(Ordering::SeqCst), 0);
+        assert_status_safe(&fixture, &status);
+        assert_services_serving(&fixture);
+        let settings = BrowserSettings::for_server(
+            fixture.paths.browser_profile.clone(),
+            Some(fixture.script.clone()),
+            Duration::from_secs(2),
+            Duration::from_millis(10),
+            None,
+        );
+        assert!(
+            owned_browser(&settings).await.unwrap().is_none(),
+            "no owned browser is observed behind the foreign listener"
+        );
+        assert!(
+            TcpStream::connect(("127.0.0.1", 49_739)).is_ok(),
+            "foreign listener stays alive"
+        );
+        stop_server(&mut running, &fixture);
+        assert!(
+            TcpStream::connect(("127.0.0.1", 49_739)).is_ok(),
+            "foreign listener survives"
+        );
+        drop(foreign);
+    }
 }

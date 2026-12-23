@@ -2564,3 +2564,58 @@ async fn browser_actions_absent_display_returns_recoverable_status(app: Applicat
     );
     Ok(())
 }
+
+#[laravel::test(app = server_surface_app)]
+async fn server_runtime_status_browser_is_live_and_safe_in_props(app: Application) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let dir = dir_of();
+    plant_server_generation(&dir);
+    let generation = dir.join("generations").join(SERVER_GENERATION);
+    std::fs::create_dir_all(&generation).expect("generation dir");
+    let status = json!({
+        "generation": SERVER_GENERATION,
+        "ports": { "http": 49737, "reverb": 49738, "chrome": 49739 },
+        "services": [],
+        "revision": settings().revision,
+        "browser": { "running": true, "state": "ready", "display": ":1" },
+        "pid": 424242,
+        "debug_url": "ws://127.0.0.1:49739/devtools/browser/secret-canary",
+        "profile": "/secret/browser-profile"
+    });
+    std::fs::write(generation.join("status.json"), status.to_string()).expect("status json");
+
+    let page = server_ingress(app.get("/admin/settings")).acting_as(&owner).await;
+    page.assert_ok()
+        .assert_inertia()
+        .component("admin/Settings")
+        .equals("runtimeStatus.browser.running", true)
+        .equals("runtimeStatus.browser.state", "ready")
+        .equals("runtimeStatus.browser.display", ":1");
+    let text = page.text();
+    for forbidden in ["424242", "secret-canary", "ws://", "/secret/browser-profile"] {
+        assert!(!text.contains(forbidden), "runtime props leaked {forbidden}: {text}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[laravel::test(app = server_browser_no_display_app)]
+async fn server_test_browser_resets_supervisor_browser_backoff(app: Application) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let dir = dir_of();
+    plant_server_generation(&dir);
+    let response = server_ingress(app.post("/admin/service-actions"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({ "action": "test-browser" }))
+        .await;
+    response.assert_ok().assert_json_path("status", "unavailable");
+    let actions = server_inbox_actions(&dir);
+    assert!(
+        actions.iter().any(|message| message.contains("\"retry\"")),
+        "explicit Test browser resets supervisor browser backoff: {actions:?}"
+    );
+    assert!(actions.iter().all(|message| !message.contains("49739")));
+    Ok(())
+}

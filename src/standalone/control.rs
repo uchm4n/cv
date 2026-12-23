@@ -122,6 +122,25 @@ pub struct ServiceStatus {
     pub running: bool,
 }
 
+/// Serialized browser health category reported by the supervisor probe.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserState {
+    Ready,
+    Missing,
+    #[default]
+    Unavailable,
+}
+
+/// Public-safe live browser health: liveness, category and canonical display
+/// name only. Never PIDs, paths, profile locations or CDP endpoints.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserCheck {
+    pub running: bool,
+    pub state: BrowserState,
+    pub display: Option<String>,
+}
+
 /// Public-safe runtime snapshot. Generation and revision are configuration
 /// identity, ports are the effective loopback ports, services are names
 /// and liveness flags only.
@@ -155,6 +174,9 @@ pub struct RuntimeStatus {
     /// Unix seconds of the newest fetch across enabled scan sources.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_scan_checked_at: Option<i64>,
+    /// Latest supervised browser health, independent of owner session state.
+    #[serde(default)]
+    pub browser: BrowserCheck,
 }
 
 #[derive(Serialize, Deserialize)]

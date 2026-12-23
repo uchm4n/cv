@@ -56,6 +56,13 @@ async fn server_browser_action(
     id: String,
     browser: &BrowserSettings,
 ) -> laravel::Result<Json<ServiceActionAccepted>> {
+    if action == "test-browser"
+        && let Some(config) = crate::config::services::local_config_dir()
+    {
+        // Explicit Test browser resets the supervisor's browser retry
+        // backoff and requests an immediate health check.
+        let _ = Control::new(config).send(Action::Retry);
+    }
     let accepted = |status: &str, message: Option<String>, running: bool| {
         Json(ServiceActionAccepted {
             id: id.clone(),

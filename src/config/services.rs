@@ -446,6 +446,22 @@ pub fn remote_browser_url() -> Option<String> {
     }
 }
 
+/// Canonical local X display name (`:1`, optionally `.screen`). Arbitrary
+/// environment values are rejected rather than serialized.
+pub fn canonical_display(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    let rest = value.strip_prefix(':')?;
+    let (number, screen) = match rest.split_once('.') {
+        Some((number, screen)) => (number, Some(screen)),
+        None => (rest, None),
+    };
+    let valid_digits = |part: &str| !part.is_empty() && part.len() <= 4 && part.bytes().all(|b| b.is_ascii_digit());
+    if !valid_digits(number) || !screen.is_none_or(valid_digits) {
+        return None;
+    }
+    Some(value.to_owned())
+}
+
 /// Configured local X display for server diagnostics. Only a canonical
 /// local display name (`:1`, optionally `.screen`) is exposed; arbitrary
 /// environment values are ignored rather than serialized.
@@ -456,17 +472,7 @@ pub fn server_display() -> Option<String> {
             return None;
         }
         let raw = laravel::config().section::<StandaloneBoot>().display.clone()?;
-        let value = raw.trim();
-        let rest = value.strip_prefix(':')?;
-        let (number, screen) = match rest.split_once('.') {
-            Some((number, screen)) => (number, Some(screen)),
-            None => (rest, None),
-        };
-        let valid_digits = |part: &str| !part.is_empty() && part.len() <= 4 && part.bytes().all(|b| b.is_ascii_digit());
-        if !valid_digits(number) || !screen.is_none_or(valid_digits) {
-            return None;
-        }
-        Some(value.to_owned())
+        canonical_display(&raw)
     }
     #[cfg(not(feature = "standalone"))]
     {

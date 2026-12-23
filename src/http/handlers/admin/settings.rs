@@ -535,6 +535,10 @@ fn runtime_status(settings: &Settings, runtime: &RuntimePaths) -> RuntimeStatus 
         login_startup: settings.login_startup,
         update_version: None,
         last_scan_checked_at: None,
+        browser: crate::standalone::control::BrowserCheck {
+            display: crate::config::services::server_display(),
+            ..Default::default()
+        },
     }
 }
 

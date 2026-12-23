@@ -31,6 +31,7 @@ fn status(locked: bool) -> RuntimeStatus {
         login_startup: false,
         update_version: None,
         last_scan_checked_at: None,
+        browser: Default::default(),
     }
 }
 

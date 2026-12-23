@@ -23,7 +23,7 @@ pub use crate::services::browser::{BrowserIdentity, owned_browser};
 
 pub use backup::BackupSummary;
 pub use child::ChildConfig;
-pub use control::{Action, Control, RuntimeStatus, ServiceStatus};
+pub use control::{Action, BrowserCheck, BrowserState, Control, RuntimeStatus, ServiceStatus};
 pub use credentials::{CredentialState, CredentialStore, FileBackend, KeyStorage};
 pub use handoff::Destination;
 pub use paths::{Paths, Roots};
