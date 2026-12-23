@@ -33,6 +33,8 @@ impl inertia::Middleware for HandleInertiaRequests {
         let local_standalone = false;
 
         let server_mode = crate::config::services::server_mode();
+        let remote_browser_url = crate::config::services::remote_browser_url();
+        let server_origin_url = crate::config::services::server_origin();
         #[cfg(feature = "standalone")]
         let realtime_audience =
             if server_mode && request.path() != "/admin/login" && user.as_ref().is_some_and(|user| user.is_admin()) {
@@ -53,6 +55,8 @@ impl inertia::Middleware for HandleInertiaRequests {
             local_password => local_password,
             local_standalone => local_standalone,
             serverMode => server_mode,
+            remoteBrowserUrl => remote_browser_url,
+            serverOriginUrl => server_origin_url,
             knowledge_vault => knowledge_vault,
             if let Some(realtime_audience) = realtime_audience {
                 realtime_audience => realtime_audience,

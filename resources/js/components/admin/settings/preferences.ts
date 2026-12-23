@@ -67,6 +67,8 @@ export interface SettingsView {
         settle_ms: number;
         executable: string | null;
         detected_executable: string | null;
+        state?: string | null;
+        display?: string | null;
     };
     network: {
         http_port: number;
@@ -234,6 +236,36 @@ export function updateRetryAction(view: UpdateView): 'check-updates' | 'download
     return null;
 }
 
+export function serverWebsocketEndpoint(origin: string): string {
+    try {
+        const url = new URL(origin);
+        if (url.protocol === 'https:') {
+            url.protocol = 'wss:';
+        } else if (url.protocol === 'http:') {
+            url.protocol = 'ws:';
+        } else {
+            return '';
+        }
+
+        return `${url.protocol}//${url.host}`;
+    } catch {
+        return '';
+    }
+}
+
+export function browserStateLabel(state?: string | null): string {
+    switch (state) {
+        case 'ready':
+            return 'Running';
+        case 'missing':
+            return 'Not detected';
+        case 'unavailable':
+            return 'Unavailable';
+        default:
+            return 'Not checked';
+    }
+}
+
 export interface PathView {
     kind: string;
     label: string;
@@ -272,9 +304,15 @@ export async function serviceAction(
         },
         body: JSON.stringify({ action, ...fields }),
     });
-    const payload = (await response.json().catch(() => null)) as (ServiceActionResult & { message?: string }) | null;
+    const payload = (await response.json().catch(() => null)) as
+        | (ServiceActionResult & { message?: string; errors?: Record<string, string[]> })
+        | null;
     if (!response.ok || !payload) {
-        throw new HttpError(response.status, payload?.message ?? `Service action failed (${response.status}).`);
+        const validation = payload?.errors ? Object.values(payload.errors).flat()[0] : undefined;
+        throw new HttpError(
+            response.status,
+            payload?.message || validation || `Service action failed (${response.status}).`,
+        );
     }
 
     return payload;

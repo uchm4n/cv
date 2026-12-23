@@ -376,6 +376,9 @@ pub struct StandaloneBoot {
     /// Validated optional remote-browser HTTPS origin for server mode.
     #[env("STANDALONE_REMOTE_BROWSER_URL")]
     pub remote_browser_url: Option<String>,
+    /// X display inherited from the service environment (`DISPLAY=:1`).
+    #[env("DISPLAY")]
+    pub display: Option<String>,
 }
 
 pub fn boot_nonce() -> Option<String> {
@@ -401,6 +404,73 @@ pub fn server_mode() -> bool {
     #[cfg(not(feature = "standalone"))]
     {
         false
+    }
+}
+
+/// Canonical HTTPS origin for the current server-mode web child, validated
+/// again here so malformed launch input never reaches shared page props.
+pub fn server_origin() -> Option<String> {
+    #[cfg(feature = "standalone")]
+    {
+        if !server_mode() {
+            return None;
+        }
+        let boot = laravel::config().section::<StandaloneBoot>().clone();
+        let raw = boot.server_origin.as_deref().filter(|value| !value.is_empty())?;
+        let parsed = crate::standalone::ServerConfig::parse(raw, None, None).ok()?;
+        Some(parsed.origin.origin().ascii_serialization())
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        None
+    }
+}
+
+/// Optional validated remote-browser HTTPS origin from launch configuration.
+/// Never accepted from a route, workspace or request field.
+pub fn remote_browser_url() -> Option<String> {
+    #[cfg(feature = "standalone")]
+    {
+        if !server_mode() {
+            return None;
+        }
+        let boot = laravel::config().section::<StandaloneBoot>().clone();
+        let origin = boot.server_origin.as_deref().filter(|value| !value.is_empty())?;
+        let remote = boot.remote_browser_url.as_deref().filter(|value| !value.is_empty())?;
+        let parsed = crate::standalone::ServerConfig::parse(origin, Some(remote), None).ok()?;
+        Some(parsed.remote_browser?.origin().ascii_serialization())
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        None
+    }
+}
+
+/// Configured local X display for server diagnostics. Only a canonical
+/// local display name (`:1`, optionally `.screen`) is exposed; arbitrary
+/// environment values are ignored rather than serialized.
+pub fn server_display() -> Option<String> {
+    #[cfg(feature = "standalone")]
+    {
+        if !server_mode() {
+            return None;
+        }
+        let raw = laravel::config().section::<StandaloneBoot>().display.clone()?;
+        let value = raw.trim();
+        let rest = value.strip_prefix(':')?;
+        let (number, screen) = match rest.split_once('.') {
+            Some((number, screen)) => (number, Some(screen)),
+            None => (rest, None),
+        };
+        let valid_digits = |part: &str| !part.is_empty() && part.len() <= 4 && part.bytes().all(|b| b.is_ascii_digit());
+        if !valid_digits(number) || !screen.is_none_or(valid_digits) {
+            return None;
+        }
+        Some(value.to_owned())
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        None
     }
 }
 

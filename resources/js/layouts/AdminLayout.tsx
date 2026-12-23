@@ -97,7 +97,9 @@ export default function AdminLayout({ active, children }: AdminLayoutProps) {
                             </div>
                             <div className="min-w-0">
                                 <p className="truncate text-sm font-semibold">CV</p>
-                                <p className="truncate text-xs text-sidebar-foreground/60">Command Center</p>
+                                <p className="truncate text-xs text-sidebar-foreground/60">
+                                    {serverMode ? 'Server' : 'Command Center'}
+                                </p>
                             </div>
                         </a>
                     </div>

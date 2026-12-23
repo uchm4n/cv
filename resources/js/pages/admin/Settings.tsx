@@ -7,12 +7,14 @@ import BrowserPanel from '@/components/admin/settings/BrowserPanel';
 import SecurityPanel from '@/components/admin/settings/SecurityPanel';
 import StoragePanel from '@/components/admin/settings/StoragePanel';
 import UpdateControls from '@/components/admin/settings/UpdateControls';
-import type {
-    CredentialView,
-    PathView,
-    ProviderView,
-    RuntimeStatusView,
-    SettingsView,
+import {
+    serverWebsocketEndpoint,
+    serviceAction,
+    type CredentialView,
+    type PathView,
+    type ProviderView,
+    type RuntimeStatusView,
+    type SettingsView,
 } from '@/components/admin/settings/preferences';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -40,6 +42,9 @@ interface SettingsPageProps {
     security: { password_enabled: boolean };
     version: string;
     onboarding_step: string;
+    serverMode: boolean;
+    remoteBrowserUrl: string | null;
+    serverOriginUrl: string | null;
 }
 
 function Field({
@@ -104,7 +109,7 @@ function ToggleField({
     );
 }
 
-export function GeneralPanel({ settings }: { settings: SettingsView }) {
+export function GeneralPanel({ settings, serverMode = false }: { settings: SettingsView; serverMode?: boolean }) {
     const general = settings.general;
     const form = useForm({
         revision: settings.revision,
@@ -120,6 +125,23 @@ export function GeneralPanel({ settings }: { settings: SettingsView }) {
     const [resetOpen, setResetOpen] = useState(false);
     const resetForm = useForm({ revision: settings.revision });
 
+    function submit(event: React.FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        form.transform((data) =>
+            serverMode
+                ? {
+                      revision: data.revision,
+                      contact_name: data.contact_name,
+                      contact_email: data.contact_email,
+                      contact_phone: data.contact_phone,
+                      scheduled_scans: data.scheduled_scans,
+                      update_checks_enabled: data.update_checks_enabled,
+                  }
+                : data,
+        );
+        form.patch('/admin/settings/general');
+    }
+
     return (
         <div className="space-y-6">
             <Card>
@@ -131,13 +153,7 @@ export function GeneralPanel({ settings }: { settings: SettingsView }) {
                     </CardDescription>
                 </CardHeader>
                 <CardContent>
-                    <form
-                        onSubmit={(event) => {
-                            event.preventDefault();
-                            form.patch('/admin/settings/general');
-                        }}
-                        className="space-y-4"
-                    >
+                    <form onSubmit={submit} className="space-y-4">
                         <div className="grid gap-4 sm:grid-cols-2">
                             <Field id="contact-name" label="Applicant name" error={form.errors.contact_name}>
                                 <Input
@@ -174,28 +190,32 @@ export function GeneralPanel({ settings }: { settings: SettingsView }) {
                         </div>
 
                         <div className="grid gap-3 sm:grid-cols-2">
-                            <ToggleField
-                                id="open-browser-on-launch"
-                                label="Open browser on launch"
-                                checked={form.data.open_browser_on_launch}
-                                onChange={(checked) => form.setData('open_browser_on_launch', checked)}
-                                disabled={form.processing}
-                            />
-                            <ToggleField
-                                id="login-startup"
-                                label="Start at login"
-                                hint="Quiet startup; the dashboard does not open automatically."
-                                checked={form.data.login_startup}
-                                onChange={(checked) => form.setData('login_startup', checked)}
-                                disabled={form.processing}
-                            />
-                            <ToggleField
-                                id="notifications"
-                                label="Notifications"
-                                checked={form.data.notifications}
-                                onChange={(checked) => form.setData('notifications', checked)}
-                                disabled={form.processing}
-                            />
+                            {!serverMode && (
+                                <>
+                                    <ToggleField
+                                        id="open-browser-on-launch"
+                                        label="Open browser on launch"
+                                        checked={form.data.open_browser_on_launch}
+                                        onChange={(checked) => form.setData('open_browser_on_launch', checked)}
+                                        disabled={form.processing}
+                                    />
+                                    <ToggleField
+                                        id="login-startup"
+                                        label="Start at login"
+                                        hint="Quiet startup; the dashboard does not open automatically."
+                                        checked={form.data.login_startup}
+                                        onChange={(checked) => form.setData('login_startup', checked)}
+                                        disabled={form.processing}
+                                    />
+                                    <ToggleField
+                                        id="notifications"
+                                        label="Notifications"
+                                        checked={form.data.notifications}
+                                        onChange={(checked) => form.setData('notifications', checked)}
+                                        disabled={form.processing}
+                                    />
+                                </>
+                            )}
                             <ToggleField
                                 id="scheduled-scans"
                                 label="Scheduled scans"
@@ -213,6 +233,12 @@ export function GeneralPanel({ settings }: { settings: SettingsView }) {
                             />
                         </div>
 
+                        {serverMode && (
+                            <p className="text-xs text-muted-foreground">
+                                Startup, notifications, and auto-open are managed by the server.
+                            </p>
+                        )}
+
                         <Button type="submit" disabled={form.processing}>
                             {form.processing ? 'Saving…' : 'Save general settings'}
                         </Button>
@@ -220,59 +246,126 @@ export function GeneralPanel({ settings }: { settings: SettingsView }) {
                 </CardContent>
             </Card>
 
-            <Card>
-                <CardHeader>
-                    <CardTitle>Reset preferences</CardTitle>
-                    <CardDescription>
-                        Restores preference defaults. Your password, data, AI key reference, and installation identity
-                        are preserved.
-                    </CardDescription>
-                </CardHeader>
-                <CardContent>
-                    <Dialog open={resetOpen} onOpenChange={setResetOpen}>
-                        <DialogTrigger asChild>
-                            <Button type="button" variant="outline">
-                                Reset preferences…
-                            </Button>
-                        </DialogTrigger>
-                        <DialogContent>
-                            <DialogHeader>
-                                <DialogTitle>Reset preferences?</DialogTitle>
-                                <DialogDescription>
-                                    General, browser, and network preferences return to their defaults. Security, data,
-                                    and credentials are not touched.
-                                </DialogDescription>
-                            </DialogHeader>
-                            <DialogFooter>
-                                <Button
-                                    type="button"
-                                    variant="outline"
-                                    onClick={() => setResetOpen(false)}
-                                    disabled={resetForm.processing}
-                                >
-                                    Cancel
+            {!serverMode && (
+                <Card>
+                    <CardHeader>
+                        <CardTitle>Reset preferences</CardTitle>
+                        <CardDescription>
+                            Restores preference defaults. Your password, data, AI key reference, and installation
+                            identity are preserved.
+                        </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                        <Dialog open={resetOpen} onOpenChange={setResetOpen}>
+                            <DialogTrigger asChild>
+                                <Button type="button" variant="outline">
+                                    Reset preferences…
                                 </Button>
-                                <Button
-                                    type="button"
-                                    disabled={resetForm.processing}
-                                    onClick={() =>
-                                        resetForm.patch('/admin/settings/reset', {
-                                            onSuccess: () => setResetOpen(false),
-                                        })
-                                    }
-                                >
-                                    {resetForm.processing ? 'Resetting…' : 'Reset preferences'}
-                                </Button>
-                            </DialogFooter>
-                        </DialogContent>
-                    </Dialog>
-                </CardContent>
-            </Card>
+                            </DialogTrigger>
+                            <DialogContent>
+                                <DialogHeader>
+                                    <DialogTitle>Reset preferences?</DialogTitle>
+                                    <DialogDescription>
+                                        General, browser, and network preferences return to their defaults. Security,
+                                        data, and credentials are not touched.
+                                    </DialogDescription>
+                                </DialogHeader>
+                                <DialogFooter>
+                                    <Button
+                                        type="button"
+                                        variant="outline"
+                                        onClick={() => setResetOpen(false)}
+                                        disabled={resetForm.processing}
+                                    >
+                                        Cancel
+                                    </Button>
+                                    <Button
+                                        type="button"
+                                        disabled={resetForm.processing}
+                                        onClick={() =>
+                                            resetForm.patch('/admin/settings/reset', {
+                                                onSuccess: () => setResetOpen(false),
+                                            })
+                                        }
+                                    >
+                                        {resetForm.processing ? 'Resetting…' : 'Reset preferences'}
+                                    </Button>
+                                </DialogFooter>
+                            </DialogContent>
+                        </Dialog>
+                    </CardContent>
+                </Card>
+            )}
         </div>
     );
 }
 
-function NetworkPanel({ settings, runtimeStatus }: { settings: SettingsView; runtimeStatus: RuntimeStatusView }) {
+export function RestartServicesForm({
+    password,
+    pending,
+    error,
+    onPasswordChange,
+    onSubmit,
+    onCancel,
+}: {
+    password: string;
+    pending: boolean;
+    error: string | null;
+    onPasswordChange: (value: string) => void;
+    onSubmit: () => void;
+    onCancel: () => void;
+}) {
+    return (
+        <form
+            onSubmit={(event) => {
+                event.preventDefault();
+                onSubmit();
+            }}
+            className="space-y-4"
+        >
+            <div className="space-y-2">
+                <label htmlFor="server-restart-password" className="text-sm font-medium">
+                    Current server password
+                </label>
+                <Input
+                    id="server-restart-password"
+                    type="password"
+                    value={password}
+                    onChange={(event) => onPasswordChange(event.target.value)}
+                    autoComplete="current-password"
+                    disabled={pending}
+                    aria-invalid={Boolean(error)}
+                    aria-describedby={error ? 'server-restart-password-error' : undefined}
+                />
+                {error && (
+                    <p id="server-restart-password-error" role="alert" className="text-xs text-destructive">
+                        {error}
+                    </p>
+                )}
+            </div>
+            <DialogFooter>
+                <Button type="button" variant="outline" onClick={onCancel} disabled={pending}>
+                    Cancel
+                </Button>
+                <Button type="submit" disabled={pending}>
+                    {pending ? 'Restarting…' : 'Restart services'}
+                </Button>
+            </DialogFooter>
+        </form>
+    );
+}
+
+export function NetworkPanel({
+    settings,
+    runtimeStatus,
+    serverMode = false,
+    serverOriginUrl = null,
+}: {
+    settings: SettingsView;
+    runtimeStatus: RuntimeStatusView;
+    serverMode?: boolean;
+    serverOriginUrl?: string | null;
+}) {
     const network = settings.network;
     const defaults = settings.defaults;
     const form = useForm({
@@ -283,6 +376,40 @@ function NetworkPanel({ settings, runtimeStatus }: { settings: SettingsView; run
         port_fallback: network.port_fallback,
         worker_concurrency: network.worker_concurrency,
     });
+    const [restartOpen, setRestartOpen] = useState(false);
+    const [restartPassword, setRestartPassword] = useState('');
+    const [restartPending, setRestartPending] = useState(false);
+    const [restartError, setRestartError] = useState<string | null>(null);
+    const [restartNotice, setRestartNotice] = useState<string | null>(null);
+    const websocketEndpoint = serverOriginUrl ? serverWebsocketEndpoint(serverOriginUrl) : '';
+
+    async function restartServices() {
+        if (!restartPassword) {
+            setRestartError('Enter your current server password.');
+            return;
+        }
+        setRestartPending(true);
+        setRestartError(null);
+        setRestartNotice(null);
+        try {
+            await serviceAction('restart', { current_password: restartPassword });
+            setRestartPassword('');
+            setRestartOpen(false);
+            setRestartNotice('Restart requested. This page will reconnect after services restart.');
+        } catch (reason) {
+            setRestartError(reason instanceof Error ? reason.message : 'The restart could not be requested.');
+        } finally {
+            setRestartPending(false);
+        }
+    }
+
+    function setRestartDialogOpen(open: boolean) {
+        setRestartOpen(open);
+        if (!open) {
+            setRestartPassword('');
+            setRestartError(null);
+        }
+    }
 
     const portField = (
         id: 'http_port' | 'reverb_port' | 'chrome_port',
@@ -317,49 +444,59 @@ function NetworkPanel({ settings, runtimeStatus }: { settings: SettingsView; run
                 <CardHeader>
                     <CardTitle>Network &amp; services</CardTitle>
                     <CardDescription>
-                        Managed loopback ports (49152–65535). Preferred ports are what you choose; effective ports are
-                        what this generation actually bound.
+                        {serverMode
+                            ? 'Service ports are fixed by the server: HTTP 49737, realtime 49738, Chrome 49739. Port fallback is disabled; worker concurrency remains adjustable.'
+                            : 'Managed loopback ports (49152–65535). Preferred ports are what you choose; effective ports are what this generation actually bound.'}
                     </CardDescription>
                 </CardHeader>
                 <CardContent>
                     <form
                         onSubmit={(event) => {
                             event.preventDefault();
+                            form.transform((data) =>
+                                serverMode
+                                    ? { revision: data.revision, worker_concurrency: data.worker_concurrency }
+                                    : data,
+                            );
                             form.patch('/admin/settings/network');
                         }}
                         className="space-y-4"
                     >
-                        <div className="grid gap-4 sm:grid-cols-3">
-                            {portField(
-                                'http_port',
-                                'Dashboard port',
-                                network.http_port,
-                                defaults.http_port,
-                                runtimeStatus.ports.http,
-                            )}
-                            {portField(
-                                'reverb_port',
-                                'Realtime port',
-                                network.reverb_port,
-                                defaults.reverb_port,
-                                runtimeStatus.ports.reverb,
-                            )}
-                            {portField(
-                                'chrome_port',
-                                'Browser debug port',
-                                network.chrome_port,
-                                defaults.chrome_port,
-                                runtimeStatus.ports.chrome,
-                            )}
-                        </div>
+                        {!serverMode && (
+                            <>
+                                <div className="grid gap-4 sm:grid-cols-3">
+                                    {portField(
+                                        'http_port',
+                                        'Dashboard port',
+                                        network.http_port,
+                                        defaults.http_port,
+                                        runtimeStatus.ports.http,
+                                    )}
+                                    {portField(
+                                        'reverb_port',
+                                        'Realtime port',
+                                        network.reverb_port,
+                                        defaults.reverb_port,
+                                        runtimeStatus.ports.reverb,
+                                    )}
+                                    {portField(
+                                        'chrome_port',
+                                        'Browser debug port',
+                                        network.chrome_port,
+                                        defaults.chrome_port,
+                                        runtimeStatus.ports.chrome,
+                                    )}
+                                </div>
 
-                        <ToggleField
-                            id="port-fallback"
-                            label="Fall back to a free managed port when a preferred port is busy"
-                            checked={form.data.port_fallback}
-                            onChange={(checked) => form.setData('port_fallback', checked)}
-                            disabled={form.processing}
-                        />
+                                <ToggleField
+                                    id="port-fallback"
+                                    label="Fall back to a free managed port when a preferred port is busy"
+                                    checked={form.data.port_fallback}
+                                    onChange={(checked) => form.setData('port_fallback', checked)}
+                                    disabled={form.processing}
+                                />
+                            </>
+                        )}
 
                         <Field
                             id="worker-concurrency"
@@ -394,10 +531,25 @@ function NetworkPanel({ settings, runtimeStatus }: { settings: SettingsView; run
                     <CardTitle>Diagnostics</CardTitle>
                 </CardHeader>
                 <CardContent className="space-y-2 text-sm">
+                    {serverMode && (
+                        <>
+                            <p>
+                                Application endpoint:{' '}
+                                <span className="font-mono text-xs break-all">{serverOriginUrl || 'Unavailable'}</span>
+                            </p>
+                            <p>
+                                WebSocket endpoint:{' '}
+                                <span className="font-mono text-xs break-all">
+                                    {websocketEndpoint || 'Unavailable'}
+                                </span>
+                            </p>
+                        </>
+                    )}
                     <p>
                         Generation: <span className="font-mono text-xs">{runtimeStatus.generation || '—'}</span>
                     </p>
                     <p>Settings revision: {runtimeStatus.revision}</p>
+                    {serverMode && <p className="font-medium">Role health</p>}
                     <ul className="space-y-1">
                         {runtimeStatus.services.map((service) => (
                             <li key={service.name} className="flex items-center gap-2">
@@ -411,6 +563,39 @@ function NetworkPanel({ settings, runtimeStatus }: { settings: SettingsView; run
                             <li className="text-muted-foreground">No service status reported.</li>
                         )}
                     </ul>
+                    {serverMode && (
+                        <div className="space-y-2 border-t pt-4">
+                            <Dialog open={restartOpen} onOpenChange={setRestartDialogOpen}>
+                                <DialogTrigger asChild>
+                                    <Button type="button" variant="outline">
+                                        Restart services…
+                                    </Button>
+                                </DialogTrigger>
+                                <DialogContent>
+                                    <DialogHeader>
+                                        <DialogTitle>Restart services?</DialogTitle>
+                                        <DialogDescription>
+                                            Running work drains gracefully first. Enter your current server password to
+                                            confirm this restart; the password is sent only for this action.
+                                        </DialogDescription>
+                                    </DialogHeader>
+                                    <RestartServicesForm
+                                        password={restartPassword}
+                                        pending={restartPending}
+                                        error={restartError}
+                                        onPasswordChange={setRestartPassword}
+                                        onSubmit={() => void restartServices()}
+                                        onCancel={() => setRestartDialogOpen(false)}
+                                    />
+                                </DialogContent>
+                            </Dialog>
+                            {restartNotice && (
+                                <p role="status" className="text-sm text-muted-foreground">
+                                    {restartNotice}
+                                </p>
+                            )}
+                        </div>
+                    )}
                 </CardContent>
             </Card>
         </div>
@@ -426,6 +611,9 @@ export default function SettingsPage({
     security,
     version,
     onboarding_step,
+    serverMode,
+    remoteBrowserUrl,
+    serverOriginUrl,
 }: SettingsPageProps) {
     return (
         <AdminLayout active="settings">
@@ -468,7 +656,7 @@ export default function SettingsPage({
                 </TabsList>
 
                 <TabsContent value="general" className="mt-6">
-                    <GeneralPanel key={settings.revision} settings={settings} />
+                    <GeneralPanel key={settings.revision} settings={settings} serverMode={serverMode} />
                 </TabsContent>
                 <TabsContent value="ai" className="mt-6">
                     <AiPanel
@@ -476,22 +664,34 @@ export default function SettingsPage({
                         settings={settings}
                         providers={providers}
                         credential={credential}
+                        serverMode={serverMode}
                     />
                 </TabsContent>
                 <TabsContent value="browser" className="mt-6">
-                    <BrowserPanel key={settings.revision} settings={settings} />
+                    <BrowserPanel
+                        key={settings.revision}
+                        settings={settings}
+                        serverMode={serverMode}
+                        remoteBrowserUrl={remoteBrowserUrl}
+                    />
                 </TabsContent>
                 <TabsContent value="storage" className="mt-6">
-                    <StoragePanel paths={paths} />
+                    <StoragePanel paths={paths} serverMode={serverMode} />
                 </TabsContent>
                 <TabsContent value="backup" className="mt-6">
-                    <BackupPanel passwordEnabled={security.password_enabled} />
+                    <BackupPanel passwordEnabled={security.password_enabled} serverMode={serverMode} />
                 </TabsContent>
                 <TabsContent value="security" className="mt-6">
-                    <SecurityPanel passwordEnabled={security.password_enabled} />
+                    <SecurityPanel passwordEnabled={security.password_enabled} serverMode={serverMode} />
                 </TabsContent>
                 <TabsContent value="network" className="mt-6">
-                    <NetworkPanel key={settings.revision} settings={settings} runtimeStatus={runtimeStatus} />
+                    <NetworkPanel
+                        key={settings.revision}
+                        settings={settings}
+                        runtimeStatus={runtimeStatus}
+                        serverMode={serverMode}
+                        serverOriginUrl={serverOriginUrl}
+                    />
                 </TabsContent>
             </Tabs>
         </AdminLayout>

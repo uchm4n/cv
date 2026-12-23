@@ -16,15 +16,35 @@ import { formatBytes, serviceAction, type PathView } from './preferences';
 
 interface StoragePanelProps {
     paths: PathView[];
+    serverMode?: boolean;
 }
 
 const movable = new Set(['data', 'database', 'cache', 'browser_profile', 'documents']);
 
-export default function StoragePanel({ paths }: StoragePanelProps) {
+export default function StoragePanel({ paths, serverMode = false }: StoragePanelProps) {
     const [pending, setPending] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [notice, setNotice] = useState('');
     const [openDialog, setOpenDialog] = useState<string | null>(null);
+
+    if (serverMode) {
+        return (
+            <Card>
+                <CardHeader>
+                    <CardTitle>Storage</CardTitle>
+                    <CardDescription>
+                        Storage locations are managed by the server account. Filesystem open, move and cache-clear
+                        actions are not available in server mode.
+                    </CardDescription>
+                </CardHeader>
+                <CardContent>
+                    <p className="text-sm text-muted-foreground">
+                        Data, cache, documents and logs stay under the service account&apos;s private directories.
+                    </p>
+                </CardContent>
+            </Card>
+        );
+    }
 
     async function run(action: string) {
         setPending(action);

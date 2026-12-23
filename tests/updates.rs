@@ -965,6 +965,28 @@ fn settings_load_errors_fail_closed() {
     assert!(settings_enabled(&valid), "default settings enable checks");
 }
 
+#[test]
+fn server_update_opt_out_and_metadata_actions_stay_available() {
+    use app::standalone::control::Action;
+    use app::standalone::settings::Settings;
+
+    let key = [1, 10, 0];
+    assert!(Action::CheckUpdates.allowed_on_server());
+    assert!(Action::DownloadUpdate(key).allowed_on_server());
+    assert!(Action::DismissUpdate(key).allowed_on_server());
+    assert!(!Action::InstallUpdate(key).allowed_on_server());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = dir.path().join("config");
+    let settings = Settings {
+        update_checks_enabled: false,
+        ..Default::default()
+    };
+    settings.write(&config, 0).expect("write opted-out settings");
+    assert!(!settings_enabled(&config), "server opt-out disables update checks");
+    assert!(!Settings::load(&config).expect("load settings").update_checks_enabled);
+}
+
 #[laravel::test]
 async fn oversize_response_fails_closed_without_notice(_app: Application) {
     let http = client::fake().with(

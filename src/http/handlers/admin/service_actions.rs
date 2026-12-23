@@ -51,9 +51,79 @@ fn browser_settings(settings: &Settings) -> laravel::Result<BrowserSettings> {
         .map_err(|message| laravel::Error::new(500, std::io::Error::other(message)))
 }
 
+async fn server_browser_action(
+    action: &str,
+    id: String,
+    browser: &BrowserSettings,
+) -> laravel::Result<Json<ServiceActionAccepted>> {
+    let accepted = |status: &str, message: Option<String>, running: bool| {
+        Json(ServiceActionAccepted {
+            id: id.clone(),
+            action: action.to_string(),
+            status: status.to_string(),
+            message,
+            executable: None,
+            detected_executable: None,
+            browser_running: Some(running),
+        })
+    };
+    if crate::config::services::server_display().is_none() {
+        return Ok(accepted(
+            "unavailable",
+            Some(
+                "No server display is configured. Start the display service, then retry; HTTP scanning and the editor still work."
+                    .to_string(),
+            ),
+            false,
+        ));
+    }
+    let executable_ready = browser.executable.as_ref().is_some_and(|path| path.is_file());
+    if !executable_ready {
+        return Ok(accepted(
+            "missing",
+            Some(
+                "No Chrome/Chromium was detected. Install Chrome or Chromium, then try again; HTTP scanning and the CV editor still work."
+                    .to_string(),
+            ),
+            false,
+        ));
+    }
+    if action == "detect-browser" {
+        let running = owned_browser(browser).await.unwrap_or(None).is_some();
+        return Ok(accepted("detected", None, running));
+    }
+    match BrowserHandle::open(browser).await {
+        Ok(handle) => {
+            let failed = match action {
+                "open-browser" => handle.show_existing_or_blank().await.is_err(),
+                _ => handle.pages().await.is_err(),
+            };
+            Ok(accepted(
+                if failed { "failed" } else { "ok" },
+                failed.then(|| {
+                    "The automation browser did not complete the manual check. Check the server display and retry; HTTP scanning and the editor still work."
+                        .to_string()
+                }),
+                true,
+            ))
+        }
+        Err(_) => Ok(accepted(
+            "failed",
+            Some(
+                "The automation browser is unavailable. Check the server display and retry; HTTP scanning and the editor still work."
+                    .to_string(),
+            ),
+            false,
+        )),
+    }
+}
+
 async fn browser_action(action: &str, settings: &Settings) -> laravel::Result<Json<ServiceActionAccepted>> {
     let id = operation_id()?;
     let browser = browser_settings(settings)?;
+    if crate::config::services::server_mode() {
+        return server_browser_action(action, id, &browser).await;
+    }
     match action {
         "detect-browser" => {
             let found = detected();
@@ -282,8 +352,27 @@ pub async fn store(
     }
 
     let action = input.action.trim();
+    let server = crate::config::services::server_mode();
     if action == "confirm-restore" {
+        if server && !Action::ConfirmRestore.allowed_on_server() {
+            laravel::abort!(403);
+        }
         return confirm_restore(&user, &input).await;
+    }
+    if server
+        && (matches!(
+            action,
+            "quit"
+                | "force-quit"
+                | "open-dashboard"
+                | "open-logs"
+                | "export-workspace"
+                | "inspect-workspace"
+                | "clear-cache"
+                | "install-update"
+        ) || ((action.starts_with("move-") || action.starts_with("open-")) && action != "open-browser"))
+    {
+        laravel::abort!(403);
     }
     let config = crate::config::services::local_config_dir();
 
@@ -319,6 +408,7 @@ pub async fn store(
             Some(Action::InstallUpdate(key))
         }
         "quit" => Some(Action::Quit),
+        "force-quit" => Some(Action::ForceQuit),
         "open-dashboard" => Some(Action::OpenDashboard),
         "open-logs" => Some(Action::OpenLogs),
         "export-workspace" => Some(Action::ExportWorkspace),
@@ -359,6 +449,20 @@ pub async fn store(
         errors.add("action", "Unknown service action.");
         return Err(errors.into());
     };
+
+    if server {
+        if !control_action.allowed_on_server() {
+            laravel::abort!(403);
+        }
+        if control_action == Action::Restart {
+            let Some(password) = input.current_password.as_ref() else {
+                let mut errors = InvalidInput::new();
+                errors.add("current_password", "Enter your current password to restart services.");
+                return Err(errors.into());
+            };
+            crate::http::middleware::confirm_owner_password(&user, password).await?;
+        }
+    }
 
     let Some(config) = config else {
         laravel::abort!(404);

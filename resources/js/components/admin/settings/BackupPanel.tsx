@@ -20,7 +20,13 @@ function formatArchiveDate(value: string): string {
     return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
-export default function BackupPanel({ passwordEnabled = false }: { passwordEnabled?: boolean }) {
+export default function BackupPanel({
+    passwordEnabled = false,
+    serverMode = false,
+}: {
+    passwordEnabled?: boolean;
+    serverMode?: boolean;
+}) {
     const [pending, setPending] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [notice, setNotice] = useState('');
@@ -38,6 +44,9 @@ export default function BackupPanel({ passwordEnabled = false }: { passwordEnabl
     // A preview left over from an earlier visit to this page is still
     // bound server-side; show it instead of making the user re-pick.
     useEffect(() => {
+        if (serverMode) {
+            return;
+        }
         let cancelled = false;
         restorePreview()
             .then((found) => {
@@ -55,7 +64,7 @@ export default function BackupPanel({ passwordEnabled = false }: { passwordEnabl
         return () => {
             cancelled = true;
         };
-    }, []);
+    }, [serverMode]);
 
     async function run() {
         setPending(true);
@@ -123,6 +132,20 @@ export default function BackupPanel({ passwordEnabled = false }: { passwordEnabl
         } finally {
             setConfirming(false);
         }
+    }
+
+    if (serverMode) {
+        return (
+            <Card>
+                <CardHeader>
+                    <CardTitle>Workspace backup</CardTitle>
+                    <CardDescription>
+                        Native desktop backup dialogs are disabled in server mode. Browser workspace backup and restore
+                        are not available yet.
+                    </CardDescription>
+                </CardHeader>
+            </Card>
+        );
     }
 
     return (

@@ -1,18 +1,21 @@
 import { useForm } from '@inertiajs/react';
 import { useState } from 'react';
 
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 
-import { serviceAction, type ServiceActionResult, type SettingsView } from './preferences';
+import { browserStateLabel, serviceAction, type ServiceActionResult, type SettingsView } from './preferences';
 
 interface BrowserPanelProps {
     settings: SettingsView;
+    serverMode?: boolean;
+    remoteBrowserUrl?: string | null;
 }
 
-export default function BrowserPanel({ settings }: BrowserPanelProps) {
+export default function BrowserPanel({ settings, serverMode = false, remoteBrowserUrl = null }: BrowserPanelProps) {
     const browser = settings.browser;
     const defaults = settings.defaults;
     const form = useForm({
@@ -39,29 +42,77 @@ export default function BrowserPanel({ settings }: BrowserPanelProps) {
         }
     }
 
+    function submit(event: React.FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        form.transform((data) =>
+            serverMode
+                ? {
+                      revision: data.revision,
+                      browser_mode: data.browser_mode,
+                      browser_timeout_seconds: data.browser_timeout_seconds,
+                      browser_settle_ms: data.browser_settle_ms,
+                  }
+                : data,
+        );
+        form.patch('/admin/settings/browser');
+    }
+
     return (
         <Card>
             <CardHeader>
                 <CardTitle>Browser &amp; scanner</CardTitle>
                 <CardDescription>
-                    The dedicated automation browser is separate from this dashboard browser. If no browser is
-                    installed, HTTP scanning and the editor still work. Headless mode is rejected for interactive Apply.
+                    {serverMode
+                        ? 'The server runs one visible Chrome profile on its configured display. Fetch mode, timeout and settle time remain adjustable; if Chrome is unavailable, HTTP scanning and the editor still work.'
+                        : 'The dedicated automation browser is separate from this dashboard browser. If no browser is installed, HTTP scanning and the editor still work. Headless mode is rejected for interactive Apply.'}
                 </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-                <p className="text-sm text-muted-foreground">
-                    Configured executable: {browser.executable ?? 'auto-detected'}
-                    <br />
-                    Detected: {browser.detected_executable ?? 'none found'}
-                </p>
+                {serverMode ? (
+                    <div className="space-y-2 rounded-md border p-3 text-sm">
+                        <p className="flex flex-wrap items-center gap-2">
+                            Chrome{' '}
+                            <Badge variant={browser.state === 'ready' ? 'secondary' : 'outline'}>
+                                {browserStateLabel(browser.state)}
+                            </Badge>
+                        </p>
+                        {browser.display ? (
+                            <p>Display {browser.display}</p>
+                        ) : (
+                            <p className="text-muted-foreground">
+                                No server display is configured; browser actions will report unavailable.
+                            </p>
+                        )}
+                        <p className="text-muted-foreground">
+                            Server-managed: visible window on the server display, port 49739, fixed profile.
+                        </p>
+                        {remoteBrowserUrl ? (
+                            <p>
+                                <a
+                                    href={remoteBrowserUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="font-medium underline underline-offset-4"
+                                >
+                                    Open remote browser ↗
+                                </a>
+                            </p>
+                        ) : (
+                            <p className="text-muted-foreground">
+                                Only the local display is configured; no remote browser URL was provided at server
+                                launch.
+                            </p>
+                        )}
+                    </div>
+                ) : (
+                    <p className="text-sm text-muted-foreground">
+                        Configured executable: {browser.executable ?? 'auto-detected'}
+                        <br />
+                        Detected: {browser.detected_executable ?? 'none found'}
+                    </p>
+                )}
 
-                <form
-                    onSubmit={(event) => {
-                        event.preventDefault();
-                        form.patch('/admin/settings/browser');
-                    }}
-                    className="space-y-4"
-                >
+                <form onSubmit={submit} className="space-y-4">
                     <div className="grid gap-4 sm:grid-cols-2">
                         <div className="space-y-2">
                             <label htmlFor="browser-mode" className="text-sm font-medium">
@@ -92,35 +143,39 @@ export default function BrowserPanel({ settings }: BrowserPanelProps) {
                                 </p>
                             )}
                         </div>
-                        <div className="space-y-2">
-                            <label htmlFor="browser-window" className="text-sm font-medium">
-                                Window
-                            </label>
-                            <Select
-                                value={form.data.browser_window}
-                                onValueChange={(value) => form.setData('browser_window', value)}
-                            >
-                                <SelectTrigger
-                                    id="browser-window"
-                                    className="w-full"
-                                    aria-invalid={Boolean(form.errors.browser_window)}
-                                    aria-describedby={form.errors.browser_window ? 'browser-window-error' : undefined}
+                        {!serverMode && (
+                            <div className="space-y-2">
+                                <label htmlFor="browser-window" className="text-sm font-medium">
+                                    Window
+                                </label>
+                                <Select
+                                    value={form.data.browser_window}
+                                    onValueChange={(value) => form.setData('browser_window', value)}
                                 >
-                                    <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                    <SelectItem value="minimized">Minimized</SelectItem>
-                                    <SelectItem value="visible">Visible</SelectItem>
-                                    <SelectItem value="headless">Headless</SelectItem>
-                                </SelectContent>
-                            </Select>
-                            <p className="text-xs text-muted-foreground">Default: {defaults.browser_window}</p>
-                            {form.errors.browser_window && (
-                                <p id="browser-window-error" className="text-xs text-destructive">
-                                    {form.errors.browser_window}
-                                </p>
-                            )}
-                        </div>
+                                    <SelectTrigger
+                                        id="browser-window"
+                                        className="w-full"
+                                        aria-invalid={Boolean(form.errors.browser_window)}
+                                        aria-describedby={
+                                            form.errors.browser_window ? 'browser-window-error' : undefined
+                                        }
+                                    >
+                                        <SelectValue />
+                                    </SelectTrigger>
+                                    <SelectContent>
+                                        <SelectItem value="minimized">Minimized</SelectItem>
+                                        <SelectItem value="visible">Visible</SelectItem>
+                                        <SelectItem value="headless">Headless</SelectItem>
+                                    </SelectContent>
+                                </Select>
+                                <p className="text-xs text-muted-foreground">Default: {defaults.browser_window}</p>
+                                {form.errors.browser_window && (
+                                    <p id="browser-window-error" className="text-xs text-destructive">
+                                        {form.errors.browser_window}
+                                    </p>
+                                )}
+                            </div>
+                        )}
                         <div className="space-y-2">
                             <label htmlFor="browser-timeout" className="text-sm font-medium">
                                 Timeout (seconds, 1–120)
@@ -191,15 +246,33 @@ export default function BrowserPanel({ settings }: BrowserPanelProps) {
                     >
                         Test browser
                     </Button>
-                    <Button
-                        type="button"
-                        variant="outline"
-                        disabled={actionPending}
-                        onClick={() => runBrowserAction('open-browser')}
-                    >
-                        Open dedicated profile
-                    </Button>
+                    {serverMode ? (
+                        <Button
+                            type="button"
+                            variant="outline"
+                            disabled={actionPending}
+                            onClick={() => runBrowserAction('open-browser')}
+                        >
+                            Open manual browser
+                        </Button>
+                    ) : (
+                        <Button
+                            type="button"
+                            variant="outline"
+                            disabled={actionPending}
+                            onClick={() => runBrowserAction('open-browser')}
+                        >
+                            Open dedicated profile
+                        </Button>
+                    )}
                 </div>
+
+                {serverMode && (
+                    <p className="text-sm text-muted-foreground">
+                        This manual browser action opens the dedicated server profile only and does not navigate to a
+                        URL or confirm that URL automation succeeded.
+                    </p>
+                )}
 
                 {actionError && (
                     <p role="alert" className="text-sm text-destructive">

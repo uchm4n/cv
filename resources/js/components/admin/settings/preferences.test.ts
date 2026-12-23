@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vite-plus/test';
 
 import {
+    browserStateLabel,
     clearDraftForProvider,
     confirmRestorePayload,
     credentialStatusLabel,
     fetchUpdate,
+    serverWebsocketEndpoint,
     updateAction,
     updateLabel,
     updateRetryAction,
@@ -74,6 +76,20 @@ describe('provider_change_clears_draft', () => {
 
     it('keeps the draft when the provider is unchanged', () => {
         expect(clearDraftForProvider(draft, 'openrouter')).toEqual(draft);
+    });
+});
+
+describe('server diagnostics labels', () => {
+    it('derives the canonical secure WebSocket origin from the validated HTTPS origin', () => {
+        expect(serverWebsocketEndpoint('https://cv.example.com')).toBe('wss://cv.example.com');
+        expect(serverWebsocketEndpoint('not a url')).toBe('');
+    });
+
+    it('labels browser states truthfully', () => {
+        expect(browserStateLabel('ready')).toBe('Running');
+        expect(browserStateLabel('missing')).toBe('Not detected');
+        expect(browserStateLabel('unavailable')).toBe('Unavailable');
+        expect(browserStateLabel(null)).toBe('Not checked');
     });
 });
 

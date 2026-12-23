@@ -96,7 +96,8 @@ impl Action {
         )
     }
 
-    /// Server foreground inbox allowlist. Only internal retry, graceful
+    /// Server foreground inbox allowlist, also enforced by HTTP service
+    /// actions before anything is enqueued. Only internal retry, graceful
     /// service restart, update metadata checks, downloads and dismissal
     /// are accepted; every GUI, filesystem, workspace-transfer,
     /// installation and exit action is denied by default. Process

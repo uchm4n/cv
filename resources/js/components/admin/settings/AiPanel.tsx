@@ -1,4 +1,4 @@
-import { router, usePage } from '@inertiajs/react';
+import { router } from '@inertiajs/react';
 import { useState } from 'react';
 
 import { Button } from '@/components/ui/button';
@@ -7,7 +7,6 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { xsrfToken } from '@/lib/utils';
-import type { SharedData } from '@/types';
 
 import {
     clearDraftForProvider,
@@ -29,10 +28,10 @@ interface AiPanelProps {
     settings: SettingsView;
     providers: ProviderView[];
     credential: CredentialView;
+    serverMode?: boolean;
 }
 
-export default function AiPanel({ settings, providers, credential }: AiPanelProps) {
-    const { serverMode } = usePage<SharedData>().props;
+export default function AiPanel({ settings, providers, credential, serverMode = false }: AiPanelProps) {
     const saved = settings.ai;
     const [draft, setDraft] = useState<AiDraft>({
         provider: saved?.provider ?? 'openrouter',
@@ -98,7 +97,7 @@ export default function AiPanel({ settings, providers, credential }: AiPanelProp
                     model: draft.model,
                     endpoint: draft.endpoint,
                     effort: draft.effort,
-                    session_id: draft.session_id,
+                    ...(serverMode ? {} : { session_id: draft.session_id }),
                     api_key: draft.key,
                     clear_key: clearKey,
                     allow_session: serverMode ? false : allowSession,
@@ -145,7 +144,7 @@ export default function AiPanel({ settings, providers, credential }: AiPanelProp
                     model: draft.model,
                     endpoint: draft.endpoint || undefined,
                     effort: draft.effort || undefined,
-                    session_id: draft.session_id || undefined,
+                    ...(serverMode ? {} : { session_id: draft.session_id || undefined }),
                     api_key: draft.key || undefined,
                 }),
             });
@@ -293,27 +292,33 @@ export default function AiPanel({ settings, providers, credential }: AiPanelProp
                             </p>
                         )}
                     </div>
-                    <div className="space-y-2">
-                        <label className="text-sm font-medium" htmlFor="ai-session">
-                            Session ID (optional)
-                        </label>
-                        <Input
-                            id="ai-session"
-                            value={draft.session_id}
-                            onChange={(event) => {
-                                clearFieldError('session_id');
-                                setDraft({ ...draft, session_id: event.target.value });
-                            }}
-                            autoComplete="off"
-                            aria-invalid={Boolean(fieldErrors.session_id)}
-                            aria-describedby={fieldErrors.session_id ? 'ai-session-error' : undefined}
-                        />
-                        {fieldErrors.session_id && (
-                            <p id="ai-session-error" className="text-xs text-destructive">
-                                {fieldErrors.session_id}
-                            </p>
-                        )}
-                    </div>
+                    {!serverMode ? (
+                        <div className="space-y-2">
+                            <label className="text-sm font-medium" htmlFor="ai-session">
+                                Session ID (optional)
+                            </label>
+                            <Input
+                                id="ai-session"
+                                value={draft.session_id}
+                                onChange={(event) => {
+                                    clearFieldError('session_id');
+                                    setDraft({ ...draft, session_id: event.target.value });
+                                }}
+                                autoComplete="off"
+                                aria-invalid={Boolean(fieldErrors.session_id)}
+                                aria-describedby={fieldErrors.session_id ? 'ai-session-error' : undefined}
+                            />
+                            {fieldErrors.session_id && (
+                                <p id="ai-session-error" className="text-xs text-destructive">
+                                    {fieldErrors.session_id}
+                                </p>
+                            )}
+                        </div>
+                    ) : (
+                        <p className="text-xs text-muted-foreground self-end">
+                            Session overrides are disabled on this server.
+                        </p>
+                    )}
                 </div>
 
                 <div className="space-y-2">

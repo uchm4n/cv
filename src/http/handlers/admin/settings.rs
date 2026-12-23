@@ -147,6 +147,8 @@ pub struct BrowserView {
     pub settle_ms: u32,
     pub executable: Option<String>,
     pub detected_executable: Option<String>,
+    pub state: Option<String>,
+    pub display: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -209,8 +211,25 @@ pub(crate) struct PanelsView {
     pub security: SecurityView,
 }
 
+fn server_browser_state(settings: &Settings, display: Option<&str>) -> &'static str {
+    let executable = match &settings.browser_executable {
+        Some(path) if path.is_absolute() => path.is_file(),
+        _ => detected_executable().is_some(),
+    };
+    if !executable {
+        "missing"
+    } else if display.is_none() {
+        "unavailable"
+    } else {
+        "ready"
+    }
+}
+
 fn settings_view(workspace: &LocalWorkspace, settings: &Settings, update: UpdateView) -> SettingsView {
     let defaults = Settings::default();
+    let server = crate::config::services::server_mode();
+    let server_display = server.then(crate::config::services::server_display).flatten();
+    let fixed_ports = crate::standalone::ports::Ports::default();
 
     SettingsView {
         revision: settings.revision,
@@ -219,9 +238,9 @@ fn settings_view(workspace: &LocalWorkspace, settings: &Settings, update: Update
             contact_name: workspace.contact_name.clone(),
             contact_email: workspace.contact_email.clone(),
             contact_phone: workspace.contact_phone.clone(),
-            open_browser_on_launch: settings.open_browser_on_launch,
-            login_startup: settings.login_startup,
-            notifications: settings.notifications,
+            open_browser_on_launch: if server { false } else { settings.open_browser_on_launch },
+            login_startup: if server { false } else { settings.login_startup },
+            notifications: if server { false } else { settings.notifications },
             scheduled_scans: settings.scheduled_scans,
             update_checks_enabled: settings.update_checks_enabled,
         },
@@ -230,24 +249,46 @@ fn settings_view(workspace: &LocalWorkspace, settings: &Settings, update: Update
             model: ai.model.clone(),
             endpoint: ai.endpoint.clone(),
             effort: ai.effort.clone(),
-            session_id: ai.session_id.clone(),
+            session_id: if server { None } else { ai.session_id.clone() },
         }),
         browser: BrowserView {
             mode: settings.browser_mode.as_str().to_string(),
-            window: settings.browser_window.as_str().to_string(),
+            window: if server {
+                "visible".to_string()
+            } else {
+                settings.browser_window.as_str().to_string()
+            },
             timeout_seconds: settings.browser_timeout_seconds,
             settle_ms: settings.browser_settle_ms,
-            executable: settings
-                .browser_executable
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned()),
-            detected_executable: detected_executable().map(|path| path.to_string_lossy().into_owned()),
+            executable: if server {
+                None
+            } else {
+                settings
+                    .browser_executable
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned())
+            },
+            detected_executable: if server {
+                None
+            } else {
+                detected_executable().map(|path| path.to_string_lossy().into_owned())
+            },
+            state: server.then(|| server_browser_state(settings, server_display.as_deref()).to_string()),
+            display: server_display,
         },
         network: NetworkView {
-            http_port: settings.ports.http,
-            reverb_port: settings.ports.reverb,
-            chrome_port: settings.ports.chrome,
-            port_fallback: settings.port_fallback,
+            http_port: if server { fixed_ports.http } else { settings.ports.http },
+            reverb_port: if server {
+                fixed_ports.reverb
+            } else {
+                settings.ports.reverb
+            },
+            chrome_port: if server {
+                fixed_ports.chrome
+            } else {
+                settings.ports.chrome
+            },
+            port_fallback: if server { false } else { settings.port_fallback },
             worker_concurrency: settings.worker_concurrency,
         },
         defaults: DefaultsView {
@@ -542,13 +583,18 @@ pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<
     let paths = resolved_paths(&settings, &runtime);
     let view = settings_view(&workspace, &settings, update_view(&settings, &config, &runtime));
     let onboarding_step = workspace.onboarding_step;
+    let paths = if crate::config::services::server_mode() {
+        Vec::new()
+    } else {
+        paths_view(&paths)
+    };
 
     Ok(inertia::render(
         "admin/Settings",
         inertia::props! {
             settings => view,
             runtimeStatus => runtime_status(&settings, &runtime),
-            paths => paths_view(&paths),
+            paths => paths,
             providers => all_providers(),
             credential => credential_view(&settings, &config, &runtime),
             security => SecurityView { password_enabled: workspace.password_enabled },
@@ -793,6 +839,33 @@ async fn update_ai(
     }
 }
 
+fn server_mutation_forbidden(section: &str, input: &UpdateSettings) -> bool {
+    match section {
+        "reset" => true,
+        "general" => {
+            input.open_browser_on_launch.is_some() || input.login_startup.is_some() || input.notifications.is_some()
+        }
+        "browser" => {
+            input.browser_window.is_some()
+                || input
+                    .browser_mode
+                    .as_deref()
+                    .is_some_and(|value| BrowserMode::parse(value).is_err() && BrowserWindowPref::parse(value).is_ok())
+        }
+        "network" => {
+            input.http_port.is_some()
+                || input.reverb_port.is_some()
+                || input.chrome_port.is_some()
+                || input.port_fallback.is_some()
+        }
+        "ai" => input
+            .session_id
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty()),
+        _ => false,
+    }
+}
+
 pub async fn update(
     Params(section): Params<String>,
     Authenticated(user): Authenticated<User>,
@@ -801,6 +874,9 @@ pub async fn update(
     let workspace = owner_workspace(&user).await?;
     let config = config_dir()?;
     let current = load_settings(&config)?;
+    if crate::config::services::server_mode() && server_mutation_forbidden(&section, &input) {
+        laravel::abort!(403);
+    }
     let expected_revision = match input.revision {
         Some(revision) => revision,
         None => return Err(field_error("revision", "The settings revision is required.")),

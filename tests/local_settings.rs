@@ -132,7 +132,11 @@ fn plant_generation(dir: &Path) {
 }
 
 fn inbox_actions(dir: &Path) -> Vec<String> {
-    let inbox = dir.join("generations").join(GENERATION).join("inbox");
+    inbox_actions_for(dir, GENERATION)
+}
+
+fn inbox_actions_for(dir: &Path, generation: &str) -> Vec<String> {
+    let inbox = dir.join("generations").join(generation).join("inbox");
     let mut names: Vec<_> = std::fs::read_dir(&inbox)
         .expect("inbox")
         .filter_map(Result::ok)
@@ -143,6 +147,33 @@ fn inbox_actions(dir: &Path) -> Vec<String> {
         .iter()
         .filter_map(|name| std::fs::read_to_string(inbox.join(name)).ok())
         .collect()
+}
+
+fn plant_server_generation(dir: &Path) {
+    let gen_dir = dir.join("generations").join(SERVER_GENERATION);
+    std::fs::create_dir_all(gen_dir.join("inbox")).expect("server generation inbox");
+    let system = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+    )
+    .expect("sysinfo");
+    let started = system
+        .process(sysinfo::Pid::from(std::process::id() as usize))
+        .expect("own process")
+        .start_time();
+    std::fs::write(
+        gen_dir.join("generation.json"),
+        serde_json::json!({
+            "version": 1, "generation": SERVER_GENERATION,
+            "owner_pid": std::process::id(), "owner_started": started,
+        })
+        .to_string(),
+    )
+    .expect("server generation marker");
+    std::fs::write(dir.join("active-generation"), SERVER_GENERATION).expect("active server marker");
+}
+
+fn server_inbox_actions(dir: &Path) -> Vec<String> {
+    inbox_actions_for(dir, SERVER_GENERATION)
 }
 
 fn start_credentials(backend: Arc<FakeBackend>) -> app::standalone::credentials::ServerHandle {
@@ -174,6 +205,25 @@ fn server_app() -> Application {
 
 fn server_app_at(dir: PathBuf) -> Application {
     Settings::default().write(&dir, 0).expect("initial settings");
+    server_app_env(dir, None, None, None)
+}
+
+fn server_app_env(
+    dir: PathBuf,
+    remote_browser: Option<&str>,
+    display: Option<&str>,
+    profile_dir: Option<&Path>,
+) -> Application {
+    server_app_env_with(dir, remote_browser, display, profile_dir, None)
+}
+
+fn server_app_env_with(
+    dir: PathBuf,
+    remote_browser: Option<&str>,
+    display: Option<&str>,
+    profile_dir: Option<&Path>,
+    browser_debug_port: Option<&str>,
+) -> Application {
     app::standalone::settings::ensure_installation(&dir).expect("installation marker fixture");
     let generation = dir.join("generations").join(SERVER_GENERATION);
     std::fs::create_dir_all(&generation).expect("server generation dir");
@@ -182,7 +232,7 @@ fn server_app_at(dir: PathBuf) -> Application {
     let locator = fixture_locator(&dir);
     let apply_dir = dir.join("apply-fixture");
     std::fs::create_dir_all(&apply_dir).expect("apply fixture dir");
-    app::testing::configure()
+    let mut builder = app::testing::configure()
         .with_env("APP_URL", SERVER_ORIGIN)
         .with_env("STANDALONE_SERVER", "true")
         .with_env("STANDALONE_SERVER_ORIGIN", SERVER_ORIGIN)
@@ -200,7 +250,82 @@ fn server_app_at(dir: PathBuf) -> Application {
         .with_env("SESSION_SAME_SITE", "strict")
         .with_env("SESSION_EXPIRE_ON_CLOSE", "true")
         .with_env("SESSION_DRIVER", "database")
-        .create()
+        .with_env("DISPLAY", display.unwrap_or(""));
+    if let Some(remote_browser) = remote_browser {
+        builder = builder.with_env("STANDALONE_REMOTE_BROWSER_URL", remote_browser);
+    }
+    if let Some(profile_dir) = profile_dir {
+        builder = builder.with_env("BROWSER_PROFILE_DIR", profile_dir.to_string_lossy().into_owned());
+    }
+    if let Some(browser_debug_port) = browser_debug_port {
+        builder = builder.with_env("BROWSER_DEBUG_PORT", browser_debug_port);
+    }
+    builder.create()
+}
+
+fn server_surface_app() -> Application {
+    let dir = server_config_dir();
+    let mut settings = Settings::default();
+    settings.browser_window = app::standalone::settings::BrowserWindowPref::Headless;
+    settings.browser_executable = Some(dir.join("secret-chrome-canary"));
+    settings.ports = app::standalone::ports::Ports {
+        http: 51234,
+        reverb: 51235,
+        chrome: 51236,
+    };
+    settings.port_fallback = true;
+    settings.worker_concurrency = 3;
+    settings.open_browser_on_launch = true;
+    settings.login_startup = true;
+    settings.notifications = true;
+    settings.write(&dir, 0).expect("surface settings");
+    server_app_env(dir, Some("https://browser.example.com"), Some(":1"), None)
+}
+
+fn server_invalid_remote_app() -> Application {
+    let dir = server_config_dir();
+    Settings::default().write(&dir, 0).expect("initial settings");
+    server_app_env(dir, Some("http://browser.example.com"), None, None)
+}
+
+#[cfg(unix)]
+fn server_browser_app_with_display(display: Option<&str>) -> Application {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = server_config_dir();
+    let profile = dir.join("browser-profile");
+    let script = dir.join("stub-chrome.sh");
+    let log = dir.join("browser-launch.log");
+    let pid = dir.join("browser-launch.pid");
+    let body = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho $$ > '{}'\nsleep 30\n",
+        log.display(),
+        pid.display()
+    );
+    std::fs::write(&script, body).expect("stub chrome");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("stub chrome mode");
+    let mut settings = Settings::default();
+    settings.browser_executable = Some(script);
+    settings.browser_window = app::standalone::settings::BrowserWindowPref::Headless;
+    settings.browser_timeout_seconds = 1;
+    settings.ports = app::standalone::ports::Ports {
+        http: 51234,
+        reverb: 51235,
+        chrome: 51236,
+    };
+    settings.port_fallback = true;
+    settings.write(&dir, 0).expect("browser settings");
+    server_app_env_with(dir, None, display, Some(&profile), Some("51234"))
+}
+
+#[cfg(unix)]
+fn server_browser_app() -> Application {
+    server_browser_app_with_display(Some(":1"))
+}
+
+#[cfg(unix)]
+fn server_browser_no_display_app() -> Application {
+    server_browser_app_with_display(None)
 }
 
 fn server_ingress(request: TestRequest) -> TestRequest {
@@ -1936,5 +2061,462 @@ async fn local_applicant_has_no_placeholder_identity(app: Application) -> larave
     assert!(session.system.contains(&cv.full_name), "evaluated CV name is retained");
     let _ = app;
     let _ = AiProvider::OpenRouter;
+    Ok(())
+}
+
+#[laravel::test(app = server_surface_app)]
+async fn server_settings_show_controls_and_hide_desktop_only(app: Application) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let dir = dir_of();
+    db::query!("UPDATE local_workspaces SET onboarding_step = 'browser' WHERE id = 1")
+        .update()
+        .await?;
+
+    let page = server_ingress(app.get("/admin/settings")).acting_as(&owner).await;
+    page.assert_ok()
+        .assert_inertia()
+        .component("admin/Settings")
+        .equals("serverMode", true)
+        .equals("remoteBrowserUrl", "https://browser.example.com")
+        .equals("serverOriginUrl", SERVER_ORIGIN)
+        .equals("settings.general.open_browser_on_launch", false)
+        .equals("settings.general.login_startup", false)
+        .equals("settings.general.notifications", false)
+        .equals("settings.browser.window", "visible")
+        .equals("settings.browser.display", ":1")
+        .equals("settings.browser.state", "missing")
+        .equals("settings.browser.executable", json!(null))
+        .equals("settings.browser.detected_executable", json!(null))
+        .equals("settings.network.http_port", 49737)
+        .equals("settings.network.reverb_port", 49738)
+        .equals("settings.network.chrome_port", 49739)
+        .equals("settings.network.port_fallback", false)
+        .equals("settings.network.worker_concurrency", 3)
+        .has_count("paths", 0);
+    let text = page.text();
+    assert!(
+        !text.contains("secret-chrome-canary"),
+        "server props leaked executable path: {text}"
+    );
+    assert!(
+        !text.contains(&dir.to_string_lossy().into_owned()),
+        "server props leaked config path: {text}"
+    );
+
+    let onboarding = server_ingress(app.get("/admin/onboarding")).acting_as(&owner).await;
+    onboarding
+        .assert_ok()
+        .assert_inertia()
+        .component("admin/Onboarding")
+        .equals("serverMode", true)
+        .equals("remoteBrowserUrl", "https://browser.example.com")
+        .equals("serverOriginUrl", SERVER_ORIGIN)
+        .equals("step", "browser")
+        .equals("panels.settings.browser.display", ":1")
+        .equals("panels.settings.browser.window", "visible")
+        .equals("panels.settings.browser.executable", json!(null));
+
+    server_ingress(app.get("/admin/settings"))
+        .await
+        .assert_redirect_to("/admin/login");
+    server_ingress(app.get("/admin/onboarding"))
+        .await
+        .assert_redirect_to("/admin/login");
+    Ok(())
+}
+
+#[laravel::test(app = server_invalid_remote_app)]
+async fn server_remote_browser_url_requires_validated_launch_config(app: Application) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let page = server_ingress(app.get("/admin/settings")).acting_as(&owner).await;
+    page.assert_ok()
+        .assert_inertia()
+        .component("admin/Settings")
+        .equals("serverMode", true)
+        .equals("remoteBrowserUrl", json!(null))
+        .equals("serverOriginUrl", SERVER_ORIGIN);
+    assert!(!page.text().contains("browser.example.com"));
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn server_rejects_desktop_mutations_even_when_submitted_directly(app: Application) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let dir = dir_of();
+    plant_server_generation(&dir);
+    let before_text = settings_text(&dir);
+    let before_bytes = std::fs::read(dir.join("settings.json")).expect("settings bytes");
+    let before_revision = settings().revision;
+
+    // Mixed general form: forbidden desktop field rejects allowed contact fields too.
+    server_ingress(app.patch("/admin/settings/general"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({
+            "revision": before_revision,
+            "contact_name": "Should Not Save",
+            "open_browser_on_launch": false
+        }))
+        .await
+        .assert_status(403);
+    server_ingress(app.patch("/admin/settings/general"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", before_revision.to_string().as_str()),
+            ("login_startup", "true"),
+        ])
+        .await
+        .assert_status(403);
+    server_ingress(app.patch("/admin/settings/general"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", before_revision.to_string().as_str()),
+            ("notifications", "false"),
+        ])
+        .await
+        .assert_status(403);
+
+    // Fixed server ports and fallback are rejected even when mixed with allowed fields.
+    server_ingress(app.patch("/admin/settings/network"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({
+            "revision": before_revision,
+            "http_port": 50100,
+            "worker_concurrency": 4
+        }))
+        .await
+        .assert_status(403);
+    server_ingress(app.patch("/admin/settings/network"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", before_revision.to_string().as_str()),
+            ("port_fallback", "false"),
+        ])
+        .await
+        .assert_status(403);
+
+    server_ingress(app.patch("/admin/settings/reset"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .form([("revision", before_revision.to_string().as_str())])
+        .await
+        .assert_status(403);
+
+    server_ingress(app.patch("/admin/settings/browser"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({
+            "revision": before_revision,
+            "browser_window": "headless",
+            "browser_timeout_seconds": 40
+        }))
+        .await
+        .assert_status(403);
+    server_ingress(app.patch("/admin/settings/browser"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", before_revision.to_string().as_str()),
+            ("browser_window", "visible"),
+        ])
+        .await
+        .assert_status(403);
+
+    server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({
+            "revision": before_revision,
+            "provider": "openrouter",
+            "model": "openai/gpt-4o-mini",
+            "session_id": "session-override-canary"
+        }))
+        .await
+        .assert_status(403);
+
+    for action in [
+        "move-data",
+        "open-data",
+        "export-workspace",
+        "inspect-workspace",
+        "clear-cache",
+        "quit",
+        "force-quit",
+        "open-dashboard",
+        "open-logs",
+        "confirm-restore",
+    ] {
+        let response = server_ingress(app.post("/admin/service-actions"))
+            .header("origin", SERVER_ORIGIN)
+            .header("accept", "application/json")
+            .acting_as(&owner)
+            .json(json!({
+                "action": action,
+                "destination": "/attacker",
+                "current_password": SERVER_PASSWORD
+            }))
+            .await;
+        response.assert_status(403);
+        assert!(!response.text().contains(SERVER_PASSWORD));
+    }
+
+    server_ingress(app.delete("/admin/settings/password"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .form([("current_password", SERVER_PASSWORD)])
+        .await
+        .assert_status(403);
+
+    assert_eq!(settings().revision, before_revision);
+    assert_eq!(
+        std::fs::read(dir.join("settings.json")).expect("settings bytes after"),
+        before_bytes
+    );
+    assert_eq!(settings_text(&dir), before_text);
+    assert!(
+        server_inbox_actions(&dir).is_empty(),
+        "rejected actions must not enqueue work"
+    );
+    let workspace = app::models::LocalWorkspace::find_or_fail(1).await?;
+    assert_eq!(
+        workspace.contact_name, None,
+        "mixed forbidden general form wrote nothing"
+    );
+    let password_enabled: bool = db::query!("SELECT password_enabled FROM local_workspaces WHERE id = 1")
+        .scalar()
+        .await?
+        .expect("workspace");
+    assert!(password_enabled);
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn server_keeps_ordinary_preferences_usable(app: Application) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let revision = settings().revision;
+
+    server_ingress(app.patch("/admin/settings/general"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({
+            "revision": revision,
+            "contact_name": "Server Applicant",
+            "contact_email": "server@example.org",
+            "contact_phone": "+1 555 0101",
+            "scheduled_scans": false,
+            "update_checks_enabled": false
+        }))
+        .await
+        .assert_redirect();
+    let after_general = settings();
+    assert_eq!(after_general.revision, revision + 1);
+    assert!(!after_general.scheduled_scans);
+    assert!(!after_general.update_checks_enabled);
+    let workspace = app::models::LocalWorkspace::find_or_fail(1).await?;
+    assert_eq!(workspace.contact_name.as_deref(), Some("Server Applicant"));
+
+    server_ingress(app.patch("/admin/settings/browser"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({
+            "revision": after_general.revision,
+            "browser_mode": "http",
+            "browser_timeout_seconds": 45,
+            "browser_settle_ms": 500
+        }))
+        .await
+        .assert_redirect();
+    let after_browser = settings();
+    assert_eq!(after_browser.revision, after_general.revision + 1);
+    assert_eq!(after_browser.browser_mode, app::standalone::settings::BrowserMode::Http);
+    assert_eq!(after_browser.browser_timeout_seconds, 45);
+    assert_eq!(after_browser.browser_settle_ms, 500);
+
+    server_ingress(app.patch("/admin/settings/network"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({
+            "revision": after_browser.revision,
+            "worker_concurrency": 5
+        }))
+        .await
+        .assert_redirect();
+    let after_network = settings();
+    assert_eq!(after_network.revision, after_browser.revision + 1);
+    assert_eq!(after_network.worker_concurrency, 5);
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn server_service_restart_requires_password(app: Application) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let other = User::factory().create().await?;
+    let dir = dir_of();
+    plant_server_generation(&dir);
+
+    server_ingress(app.post("/admin/service-actions"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .json(json!({ "action": "restart" }))
+        .await
+        .assert_status(401);
+
+    server_ingress(app.post("/admin/service-actions"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&other)
+        .json(json!({ "action": "restart", "current_password": SERVER_PASSWORD }))
+        .await
+        .assert_status(403);
+    assert!(server_inbox_actions(&dir).is_empty());
+
+    server_ingress(app.post("/admin/service-actions"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({ "action": "restart" }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["current_password"]);
+    assert!(server_inbox_actions(&dir).is_empty());
+
+    let wrong = server_ingress(app.post("/admin/service-actions"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({ "action": "restart", "current_password": "wrong horse battery staple" }))
+        .await;
+    wrong.assert_status(422).assert_invalid(&["current_password"]);
+    assert!(server_inbox_actions(&dir).is_empty());
+
+    let accepted = server_ingress(app.post("/admin/service-actions"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({ "action": "restart", "current_password": SERVER_PASSWORD }))
+        .await;
+    accepted
+        .assert_ok()
+        .assert_json_path("action", "restart")
+        .assert_json_path("status", "accepted");
+    assert!(!accepted.text().contains(SERVER_PASSWORD));
+    let messages = server_inbox_actions(&dir);
+    assert!(messages.iter().any(|message| message.contains("\"restart\"")));
+    assert!(messages.iter().all(|message| !message.contains(SERVER_PASSWORD)));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[laravel::test(app = server_browser_app)]
+async fn browser_actions_use_fixed_server_profile(app: Application) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let dir = dir_of();
+    let profile = dir.join("browser-profile");
+
+    let detect = server_ingress(app.post("/admin/service-actions"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({ "action": "detect-browser" }))
+        .await;
+    detect.assert_ok().assert_json_path("status", "detected");
+    assert!(!detect.text().contains(&dir.to_string_lossy().into_owned()));
+    assert!(!detect.text().contains("stub-chrome"));
+    assert!(!detect.text().contains("\"executable\""));
+    assert!(!detect.text().contains("\"detected_executable\""));
+
+    let served = app::standalone::settings::automation_browser_settings(&settings(), profile.clone(), 51236)
+        .expect("server browser settings");
+    assert_eq!(served.debug_port, 49739);
+    assert_eq!(served.profile_dir, profile);
+    assert_eq!(served.window, app::services::browser::BrowserWindow::Visible);
+    assert!(served.ws_url.is_none());
+    assert!(!served.no_sandbox);
+    let loopback_free = std::net::TcpListener::bind(("127.0.0.1", 49739)).is_ok();
+    let wildcard_free = std::net::TcpListener::bind(("0.0.0.0", 49739)).is_ok();
+    let port_free = loopback_free && wildcard_free;
+
+    let response = server_ingress(app.post("/admin/service-actions"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({ "action": "test-browser" }))
+        .await;
+    response.assert_ok();
+    let body = response.json();
+    assert_ne!(body["status"], "ok");
+    let message = body["message"].as_str().unwrap_or_default().to_ascii_lowercase();
+    assert!(
+        message.contains("unavailable") || message.contains("display"),
+        "recoverable browser message expected: {message}"
+    );
+    assert!(!response.text().contains(&dir.to_string_lossy().into_owned()));
+    assert!(!response.text().contains("stub-chrome"));
+    assert!(!response.text().contains("49739"));
+
+    if port_free {
+        let args = std::fs::read_to_string(dir.join("browser-launch.log"))
+            .unwrap_or_else(|error| panic!("browser launch args: {error}; response: {}", response.text()));
+        assert!(
+            args.lines().any(|line| line == "--remote-debugging-port=49739"),
+            "server browser must use pinned port 49739: {args}"
+        );
+        assert!(
+            args.lines()
+                .any(|line| line == format!("--user-data-dir={}", profile.display())),
+            "server browser must use the configured server profile: {args}"
+        );
+        assert!(!args.contains("--headless"), "server browser stays visible: {args}");
+        assert!(!args.contains("--no-sandbox"), "server browser keeps sandbox: {args}");
+        assert!(!args.contains("51234") && !args.contains("51236"));
+        if let Ok(pid) = std::fs::read_to_string(dir.join("browser-launch.pid"))
+            && let Ok(pid) = pid.trim().parse::<u32>()
+        {
+            let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+        }
+    } else {
+        assert!(
+            !dir.join("browser-launch.log").exists(),
+            "occupied pinned port must not launch a fallback browser"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[laravel::test(app = server_browser_no_display_app)]
+async fn browser_actions_absent_display_returns_recoverable_status(app: Application) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let dir = dir_of();
+    for action in ["detect-browser", "test-browser", "open-browser"] {
+        let response = server_ingress(app.post("/admin/service-actions"))
+            .header("origin", SERVER_ORIGIN)
+            .header("accept", "application/json")
+            .acting_as(&owner)
+            .json(json!({ "action": action }))
+            .await;
+        response.assert_ok().assert_json_path("status", "unavailable");
+        let message = response.json()["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert!(message.contains("display"), "{action}: {message}");
+        assert!(message.contains("retry"), "{action}: {message}");
+    }
+    assert!(
+        !dir.join("browser-launch.log").exists(),
+        "absent display must not launch the browser"
+    );
     Ok(())
 }

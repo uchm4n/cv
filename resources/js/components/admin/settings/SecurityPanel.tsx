@@ -1,16 +1,15 @@
-import { useForm, usePage } from '@inertiajs/react';
+import { useForm } from '@inertiajs/react';
 
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
-import type { SharedData } from '@/types';
 
 interface SecurityPanelProps {
     passwordEnabled: boolean;
+    serverMode?: boolean;
 }
 
-export default function SecurityPanel({ passwordEnabled }: SecurityPanelProps) {
-    const { serverMode } = usePage<SharedData>().props;
+export default function SecurityPanel({ passwordEnabled, serverMode = false }: SecurityPanelProps) {
     const setForm = useForm({ current_password: '', password: '', password_confirmation: '' });
     const disableForm = useForm({ current_password: '' });
 

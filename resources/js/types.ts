@@ -14,6 +14,8 @@ export type SharedData = {
     local_password: boolean;
     local_standalone: boolean;
     serverMode: boolean;
+    remoteBrowserUrl: string | null;
+    serverOriginUrl: string | null;
     realtime_audience?: string;
     knowledge_vault: boolean;
 };

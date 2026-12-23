@@ -19,12 +19,63 @@ interface OnboardingProps {
     wizard_attempt: string | null;
     aiConfigured: boolean;
     browserDetected: boolean;
+    serverMode: boolean;
+    remoteBrowserUrl: string | null;
+    serverOriginUrl: string | null;
     panels: {
         settings: SettingsView;
         providers: ProviderView[];
         credential: CredentialView;
         security: { password_enabled: boolean };
     };
+}
+
+export function BrowserStepIntro({
+    browserDetected,
+    serverMode,
+    remoteBrowserUrl,
+}: {
+    browserDetected: boolean;
+    serverMode: boolean;
+    remoteBrowserUrl: string | null;
+}) {
+    if (serverMode) {
+        return (
+            <div role="status" className="space-y-2 text-sm text-muted-foreground">
+                <p>
+                    {browserDetected
+                        ? 'Chrome runs on the server display for scanning and Apply.'
+                        : 'No Chrome or Chromium was detected on the server. HTTP scanning and the editor still work; browser-only scans and Apply need Chrome later.'}
+                </p>
+                {remoteBrowserUrl ? (
+                    <p>
+                        Sign in to sites in the remote browser, then return here to run browser scans.{' '}
+                        <a
+                            href={remoteBrowserUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-medium underline underline-offset-4"
+                        >
+                            Open remote browser ↗
+                        </a>
+                    </p>
+                ) : (
+                    <p>
+                        The server display only is configured; no remote browser URL was provided at server launch. Sign
+                        in to sites on the server display, then return here to run browser scans.
+                    </p>
+                )}
+            </div>
+        );
+    }
+
+    return (
+        <p role="status" className="text-sm text-muted-foreground">
+            {browserDetected
+                ? 'A Chrome or Chromium browser was detected for scanning and Apply.'
+                : 'No Chrome or Chromium browser was detected. HTTP scanning and the editor still work; browser-only scans and Apply need one later.'}
+        </p>
+    );
 }
 
 const STEP_LABELS: Record<OnboardingStep, string> = {
@@ -36,7 +87,14 @@ const STEP_LABELS: Record<OnboardingStep, string> = {
     complete: 'Complete',
 };
 
-function Wizard({ step, aiConfigured, browserDetected, panels }: Omit<OnboardingProps, 'wizard_attempt'>) {
+function Wizard({
+    step,
+    aiConfigured,
+    browserDetected,
+    serverMode,
+    remoteBrowserUrl,
+    panels,
+}: Omit<OnboardingProps, 'wizard_attempt' | 'serverOriginUrl'>) {
     const headingRef = useRef<HTMLHeadingElement>(null);
     const [importKind, setImportKind] = useState<'json' | 'pdf' | null>(null);
     const form = useForm({ expected_step: step, action: 'next' });
@@ -147,9 +205,9 @@ function Wizard({ step, aiConfigured, browserDetected, panels }: Omit<Onboarding
                         <CardHeader>
                             <CardTitle>Set up your workspace</CardTitle>
                             <CardDescription>
-                                A short walkthrough: add your profile, optionally connect an AI provider and a browser,
-                                then choose how the app starts. Everything except a profile is optional — you can skip
-                                any step and finish later.
+                                {serverMode
+                                    ? 'A short walkthrough: add your profile, optionally connect an AI provider and the server browser, then choose your preferences. Everything except a profile is optional — you can skip any step and finish later.'
+                                    : 'A short walkthrough: add your profile, optionally connect an AI provider and a browser, then choose how the app starts. Everything except a profile is optional — you can skip any step and finish later.'}
                             </CardDescription>
                         </CardHeader>
                         <CardContent>
@@ -254,6 +312,7 @@ function Wizard({ step, aiConfigured, browserDetected, panels }: Omit<Onboarding
                             settings={panels.settings}
                             providers={panels.providers}
                             credential={panels.credential}
+                            serverMode={serverMode}
                         />
                         {nav()}
                     </div>
@@ -261,12 +320,17 @@ function Wizard({ step, aiConfigured, browserDetected, panels }: Omit<Onboarding
 
                 {step === 'browser' && (
                     <div className="space-y-4">
-                        <p role="status" className="text-sm text-muted-foreground">
-                            {browserDetected
-                                ? 'A Chrome or Chromium browser was detected for scanning and Apply.'
-                                : 'No Chrome or Chromium browser was detected. HTTP scanning and the editor still work; browser-only scans and Apply need one later.'}
-                        </p>
-                        <BrowserPanel key={panels.settings.revision} settings={panels.settings} />
+                        <BrowserStepIntro
+                            browserDetected={browserDetected}
+                            serverMode={serverMode}
+                            remoteBrowserUrl={remoteBrowserUrl}
+                        />
+                        <BrowserPanel
+                            key={panels.settings.revision}
+                            settings={panels.settings}
+                            serverMode={serverMode}
+                            remoteBrowserUrl={remoteBrowserUrl}
+                        />
                         {nav()}
                     </div>
                 )}
@@ -274,12 +338,16 @@ function Wizard({ step, aiConfigured, browserDetected, panels }: Omit<Onboarding
                 {step === 'preferences' && (
                     <div className="space-y-6">
                         <p className="text-sm text-muted-foreground">
-                            Applicant contact used when applying, plus startup, notification, and password choices.
-                            Contact details are saved with the general settings below; you can return here afterwards
-                            with “Continue setup”.
+                            {serverMode
+                                ? 'Applicant contact used when applying, scheduled scans, update checks, and your password. Contact details are saved with the general settings below; you can return here afterwards with “Continue setup”.'
+                                : 'Applicant contact used when applying, plus startup, notification, and password choices. Contact details are saved with the general settings below; you can return here afterwards with “Continue setup”.'}
                         </p>
-                        <GeneralPanel key={panels.settings.revision} settings={panels.settings} />
-                        <SecurityPanel passwordEnabled={panels.security.password_enabled} />
+                        <GeneralPanel
+                            key={panels.settings.revision}
+                            settings={panels.settings}
+                            serverMode={serverMode}
+                        />
+                        <SecurityPanel passwordEnabled={panels.security.password_enabled} serverMode={serverMode} />
                         {nav('Finish setup')}
                     </div>
                 )}
@@ -302,7 +370,14 @@ function Wizard({ step, aiConfigured, browserDetected, panels }: Omit<Onboarding
     );
 }
 
-export default function Onboarding({ step, aiConfigured, browserDetected, panels }: OnboardingProps) {
+export default function Onboarding({
+    step,
+    aiConfigured,
+    browserDetected,
+    serverMode,
+    remoteBrowserUrl,
+    panels,
+}: OnboardingProps) {
     return (
         <AdminLayout active="onboarding">
             <Head title="Setup" />
@@ -312,6 +387,8 @@ export default function Onboarding({ step, aiConfigured, browserDetected, panels
                     step={step}
                     aiConfigured={aiConfigured}
                     browserDetected={browserDetected}
+                    serverMode={serverMode}
+                    remoteBrowserUrl={remoteBrowserUrl}
                     panels={panels}
                 />
             </div>
