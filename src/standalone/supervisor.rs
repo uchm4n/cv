@@ -1998,10 +1998,11 @@ impl Supervisor {
     }
 
     fn automation_browser_settings(&self) -> Result<BrowserSettings, String> {
-        settings::automation_browser_settings(
+        settings::automation_browser_settings_for(
             &self.loaded_settings(),
             self.paths.browser_profile.clone(),
             self.ports.chrome,
+            self.opts.server.is_some(),
         )
     }
 

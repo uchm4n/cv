@@ -349,25 +349,57 @@ impl From<SettingsApplyError> for super::StandaloneError {
 /// automation-browser action and the web "open-browser" service action.
 /// `debug_port` must be the effective Chrome debug port for the current
 /// generation (including any fallback), not just the stored preference.
+/// Server mode ignores the portable window preference and effective port
+/// without mutating `settings`: Chrome stays visible on the pinned port.
 pub fn automation_browser_settings(
     settings: &Settings,
     profile_dir: PathBuf,
     debug_port: u16,
 ) -> Result<BrowserSettings, String> {
-    let window = BrowserWindow::parse(settings.browser_window.as_str())?;
+    automation_browser_settings_for(
+        settings,
+        profile_dir,
+        debug_port,
+        crate::config::services::server_mode(),
+    )
+}
+
+/// Like [`automation_browser_settings`] with the server-mode decision made
+/// explicitly by a caller outside the web application context (the
+/// supervisor owns browser health without a Laravel scope).
+pub(crate) fn automation_browser_settings_for(
+    settings: &Settings,
+    profile_dir: PathBuf,
+    debug_port: u16,
+    server: bool,
+) -> Result<BrowserSettings, String> {
     let executable = settings
         .browser_executable
         .clone()
         .filter(|path| path.is_absolute())
         .or_else(|| chromiumoxide::detection::default_executable(Default::default()).ok());
+    let timeout = Duration::from_secs(settings.browser_timeout_seconds.max(1) as u64);
+    let settle = Duration::from_millis(settings.browser_settle_ms as u64);
+
+    if server {
+        return Ok(BrowserSettings::for_server(
+            profile_dir,
+            executable,
+            timeout,
+            settle,
+            None,
+        ));
+    }
+
+    let window = BrowserWindow::parse(settings.browser_window.as_str())?;
     Ok(BrowserSettings {
         window,
         profile_dir,
         executable,
         ws_url: None,
         debug_port,
-        timeout: Duration::from_secs(settings.browser_timeout_seconds.max(1) as u64),
-        settle: Duration::from_millis(settings.browser_settle_ms as u64),
+        timeout,
+        settle,
         no_sandbox: false,
         user_agent: None,
     })

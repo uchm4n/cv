@@ -387,10 +387,15 @@ pub fn boot_nonce() -> Option<String> {
 }
 
 /// Whether this process is a server-mode standalone child. Always false in
-/// hosted builds even if an ambient variable is present.
+/// hosted builds even if an ambient variable is present, and false outside an
+/// application context (for example in the supervisor process, which has no
+/// Laravel configuration and tracks `--server` explicitly).
 pub fn server_mode() -> bool {
     #[cfg(feature = "standalone")]
     {
+        if laravel::context::Context::current().is_none() {
+            return false;
+        }
         laravel::config().section::<StandaloneBoot>().server
     }
     #[cfg(not(feature = "standalone"))]

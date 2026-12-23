@@ -34,7 +34,11 @@ struct ForeignCdp {
 }
 
 fn start_foreign() -> ForeignCdp {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    start_foreign_on(0)
+}
+
+fn start_foreign_on(port: u16) -> ForeignCdp {
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let version_probes = Arc::new(AtomicUsize::new(0));
     let page_commands = Arc::new(AtomicUsize::new(0));
@@ -653,4 +657,193 @@ async fn corrupt_identity_file_is_treated_as_missing() {
 
     BrowserHandle::shutdown().await.unwrap();
     kill(identity.pid);
+}
+
+#[cfg(feature = "standalone")]
+fn server_browser_app() -> laravel::Application {
+    app::testing::configure()
+        .with_env("APP_URL", "https://cv.example.com")
+        .with_env("STANDALONE_SERVER", "true")
+        .with_env("STANDALONE_SERVER_ORIGIN", "https://cv.example.com")
+        .with_env("BROWSER_WINDOW", "headless")
+        .with_env("BROWSER_DEBUG_PORT", "51234")
+        .with_env("BROWSER_NO_SANDBOX", "true")
+        .with_env("BROWSER_WS_URL", "ws://127.0.0.1:7002/devtools/browser/remote")
+        .create()
+}
+
+#[cfg(feature = "standalone")]
+#[tokio::test]
+async fn server_browser_settings_force_visible_exact_port() {
+    use app::config::services::Scan as ScanConfig;
+    use app::standalone::settings::{BrowserWindowPref, Settings, automation_browser_settings};
+
+    let app = server_browser_app();
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("storage/browser-profile");
+
+    app.scope(async || {
+        let config = laravel::config().section::<ScanConfig>().clone();
+        assert_eq!(config.window, "headless");
+        assert_eq!(config.debug_port, 51_234);
+        assert!(config.no_sandbox);
+        assert!(config.ws_url.is_some());
+
+        let served = BrowserSettings::from_config(&config, dir.path()).expect("server browser settings");
+        assert_eq!(served.window, BrowserWindow::Visible);
+        assert_eq!(served.debug_port, 49_739);
+        assert_eq!(served.profile_dir, profile);
+        assert!(
+            served.ws_url.is_none(),
+            "server owns its local browser, never an external endpoint"
+        );
+        assert!(!served.no_sandbox, "server browser keeps the Chrome sandbox");
+
+        let portable = Settings {
+            browser_window: BrowserWindowPref::Headless,
+            browser_executable: Some(dir.path().join("configured-chrome")),
+            ..Settings::default()
+        };
+        let before = portable.clone();
+        let automation =
+            automation_browser_settings(&portable, profile.clone(), 51_234).expect("automation browser settings");
+        assert_eq!(automation.window, BrowserWindow::Visible);
+        assert_eq!(automation.debug_port, 49_739);
+        assert_eq!(automation.profile_dir, profile);
+        assert!(automation.ws_url.is_none());
+        assert!(!automation.no_sandbox);
+        assert_eq!(portable, before, "server rendering must not mutate portable settings");
+    })
+    .await;
+}
+
+#[cfg(all(unix, feature = "standalone"))]
+#[tokio::test]
+async fn server_never_kills_or_adopts_foreign_listener() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let executable = stub_chrome(dir.path());
+    let foreign = start_foreign_on(49_739);
+    let settings = BrowserSettings {
+        window: BrowserWindow::Visible,
+        profile_dir: profile.clone(),
+        executable: Some(executable),
+        ws_url: None,
+        debug_port: 49_739,
+        timeout: Duration::from_secs(2),
+        settle: Duration::from_millis(10),
+        no_sandbox: false,
+        user_agent: None,
+    };
+
+    let app = server_browser_app();
+    let result = std::sync::Arc::new(std::sync::Mutex::new(None::<Result<(), String>>));
+    let slot = result.clone();
+    let settings_for_scope = settings.clone();
+    app.scope(async move || {
+        let outcome = match BrowserHandle::open(&settings_for_scope).await {
+            Ok(_) => {
+                BrowserHandle::shutdown().await.ok();
+                Err("foreign listener must not be adopted or bypassed on another port".to_string())
+            }
+            Err(message) => {
+                assert!(
+                    message.contains("browser") && message.contains("unavailable"),
+                    "server browser error should be generic: {message}"
+                );
+                assert!(
+                    !message.contains("49739"),
+                    "generic error omits the CDP port: {message}"
+                );
+                assert!(!message.contains("headless"), "{message}");
+                assert!(!message.contains("BROWSER_WS_URL"), "{message}");
+                Ok(())
+            }
+        };
+        *slot.lock().expect("result slot") = Some(outcome);
+    })
+    .await;
+
+    let outcome = result.lock().expect("result slot").take().expect("outcome");
+    assert_eq!(
+        launched_browsers(&dir.path().join("launches")),
+        0,
+        "server must never fall back to another CDP port"
+    );
+    assert_eq!(
+        foreign.page_commands.load(Ordering::SeqCst),
+        0,
+        "foreign listener received page commands"
+    );
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", 49_739)).is_ok(),
+        "foreign listener must remain alive"
+    );
+    assert!(
+        !dir.path().join(".profile.browser-identity.json").exists(),
+        "a foreign listener must never be recorded as owned"
+    );
+    assert!(owned_browser(&settings).await.unwrap().is_none());
+    outcome.unwrap();
+
+    // Adopting a matching executable/profile/port process still requires its
+    // observed browser ID to match any recorded ownership record.
+    let second_profile = dir.path().join("profile-2");
+    std::fs::create_dir_all(&second_profile).unwrap();
+    let settings = BrowserSettings {
+        profile_dir: second_profile.clone(),
+        ..settings
+    };
+    let recorded_path = dir.path().join(".profile-2.browser-identity.json");
+    let recorded = BrowserIdentity {
+        pid: 4_000_000_000,
+        started: 1,
+        port: 49_739,
+        profile: second_profile.clone(),
+        browser_id: "RECORDED-BROWSER-ID".into(),
+    };
+    std::fs::write(&recorded_path, serde_json::to_vec_pretty(&recorded).unwrap()).unwrap();
+    let mut decoy = std::process::Command::new("python3")
+        .args(["-c", "import time; time.sleep(30)"])
+        .arg(settings.executable.clone().unwrap())
+        .arg(format!("--user-data-dir={}", second_profile.display()))
+        .arg("--remote-debugging-port=49739")
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let result = std::sync::Arc::new(std::sync::Mutex::new(None::<Result<(), String>>));
+    let slot = result.clone();
+    let settings_for_scope = settings.clone();
+    app.scope(async move || {
+        let outcome = match BrowserHandle::open(&settings_for_scope).await {
+            Ok(_) => {
+                BrowserHandle::shutdown().await.ok();
+                Err("a mismatched recorded browser ID must never be adopted".to_string())
+            }
+            Err(message) => {
+                assert!(
+                    message.contains("browser") && message.contains("unavailable"),
+                    "mismatched adoption error should be generic: {message}"
+                );
+                Ok(())
+            }
+        };
+        *slot.lock().expect("result slot") = Some(outcome);
+    })
+    .await;
+
+    let _ = decoy.kill();
+    let _ = decoy.wait();
+    let outcome = result.lock().expect("result slot").take().expect("outcome");
+    assert_eq!(
+        launched_browsers(&dir.path().join("launches")),
+        0,
+        "mismatched adoption must not launch a duplicate browser"
+    );
+    let stored: BrowserIdentity = serde_json::from_str(&std::fs::read_to_string(&recorded_path).unwrap()).unwrap();
+    assert_eq!(stored, recorded, "the recorded ownership record must stay untouched");
+    outcome.unwrap();
 }
