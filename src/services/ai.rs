@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::services::{Ai, AiProtocol, AiProvider, redacted_url};
 
-const AI_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const AI_TIMEOUT: Duration = Duration::from_secs(120);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const SCHEMA_INSTRUCTION: &str = "Return exactly one JSON value matching this schema. No prose or Markdown.";
 
@@ -769,6 +769,10 @@ impl AiClient {
         &self.model
     }
 
+    pub(crate) fn provider(&self) -> AiProvider {
+        self.provider
+    }
+
     pub fn supports_reasoning_replay(&self) -> bool {
         self.provider.protocol() == AiProtocol::Compatible
     }
@@ -863,40 +867,38 @@ impl AiClient {
     where
         T: JsonSchema + DeserializeOwned,
     {
-        self.generate_with_retries(system, prompt, 2).await
+        self.generate_with_retries(system, prompt, 2, AI_TIMEOUT).await
     }
 
     pub async fn generate_once<T>(&self, system: &str, prompt: String) -> Result<T, AiError>
     where
         T: JsonSchema + DeserializeOwned,
     {
-        self.generate_with_retries(system, prompt, 0).await
+        self.generate_with_retries(system, prompt, 0, AI_TIMEOUT).await
     }
 
-    async fn generate_with_retries<T>(&self, system: &str, prompt: String, retries: u32) -> Result<T, AiError>
+    async fn generate_with_retries<T>(
+        &self,
+        system: &str,
+        prompt: String,
+        retries: u32,
+        timeout: Duration,
+    ) -> Result<T, AiError>
     where
         T: JsonSchema + DeserializeOwned,
     {
         match self.provider.protocol() {
             AiProtocol::Compatible => {
                 let model = self.compatible()?;
-                generate_with(
-                    model,
-                    system,
-                    prompt,
-                    is_legacy_provider(self.provider),
-                    retries,
-                    AI_TIMEOUT,
-                )
-                .await
+                generate_with(model, system, prompt, self.provider, retries, timeout).await
             }
             AiProtocol::Messages => {
                 let model = self.anthropic()?;
-                generate_with(model, system, prompt, false, retries, AI_TIMEOUT).await
+                generate_with(model, system, prompt, self.provider, retries, timeout).await
             }
             AiProtocol::Gemini => {
                 let model = self.google()?;
-                generate_with(model, system, prompt, false, retries, AI_TIMEOUT).await
+                generate_with(model, system, prompt, self.provider, retries, timeout).await
             }
         }
     }
@@ -940,46 +942,14 @@ impl AiClient {
     }
 
     async fn probe_structured(&self) -> Result<(), ProbeFailure> {
-        let result: Result<ProbeOk, AiError> = match self.provider.protocol() {
-            AiProtocol::Compatible => {
-                let model = self
-                    .compatible()
-                    .map_err(|error| probe_failure(&error, &self.api_key))?;
-                generate_with(
-                    model,
-                    "You are a connectivity probe.",
-                    "Return {\"ok\":true}".into(),
-                    is_legacy_provider(self.provider),
-                    0,
-                    PROBE_TIMEOUT,
-                )
-                .await
-            }
-            AiProtocol::Messages => {
-                let model = self.anthropic().map_err(|error| probe_failure(&error, &self.api_key))?;
-                generate_with(
-                    model,
-                    "You are a connectivity probe.",
-                    "Return {\"ok\":true}".into(),
-                    false,
-                    0,
-                    PROBE_TIMEOUT,
-                )
-                .await
-            }
-            AiProtocol::Gemini => {
-                let model = self.google().map_err(|error| probe_failure(&error, &self.api_key))?;
-                generate_with(
-                    model,
-                    "You are a connectivity probe.",
-                    "Return {\"ok\":true}".into(),
-                    false,
-                    0,
-                    PROBE_TIMEOUT,
-                )
-                .await
-            }
-        };
+        let result = self
+            .generate_with_retries::<ProbeOk>(
+                "You are a connectivity probe.",
+                "Return {\"ok\":true}".into(),
+                0,
+                PROBE_TIMEOUT,
+            )
+            .await;
 
         match result {
             Ok(reply) if reply.ok => Ok(()),
@@ -1324,7 +1294,7 @@ async fn generate_with<M, T>(
     model: M,
     system: &str,
     prompt: String,
-    use_sdk_schema: bool,
+    provider: AiProvider,
     retries: u32,
     timeout: Duration,
 ) -> Result<T, AiError>
@@ -1332,18 +1302,17 @@ where
     M: LanguageModel,
     T: JsonSchema + DeserializeOwned,
 {
-    let system = if use_sdk_schema {
-        system.to_string()
-    } else {
-        let schema = serde_json::to_string(&schemars::schema_for!(T)).unwrap_or_else(|_| "{}".into());
-        format!("{system}\n\n{SCHEMA_INSTRUCTION}\n{schema}")
-    };
-
     let mut builder = LanguageModelRequest::builder().model(model).prompt(prompt);
-    builder.system = Some(system);
-
-    if use_sdk_schema {
-        builder.schema = Some(schemars::schema_for!(T));
+    let schema = schemars::schema_for!(T);
+    if is_legacy_provider(provider) {
+        builder.system = Some(system.to_string());
+        builder.schema = Some(schema);
+    } else {
+        let schema = serde_json::to_string(&schema).unwrap_or_else(|_| "{}".into());
+        builder.system = Some(format!("{system}\n\n{SCHEMA_INSTRUCTION}\n{schema}"));
+        if provider == AiProvider::DeepSeek {
+            builder = builder.body(serde_json::json!({ "response_format": { "type": "json_object" } }));
+        }
     }
 
     let mut request = builder.temperature(0u32).max_retries(retries).build();
@@ -1353,7 +1322,17 @@ where
         .map_err(|_| AiError::Request("timed out".into()))?
         .map_err(|error| safe_request_error(&error))?;
 
-    response
-        .into_schema::<T>()
-        .map_err(|_| AiError::InvalidResponse("AI response did not match the requested schema".into()))
+    // Serde errors can quote private input. Only expose the failure category.
+    response.into_schema::<T>().map_err(|error| {
+        let reason = if response.text().is_none_or(|text| text.trim().is_empty()) {
+            "empty response"
+        } else if error.is_eof() {
+            "incomplete JSON"
+        } else if error.is_data() {
+            "missing or incorrectly typed JSON field"
+        } else {
+            "malformed JSON"
+        };
+        AiError::InvalidResponse(reason.into())
+    })
 }

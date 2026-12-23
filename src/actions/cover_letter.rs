@@ -86,10 +86,9 @@ async fn generate_content(pipeline: &Pipeline, base: &Cv) -> Result<CoverLetterC
     let scan = pipeline.scan.as_ref().expect("load_pipeline required a scan");
 
     let ai = AiClient::new(laravel::config().section::<AiConfig>())?;
-    let draft = service::generate(&ai, &base, &pipeline, scan).await?;
-    let content = service::sanitize(draft);
+    let content = service::generate(&ai, &base, &pipeline, scan).await?;
 
-    if content.opening.is_empty() && content.body.is_empty() && content.closing.is_empty() {
+    if service::is_empty(&content) {
         return Err(CoverLetterError::Empty);
     }
 
