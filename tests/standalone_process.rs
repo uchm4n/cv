@@ -1156,8 +1156,8 @@ mod server_password_flow {
         // Mismatch, Ctrl+C and EOF leave a new root unenrolled and restore echo.
         for (label, first, second, cancel) in [
             ("mismatch", FIRST_PASSWORD, "different-test-password", false),
-            ("ctrl-c", "", "", true),
-            ("eof", "", "", false),
+            ("ctrl-c", FIRST_PASSWORD, FIRST_PASSWORD, true),
+            ("eof", FIRST_PASSWORD, FIRST_PASSWORD, false),
         ] {
             let (_dir, home) = fresh_home();
             let mut process = starter(&home, &[]);
@@ -1314,19 +1314,30 @@ mod server_password_flow {
         assert!(process.echo_enabled(), "echo restored after eof reset");
         assert_eq!(owner_state(&paths).0, old_hash);
 
-        // Wrong marker is refused before touching the credential.
+        // Wrong marker is refused before touching the credential, even with a
+        // stale enrollment intent beside it; both files are preserved.
         let marker_path = paths.config.join("server-owner.json");
+        let enrolling_path = paths.config.join("server-enrolling.json");
         let valid_marker = std::fs::read(&marker_path).expect("marker");
+        let invalid_marker = serde_json::json!({ "version": 2, "installation_id": installation_id }).to_string();
+        std::fs::write(&marker_path, &invalid_marker).expect("wrong marker");
         std::fs::write(
-            &marker_path,
-            serde_json::json!({ "version": 2, "installation_id": installation_id }).to_string(),
+            &enrolling_path,
+            serde_json::json!({ "version": 1, "installation_id": installation_id }).to_string(),
         )
-        .expect("wrong marker");
+        .expect("stale intent");
         let mut process = starter(&home, &[]);
         let status = process.wait_exit(Duration::from_secs(15)).expect("wrong marker exits");
         assert!(!status.success(), "wrong marker refused");
         assert_eq!(owner_state(&paths).0, old_hash);
+        assert_eq!(
+            std::fs::read_to_string(&marker_path).expect("marker"),
+            invalid_marker,
+            "invalid owner marker preserved"
+        );
+        assert!(enrolling_path.exists(), "stale intent preserved on refusal");
         std::fs::write(&marker_path, &valid_marker).expect("restore marker");
+        std::fs::remove_file(&enrolling_path).expect("clear stale intent");
 
         // Invalid owner (non-admin) is refused.
         connect(&paths)
@@ -1393,6 +1404,14 @@ mod server_password_flow {
             .execute("DROP TRIGGER reject_owner_update", [])
             .expect("drop trigger");
 
+        // A crash between owner-marker write and intent removal leaves both;
+        // the valid owner marker is authoritative and the stale intent converges.
+        std::fs::write(
+            &enrolling_path,
+            serde_json::json!({ "version": 1, "installation_id": installation_id }).to_string(),
+        )
+        .expect("stale intent beside owner marker");
+
         // Successful reset: epoch advances, sessions vanish, tickets purge, marker/identity survive.
         let mut process = starter(&home, &[]);
         let status = submit(&mut process, SECOND_PASSWORD, SECOND_PASSWORD);
@@ -1418,7 +1437,7 @@ mod server_password_flow {
         assert_eq!(marker["version"], 1);
         assert_eq!(marker["installation_id"], installation_id);
         assert!(!handoff.exists() || std::fs::read_dir(&handoff).expect("handoff").next().is_none());
-        assert!(!paths.config.join("server-enrolling.json").exists());
+        assert!(!enrolling_path.exists(), "stale intent converged away");
         assert!(
             !paths.config.join("active-generation").exists(),
             "no serving generation"

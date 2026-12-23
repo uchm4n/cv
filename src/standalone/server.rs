@@ -46,8 +46,12 @@ fn valid_identifier(value: &str) -> bool {
     !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
 }
 
+pub(super) fn enrolling_marker_present(config: &Path) -> bool {
+    fs::symlink_metadata(config.join(ENROLLING_FILE)).is_ok()
+}
+
 pub(super) fn server_root_marked(config: &Path) -> bool {
-    fs::symlink_metadata(config.join(OWNER_FILE)).is_ok() || fs::symlink_metadata(config.join(ENROLLING_FILE)).is_ok()
+    fs::symlink_metadata(config.join(OWNER_FILE)).is_ok() || enrolling_marker_present(config)
 }
 
 fn read_private_json<T: serde::de::DeserializeOwned>(config: &Path, name: &str) -> Result<Option<T>, StandaloneError> {
@@ -436,11 +440,11 @@ mod tests {
         assert!(valid_password(&"é".repeat(36)));
         assert!(!valid_password(&"é".repeat(37)));
         assert!(!valid_password(" trailing space "));
-        assert!(!valid_password(" leading"));
-        assert!(!valid_password("trailing "));
-        assert!(!valid_password("has\0nul"));
-        assert!(!valid_password("line\nbreak"));
-        assert!(!valid_password("line\rbreak"));
+        assert!(!valid_password(" leading-whitespace-password"));
+        assert!(!valid_password("trailing-whitespace-password "));
+        assert!(!valid_password("fifteen-chars\0but-nul"));
+        assert!(!valid_password("fifteen-chars\nbut-newline"));
+        assert!(!valid_password("fifteen-chars\rbut-cr"));
         assert!(valid_password("correct horse battery staple"));
         assert!(!valid_password(""));
         assert!(!valid_password(&"x".repeat(73)));

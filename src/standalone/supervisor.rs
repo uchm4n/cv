@@ -2816,11 +2816,14 @@ fn prompt_server_password() -> Result<laravel::hash::Password, StandaloneError> 
         term.write_str("Server owner password: ").map_err(StandaloneError::Io)?;
         term.flush().map_err(StandaloneError::Io)?;
         let first = term.read_secure_line().map_err(StandaloneError::Io)?;
+        if !server::valid_password(&first) {
+            return Err(StandaloneError::BootFailed);
+        }
         term.write_str("Confirm server owner password: ")
             .map_err(StandaloneError::Io)?;
         term.flush().map_err(StandaloneError::Io)?;
         let second = term.read_secure_line().map_err(StandaloneError::Io)?;
-        if first != second || !server::valid_password(&first) {
+        if first != second {
             return Err(StandaloneError::BootFailed);
         }
         Ok(laravel::hash::Password::from(first))
@@ -3365,23 +3368,24 @@ fn set_server_password_inner(roots: Roots) -> Result<(), StandaloneError> {
     ensure_password_terminal()?;
     settings::ensure_private_dir(&roots.config).map_err(StandaloneError::Io)?;
     let lock = acquire_account_lock(&roots.config)?;
-    let owner = server::read_owner(&roots.config)?;
-    let enrolling = server::read_enrolling(&roots.config)?;
-    match (owner, enrolling) {
-        (Some(_), Some(_)) => Err(StandaloneError::BootFailed),
-        (Some(marker), None) => {
-            validate_reset_preflight(&roots, &marker)?;
-            let password = prompt_server_password()?;
-            let result = reset_after_prompt(&roots, password);
-            drop(lock);
-            result
+    if let Some(marker) = server::read_owner(&roots.config)? {
+        let stale_intent = server::enrolling_marker_present(&roots.config);
+        validate_reset_preflight(&roots, &marker)?;
+        if stale_intent {
+            server::remove_enrolling(&roots.config)?;
         }
-        (None, Some(intent)) => {
+        let password = prompt_server_password()?;
+        let result = reset_after_prompt(&roots, password);
+        drop(lock);
+        return result;
+    }
+    match server::read_enrolling(&roots.config)? {
+        Some(intent) => {
             validate_retry_preflight(&roots, &intent)?;
             let password = prompt_server_password()?;
             enroll_after_prompt(&roots, Some(intent), password)
         }
-        (None, None) => {
+        None => {
             validate_new_preflight(&roots)?;
             let password = prompt_server_password()?;
             enroll_after_prompt(&roots, None, password)
