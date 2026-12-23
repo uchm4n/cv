@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vite-plus/test';
 
-import { realtimeOptions } from './realtime';
+import { realtimeChannel, realtimeOptions } from './realtime';
 
 type MetaEntry = { name: string; content: string };
 
@@ -64,9 +64,42 @@ describe('realtimeOptions', () => {
         expect(realtimeOptions(reloaded)).toMatchObject({ key: 'public-key', wssPort: 7012 });
     });
 
+    it('maps the server https runtime config to wss port 443', () => {
+        const document = fakeDocument([
+            { name: 'cv-reverb-key', content: 'public-key' },
+            { name: 'cv-reverb-host', content: 'cv.example.com' },
+            { name: 'cv-reverb-port', content: '443' },
+            { name: 'cv-reverb-scheme', content: 'https' },
+        ]);
+
+        expect(realtimeOptions(document)).toMatchObject({
+            key: 'public-key',
+            wsHost: 'cv.example.com',
+            wsPort: 443,
+            wssPort: 443,
+            forceTLS: true,
+        });
+    });
+
     it('falls back to the hosted Echo defaults without runtime config', () => {
         const document = fakeDocument([]);
 
         expect(realtimeOptions(document)).toEqual({ broadcaster: 'reverb', namespace: false });
+    });
+});
+
+describe('realtimeChannel', () => {
+    const audience = '0123456789abcdef0123456789abcdef';
+
+    it('uses server-scoped channel names only in server mode with an audience', () => {
+        expect(realtimeChannel('scan-runs', 7, true, audience)).toBe(`server.scan-runs.${audience}`);
+        expect(realtimeChannel('apply-runs', 7, true, audience)).toBe(`server.apply-runs.${audience}`);
+        expect(realtimeChannel('assistant', 7, true, audience)).toBe(`server.assistant.${audience}`);
+    });
+
+    it('keeps existing user channels outside server mode or without an audience', () => {
+        expect(realtimeChannel('scan-runs', 7, false, audience)).toBe('scan-runs.7');
+        expect(realtimeChannel('apply-runs', 7, true, null)).toBe('apply-runs.7');
+        expect(realtimeChannel('assistant', 7, true, undefined)).toBe('assistant.7');
     });
 });

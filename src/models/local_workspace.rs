@@ -1,11 +1,9 @@
 use laravel::Enum;
-use laravel::broadcast;
 use laravel::db;
 use laravel::hash::Password;
 use laravel::model::{model, update};
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::models::User;
 use crate::services::realtime;
@@ -140,21 +138,10 @@ impl LocalWorkspace {
     /// Used by sign-out and password transitions.
     pub async fn lock_owner() -> laravel::Result<()> {
         let workspace = Self::owner().await?;
+        let audiences = realtime::capture_audiences(workspace.user_id).await;
         workspace.rotate_epoch(None, None).await?;
         Self::purge_tickets();
-
-        for channel in [
-            realtime::scan_runs_channel(workspace.user_id),
-            realtime::apply_runs_channel(workspace.user_id),
-            realtime::assistant_channel(workspace.user_id),
-        ] {
-            if let Err(error) = broadcast::private(channel)
-                .send_now("LocalLock", json!({ "locked": true }))
-                .await
-            {
-                tracing::warn!(%error, "local lock broadcast failed");
-            }
-        }
+        realtime::publish_local_lock(workspace.user_id, &audiences).await;
 
         Ok(())
     }

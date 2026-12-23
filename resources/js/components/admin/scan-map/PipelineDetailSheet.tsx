@@ -1,5 +1,5 @@
 import { useConnectionStatus, useEcho } from '@laravel/echo-react';
-import { Link, router } from '@inertiajs/react';
+import { Link, router, usePage } from '@inertiajs/react';
 import { Check, Download, ExternalLink, FileText, Loader2, Mail, RotateCcw, Send, Sparkles } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 
@@ -7,9 +7,10 @@ import MetadataValues from '@/components/admin/scheduled-scans/MetadataValues';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
+import { realtimeChannel } from '@/lib/realtime';
 import { cn, xsrfToken, truncateText } from '@/lib/utils';
 import { Highlighted, MARK_CLASS, tagPattern } from '@/components/admin/scheduled-scans/columns';
-import type { ApplyRunCard, ApplyRunFrame, PipelineDetail } from '@/types';
+import type { ApplyRunCard, ApplyRunFrame, PipelineDetail, SharedData } from '@/types';
 
 import { canTailor } from './helpers';
 import { shouldRefreshOnReconnect } from './scan-run-helpers';
@@ -111,6 +112,7 @@ export default function PipelineDetailSheet({
     const descriptionRef = useRef<HTMLDivElement>(null);
     const connection = useConnectionStatus();
     const previousConnection = useRef(connection);
+    const { serverMode, realtime_audience } = usePage<SharedData>().props;
     const active = run !== null && ['queued', 'running', 'needs_human'].includes(run.status);
 
     useEffect(() => {
@@ -182,19 +184,23 @@ export default function PipelineDetailSheet({
         previousConnection.current = connection;
     }, [connection, open, pipelineId]);
 
-    useEcho<ApplyRunFrame>(`apply-runs.${userId}`, 'ApplyRunStream', (frame) => {
-        if (frame.run.pipeline_id !== currentPipelineId.current) {
-            return;
-        }
+    useEcho<ApplyRunFrame>(
+        realtimeChannel('apply-runs', userId, serverMode, realtime_audience),
+        'ApplyRunStream',
+        (frame) => {
+            if (frame.run.pipeline_id !== currentPipelineId.current) {
+                return;
+            }
 
-        setRun(frame.run);
-        setDetail((current) => (current ? { ...current, apply_run: frame.run } : current));
+            setRun(frame.run);
+            setDetail((current) => (current ? { ...current, apply_run: frame.run } : current));
 
-        if (frame.run.status === 'ready') {
-            void loadDetail(frame.run.pipeline_id);
-            router.reload({ only: ['scan_map', 'stats'] });
-        }
-    });
+            if (frame.run.status === 'ready') {
+                void loadDetail(frame.run.pipeline_id);
+                router.reload({ only: ['scan_map', 'stats'] });
+            }
+        },
+    );
 
     const payload = detail?.payload;
     const metadataEntries = detail ? Object.entries(detail.metadata).filter(([, values]) => values.length > 0) : [];

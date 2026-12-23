@@ -18,7 +18,8 @@ fn main() -> std::process::ExitCode {
         assert_eq!(Some(home), std::env::var_os("HOME"));
         return app::standalone::run();
     }
-    let trials = [
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut trials: Vec<(&str, fn())> = vec![
         (
             "interrupted_apply_needs_fresh_intent",
             services::interrupted_apply_needs_fresh_intent as fn(),
@@ -35,15 +36,23 @@ fn main() -> std::process::ExitCode {
             "concurrent_scan_and_session_writes",
             services::concurrent_scan_and_session_writes,
         ),
-    ]
-    .map(|(name, test)| {
-        Trial::test(name, move || {
-            let _guard = standalone::serial_guard();
-            test();
-            Ok(())
+    ];
+    #[cfg(target_os = "linux")]
+    trials.push((
+        "server_private_realtime_isolates_logins",
+        server_realtime::server_private_realtime_isolates_logins,
+    ));
+    let trials: Vec<Trial> = trials
+        .into_iter()
+        .map(|(name, test)| {
+            Trial::test(name, move || {
+                let _guard = standalone::serial_guard();
+                test();
+                Ok(())
+            })
         })
-    });
-    libtest_mimic::run(&Arguments::from_args(), trials.into()).exit()
+        .collect();
+    libtest_mimic::run(&Arguments::from_args(), trials).exit()
 }
 
 #[cfg(unix)]
@@ -415,5 +424,488 @@ mod services {
         assert_eq!(database_locked_failures, 0);
         assert_eq!(scalar(&db, "SELECT evaluated FROM scan_runs"), 1);
         supervisor.quit_via_control(&f);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod server_realtime {
+    use std::io::Write as _;
+    use std::net::TcpStream;
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    use app::models::{Cv, CvType, ScanRun, ScanRunStatus, User};
+    use app::services::realtime::{ChannelKind, publish};
+    use laravel::db;
+    use laravel::model::{create, update};
+    use laravel::testing::prelude::*;
+    use laravel::testing::{TestRequest, TestResponse};
+    use serde_json::{Value, json};
+    use tungstenite::client::IntoClientRequest;
+    use tungstenite::{Message, WebSocket};
+
+    use super::standalone::free_triple;
+
+    const HOST: &str = "cv.example.com";
+    const ORIGIN: &str = "https://cv.example.com";
+    const CLIENT_IP: &str = "203.0.113.7";
+    const GENERATION: &str = "server-realtime-generation-0001";
+    const SESSION_COOKIE: &str = "__Host-cv_realtimetest";
+    const PASSWORD: &str = "correct horse battery staple";
+    const REVERB_KEY: &str = "test-key";
+    const REVERB_SECRET: &str = "test-secret";
+    const APP_KEY: &str = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    struct ReverbChild {
+        child: Child,
+    }
+
+    impl Drop for ReverbChild {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn spawn_reverb(dir: &Path, port: u16) -> ReverbChild {
+        let runtime = dir.join("runtime");
+        std::fs::create_dir_all(&runtime).expect("reverb runtime dir");
+        let log = dir.join("reverb.log");
+        let overrides = vec![
+            ("APP_KEY".to_owned(), APP_KEY.to_owned()),
+            ("APP_ENV".to_owned(), "production".to_owned()),
+            ("APP_DEBUG".to_owned(), "false".to_owned()),
+            ("APP_URL".to_owned(), ORIGIN.to_owned()),
+            ("DATABASE_URL".to_owned(), "sqlite::memory:".to_owned()),
+            ("SESSION_DRIVER".to_owned(), "memory".to_owned()),
+            ("CACHE_STORE".to_owned(), "memory".to_owned()),
+            ("QUEUE_CONNECTION".to_owned(), "sync".to_owned()),
+            ("WORKFLOW_STORE".to_owned(), "memory".to_owned()),
+            ("BROADCAST_CONNECTION".to_owned(), "reverb".to_owned()),
+            ("REVERB_APP_ID".to_owned(), "test-app".to_owned()),
+            ("REVERB_APP_KEY".to_owned(), REVERB_KEY.to_owned()),
+            ("REVERB_APP_SECRET".to_owned(), REVERB_SECRET.to_owned()),
+            ("REVERB_HOST".to_owned(), "127.0.0.1".to_owned()),
+            ("REVERB_PORT".to_owned(), port.to_string()),
+            ("REVERB_SCHEME".to_owned(), "http".to_owned()),
+            ("REVERB_SERVER_HOST".to_owned(), "127.0.0.1".to_owned()),
+            ("REVERB_SERVER_PORT".to_owned(), port.to_string()),
+            ("REVERB_APP_ALLOWED_ORIGINS".to_owned(), HOST.to_owned()),
+            ("REVERB_MAX_REQUEST_SIZE".to_owned(), "100000".to_owned()),
+        ];
+        let payload = serde_json::to_vec(&json!({
+            "version": 1,
+            "runtime": runtime,
+            "overrides": overrides,
+        }))
+        .expect("reverb config");
+        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            .arg("reverb:start")
+            .current_dir(&runtime)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("CV_STANDALONE_CHILD", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(std::fs::File::create(&log).expect("reverb log")))
+            .spawn()
+            .expect("spawn reverb child");
+        let mut stdin = child.stdin.take().expect("reverb stdin");
+        stdin.write_all(&payload).expect("write reverb config");
+        drop(stdin);
+        assert!(
+            super::standalone::poll_until(|| super::standalone::connects(port)),
+            "reverb child did not listen on {port}; log:\n{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        ReverbChild { child }
+    }
+
+    fn server_app(dir: &Path, reverb_port: u16) -> Application {
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).expect("cache dir");
+        let generation = dir.join("generations").join(GENERATION);
+        std::fs::create_dir_all(&generation).expect("generation dir");
+        std::fs::write(dir.join("active-generation"), GENERATION).expect("active generation");
+        std::fs::write(generation.join("active-attempt"), "1").expect("active attempt");
+        let reverb_port = reverb_port.to_string();
+        app::testing::configure()
+            .with_env("APP_URL", ORIGIN)
+            .with_env("STANDALONE_SERVER", "true")
+            .with_env("STANDALONE_SERVER_ORIGIN", ORIGIN)
+            .with_env("STANDALONE_CONFIG_DIR", dir.to_string_lossy().into_owned())
+            .with_env("STANDALONE_CACHE_DIR", cache.to_string_lossy().into_owned())
+            .with_env("STANDALONE_GENERATION", GENERATION)
+            .with_env("STANDALONE_ATTEMPT", "1")
+            .with_env("SESSION_DRIVER", "database")
+            .with_env("SESSION_LIFETIME", "120")
+            .with_env("SESSION_COOKIE", SESSION_COOKIE)
+            .with_env("SESSION_SECURE_COOKIE", "true")
+            .with_env("SESSION_HTTP_ONLY", "true")
+            .with_env("SESSION_PATH", "/")
+            .with_env("SESSION_SAME_SITE", "strict")
+            .with_env("SESSION_EXPIRE_ON_CLOSE", "true")
+            .with_env("BROADCAST_CONNECTION", "reverb")
+            .with_env("REVERB_APP_ID", "test-app")
+            .with_env("REVERB_APP_KEY", REVERB_KEY)
+            .with_env("REVERB_APP_SECRET", REVERB_SECRET)
+            .with_env("REVERB_HOST", "127.0.0.1")
+            .with_env("REVERB_PORT", &reverb_port)
+            .with_env("REVERB_SCHEME", "http")
+            .create()
+    }
+
+    fn ingress(request: TestRequest) -> TestRequest {
+        request
+            .header("host", HOST)
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", CLIENT_IP)
+    }
+
+    async fn seed_owner(app: &Application) -> laravel::Result<User> {
+        app.scope(async || {
+            let mut owner = User::factory().admin().create().await?;
+            let password = laravel::hash::make(PASSWORD).await?;
+            update!(owner { password }).await?;
+            let now = laravel::now();
+            let owner_id = owner.id;
+            db::query!(
+                "INSERT INTO local_workspaces (id, user_id, password_enabled, session_epoch, onboarding_step, created_at, updated_at) VALUES (1, {owner_id}, true, 0, 'complete', {now}, {now})"
+            )
+            .insert()
+            .await?;
+            Ok(owner)
+        })
+        .await
+    }
+
+    async fn login(app: &Application) -> TestResponse {
+        let response = ingress(app.post("/admin/login"))
+            .header("origin", ORIGIN)
+            .form([("password", PASSWORD)])
+            .await;
+        response.assert_redirect_to("/admin");
+        response
+    }
+
+    async fn admin_audience(app: &Application, session: &TestResponse) -> String {
+        let response = ingress(app.get("/admin")).with_cookies_from(session).await;
+        let page = response.assert_ok().assert_inertia();
+        page.page().props["realtime_audience"]
+            .as_str()
+            .expect("realtime_audience prop")
+            .to_owned()
+    }
+
+    async fn authorize(
+        app: &Application,
+        session: &TestResponse,
+        csrf: &str,
+        socket_id: &str,
+        channel: &str,
+    ) -> TestResponse {
+        ingress(app.post("/broadcasting/auth"))
+            .header("origin", ORIGIN)
+            .header("sec-fetch-site", "cross-site")
+            .header("x-csrf-token", csrf)
+            .with_cookies_from(session)
+            .json(json!({"socket_id": socket_id, "channel_name": channel}))
+            .await
+    }
+
+    async fn run_scan(app: &Application, owner_id: u64) -> laravel::Result<ScanRun> {
+        app.scope(async || {
+            let cv = create!(Cv {
+                cv_type: CvType::FullStackDeveloper,
+                profile_name: "Fixture",
+                full_name: "Test",
+                role: "Rust",
+                location: "Test",
+                linkedin_url: "",
+                github_url: "",
+                summary: "Fixture",
+                work_history: laravel::db::Json(vec![]),
+                skills: laravel::db::Json(vec![]),
+                projects: laravel::db::Json(vec![]),
+                education: laravel::db::Json(vec![]),
+                certificates: laravel::db::Json(vec![]),
+            })
+            .await?;
+            let scan = create!(ScanRun {
+                user_id: owner_id,
+                cv_id: cv.id,
+                input: laravel::db::Json(vec!["https://example.com/jobs/1".into()])
+            })
+            .await?;
+            app::services::job_scan::runs::execute_scan_run(scan, &super::job_source::one_job(), &cv).await
+        })
+        .await
+    }
+
+    struct Socket {
+        ws: WebSocket<TcpStream>,
+        socket_id: String,
+    }
+
+    fn connect_socket(port: u16) -> Socket {
+        let encoded: String = url::form_urlencoded::byte_serialize(REVERB_KEY.as_bytes()).collect();
+        let mut request = format!("ws://127.0.0.1:{port}/app/{encoded}?protocol=7&client=js&version=8.4.0")
+            .into_client_request()
+            .expect("websocket request");
+        request
+            .headers_mut()
+            .insert("Origin", ORIGIN.parse().expect("origin header"));
+        let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect reverb");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let (mut ws, _) = tungstenite::client(request, stream).expect("websocket handshake");
+        let message = read_json(&mut ws, Duration::from_secs(5)).expect("connection established");
+        assert_eq!(message["event"], "pusher:connection_established", "{message}");
+        let data: Value = serde_json::from_str(message["data"].as_str().expect("event data")).expect("event data json");
+        let socket_id = data["socket_id"].as_str().expect("socket id").to_owned();
+        Socket { ws, socket_id }
+    }
+
+    fn read_json(ws: &mut WebSocket<TcpStream>, timeout: Duration) -> Option<Value> {
+        ws.get_mut().set_read_timeout(Some(timeout)).expect("set timeout");
+        loop {
+            match ws.read() {
+                Ok(Message::Text(text)) => {
+                    return Some(serde_json::from_str(text.as_str()).expect("websocket json"));
+                }
+                Ok(Message::Ping(payload)) => {
+                    let _ = ws.send(Message::Pong(payload));
+                }
+                Ok(Message::Close(_)) => return None,
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return None;
+                }
+                Err(error) => panic!("websocket read failed: {error}"),
+            }
+        }
+    }
+
+    fn subscribe(socket: &mut Socket, channel: &str, auth: &str) {
+        socket
+            .ws
+            .send(
+                json!({"event": "pusher:subscribe", "data": {"auth": auth, "channel": channel}})
+                    .to_string()
+                    .into(),
+            )
+            .expect("subscribe send");
+        let message = read_json(&mut socket.ws, Duration::from_secs(5)).expect("subscription response");
+        assert_eq!(message["event"], "pusher_internal:subscription_succeeded", "{message}");
+        assert_eq!(message["channel"], channel);
+    }
+
+    fn frame_payload(frame: &Value) -> Value {
+        serde_json::from_str(frame["data"].as_str().expect("frame data")).expect("frame payload json")
+    }
+
+    pub fn server_private_realtime_isolates_logins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let port = free_triple().reverb;
+        let _reverb = spawn_reverb(dir.path(), port);
+        let app = server_app(dir.path(), port);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let owner = runtime.block_on(seed_owner(&app)).expect("seed owner");
+        let owner_id = owner.id;
+
+        // A completed job with zero live sessions still persists its full result.
+        let scan = runtime.block_on(run_scan(&app, owner_id)).expect("zero-session scan");
+        assert_eq!(scan.status, ScanRunStatus::Completed);
+        assert_eq!(scan.evaluated, 1);
+        let (complete_scans, evaluated_pipelines) = runtime
+            .block_on(app.scope(async || {
+                let scans: Option<i64> =
+                    db::query!("SELECT COUNT(*) FROM scan_runs WHERE status = 'completed' AND evaluated = 1")
+                        .scalar()
+                        .await?;
+                let pipelines: Option<i64> = db::query!("SELECT COUNT(*) FROM pipelines WHERE status = 'evaluated'")
+                    .scalar()
+                    .await?;
+                Ok::<_, laravel::Error>((scans.unwrap_or_default(), pipelines.unwrap_or_default()))
+            }))
+            .expect("scan db check");
+        assert_eq!((complete_scans, evaluated_pipelines), (1, 1));
+
+        // Login A: the live HTTP /broadcasting/auth grants the real socket subscription.
+        let login_a = runtime.block_on(login(&app));
+        let audience_a = runtime.block_on(admin_audience(&app, &login_a));
+        let csrf_a = login_a.cookie("XSRF-TOKEN").expect("csrf a");
+        let mut socket_a = connect_socket(port);
+        let channel_a = format!("private-server.scan-runs.{audience_a}");
+        let auth_a = runtime
+            .block_on(authorize(&app, &login_a, &csrf_a, &socket_a.socket_id, &channel_a))
+            .assert_ok()
+            .json();
+        let auth_a = auth_a["auth"].as_str().expect("auth a").to_owned();
+        subscribe(&mut socket_a, &channel_a, &auth_a);
+
+        // Wrong channel/audience, missing cookie, foreign owner, wrong Origin and CSRF are denied.
+        let legacy = format!("private-scan-runs.{owner_id}");
+        runtime
+            .block_on(authorize(&app, &login_a, &csrf_a, &socket_a.socket_id, &legacy))
+            .assert_status(403);
+        let guessed = "0123456789abcdef0123456789abcdef";
+        assert_ne!(guessed, audience_a);
+        runtime
+            .block_on(authorize(
+                &app,
+                &login_a,
+                &csrf_a,
+                &socket_a.socket_id,
+                &format!("private-server.scan-runs.{guessed}"),
+            ))
+            .assert_status(403);
+        runtime
+            .block_on(async {
+                ingress(app.post("/broadcasting/auth"))
+                    .header("origin", ORIGIN)
+                    .header("sec-fetch-site", "same-origin")
+                    .json(json!({"socket_id": socket_a.socket_id, "channel_name": channel_a}))
+                    .await
+            })
+            .assert_status(403);
+        let foreign = runtime
+            .block_on(app.scope(async || {
+                let mut foreign = User::factory().admin().create().await?;
+                let password = laravel::hash::make(PASSWORD).await?;
+                update!(foreign { password }).await?;
+                Ok::<_, laravel::Error>(foreign)
+            }))
+            .expect("foreign user");
+        runtime
+            .block_on(async {
+                ingress(app.post("/broadcasting/auth"))
+                    .acting_as(&foreign)
+                    .with_cookies_from(&login_a)
+                    .header("origin", ORIGIN)
+                    .header("sec-fetch-site", "same-origin")
+                    .json(json!({"socket_id": socket_a.socket_id, "channel_name": channel_a}))
+                    .await
+            })
+            .assert_status(403);
+        runtime
+            .block_on(async {
+                ingress(app.post("/broadcasting/auth"))
+                    .header("origin", "https://evil.example")
+                    .header("sec-fetch-site", "same-origin")
+                    .with_cookies_from(&login_a)
+                    .json(json!({"socket_id": socket_a.socket_id, "channel_name": channel_a}))
+                    .await
+            })
+            .assert_status(403);
+        runtime
+            .block_on(async {
+                ingress(app.post("/broadcasting/auth"))
+                    .header("origin", ORIGIN)
+                    .header("sec-fetch-site", "cross-site")
+                    .header("x-csrf-token", "wrong-token")
+                    .with_cookies_from(&login_a)
+                    .json(json!({"socket_id": socket_a.socket_id, "channel_name": channel_a}))
+                    .await
+            })
+            .assert_status(403)
+            .assert_header("x-csrf-error", "token-mismatch");
+
+        // Publishing after login delivers exactly one frame to the matching audience.
+        runtime
+            .block_on(app.scope(async || {
+                publish(ChannelKind::ScanRuns, owner_id, json!({"type": "started", "seq": 1})).await;
+                Ok::<_, laravel::Error>(())
+            }))
+            .expect("publish");
+        let frame = read_json(&mut socket_a.ws, Duration::from_secs(5)).expect("published frame");
+        assert_eq!(frame["event"], "ScanRunStream");
+        assert_eq!(frame["channel"], channel_a);
+        assert_eq!(frame_payload(&frame), json!({"type": "started", "seq": 1}));
+        assert!(
+            read_json(&mut socket_a.ws, Duration::from_millis(400)).is_none(),
+            "expected exactly one frame"
+        );
+
+        // A new login has its own audience; the old cookie cannot authorize it.
+        let login_b = runtime.block_on(login(&app));
+        let audience_b = runtime.block_on(admin_audience(&app, &login_b));
+        assert_ne!(audience_a, audience_b);
+        let csrf_b = login_b.cookie("XSRF-TOKEN").expect("csrf b");
+        let mut socket_b = connect_socket(port);
+        let channel_b = format!("private-server.scan-runs.{audience_b}");
+        let auth_b = runtime
+            .block_on(authorize(&app, &login_b, &csrf_b, &socket_b.socket_id, &channel_b))
+            .assert_ok()
+            .json();
+        let auth_b = auth_b["auth"].as_str().expect("auth b").to_owned();
+        subscribe(&mut socket_b, &channel_b, &auth_b);
+        runtime
+            .block_on(authorize(&app, &login_a, &csrf_a, &socket_a.socket_id, &channel_b))
+            .assert_status(403);
+
+        runtime
+            .block_on(app.scope(async || {
+                publish(ChannelKind::ScanRuns, owner_id, json!({"type": "both"})).await;
+                Ok::<_, laravel::Error>(())
+            }))
+            .expect("publish both");
+        let frame_a = read_json(&mut socket_a.ws, Duration::from_secs(5)).expect("frame a");
+        assert_eq!(frame_a["channel"], channel_a);
+        assert_eq!(frame_payload(&frame_a), json!({"type": "both"}));
+        let frame_b = read_json(&mut socket_b.ws, Duration::from_secs(5)).expect("frame b");
+        assert_eq!(frame_b["channel"], channel_b);
+        assert_eq!(frame_payload(&frame_b), json!({"type": "both"}));
+
+        // Close the second socket, log out (revoking all sessions), then create
+        // a new run/event: the stale first socket gets the non-sensitive lock
+        // but no later private event; the persisted result remains complete.
+        drop(socket_b);
+        let logged_out = runtime.block_on(async {
+            ingress(app.post("/admin/logout"))
+                .header("origin", ORIGIN)
+                .with_cookies_from(&login_a)
+                .await
+        });
+        logged_out.assert_redirect_to("/admin/login");
+        let lock = read_json(&mut socket_a.ws, Duration::from_secs(5)).expect("lock frame");
+        assert_eq!(lock["event"], "LocalLock");
+        assert_eq!(lock["channel"], channel_a);
+        assert_eq!(frame_payload(&lock), json!({"locked": true}));
+
+        let second_scan = runtime.block_on(run_scan(&app, owner_id)).expect("post-logout scan");
+        assert_eq!(second_scan.status, ScanRunStatus::Completed);
+        runtime
+            .block_on(app.scope(async || {
+                publish(ChannelKind::ScanRuns, owner_id, json!({"type": "after_logout"})).await;
+                Ok::<_, laravel::Error>(())
+            }))
+            .expect("publish after logout");
+        assert!(
+            read_json(&mut socket_a.ws, Duration::from_millis(800)).is_none(),
+            "old socket received a private event after logout"
+        );
+        let completed: Option<i64> = runtime
+            .block_on(app.scope(async || {
+                db::query!("SELECT COUNT(*) FROM scan_runs WHERE status = 'completed'")
+                    .scalar()
+                    .await
+            }))
+            .expect("completed count");
+        assert_eq!(completed, Some(2));
+        runtime
+            .block_on(authorize(&app, &login_a, &csrf_a, &socket_a.socket_id, &channel_a))
+            .assert_status(403);
     }
 }

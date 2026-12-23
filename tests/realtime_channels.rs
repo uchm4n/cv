@@ -433,21 +433,241 @@ async fn race_admin_audience(app: &Application, session: &TestResponse) -> Strin
 }
 
 #[cfg(feature = "standalone")]
-async fn publish_to_audiences(audiences: &[String], event: &str) -> laravel::Result<()> {
-    use laravel::broadcast;
-
-    for audience in audiences {
-        broadcast::private(format!("server.scan-runs.{audience}"))
-            .send_now(event, json!({ "type": "published" }))
-            .await?;
+async fn race_broadcast_auth(
+    app: &Application,
+    channel: &str,
+    session: Option<&TestResponse>,
+    csrf: Option<&str>,
+    origin: Option<&str>,
+) -> TestResponse {
+    let mut request = race_ingress(app.post("/broadcasting/auth"))
+        .header("sec-fetch-site", "cross-site")
+        .json(json!({
+            "socket_id": "3.97",
+            "channel_name": channel,
+        }));
+    if let Some(session) = session {
+        request = request.with_cookies_from(session);
     }
+    if let Some(csrf) = csrf {
+        request = request.header("x-csrf-token", csrf);
+    }
+    if let Some(origin) = origin {
+        request = request.header("origin", origin);
+    }
+    request.await
+}
+
+#[cfg(feature = "standalone")]
+#[derive(db::FromRow)]
+struct RealtimeSessionRow {
+    id: String,
+    payload: String,
+}
+
+#[cfg(feature = "standalone")]
+async fn session_id_for_audience(user_id: u64, audience: &str) -> laravel::Result<String> {
+    let rows: Vec<RealtimeSessionRow> = db::query!("SELECT id, payload FROM sessions WHERE user_id = {user_id}")
+        .select_as::<RealtimeSessionRow>()
+        .await?;
+    for row in rows {
+        let payload: serde_json::Value = serde_json::from_str(&row.payload)?;
+        if payload[app::models::LOCAL_AUDIENCE_KEY].as_str() == Some(audience) {
+            return Ok(row.id);
+        }
+    }
+    Err(laravel::Error::msg("session with audience is missing"))
+}
+
+#[cfg(feature = "standalone")]
+#[laravel::test(app = race_server_app)]
+async fn server_private_subscription_requires_live_audience(app: Application) -> laravel::Result<()> {
+    let owner = race_owner().await?;
+    let first = race_login(&app).await;
+    let first_audience = race_admin_audience(&app, &first).await;
+    let first_csrf = first.cookie("XSRF-TOKEN").expect("first csrf token");
+
+    let guest_login = race_ingress(app.get("/admin/login")).await;
+    let login_page = guest_login.assert_ok().assert_inertia();
+    assert!(!login_page.page().props.contains_key("realtime_audience"));
+    assert!(!guest_login.text().contains(&first_audience));
+
+    for kind in ["scan-runs", "apply-runs", "assistant"] {
+        race_broadcast_auth(
+            &app,
+            &format!("private-server.{kind}.{first_audience}"),
+            Some(&first),
+            Some(&first_csrf),
+            Some(RACE_ORIGIN),
+        )
+        .await
+        .assert_ok();
+    }
+
+    // Desktop/hosted channel names are not registered in server mode.
+    race_broadcast_auth(
+        &app,
+        &format!("private-scan-runs.{}", owner.id),
+        Some(&first),
+        Some(&first_csrf),
+        Some(RACE_ORIGIN),
+    )
+    .await
+    .assert_status(403);
+
+    // A new login has a distinct audience, and the first cookie cannot claim it.
+    let second = race_login(&app).await;
+    let second_audience = race_admin_audience(&app, &second).await;
+    assert_ne!(first_audience, second_audience);
+    let second_csrf = second.cookie("XSRF-TOKEN").expect("second csrf token");
+    race_broadcast_auth(
+        &app,
+        &format!("private-server.scan-runs.{second_audience}"),
+        Some(&first),
+        Some(&first_csrf),
+        Some(RACE_ORIGIN),
+    )
+    .await
+    .assert_status(403);
+    race_broadcast_auth(
+        &app,
+        &format!("private-server.scan-runs.{second_audience}"),
+        Some(&second),
+        Some(&second_csrf),
+        Some(RACE_ORIGIN),
+    )
+    .await
+    .assert_ok();
+    race_broadcast_auth(
+        &app,
+        &format!("private-server.scan-runs.{first_audience}"),
+        Some(&first),
+        Some(&first_csrf),
+        Some(RACE_ORIGIN),
+    )
+    .await
+    .assert_ok();
+
+    // Guessed audiences with a live cookie are denied.
+    let guessed = "0123456789abcdef0123456789abcdef";
+    assert_ne!(guessed, first_audience);
+    assert_ne!(guessed, second_audience);
+    race_broadcast_auth(
+        &app,
+        &format!("private-server.scan-runs.{guessed}"),
+        Some(&first),
+        Some(&first_csrf),
+        Some(RACE_ORIGIN),
+    )
+    .await
+    .assert_status(403);
+
+    // An audience is not authentication by itself: no session cookie or no
+    // session-bound audience is denied even when CSRF and Origin pass.
+    let channel = format!("private-server.scan-runs.{first_audience}");
+    race_ingress(app.post("/broadcasting/auth"))
+        .header("origin", RACE_ORIGIN)
+        .header("sec-fetch-site", "same-origin")
+        .json(json!({"socket_id": "3.97", "channel_name": channel}))
+        .await
+        .assert_status(403);
+    race_ingress(app.post("/broadcasting/auth"))
+        .acting_as(&owner)
+        .header("origin", RACE_ORIGIN)
+        .header("sec-fetch-site", "same-origin")
+        .json(json!({"socket_id": "3.97", "channel_name": channel}))
+        .await
+        .assert_status(403);
+    let foreign = User::factory().admin().create().await?;
+    race_ingress(app.post("/broadcasting/auth"))
+        .acting_as(&foreign)
+        .header("origin", RACE_ORIGIN)
+        .header("sec-fetch-site", "same-origin")
+        .json(json!({"socket_id": "3.97", "channel_name": channel}))
+        .await
+        .assert_status(403);
+
+    // Exact Origin and CSRF remain required.
+    race_ingress(app.post("/broadcasting/auth"))
+        .header("origin", "https://evil.example")
+        .header("sec-fetch-site", "same-origin")
+        .with_cookies_from(&first)
+        .json(json!({"socket_id": "3.97", "channel_name": channel}))
+        .await
+        .assert_status(403);
+    race_ingress(app.post("/broadcasting/auth"))
+        .header("sec-fetch-site", "same-origin")
+        .with_cookies_from(&first)
+        .json(json!({"socket_id": "3.97", "channel_name": channel}))
+        .await
+        .assert_status(403);
+    race_broadcast_auth(&app, &channel, Some(&first), Some("wrong-token"), Some(RACE_ORIGIN))
+        .await
+        .assert_status(403)
+        .assert_header("x-csrf-error", "token-mismatch");
+    race_broadcast_auth(&app, &channel, Some(&first), None, Some(RACE_ORIGIN))
+        .await
+        .assert_status(403)
+        .assert_header("x-csrf-error", "token-mismatch");
+
+    // The live database session row must still carry this exact audience.
+    let second_id = session_id_for_audience(owner.id, &second_audience).await?;
+    let stored: Option<String> = db::query!("SELECT payload FROM sessions WHERE id = {second_id}")
+        .scalar()
+        .await?;
+    let mut payload: serde_json::Value = serde_json::from_str(stored.as_deref().unwrap_or("{}"))?;
+    payload
+        .as_object_mut()
+        .expect("session payload object")
+        .remove(app::models::LOCAL_AUDIENCE_KEY);
+    let tampered = serde_json::to_string(&payload)?;
+    db::query!("UPDATE sessions SET payload = {tampered} WHERE id = {second_id}")
+        .update()
+        .await?;
+    race_broadcast_auth(
+        &app,
+        &format!("private-server.scan-runs.{second_audience}"),
+        Some(&second),
+        Some(&second_csrf),
+        Some(RACE_ORIGIN),
+    )
+    .await
+    .assert_status(403);
+
+    // Logout revokes sessions; stale cookies can no longer authorize.
+    let logout = race_ingress(app.post("/admin/logout"))
+        .header("origin", RACE_ORIGIN)
+        .header("sec-fetch-site", "cross-site")
+        .header("x-csrf-token", &first_csrf)
+        .with_cookies_from(&first)
+        .await;
+    logout.assert_redirect_to("/admin/login");
+    for (session, csrf, audience) in [
+        (&first, &first_csrf, &first_audience),
+        (&second, &second_csrf, &second_audience),
+    ] {
+        race_broadcast_auth(
+            &app,
+            &format!("private-server.scan-runs.{audience}"),
+            Some(session),
+            Some(csrf),
+            Some(RACE_ORIGIN),
+        )
+        .await
+        .assert_status(403);
+    }
+
     Ok(())
 }
 
 #[cfg(feature = "standalone")]
-async fn publish_to_active_audiences(user_id: u64, event: &str) -> laravel::Result<()> {
-    let audiences = LocalSession::active_audiences(user_id).await?;
-    publish_to_audiences(&audiences, event).await
+async fn publish_frame(owner_id: u64, event: &str) {
+    app::services::realtime::publish(
+        app::services::realtime::ChannelKind::ScanRuns,
+        owner_id,
+        json!({ "type": event }),
+    )
+    .await;
 }
 
 /// A publication racing a password change or logout must never address an
@@ -495,7 +715,6 @@ async fn concurrent_password_change_and_logout_publish_without_old_audiences(app
         during_change.is_empty(),
         "publication racing password change saw revoked audiences: {during_change:?}"
     );
-    publish_to_audiences(&during_change, "DuringPasswordChange").await?;
     let changed = changed_slot
         .lock()
         .expect("changed slot")
@@ -509,20 +728,22 @@ async fn concurrent_password_change_and_logout_publish_without_old_audiences(app
         LocalSession::active_audiences(owner_id).await?,
         vec![rotated_audience.clone()]
     );
-    publish_to_active_audiences(owner_id, "AfterPasswordChange").await?;
-    for event in ["DuringPasswordChange", "AfterPasswordChange"] {
-        for record in broadcasts.broadcast_named(event) {
-            assert!(
-                !record
-                    .channels
-                    .iter()
-                    .any(|channel| channel.contains(&first_audience) || channel.contains(&second_audience)),
-                "{event} reached an old audience: {:?}",
-                record.channels
-            );
-        }
+    publish_frame(owner_id, "AfterPasswordChange").await;
+    for record in broadcasts.broadcast_named("ScanRunStream") {
+        assert!(
+            !record
+                .channels
+                .iter()
+                .any(|channel| channel.contains(&first_audience) || channel.contains(&second_audience)),
+            "publication reached an old audience: {:?}",
+            record.channels
+        );
     }
-    let after = broadcasts.broadcast_named("AfterPasswordChange");
+    let after: Vec<_> = broadcasts
+        .broadcast_named("ScanRunStream")
+        .into_iter()
+        .filter(|record| record.payload["type"] == "AfterPasswordChange")
+        .collect();
     assert_eq!(after.len(), 1);
     assert_eq!(
         after[0].channels,
@@ -547,7 +768,6 @@ async fn concurrent_password_change_and_logout_publish_without_old_audiences(app
         during_logout.is_empty(),
         "publication racing logout saw revoked audiences: {during_logout:?}"
     );
-    publish_to_audiences(&during_logout, "DuringLogout").await?;
     let logged_out = logged_out_slot
         .lock()
         .expect("logged out slot")
@@ -555,20 +775,241 @@ async fn concurrent_password_change_and_logout_publish_without_old_audiences(app
         .expect("logout response");
     logged_out.assert_redirect_to("/admin/login");
     assert!(LocalSession::active_audiences(owner_id).await?.is_empty());
-    publish_to_active_audiences(owner_id, "AfterLogout").await?;
-    for event in ["DuringLogout", "AfterLogout"] {
+    publish_frame(owner_id, "AfterLogout").await;
+    assert!(
+        broadcasts
+            .broadcast_named("ScanRunStream")
+            .iter()
+            .all(|record| record.payload["type"] != "AfterLogout"),
+        "publication after logout reached a socket"
+    );
+    for record in broadcasts
+        .broadcast_named("ScanRunStream")
+        .into_iter()
+        .filter(|record| record.payload["type"] == "AfterLogout")
+    {
+        assert!(
+            !record.channels.iter().any(|channel| {
+                channel.contains(&rotated_audience)
+                    || channel.contains(&first_audience)
+                    || channel.contains(&second_audience)
+            }),
+            "publication reached a revoked audience: {:?}",
+            record.channels
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn channel_names_keep_hosted_and_server_forms() {
+    use app::services::realtime::{ChannelKind, channel_name};
+
+    assert_eq!(channel_name(ChannelKind::ScanRuns, 7, None), "scan-runs.7");
+    assert_eq!(channel_name(ChannelKind::ApplyRuns, 7, None), "apply-runs.7");
+    assert_eq!(channel_name(ChannelKind::Assistant, 7, None), "assistant.7");
+    assert_eq!(
+        channel_name(ChannelKind::ScanRuns, 7, Some("abc")),
+        "server.scan-runs.abc"
+    );
+    assert_eq!(
+        channel_name(ChannelKind::ApplyRuns, 7, Some("abc")),
+        "server.apply-runs.abc"
+    );
+    assert_eq!(
+        channel_name(ChannelKind::Assistant, 7, Some("abc")),
+        "server.assistant.abc"
+    );
+}
+
+#[cfg(feature = "standalone")]
+#[laravel::test(app = race_server_app)]
+async fn server_runtime_reverb_fields_use_public_https_endpoint(app: Application) -> laravel::Result<()> {
+    let response = race_ingress(app.get("/admin/login")).await;
+    response
+        .assert_ok()
+        .assert_see("name=\"cv-reverb-key\" content=\"test-key\"")
+        .assert_see("name=\"cv-reverb-host\" content=\"cv.example.com\"")
+        .assert_see("name=\"cv-reverb-port\" content=\"443\"")
+        .assert_see("name=\"cv-reverb-scheme\" content=\"https\"")
+        .assert_dont_see("test-secret");
+    Ok(())
+}
+
+#[cfg(feature = "standalone")]
+#[laravel::test(app = race_server_app)]
+async fn revoked_socket_receives_no_new_event(app: Application) -> laravel::Result<()> {
+    use app::services::realtime::{ChannelKind, publish};
+
+    use laravel::broadcast;
+
+    let owner = race_owner().await?;
+    let owner_id = owner.id;
+    let broadcasts = broadcast::fake();
+
+    let first = race_login(&app).await;
+    let first_audience = race_admin_audience(&app, &first).await;
+    let first_csrf = first.cookie("XSRF-TOKEN").expect("first csrf token");
+
+    publish(ChannelKind::ScanRuns, owner_id, json!({ "type": "started" })).await;
+    let records = broadcasts.broadcast_named("ScanRunStream");
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].channels,
+        vec![format!("private-server.scan-runs.{first_audience}")]
+    );
+    assert_eq!(records[0].payload, json!({ "type": "started" }));
+
+    publish(ChannelKind::ApplyRuns, owner_id, json!({ "type": "progress" })).await;
+    let records = broadcasts.broadcast_named("ApplyRunStream");
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].channels,
+        vec![format!("private-server.apply-runs.{first_audience}")]
+    );
+    publish(ChannelKind::Assistant, owner_id, json!({ "type": "done" })).await;
+    let records = broadcasts.broadcast_named("AssistantStream");
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].channels,
+        vec![format!("private-server.assistant.{first_audience}")]
+    );
+
+    // A second login receives its own copy; password change captures other
+    // old audiences before revocation and notifies only their old sockets.
+    let second = race_login(&app).await;
+    let second_audience = race_admin_audience(&app, &second).await;
+    assert_ne!(first_audience, second_audience);
+    publish(ChannelKind::ScanRuns, owner_id, json!({ "type": "both" })).await;
+    let both: Vec<_> = broadcasts
+        .broadcast_named("ScanRunStream")
+        .into_iter()
+        .filter(|record| record.payload["type"] == "both")
+        .collect();
+    assert_eq!(both.len(), 2);
+    let mut channels: Vec<String> = both.into_iter().flat_map(|record| record.channels).collect();
+    channels.sort();
+    let mut expected = vec![
+        format!("private-server.scan-runs.{first_audience}"),
+        format!("private-server.scan-runs.{second_audience}"),
+    ];
+    expected.sort();
+    assert_eq!(channels, expected);
+
+    let changed = race_ingress(app.put("/admin/settings/password"))
+        .header("origin", RACE_ORIGIN)
+        .header("sec-fetch-site", "cross-site")
+        .header("x-csrf-token", &first_csrf)
+        .with_cookies_from(&first)
+        .from("/admin/settings")
+        .form([
+            ("current_password", RACE_PASSWORD),
+            ("password", RACE_NEW_PASSWORD),
+            ("password_confirmation", RACE_NEW_PASSWORD),
+        ])
+        .await;
+    changed.assert_redirect_back();
+    let rotated_audience = race_admin_audience(&app, &changed).await;
+    assert_ne!(rotated_audience, first_audience);
+    assert_ne!(rotated_audience, second_audience);
+
+    let locks = broadcasts.broadcast_named("LocalLock");
+    assert_eq!(locks.len(), 3, "one lock per channel kind for the other old login");
+    let lock_kinds: Vec<&str> = locks
+        .iter()
+        .flat_map(|record| record.channels.iter())
+        .map(|channel| {
+            assert!(
+                channel.starts_with("private-server.")
+                    && channel.ends_with(&second_audience)
+                    && !channel.ends_with(&first_audience),
+                "unexpected lock channel {channel}"
+            );
+            channel.split('.').nth(1).expect("lock channel kind")
+        })
+        .collect();
+    assert_eq!(lock_kinds, ["scan-runs", "apply-runs", "assistant"]);
+    assert!(locks.iter().all(|record| record.payload == json!({ "locked": true })));
+
+    publish(ChannelKind::ScanRuns, owner_id, json!({ "type": "after_change" })).await;
+    let after_change: Vec<_> = broadcasts
+        .broadcast_named("ScanRunStream")
+        .into_iter()
+        .filter(|record| record.payload["type"] == "after_change")
+        .collect();
+    assert_eq!(after_change.len(), 1);
+    assert_eq!(
+        after_change[0].channels,
+        vec![format!("private-server.scan-runs.{rotated_audience}")]
+    );
+
+    // Logout revokes the remaining login; a subsequent publication reaches
+    // nobody and every channel named by this app stayed server-scoped.
+    let logout = race_ingress(app.post("/admin/logout"))
+        .header("origin", RACE_ORIGIN)
+        .with_cookies_from(&changed)
+        .await;
+    logout.assert_redirect_to("/admin/login");
+    publish(ChannelKind::ScanRuns, owner_id, json!({ "type": "after_logout" })).await;
+    for event in ["ScanRunStream", "ApplyRunStream", "AssistantStream"] {
         for record in broadcasts.broadcast_named(event) {
             assert!(
-                !record.channels.iter().any(|channel| {
-                    channel.contains(&rotated_audience)
-                        || channel.contains(&first_audience)
-                        || channel.contains(&second_audience)
-                }),
-                "{event} reached a revoked audience: {:?}",
+                record
+                    .channels
+                    .iter()
+                    .all(|channel| channel.starts_with("private-server.")),
+                "fallback channel used: {:?}",
                 record.channels
             );
         }
     }
+    assert!(
+        broadcasts
+            .broadcast_named("ScanRunStream")
+            .iter()
+            .all(|record| record.payload["type"] != "after_logout"),
+        "post-logout frame was published"
+    );
+
+    let post_logout_locks: Vec<_> = broadcasts
+        .broadcast_named("LocalLock")
+        .into_iter()
+        .filter(|record| {
+            record
+                .channels
+                .iter()
+                .any(|channel| channel.ends_with(&rotated_audience))
+        })
+        .collect();
+    assert_eq!(post_logout_locks.len(), 3);
+    for record in post_logout_locks {
+        assert_eq!(record.payload, json!({ "locked": true }));
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "standalone")]
+#[laravel::test(app = race_server_app)]
+async fn publish_faulted_session_read_fails_closed(app: Application) -> laravel::Result<()> {
+    use app::services::realtime::{ChannelKind, publish};
+
+    use laravel::broadcast;
+
+    let owner = race_owner().await?;
+    let _login = race_login(&app).await;
+    let broadcasts = broadcast::fake();
+
+    // A non-owner has no recipients and never falls back to a user channel.
+    publish(ChannelKind::ScanRuns, owner.id + 1000, json!({ "type": "foreign" })).await;
+    broadcasts.assert_nothing_broadcasted();
+
+    db::query!("DROP TABLE sessions").statement().await?;
+    publish(ChannelKind::ScanRuns, owner.id, json!({ "type": "faulted" })).await;
+    publish(ChannelKind::ApplyRuns, owner.id, json!({ "type": "faulted" })).await;
+    publish(ChannelKind::Assistant, owner.id, json!({ "type": "faulted" })).await;
+    broadcasts.assert_nothing_broadcasted();
 
     Ok(())
 }

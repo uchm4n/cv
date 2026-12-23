@@ -64,7 +64,7 @@ pub fn configure() -> ApplicationBuilder {
             };
             routing
                 .web(move |route| routes::web::routes(route, server))
-                .channels(routes::channels::routes);
+                .channels(move |channels| routes::channels::routes(channels, server));
             if server {
                 // Server mode exposes no non-public APIs; keep the JSON
                 // 404 fallback under `/api` but register no handlers.
@@ -198,11 +198,22 @@ fn reverb_public(config: &laravel::config::Config) -> (String, String, String, S
 
     if let Some(ConnectionConfig::Reverb(settings)) = config.broadcasting.connections.get("reverb")
         && !settings.key.is_empty()
-        && let Ok(endpoint) = url::Url::parse(&settings.endpoint)
     {
-        let host = endpoint.host_str().unwrap_or_default().to_owned();
-        let port = endpoint.port().map(|port| port.to_string()).unwrap_or_default();
-        return (settings.key.clone(), host, port, endpoint.scheme().to_owned());
+        // Server mode terminates TLS at the canonical proxy: the browser
+        // connects to the public HTTPS endpoint while the publisher keeps
+        // using the loopback Reverb connection.
+        let server_mode = config.section::<crate::config::services::StandaloneBoot>().server;
+        if server_mode {
+            return match crate::http::middleware::ServerIngress::from_config(config) {
+                Some(ingress) => (settings.key.clone(), ingress.host, "443".to_owned(), "https".to_owned()),
+                None => (String::new(), String::new(), String::new(), String::new()),
+            };
+        }
+        if let Ok(endpoint) = url::Url::parse(&settings.endpoint) {
+            let host = endpoint.host_str().unwrap_or_default().to_owned();
+            let port = endpoint.port().map(|port| port.to_string()).unwrap_or_default();
+            return (settings.key.clone(), host, port, endpoint.scheme().to_owned());
+        }
     }
     (String::new(), String::new(), String::new(), String::new())
 }

@@ -1,4 +1,4 @@
-import { router } from '@inertiajs/react';
+import { router, usePage } from '@inertiajs/react';
 import { useConnectionStatus, useEcho } from '@laravel/echo-react';
 import { useEffect, useRef, useState } from 'react';
 
@@ -6,7 +6,8 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { formatDateParam } from '@/components/admin/scan-map/helpers';
 import { shouldRefreshOnReconnect } from '@/components/admin/scan-map/scan-run-helpers';
-import type { ScanRunCard, ScanRunFrame } from '@/types';
+import { realtimeChannel } from '@/lib/realtime';
+import type { ScanRunCard, ScanRunFrame, SharedData } from '@/types';
 
 interface AssistantScanRunCardProps {
     run: ScanRunCard;
@@ -24,12 +25,17 @@ export default function AssistantScanRunCard({ run: initial, userId }: Assistant
     const [run, setRun] = useState(initial);
     const connection = useConnectionStatus();
     const previousConnection = useRef('connected');
+    const { serverMode, realtime_audience } = usePage<SharedData>().props;
 
-    useEcho<ScanRunFrame>(`scan-runs.${userId}`, 'ScanRunStream', (frame) => {
-        if (frame.run.scan_run_id === run.scan_run_id) {
-            setRun(frame.run);
-        }
-    });
+    useEcho<ScanRunFrame>(
+        realtimeChannel('scan-runs', userId, serverMode, realtime_audience),
+        'ScanRunStream',
+        (frame) => {
+            if (frame.run.scan_run_id === run.scan_run_id) {
+                setRun(frame.run);
+            }
+        },
+    );
 
     function load() {
         fetch(`/admin/scan-runs/${run.scan_run_id}`, { headers: { Accept: 'application/json' } })

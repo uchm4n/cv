@@ -3,7 +3,7 @@ use laravel::db;
 use laravel::hash::{self, Password};
 use laravel::model::update;
 use laravel::prelude::*;
-use laravel::validation::InvalidInput;
+use laravel::validation::{InvalidInput, ValidRequest};
 
 use crate::http::handlers::admin::requests::local_password::{DisablePassword, SetPassword};
 use crate::models::{LocalWorkspace, SESSION_EPOCH_KEY, User};
@@ -32,7 +32,7 @@ fn password_policy_error() -> laravel::Error {
 /// the new password follows the 15-character/72-byte policy, and the hash,
 /// protection flag, epoch, remember state and other sessions change in one
 /// transaction. Desktop keeps its 6–72 byte behavior.
-pub async fn update(auth: Auth<User>, session: Session, Valid(input): Valid<SetPassword>) -> laravel::Result<Redirect> {
+pub async fn update(auth: Auth<User>, session: Session, input: ValidRequest<SetPassword>) -> laravel::Result<Redirect> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(403);
     };
@@ -53,6 +53,13 @@ pub async fn update(auth: Auth<User>, session: Session, Valid(input): Valid<SetP
         let new_hash = hash::make(input.password.as_str()).await?;
         let user_id = user.id;
         let session_id = session.id();
+        // Capture other logins' audiences before rotation revokes them; the
+        // requesting session rotates to a fresh audience and reloads its page.
+        let current_audience = crate::models::LocalSession::current(input.request());
+        let mut old_audiences = crate::services::realtime::capture_audiences(user_id).await;
+        if let Some(current_audience) = current_audience {
+            old_audiences.retain(|audience| audience != &current_audience);
+        }
         let epoch = db::transaction(async move |_| {
             let mut owner = User::find_or_fail(user_id).await?;
             update!(owner {
@@ -70,6 +77,7 @@ pub async fn update(auth: Auth<User>, session: Session, Valid(input): Valid<SetP
         auth.login(&owner).await?;
         crate::http::middleware::server_password::stamp_owner_session(&session, epoch);
         LocalWorkspace::purge_tickets();
+        crate::services::realtime::publish_local_lock(user_id, &old_audiences).await;
         return Ok(Redirect::back().with("status", "Password protection updated."));
     }
 

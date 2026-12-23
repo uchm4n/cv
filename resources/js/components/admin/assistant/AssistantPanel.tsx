@@ -1,4 +1,4 @@
-import { router } from '@inertiajs/react';
+import { router, usePage } from '@inertiajs/react';
 import { useConnectionStatus, useEcho } from '@laravel/echo-react';
 import { Loader2, Sparkles } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -7,8 +7,9 @@ import type { UIEvent } from 'react';
 import { shouldRefreshOnReconnect } from '@/components/admin/scan-map/scan-run-helpers';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { realtimeChannel } from '@/lib/realtime';
 import { xsrfToken } from '@/lib/utils';
-import type { AssistantFrame, AssistantHistoryPage, AssistantMessageView } from '@/types';
+import type { AssistantFrame, AssistantHistoryPage, AssistantMessageView, SharedData } from '@/types';
 
 import AssistantMessage from './AssistantMessage';
 import Composer from './Composer';
@@ -50,6 +51,7 @@ export default function AssistantPanel({
     const currentRange = useRef(rangeKey);
     const connection = useConnectionStatus();
     const previousConnection = useRef(connection);
+    const { serverMode, realtime_audience } = usePage<SharedData>().props;
     const streaming = messages.some((message) => message.status === 'streaming');
     const busy = streaming || sending;
     const canChat = rangeIncludesNow(rangeFrom, rangeTo);
@@ -75,9 +77,13 @@ export default function AssistantPanel({
         previousConnection.current = connection;
     }, [connection]);
 
-    useEcho<AssistantFrame>(`assistant.${userId}`, 'AssistantStream', (frame) => {
-        setMessages((current) => applyLiveFrame(current, frame, canChatRef.current));
-    });
+    useEcho<AssistantFrame>(
+        realtimeChannel('assistant', userId, serverMode, realtime_audience),
+        'AssistantStream',
+        (frame) => {
+            setMessages((current) => applyLiveFrame(current, frame, canChatRef.current));
+        },
+    );
 
     useLayoutEffect(() => {
         const list = listRef.current;

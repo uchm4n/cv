@@ -34,11 +34,12 @@ impl inertia::Middleware for HandleInertiaRequests {
 
         let server_mode = crate::config::services::server_mode();
         #[cfg(feature = "standalone")]
-        let realtime_audience = if server_mode && user.as_ref().is_some_and(|user| user.is_admin()) {
-            crate::models::LocalSession::current(request)
-        } else {
-            None
-        };
+        let realtime_audience =
+            if server_mode && request.path() != "/admin/login" && user.as_ref().is_some_and(|user| user.is_admin()) {
+                crate::models::LocalSession::current(request)
+            } else {
+                None
+            };
         #[cfg(not(feature = "standalone"))]
         let realtime_audience: Option<String> = None;
 

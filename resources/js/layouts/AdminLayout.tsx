@@ -5,6 +5,7 @@ import type { ReactNode } from 'react';
 
 import UpdateControls from '@/components/admin/settings/UpdateControls';
 import { Badge } from '@/components/ui/badge';
+import { realtimeChannel } from '@/lib/realtime';
 import { cn } from '@/lib/utils';
 import type { SharedData } from '@/types';
 
@@ -46,8 +47,8 @@ function broadcastLock() {
     }
 }
 
-function LockListener({ userId }: { userId: number }) {
-    useEcho(`scan-runs.${userId}`, 'LocalLock', () => {
+function LockListener({ userId, serverMode, audience }: { userId: number; serverMode: boolean; audience?: string }) {
+    useEcho(realtimeChannel('scan-runs', userId, serverMode, audience), 'LocalLock', () => {
         broadcastLock();
         window.location.replace('/admin/login');
     });
@@ -65,7 +66,8 @@ function initials(name: string) {
 }
 
 export default function AdminLayout({ active, children }: AdminLayoutProps) {
-    const { auth, status, local_standalone, knowledge_vault } = usePage<SharedData>().props;
+    const { auth, status, local_standalone, knowledge_vault, serverMode, realtime_audience } =
+        usePage<SharedData>().props;
     const user = auth.user;
     const [dashboard, scheduledScans, cv] = baseNavItems;
     const navItems: NavItem[] = [
@@ -78,7 +80,7 @@ export default function AdminLayout({ active, children }: AdminLayoutProps) {
 
     return (
         <div className="min-h-screen bg-muted/40">
-            {user && <LockListener userId={user.id} />}
+            {user && <LockListener userId={user.id} serverMode={serverMode} audience={realtime_audience} />}
             <div className="lg:fixed lg:inset-y-0 lg:left-0 lg:flex lg:w-60 lg:flex-col">
                 <aside className="flex flex-col border-b border-sidebar-border bg-sidebar text-sidebar-foreground lg:h-full lg:border-b-0 lg:border-r">
                     <div className="px-4 py-4 lg:px-5">
