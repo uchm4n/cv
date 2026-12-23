@@ -3,6 +3,8 @@ mod assistant_message;
 mod cover_letter;
 mod cv;
 mod knowledge;
+#[cfg(feature = "standalone")]
+mod local_session;
 mod local_workspace;
 mod pipeline;
 mod scan;
@@ -20,6 +22,10 @@ pub use knowledge::{
     KnowledgeExtraction, KnowledgeResource, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation, Observation,
     Passage, TopicEvidence, TopicStatus,
 };
+#[cfg(feature = "standalone")]
+pub use local_session::{LOCAL_AUDIENCE_KEY, LocalSession};
+#[cfg(feature = "standalone")]
+pub(crate) use local_workspace::parse_session_payload;
 pub use local_workspace::{LocalWorkspace, OnboardingStep, SESSION_EPOCH_KEY};
 pub use pipeline::{JobPayload, PageType, Pipeline, PipelineStatus};
 pub use scan::{

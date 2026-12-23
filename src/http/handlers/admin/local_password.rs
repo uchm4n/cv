@@ -68,7 +68,7 @@ pub async fn update(auth: Auth<User>, session: Session, Valid(input): Valid<SetP
         // epoch; auth.login regenerates its ID and refreshes the fingerprint.
         let owner = User::find_or_fail(user_id).await?;
         auth.login(&owner).await?;
-        session.put(SESSION_EPOCH_KEY, epoch);
+        crate::http::middleware::server_password::stamp_owner_session(&session, epoch);
         LocalWorkspace::purge_tickets();
         return Ok(Redirect::back().with("status", "Password protection updated."));
     }

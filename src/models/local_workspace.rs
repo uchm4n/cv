@@ -16,6 +16,28 @@ use crate::services::realtime;
 /// stale tabs are rejected even when their session cookie still parses.
 pub const SESSION_EPOCH_KEY: &str = "local_session_epoch";
 
+/// The session keys shared by the database lock check and realtime
+/// audience query, read from one persisted JSON interpretation.
+#[cfg(feature = "standalone")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionPayload {
+    pub(crate) epoch: i64,
+    pub(crate) audience: Option<String>,
+}
+
+#[cfg(feature = "standalone")]
+pub(crate) fn parse_session_payload(payload: &str) -> Option<SessionPayload> {
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let object = value.as_object()?;
+    let epoch = object.get(SESSION_EPOCH_KEY)?.as_i64()?;
+    let audience = object
+        .get(super::local_session::LOCAL_AUDIENCE_KEY)
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| super::local_session::valid_audience(value))
+        .map(str::to_owned);
+    Some(SessionPayload { epoch, audience })
+}
+
 #[model]
 pub struct LocalWorkspace {
     pub id: u64,

@@ -98,7 +98,7 @@ async fn server_local_login(
     form: ValidRequest<LocalLogin>,
 ) -> laravel::Result<Redirect> {
     use crate::http::middleware::ServerIngress;
-    use crate::http::middleware::server_password::valid_password;
+    use crate::http::middleware::server_password::{stamp_owner_session, valid_password};
 
     let request = form.request();
     let Some(ip) = request
@@ -129,7 +129,7 @@ async fn server_local_login(
     }
 
     auth.login(&owner).await?;
-    session.put(SESSION_EPOCH_KEY, workspace.session_epoch);
+    stamp_owner_session(&session, workspace.session_epoch);
     rate_limit::clear(&ip_key).await?;
     rate_limit::clear(global_key).await?;
     login_destination(&session, &workspace).await

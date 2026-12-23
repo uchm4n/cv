@@ -33,6 +33,14 @@ impl inertia::Middleware for HandleInertiaRequests {
         let local_standalone = false;
 
         let server_mode = crate::config::services::server_mode();
+        #[cfg(feature = "standalone")]
+        let realtime_audience = if server_mode && user.as_ref().is_some_and(|user| user.is_admin()) {
+            crate::models::LocalSession::current(request)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "standalone"))]
+        let realtime_audience: Option<String> = None;
 
         Ok(props! {
             name => laravel::config().app.name.clone(),
@@ -45,6 +53,9 @@ impl inertia::Middleware for HandleInertiaRequests {
             local_standalone => local_standalone,
             serverMode => server_mode,
             knowledge_vault => knowledge_vault,
+            if let Some(realtime_audience) = realtime_audience {
+                realtime_audience => realtime_audience,
+            },
         })
     }
 

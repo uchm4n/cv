@@ -1,8 +1,9 @@
 use laravel::hash::{self, Password};
 use laravel::rate_limit::{self, Limit};
+use laravel::session::Session;
 use laravel::validation::InvalidInput;
 
-use crate::models::User;
+use crate::models::{LocalSession, SESSION_EPOCH_KEY, User};
 
 const MIN_DESKTOP_PASSWORD_BYTES: usize = 6;
 const MAX_PASSWORD_BYTES: usize = 72;
@@ -36,4 +37,12 @@ pub async fn confirm_owner_password(user: &User, password: &Password) -> laravel
 
     rate_limit::clear(&key).await?;
     Ok(())
+}
+
+/// Stamp the authenticated owner session with the current workspace epoch
+/// and a fresh opaque realtime audience. The session middleware persists the
+/// payload when the response finishes.
+pub fn stamp_owner_session(session: &Session, epoch: i64) -> String {
+    session.put(SESSION_EPOCH_KEY, epoch);
+    LocalSession::bind_audience(session)
 }

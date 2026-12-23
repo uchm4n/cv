@@ -2,15 +2,15 @@
 
 use std::path::PathBuf;
 
-use app::models::User;
+use app::models::{LOCAL_AUDIENCE_KEY, LocalSession, LocalWorkspace, SESSION_EPOCH_KEY, User};
 use laravel::config::session::Driver;
 use laravel::cookie::SameSite;
 use laravel::db;
-use laravel::hash;
+use laravel::hash::{self, Password};
 use laravel::model::update;
 use laravel::testing::prelude::*;
 use laravel::testing::{TestRequest, TestResponse};
-use laravel::time::ToSpan;
+use laravel::time::{Timestamp, ToSpan};
 
 const HOST: &str = "cv.example.com";
 const ORIGIN: &str = "https://cv.example.com";
@@ -150,6 +150,47 @@ fn session_cookie_header(response: &TestResponse) -> String {
         .find(|cookie| cookie.starts_with(&format!("{SESSION_COOKIE}=")))
         .expect("installation session cookie")
         .to_owned()
+}
+
+fn session_cookie_value(response: &TestResponse) -> String {
+    session_cookie_header(response)
+        .split(';')
+        .next()
+        .and_then(|pair| pair.split_once('='))
+        .map(|(_, value)| value.to_owned())
+        .expect("session cookie value")
+}
+
+fn assert_audience(value: &str) {
+    assert_eq!(value.len(), 32, "audience must be 32 hex characters: {value}");
+    assert!(
+        value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "audience must be lowercase hex: {value}"
+    );
+}
+
+async fn admin_page_audience(app: &Application, session: &TestResponse) -> String {
+    let response = ingress(app.get("/admin")).with_cookies_from(session).await;
+    let page = response.assert_ok().assert_inertia();
+    page.page().props["realtime_audience"]
+        .as_str()
+        .expect("realtime_audience prop")
+        .to_owned()
+}
+
+async fn session_ids(user_id: u64) -> laravel::Result<Vec<String>> {
+    db::query!("SELECT id FROM sessions WHERE user_id = {user_id}")
+        .select_as::<String>()
+        .await
+}
+
+async fn insert_session(id: &str, user_id: u64, payload: &str, last_activity: Timestamp) -> laravel::Result<()> {
+    db::query!(
+        "INSERT INTO sessions (id, user_id, ip_address, user_agent, payload, last_activity) VALUES ({id}, {user_id}, '127.0.0.1', 'synthetic', {payload}, {last_activity})"
+    )
+    .insert()
+    .await?;
+    Ok(())
 }
 
 #[laravel::test(app = server_app)]
@@ -624,5 +665,223 @@ async fn server_password_cannot_be_disabled(app: Application) -> laravel::Result
     login_from_ip(&app, "198.51.100.71", NEW_PASSWORD)
         .await
         .assert_redirect_to("/admin");
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn login_sessions_receive_distinct_audiences(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let first = login(&app, PASSWORD).await;
+    first.assert_redirect_to("/admin");
+    let second = login(&app, PASSWORD).await;
+    second.assert_redirect_to("/admin");
+
+    let first_page = ingress(app.get("/admin")).with_cookies_from(&first).await;
+    let first_inertia = first_page.assert_ok().assert_inertia();
+    let first_audience = first_inertia.page().props["realtime_audience"]
+        .as_str()
+        .expect("realtime_audience prop")
+        .to_owned();
+    let second_page = ingress(app.get("/admin")).with_cookies_from(&second).await;
+    let second_inertia = second_page.assert_ok().assert_inertia();
+    let second_audience = second_inertia.page().props["realtime_audience"]
+        .as_str()
+        .expect("realtime_audience prop")
+        .to_owned();
+
+    assert_audience(&first_audience);
+    assert_audience(&second_audience);
+    assert_ne!(first_audience, second_audience);
+
+    // The prop is an opaque revision, never a session ID, cookie, or password.
+    let serialized = serde_json::to_string(&first_inertia.page().props)?;
+    assert!(!serialized.contains(PASSWORD));
+    assert!(!serialized.contains(&session_cookie_value(&first)));
+    assert!(!serialized.contains(&session_cookie_value(&second)));
+    for session_id in session_ids(owner.id).await? {
+        assert!(!serialized.contains(&session_id), "session id leaked into props");
+    }
+
+    let mut active = LocalSession::active_audiences(owner.id).await?;
+    active.sort();
+    let mut expected = vec![first_audience.clone(), second_audience.clone()];
+    expected.sort();
+    assert_eq!(active, expected);
+
+    let owner_id = owner.id;
+    let payloads: Vec<String> = db::query!("SELECT payload FROM sessions WHERE user_id = {owner_id}")
+        .select_as::<String>()
+        .await?;
+    assert_eq!(payloads.len(), 2);
+    for payload in payloads {
+        let value: serde_json::Value = serde_json::from_str(&payload)?;
+        let audience = value[LOCAL_AUDIENCE_KEY].as_str().expect("persisted audience");
+        assert_audience(audience);
+        assert!(audience == first_audience || audience == second_audience);
+        assert_eq!(value[SESSION_EPOCH_KEY].as_i64(), Some(current_epoch().await));
+    }
+
+    // Guest login and public CV responses never carry an audience.
+    let guest = ingress(app.get("/admin/login")).await;
+    let guest_page = guest.assert_ok().assert_inertia();
+    assert!(!guest_page.page().props.contains_key("realtime_audience"));
+    assert!(!guest.text().contains("realtime_audience"));
+
+    let public_guest = ingress(app.get("/")).await;
+    public_guest.assert_ok();
+    let public_owner = ingress(app.get("/")).with_cookies_from(&first).await;
+    public_owner.assert_ok();
+    for response in [&public_guest, &public_owner] {
+        assert!(!response.text().contains("realtime_audience"));
+        assert!(!response.text().contains(&first_audience));
+        assert!(!response.text().contains(&second_audience));
+        assert!(!response.text().contains(&session_cookie_value(&first)));
+    }
+
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn password_change_and_logout_end_old_audiences(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let first = login(&app, PASSWORD).await;
+    first.assert_redirect_to("/admin");
+    let second = login(&app, PASSWORD).await;
+    second.assert_redirect_to("/admin");
+    let first_audience = admin_page_audience(&app, &first).await;
+    let second_audience = admin_page_audience(&app, &second).await;
+    assert_ne!(first_audience, second_audience);
+
+    let changed = ingress(app.put("/admin/settings/password"))
+        .header("origin", ORIGIN)
+        .with_cookies_from(&first)
+        .from("/admin/settings")
+        .form([
+            ("current_password", PASSWORD),
+            ("password", NEW_PASSWORD),
+            ("password_confirmation", NEW_PASSWORD),
+        ])
+        .await;
+    changed.assert_redirect_back();
+    let rotated_audience = admin_page_audience(&app, &changed).await;
+    assert_audience(&rotated_audience);
+    assert_ne!(rotated_audience, first_audience);
+    assert_ne!(rotated_audience, second_audience);
+    assert_eq!(
+        LocalSession::active_audiences(owner.id).await?,
+        vec![rotated_audience.clone()]
+    );
+    ingress(app.get("/admin"))
+        .with_cookies_from(&second)
+        .await
+        .assert_redirect_to("/admin/login");
+
+    let logout = ingress(app.post("/admin/logout"))
+        .header("origin", ORIGIN)
+        .with_cookies_from(&changed)
+        .await;
+    logout.assert_redirect_to("/admin/login");
+    assert!(LocalSession::active_audiences(owner.id).await?.is_empty());
+    ingress(app.get("/admin"))
+        .with_cookies_from(&changed)
+        .await
+        .assert_redirect_to("/admin/login");
+
+    let locked = login(&app, NEW_PASSWORD).await;
+    locked.assert_redirect_to("/admin");
+    let locked_audience = admin_page_audience(&app, &locked).await;
+    assert!(LocalSession::active_audiences(owner.id).await? == vec![locked_audience.clone()]);
+    LocalWorkspace::lock_owner().await?;
+    assert!(LocalSession::active_audiences(owner.id).await?.is_empty());
+    ingress(app.get("/admin"))
+        .with_cookies_from(&locked)
+        .await
+        .assert_redirect_to("/admin/login");
+
+    // A plain epoch change invalidates old payload audiences even when the rows linger.
+    let shifted = login(&app, NEW_PASSWORD).await;
+    shifted.assert_redirect_to("/admin");
+    let shifted_audience = admin_page_audience(&app, &shifted).await;
+    db::query!("UPDATE local_workspaces SET session_epoch = session_epoch + 1 WHERE id = 1")
+        .update()
+        .await?;
+    let active = LocalSession::active_audiences(owner.id).await?;
+    assert!(!active.contains(&shifted_audience));
+    assert!(active.is_empty());
+
+    // Offline reset deletes every owner session and closes every old audience.
+    let reset_session = login(&app, NEW_PASSWORD).await;
+    reset_session.assert_redirect_to("/admin");
+    let _reset_audience = admin_page_audience(&app, &reset_session).await;
+    LocalWorkspace::set_server_password(&Password::from("offline correct horse battery")).await?;
+    assert!(LocalSession::active_audiences(owner.id).await?.is_empty());
+    assert_eq!(owner_session_count(owner.id).await, 0);
+    ingress(app.get("/admin"))
+        .with_cookies_from(&reset_session)
+        .await
+        .assert_redirect_to("/admin/login");
+
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn audience_query_fails_closed(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let foreign = User::factory().create().await?;
+    let valid = login(&app, PASSWORD).await;
+    valid.assert_redirect_to("/admin");
+    let valid_audience = admin_page_audience(&app, &valid).await;
+    assert_audience(&valid_audience);
+
+    let epoch = current_epoch().await;
+    let now = laravel::now().timestamp();
+    let expired_at = laravel::now()
+        .checked_sub(121.minutes())
+        .expect("expired time")
+        .timestamp();
+    let missing_audience = format!(r#"{{"{SESSION_EPOCH_KEY}":{epoch}}}"#);
+    let missing_epoch = format!(r#"{{"{LOCAL_AUDIENCE_KEY}":"{}"}}"#, LocalSession::mint());
+    let future = format!(
+        r#"{{"{SESSION_EPOCH_KEY}":{},"{LOCAL_AUDIENCE_KEY}":"{}"}}"#,
+        epoch + 1,
+        LocalSession::mint()
+    );
+    let expired = format!(
+        r#"{{"{SESSION_EPOCH_KEY}":{epoch},"{LOCAL_AUDIENCE_KEY}":"{}"}}"#,
+        LocalSession::mint()
+    );
+    let foreign_payload = format!(
+        r#"{{"{SESSION_EPOCH_KEY}":{epoch},"{LOCAL_AUDIENCE_KEY}":"{}"}}"#,
+        LocalSession::mint()
+    );
+    let invalid_audience = format!(r#"{{"{SESSION_EPOCH_KEY}":{epoch},"{LOCAL_AUDIENCE_KEY}":"NOT-HEX"}}"#);
+
+    insert_session("malformed", owner.id, "{not json", now).await?;
+    insert_session("missing-audience", owner.id, &missing_audience, now).await?;
+    insert_session("missing-epoch", owner.id, &missing_epoch, now).await?;
+    insert_session("expired", owner.id, &expired, expired_at).await?;
+    insert_session("foreign", foreign.id, &foreign_payload, now).await?;
+    insert_session("future", owner.id, &future, now).await?;
+    insert_session("invalid-audience", owner.id, &invalid_audience, now).await?;
+    insert_session("empty-payload", owner.id, "", now).await?;
+
+    assert_eq!(
+        LocalSession::active_audiences(owner.id).await?,
+        vec![valid_audience.clone()]
+    );
+    assert!(LocalSession::active_audiences(foreign.id).await?.is_empty());
+
+    // App time drives the configured 120-minute lifetime.
+    app.travel(121.minutes());
+    assert!(LocalSession::active_audiences(owner.id).await?.is_empty());
+    app.travel_back();
+
+    // Missing owner state and schema errors fail closed instead of returning audiences.
+    db::query!("DELETE FROM local_workspaces").delete().await?;
+    assert!(LocalSession::active_audiences(owner.id).await.is_err());
+    workspace(owner.id, true).await?;
+    db::query!("DROP TABLE sessions").statement().await?;
+    assert!(LocalSession::active_audiences(owner.id).await.is_err());
+
     Ok(())
 }

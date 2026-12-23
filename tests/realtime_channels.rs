@@ -1,5 +1,13 @@
+#[cfg(feature = "standalone")]
+use app::models::LocalSession;
 use app::models::User;
+#[cfg(feature = "standalone")]
+use laravel::db;
+#[cfg(feature = "standalone")]
+use laravel::model::update;
 use laravel::testing::prelude::*;
+#[cfg(feature = "standalone")]
+use laravel::testing::{TestRequest, TestResponse};
 use serde_json::json;
 
 fn reverb_app() -> Application {
@@ -304,6 +312,260 @@ async fn a_user_cannot_subscribe_to_another_users_assistant(app: Application) ->
         }))
         .await
         .assert_status(403);
+
+    Ok(())
+}
+
+#[laravel::test(app = reverb_app)]
+async fn non_server_pages_never_share_realtime_audience(app: Application) -> laravel::Result<()> {
+    let user = User::factory().admin().create().await?;
+    #[cfg(feature = "standalone")]
+    register_local_owner(&user).await?;
+
+    let response = app.get("/admin").acting_as(&user).await;
+    let page = response.assert_ok().assert_inertia();
+    assert!(!page.page().props.contains_key("realtime_audience"));
+    assert!(!response.text().contains("realtime_audience"));
+
+    Ok(())
+}
+
+#[cfg(feature = "standalone")]
+const RACE_HOST: &str = "cv.example.com";
+#[cfg(feature = "standalone")]
+const RACE_ORIGIN: &str = "https://cv.example.com";
+#[cfg(feature = "standalone")]
+const RACE_CLIENT_IP: &str = "203.0.113.9";
+#[cfg(feature = "standalone")]
+const RACE_GENERATION: &str = "realtime-race-generation-0001";
+#[cfg(feature = "standalone")]
+const RACE_COOKIE: &str = "__Host-cv_racetestfixture";
+#[cfg(feature = "standalone")]
+const RACE_PASSWORD: &str = "correct horse battery staple";
+#[cfg(feature = "standalone")]
+const RACE_NEW_PASSWORD: &str = "new correct horse battery staple";
+
+#[cfg(feature = "standalone")]
+fn race_server_app() -> Application {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "cv-realtime-race-{}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default()
+    ));
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&cache).expect("race cache dir");
+    let generation = dir.join("generations").join(RACE_GENERATION);
+    std::fs::create_dir_all(&generation).expect("race generation dir");
+    std::fs::write(dir.join("active-generation"), RACE_GENERATION).expect("race active generation");
+    std::fs::write(generation.join("active-attempt"), "1").expect("race active attempt");
+    app::testing::configure()
+        .with_env("APP_URL", RACE_ORIGIN)
+        .with_env("STANDALONE_SERVER", "true")
+        .with_env("STANDALONE_SERVER_ORIGIN", RACE_ORIGIN)
+        .with_env("STANDALONE_CONFIG_DIR", dir.to_string_lossy().into_owned())
+        .with_env("STANDALONE_CACHE_DIR", cache.to_string_lossy().into_owned())
+        .with_env("STANDALONE_GENERATION", RACE_GENERATION)
+        .with_env("STANDALONE_ATTEMPT", "1")
+        .with_env("SESSION_DRIVER", "database")
+        .with_env("SESSION_LIFETIME", "120")
+        .with_env("SESSION_COOKIE", RACE_COOKIE)
+        .with_env("SESSION_SECURE_COOKIE", "true")
+        .with_env("SESSION_HTTP_ONLY", "true")
+        .with_env("SESSION_PATH", "/")
+        .with_env("SESSION_SAME_SITE", "strict")
+        .with_env("SESSION_EXPIRE_ON_CLOSE", "true")
+        .with_env("BROADCAST_CONNECTION", "reverb")
+        .with_env("REVERB_APP_ID", "test-app")
+        .with_env("REVERB_APP_KEY", "test-key")
+        .with_env("REVERB_APP_SECRET", "test-secret")
+        .with_env("REVERB_HOST", "127.0.0.1")
+        .with_env("REVERB_PORT", "7012")
+        .with_env("REVERB_SCHEME", "http")
+        .create()
+}
+
+#[cfg(feature = "standalone")]
+fn race_ingress(request: TestRequest) -> TestRequest {
+    request
+        .header("host", RACE_HOST)
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-for", RACE_CLIENT_IP)
+}
+
+#[cfg(feature = "standalone")]
+async fn race_owner() -> laravel::Result<User> {
+    let mut owner = User::factory().admin().create().await?;
+    let password = laravel::hash::make(RACE_PASSWORD).await?;
+    update!(owner { password }).await?;
+    let now = laravel::now();
+    let owner_id = owner.id;
+    db::query!(
+        "INSERT INTO local_workspaces (id, user_id, password_enabled, session_epoch, onboarding_step, created_at, updated_at) VALUES (1, {owner_id}, true, 0, 'complete', {now}, {now})"
+    )
+    .insert()
+    .await?;
+    Ok(owner)
+}
+
+#[cfg(feature = "standalone")]
+async fn race_login(app: &Application) -> TestResponse {
+    let response = race_ingress(app.post("/admin/login"))
+        .header("origin", RACE_ORIGIN)
+        .form([("password", RACE_PASSWORD)])
+        .await;
+    response.assert_redirect_to("/admin");
+    response
+}
+
+#[cfg(feature = "standalone")]
+async fn race_epoch() -> i64 {
+    db::query!("SELECT session_epoch FROM local_workspaces WHERE id = 1")
+        .scalar()
+        .await
+        .expect("epoch query")
+        .expect("workspace")
+}
+
+#[cfg(feature = "standalone")]
+async fn race_admin_audience(app: &Application, session: &TestResponse) -> String {
+    let response = race_ingress(app.get("/admin")).with_cookies_from(session).await;
+    let page = response.assert_ok().assert_inertia();
+    page.page().props["realtime_audience"]
+        .as_str()
+        .expect("realtime_audience prop")
+        .to_owned()
+}
+
+#[cfg(feature = "standalone")]
+async fn publish_to_active_audiences(user_id: u64, event: &str) -> laravel::Result<()> {
+    use laravel::broadcast;
+
+    let audiences = LocalSession::active_audiences(user_id).await.unwrap_or_default();
+    for audience in audiences {
+        broadcast::private(format!("server.scan-runs.{audience}"))
+            .send_now(event, json!({ "type": "published" }))
+            .await?;
+    }
+    Ok(())
+}
+
+/// A publication racing a password change or logout must never address an
+/// old login audience once the epoch/session revocation has committed.
+#[cfg(feature = "standalone")]
+#[laravel::test(app = race_server_app)]
+async fn concurrent_password_change_and_logout_publish_without_old_audiences(app: Application) -> laravel::Result<()> {
+    use laravel::broadcast;
+
+    let owner = race_owner().await?;
+    let owner_id = owner.id;
+    let broadcasts = broadcast::fake();
+
+    let first = race_login(&app).await;
+    let second = race_login(&app).await;
+    let first_audience = race_admin_audience(&app, &first).await;
+    let second_audience = race_admin_audience(&app, &second).await;
+    assert_ne!(first_audience, second_audience);
+    let baseline_epoch = race_epoch().await;
+
+    let revoke = async {
+        race_ingress(app.put("/admin/settings/password"))
+            .header("origin", RACE_ORIGIN)
+            .with_cookies_from(&first)
+            .from("/admin/settings")
+            .form([
+                ("current_password", RACE_PASSWORD),
+                ("password", RACE_NEW_PASSWORD),
+                ("password_confirmation", RACE_NEW_PASSWORD),
+            ])
+            .await
+    };
+    let observe = async {
+        let mut observed = false;
+        for _ in 0..10_000 {
+            if race_epoch().await > baseline_epoch {
+                publish_to_active_audiences(owner_id, "DuringPasswordChange").await?;
+                observed = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(observed, "password change epoch rotation was not observed");
+        Ok::<(), laravel::Error>(())
+    };
+    let (changed, observed) = futures::join!(revoke, observe);
+    observed?;
+    changed.assert_redirect_back();
+
+    let rotated_audience = race_admin_audience(&app, &changed).await;
+    assert_ne!(rotated_audience, first_audience);
+    assert_ne!(rotated_audience, second_audience);
+    assert_eq!(
+        LocalSession::active_audiences(owner_id).await?,
+        vec![rotated_audience.clone()]
+    );
+    publish_to_active_audiences(owner_id, "AfterPasswordChange").await?;
+    for event in ["DuringPasswordChange", "AfterPasswordChange"] {
+        for record in broadcasts.broadcast_named(event) {
+            assert!(
+                !record
+                    .channels
+                    .iter()
+                    .any(|channel| channel.contains(&first_audience) || channel.contains(&second_audience)),
+                "{event} reached an old audience: {:?}",
+                record.channels
+            );
+        }
+    }
+    let after = broadcasts.broadcast_named("AfterPasswordChange");
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        after[0].channels,
+        vec![format!("private-server.scan-runs.{rotated_audience}")]
+    );
+
+    let baseline_epoch = race_epoch().await;
+    let logout = async {
+        race_ingress(app.post("/admin/logout"))
+            .header("origin", RACE_ORIGIN)
+            .with_cookies_from(&changed)
+            .await
+    };
+    let observe_logout = async {
+        let mut observed = false;
+        for _ in 0..10_000 {
+            if race_epoch().await > baseline_epoch {
+                publish_to_active_audiences(owner_id, "DuringLogout").await?;
+                observed = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(observed, "logout epoch rotation was not observed");
+        Ok::<(), laravel::Error>(())
+    };
+    let (logged_out, observed) = futures::join!(logout, observe_logout);
+    observed?;
+    logged_out.assert_redirect_to("/admin/login");
+    assert!(LocalSession::active_audiences(owner_id).await?.is_empty());
+    publish_to_active_audiences(owner_id, "AfterLogout").await?;
+    for event in ["DuringLogout", "AfterLogout"] {
+        for record in broadcasts.broadcast_named(event) {
+            assert!(
+                !record.channels.iter().any(|channel| {
+                    channel.contains(&rotated_audience)
+                        || channel.contains(&first_audience)
+                        || channel.contains(&second_audience)
+                }),
+                "{event} reached a revoked audience: {:?}",
+                record.channels
+            );
+        }
+    }
 
     Ok(())
 }

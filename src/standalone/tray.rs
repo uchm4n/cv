@@ -295,7 +295,9 @@ pub fn read_lock_state_with_lifetime(database: &Path, lifetime_secs: i64) -> Opt
         .ok()?;
     let valid_owner_sessions = payloads
         .filter_map(Result::ok)
-        .filter(|payload| payload_epoch_matches(payload, session_epoch))
+        .filter(|payload| {
+            crate::models::parse_session_payload(payload).is_some_and(|payload| payload.epoch == session_epoch)
+        })
         .count();
     Some(LockState {
         password_enabled: password_enabled != 0,
@@ -375,17 +377,6 @@ pub fn open_destination_file(
     };
     dispatch(&path)?;
     Ok(path)
-}
-
-fn payload_epoch_matches(payload: &str, epoch: i64) -> bool {
-    serde_json::from_str::<serde_json::Value>(payload)
-        .ok()
-        .and_then(|value| {
-            value
-                .get(crate::models::SESSION_EPOCH_KEY)
-                .and_then(serde_json::Value::as_i64)
-        })
-        == Some(epoch)
 }
 
 /// Open a supervisor-known folder (or the handoff redirect document)
