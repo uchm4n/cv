@@ -190,6 +190,7 @@ impl PageFetcher for BrowserFetcher {
             text,
             raw,
             content_type: "text/html".into(),
+            used_browser: true,
         })
     }
 

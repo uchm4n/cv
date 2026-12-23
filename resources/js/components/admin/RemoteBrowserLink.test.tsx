@@ -1,9 +1,10 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vite-plus/test';
 
-import { ManualBrowserHelp, RemoteBrowserLink } from '@/components/admin/RemoteBrowserLink';
+import { ManualBrowserHelp, RemoteBrowserLink, hasManualAuthMarker } from '@/components/admin/RemoteBrowserLink';
 import { ApplyRunSection } from '@/components/admin/scan-map/PipelineDetailSheet';
-import type { ApplyRunCard } from '@/types';
+import { ScanRunStripView } from '@/components/admin/scan-map/ScanRunStrip';
+import type { ApplyRunCard, ScanRunCard } from '@/types';
 
 function applyRun(overrides: Partial<ApplyRunCard> = {}): ApplyRunCard {
     return {
@@ -104,6 +105,7 @@ describe('manual browser guidance', () => {
                     serverMode
                     remoteBrowserUrl="https://browser.example.com"
                     siteUrl="https://example.com/jobs/1"
+                    tabState="live"
                 />,
             );
 
@@ -126,6 +128,7 @@ describe('manual browser guidance', () => {
                 connection="connected"
                 serverMode
                 remoteBrowserUrl={null}
+                tabState="live"
             />,
         );
         expect(missing).not.toMatch(/href="https:\/\/browser/);
@@ -172,5 +175,135 @@ describe('manual browser guidance', () => {
         expect(desktop).toContain('Form filled — review and press submit in Chrome.');
         expect(desktop).not.toContain('https://browser.example.com');
         expect(desktop).not.toContain('remote Chrome');
+    });
+
+    it('tab_lost_apply_run_hides_resume_without_contradictory_guidance', () => {
+        const html = renderToStaticMarkup(
+            <ApplyRunSection
+                run={applyRun({
+                    status: 'needs_human',
+                    message: 'The application tab was closed. Start Apply again.',
+                    current_url: 'https://example.com/jobs/1/apply',
+                })}
+                connection="connected"
+                serverMode
+                remoteBrowserUrl="https://browser.example.com"
+                tabState="missing"
+            />,
+        );
+        const lower = html.toLowerCase();
+
+        expect(html).not.toContain('>Resume<');
+        expect(html).toContain('>Cancel<');
+        expect(lower).toContain('cancel this run and start apply again');
+        expect(lower).not.toContain('click resume');
+        expect(lower).not.toContain('finish this step manually');
+        expect(html).toMatch(
+            /<a[^>]*href="https:\/\/browser\.example\.com"[^>]*target="_blank"[^>]*rel="noopener noreferrer"/,
+        );
+    });
+
+    it('surfaces verified live tab state truthfully and withholds resume when unverified', () => {
+        const live = renderToStaticMarkup(
+            <ApplyRunSection
+                run={applyRun({ status: 'needs_human', message: 'Needs a human answer.' })}
+                connection="connected"
+                serverMode
+                remoteBrowserUrl="https://browser.example.com"
+                tabState="live"
+            />,
+        );
+        expect(live).toContain('>Resume<');
+        expect(live).toContain('>Cancel<');
+        expect(live).not.toContain('no longer available');
+
+        for (const state of ['missing', 'ambiguous', 'unavailable'] as const) {
+            const html = renderToStaticMarkup(
+                <ApplyRunSection
+                    run={applyRun({ status: 'needs_human', message: 'Needs a human answer.' })}
+                    connection="connected"
+                    serverMode
+                    remoteBrowserUrl="https://browser.example.com"
+                    tabState={state}
+                />,
+            );
+            expect(html).not.toContain('>Resume<');
+            expect(html).toContain('>Cancel<');
+            expect(html.toLowerCase()).not.toContain('click resume');
+        }
+    });
+
+    it('matches only neutral stored auth messages and ignores unrelated errors', () => {
+        for (const message of [
+            'authentication required; open the site manually, sign in, then retry',
+            'The page asks for a login. Sign in manually, then click Resume.',
+            'The page has a CAPTCHA. Solve it manually, then click Resume.',
+            'Solve the CAPTCHA manually, then click Resume.',
+        ]) {
+            expect(hasManualAuthMarker(message), message).toBe(true);
+        }
+
+        for (const message of [
+            'Login failed',
+            'Access denied',
+            'Invalid password',
+            'The browser password store is locked',
+            'Could not connect to Chrome',
+            'page returned HTTP 403',
+            'The application tab was closed. Start Apply again.',
+        ]) {
+            expect(hasManualAuthMarker(message), message).toBe(false);
+        }
+
+        const html = renderToStaticMarkup(
+            <ApplyRunSection
+                run={applyRun({ status: 'failed', message: 'Login failed', error: 'Login failed' })}
+                connection="connected"
+                serverMode
+                remoteBrowserUrl="https://browser.example.com"
+            />,
+        );
+        expect(html).toContain('Login failed');
+        expect(html).not.toContain('Open remote browser');
+        expect(html).not.toContain('remote Chrome');
+    });
+
+    it('surfaces manual sign-in guidance for a skipped auth-wall scan run error', () => {
+        const run: ScanRunCard = {
+            scan_run_id: 5,
+            cv_id: 1,
+            status: 'completed',
+            input: ['https://example.com/jobs/1'],
+            force: false,
+            max_jobs: 20,
+            counts: { evaluated: 0, skipped: 1, failed: 0, duplicates: 0 },
+            error: 'authentication required; open the site manually, sign in, then retry',
+            created_at: '2026-12-24T10:00:00Z',
+            started_at: null,
+            finished_at: null,
+        };
+
+        const html = renderToStaticMarkup(
+            <ScanRunStripView
+                runs={[run]}
+                connection="connected"
+                serverMode
+                remoteBrowserUrl="https://browser.example.com"
+            />,
+        );
+        expect(html).toContain('authentication required; open the site manually, sign in, then retry');
+        expect(html).toContain('Open remote browser');
+        expect(html).toContain('remote Chrome');
+
+        const unrelated = renderToStaticMarkup(
+            <ScanRunStripView
+                runs={[{ ...run, error: 'page returned HTTP 403' }]}
+                connection="connected"
+                serverMode
+                remoteBrowserUrl="https://browser.example.com"
+            />,
+        );
+        expect(unrelated).toContain('page returned HTTP 403');
+        expect(unrelated).not.toContain('Open remote browser');
     });
 });

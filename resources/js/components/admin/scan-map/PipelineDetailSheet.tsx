@@ -183,8 +183,10 @@ export default function PipelineDetailSheet({
             setRun(frame.run);
             setDetail((current) => (current ? { ...current, apply_run: frame.run } : current));
 
-            if (frame.run.status === 'ready') {
+            if (frame.run.status === 'needs_human' || frame.run.status === 'ready') {
                 void loadDetail(frame.run.pipeline_id);
+            }
+            if (frame.run.status === 'ready') {
                 router.reload({ only: ['scan_map', 'stats'] });
             }
         },
@@ -416,6 +418,9 @@ export default function PipelineDetailSheet({
 
             if (!response.ok) {
                 const payload = (await response.json().catch(() => null)) as { message?: string } | null;
+                if (currentPipelineId.current === targetPipelineId) {
+                    await loadDetail(targetPipelineId);
+                }
                 throw new Error(payload?.message ?? `Could not resume the application (${response.status}).`);
             }
 
@@ -801,6 +806,7 @@ export default function PipelineDetailSheet({
                                     serverMode={serverMode}
                                     remoteBrowserUrl={remoteBrowserUrl}
                                     siteUrl={run.current_url ?? detail.url}
+                                    tabState={detail.apply_run_tab}
                                     onResume={() => void resume()}
                                     onCancel={() => void cancel()}
                                 />

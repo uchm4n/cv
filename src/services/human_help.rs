@@ -9,6 +9,10 @@ pub fn manual_sign_in_message() -> String {
     MANUAL_SIGN_IN_MESSAGE.to_string()
 }
 
+pub fn is_manual_sign_in_message(message: &str) -> bool {
+    message.trim().eq_ignore_ascii_case(MANUAL_SIGN_IN_MESSAGE)
+}
+
 /// Formats fetch errors for stored evidence. Only a rendered-too-little page
 /// is classified as a sign-in wall; HTTP-only status and request errors keep
 /// their original meaning.

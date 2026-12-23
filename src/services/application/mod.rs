@@ -126,6 +126,21 @@ pub fn resume_instruction(last_blocker: Option<&str>) -> String {
     }
 }
 
+/// Read-only verification that a resume still has its live application tab.
+/// Connects only to an existing verified browser path; never launches Chrome.
+pub async fn verify_live_tab(
+    settings: &BrowserSettings,
+    saved_target: Option<&str>,
+    last_url: Option<&str>,
+    posting_url: &str,
+) -> Result<TabResolution, String> {
+    let Some(handle) = BrowserHandle::open_existing(settings).await? else {
+        return Ok(TabResolution::Missing);
+    };
+    let tabs = handle.tabs().await?;
+    Ok(tabs::resolve(saved_target, last_url, posting_url, &tabs))
+}
+
 pub async fn run_phase(
     ai: &AiClient,
     settings: &BrowserSettings,

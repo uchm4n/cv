@@ -177,7 +177,9 @@ pub async fn scan_url<S: JobSource>(
         }
     };
 
-    if let Some(reason) = auth_wall_reason(&page.text) {
+    if page.used_browser
+        && let Some(reason) = auth_wall_reason(&page.text)
+    {
         save_skipped(&normalized, raw_url, None, &page.text, PageType::NotJob, &reason).await?;
         outcomes.push(Outcome::Skipped {
             url: normalized,
@@ -370,7 +372,9 @@ async fn process_listing<S: JobSource>(
             }
         };
 
-        if let Some(reason) = auth_wall_reason(&page.text) {
+        if page.used_browser
+            && let Some(reason) = auth_wall_reason(&page.text)
+        {
             save_skipped(
                 &normalized,
                 &child_original_url,

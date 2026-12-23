@@ -14821,6 +14821,7 @@ impl JobSource for ReleaseSource {
             text: url.to_string(),
             raw: url.to_string(),
             content_type: "text/html".into(),
+            used_browser: false,
         })
     }
 

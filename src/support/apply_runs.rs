@@ -2,10 +2,71 @@ use laravel::db::{self, values};
 use laravel::time::{Dates, Timestamp, ToSpan};
 use serde::Serialize;
 
-use crate::models::{ApplyRun, ApplyRunStatus, ApplyRunStep};
+use crate::config::services::Scan as ScanConfig;
+use crate::models::{ApplyRun, ApplyRunStatus, ApplyRunStep, Pipeline};
+use crate::services::application::tabs::{self, TabResolution};
+use crate::services::browser::BrowserSettings;
 use crate::services::realtime::broadcast_apply_run;
 
 const STALE_MESSAGE: &str = "The apply run stopped responding. Start Apply again.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyTabState {
+    Live,
+    Missing,
+    Ambiguous,
+    Unavailable,
+}
+
+impl ApplyTabState {
+    fn from_resolution(resolution: TabResolution) -> Self {
+        match resolution {
+            TabResolution::Saved | TabResolution::Continuation(_) => Self::Live,
+            TabResolution::Missing => Self::Missing,
+            TabResolution::Ambiguous => Self::Ambiguous,
+        }
+    }
+}
+
+/// Verifies the run's application tab without launching Chrome, clicking,
+/// navigating or creating files. Any failure to prove a live tab is reported
+/// as unavailable/missing rather than treated as live.
+pub async fn live_tab_state(run: &ApplyRun) -> ApplyTabState {
+    if run.status != ApplyRunStatus::NeedsHuman {
+        return ApplyTabState::Unavailable;
+    }
+    let Ok(Some(pipeline)) = Pipeline::find(run.pipeline_id).await else {
+        return ApplyTabState::Unavailable;
+    };
+
+    #[cfg(debug_assertions)]
+    if let Some(tabs) = crate::testing::apply_tabs_override(run.id) {
+        return ApplyTabState::from_resolution(tabs::resolve(
+            run.target_id.as_deref(),
+            run.current_url.as_deref(),
+            &pipeline.url,
+            &tabs,
+        ));
+    }
+
+    let config = laravel::config();
+    let Ok(settings) = BrowserSettings::existing_from_config(config.section::<ScanConfig>(), &config.app.base_path)
+    else {
+        return ApplyTabState::Unavailable;
+    };
+    match crate::services::application::verify_live_tab(
+        &settings,
+        run.target_id.as_deref(),
+        run.current_url.as_deref(),
+        &pipeline.url,
+    )
+    .await
+    {
+        Ok(resolution) => ApplyTabState::from_resolution(resolution),
+        Err(_) => ApplyTabState::Unavailable,
+    }
+}
 
 #[cfg(feature = "standalone")]
 pub fn admission_file() -> laravel::Result<std::fs::File> {

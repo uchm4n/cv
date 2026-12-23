@@ -3,7 +3,8 @@ use laravel::prelude::*;
 use laravel::workflow::{self, Resumed};
 
 use crate::models::{ApplyRun, ApplyRunStatus, User};
-use crate::support::apply_runs;
+use crate::services::application::ApplyError;
+use crate::support::apply_runs::{self, ApplyTabState};
 use crate::workflows::{ApplyCommand, apply_resume_token};
 
 pub async fn resume(Authenticated(user): Authenticated<User>, apply_run: ApplyRun) -> laravel::Result<Response> {
@@ -17,6 +18,30 @@ pub async fn resume(Authenticated(user): Authenticated<User>, apply_run: ApplyRu
                 .into_response()
                 .with_status(StatusCode::CONFLICT),
         );
+    }
+
+    let tab_state = apply_runs::live_tab_state(&apply_run).await;
+    if tab_state != ApplyTabState::Live {
+        let message = match tab_state {
+            ApplyTabState::Missing => {
+                let message = ApplyError::TabClosed.to_string();
+                apply_runs::set_status(apply_run.id, ApplyRunStatus::NeedsHuman, Some(&message), None).await?;
+                message
+            }
+            ApplyTabState::Ambiguous => {
+                let message = ApplyError::AmbiguousTabs.to_string();
+                apply_runs::set_status(apply_run.id, ApplyRunStatus::NeedsHuman, Some(&message), None).await?;
+                message
+            }
+            ApplyTabState::Unavailable => {
+                "The automation browser is unavailable; check the server display and retry.".to_string()
+            }
+            ApplyTabState::Live => unreachable!(),
+        };
+
+        return Ok(Json(serde_json::json!({ "message": message, "tab_state": tab_state }))
+            .into_response()
+            .with_status(StatusCode::CONFLICT));
     }
 
     match workflow::resume(

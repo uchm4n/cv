@@ -53,19 +53,14 @@ export function hasManualAuthMarker(message?: string | null): boolean {
         return false;
     }
 
-    const lower = message.toLowerCase();
+    const lower = message.trim().toLowerCase();
 
     return [
-        'authentication required',
-        'sign-in required',
-        'sign in',
-        'signin',
-        'log in',
-        'login',
-        'captcha',
-        'password',
-        'session expired',
-        'access denied',
+        'authentication required; open the site manually',
+        'the page asks for a login. sign in manually',
+        'the page has a captcha. solve it manually',
+        'solve the captcha manually, then click resume',
+        'sign in manually, then click resume',
     ].some((marker) => lower.includes(marker));
 }
 
@@ -99,7 +94,7 @@ export function RemoteBrowserLink({ remoteBrowserUrl = null, serverMode = true, 
     );
 }
 
-export type ManualBrowserSituation = 'sign_in' | 'needs_human' | 'ready' | 'blocked';
+export type ManualBrowserSituation = 'sign_in' | 'needs_human' | 'ready' | 'blocked' | 'tab_lost' | 'tab_unverified';
 
 interface ManualBrowserHelpProps {
     situation: ManualBrowserSituation;
@@ -117,6 +112,14 @@ function manualBrowserGuidance(situation: ManualBrowserSituation, message?: stri
 
     if (situation === 'ready') {
         return 'Open remote Chrome, review the form and submit the application manually. Submitting the application is manual.';
+    }
+
+    if (situation === 'tab_lost') {
+        return 'The application tab is no longer available. Cancel this run and start Apply again for a fresh attempt. Submitting the application is manual.';
+    }
+
+    if (situation === 'tab_unverified') {
+        return 'The application tab could not be verified. Close extra tabs or check the browser, then reload; Cancel remains available. Submitting the application is manual.';
     }
 
     const lower = (message ?? '').toLowerCase();

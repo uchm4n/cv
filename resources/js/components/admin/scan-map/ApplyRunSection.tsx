@@ -1,7 +1,7 @@
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
-import type { ApplyRunCard } from '@/types';
+import type { ApplyRunCard, ApplyTabState } from '@/types';
 
 import { ManualBrowserHelp, hasManualAuthMarker } from '../RemoteBrowserLink';
 
@@ -35,6 +35,7 @@ export interface ApplyRunSectionProps {
     serverMode?: boolean;
     remoteBrowserUrl?: string | null;
     siteUrl?: string | null;
+    tabState?: ApplyTabState | null;
     onResume?: () => void;
     onCancel?: () => void;
 }
@@ -45,16 +46,28 @@ export default function ApplyRunSection({
     serverMode = false,
     remoteBrowserUrl = null,
     siteUrl = null,
+    tabState = null,
     onResume,
     onCancel,
 }: ApplyRunSectionProps) {
     const active = ['queued', 'running', 'needs_human'].includes(run.status);
     const needsHuman = run.status === 'needs_human';
     const ready = run.status === 'ready';
-    const tabLost = needsHuman && /application tab was closed|tab was closed/i.test(run.message ?? '');
+    const rawTabLost = needsHuman && /application tab was closed|tab was closed/i.test(run.message ?? '');
+    const tabLost = needsHuman && (tabState === 'missing' || rawTabLost);
+    const tabUnverified = needsHuman && !tabLost && tabState !== 'live';
+    const resumeAvailable = needsHuman && !tabLost && !tabUnverified;
     const showManualHelp =
         serverMode && (needsHuman || ready || hasManualAuthMarker(run.error) || hasManualAuthMarker(run.message));
-    const manualSituation = ready ? 'ready' : needsHuman ? 'needs_human' : 'blocked';
+    const manualSituation = ready
+        ? 'ready'
+        : !needsHuman
+          ? 'blocked'
+          : tabLost
+            ? 'tab_lost'
+            : tabUnverified
+              ? 'tab_unverified'
+              : 'needs_human';
 
     return (
         <section role="status" aria-live="polite" className="space-y-3 border-t border-border/60 pt-5">
@@ -97,10 +110,27 @@ export default function ApplyRunSection({
                 <section className="rounded-md border border-amber-300/60 bg-amber-50 px-3 py-2 text-sm text-amber-950 dark:border-amber-700/50 dark:bg-amber-950/30 dark:text-amber-100">
                     <h3 className="mb-1 font-semibold">Needs you:</h3>
                     {run.message && <p>{run.message}</p>}
-                    {tabLost && serverMode && (
+                    {tabLost && (
                         <p className="mt-1">
                             The application tab is no longer available. Cancel this run and start Apply again for a
                             fresh attempt.
+                        </p>
+                    )}
+                    {tabState === 'ambiguous' && (
+                        <p className="mt-1">
+                            More than one page looks like your application. Close the extra tabs in Chrome, then reload
+                            to verify the application tab.
+                        </p>
+                    )}
+                    {tabState === 'unavailable' && (
+                        <p className="mt-1">
+                            Chrome is not running or could not be verified. Check the server display, then reload this
+                            page.
+                        </p>
+                    )}
+                    {tabUnverified && tabState !== 'ambiguous' && tabState !== 'unavailable' && (
+                        <p className="mt-1">
+                            The application tab could not be verified. Reload this page to check again.
                         </p>
                     )}
                 </section>
@@ -149,7 +179,7 @@ export default function ApplyRunSection({
             )}
 
             <div className="flex flex-wrap gap-2">
-                {needsHuman && !tabLost && (
+                {resumeAvailable && (
                     <Button size="sm" variant="outline" onClick={() => onResume?.()}>
                         Resume
                     </Button>

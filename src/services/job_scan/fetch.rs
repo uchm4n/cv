@@ -36,6 +36,7 @@ pub struct FetchedPage {
     pub text: String,
     pub raw: String,
     pub content_type: String,
+    pub used_browser: bool,
 }
 
 pub struct FetchedRaw {
@@ -144,6 +145,7 @@ pub async fn fetch_page(url: &Url) -> Result<FetchedPage, FetchError> {
         text,
         raw: body,
         content_type,
+        used_browser: false,
     })
 }
 

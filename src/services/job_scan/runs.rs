@@ -4,7 +4,7 @@ use laravel::time::Timestamp;
 
 use crate::models::{Cv, ScanRun, ScanRunStatus};
 use crate::services::job_scan::source::JobSource;
-use crate::services::job_scan::{ScanOptions, prepare_inputs, scan_url};
+use crate::services::job_scan::{Outcome, ScanOptions, prepare_inputs, scan_url};
 use crate::services::realtime::broadcast_scan_run;
 use crate::support::scan_runs::{ScanCounts, ScanRunCard, ScanRunFrame};
 
@@ -36,12 +36,19 @@ pub async fn execute_scan_run<S: JobSource>(mut run: ScanRun, source: &S, cv: &C
         force: run.force,
         max_jobs: run.max_jobs.min(100) as usize,
     };
+    let mut auth_wall: Option<String> = None;
 
     for url in prepared.urls {
         match Box::pin(scan_url(source, cv, &url, &options)).await {
             Ok(report) => {
                 for outcome in &report.outcomes {
                     counts.record(outcome);
+                    if let Outcome::Skipped { reason, .. } = outcome
+                        && crate::services::human_help::is_manual_sign_in_message(reason)
+                        && auth_wall.is_none()
+                    {
+                        auth_wall = Some(reason.clone());
+                    }
                 }
             }
             Err(error) => {
@@ -52,11 +59,11 @@ pub async fn execute_scan_run<S: JobSource>(mut run: ScanRun, source: &S, cv: &C
             }
         }
 
-        run = persist(run, &counts, ScanRunStatus::Running, None).await?;
+        run = persist(run, &counts, ScanRunStatus::Running, auth_wall.clone()).await?;
         broadcast_progress(&run).await;
     }
 
-    run = persist(run, &counts, ScanRunStatus::Completed, None).await?;
+    run = persist(run, &counts, ScanRunStatus::Completed, auth_wall).await?;
     broadcast_scan_run(
         run.user_id,
         ScanRunFrame::Completed {

@@ -720,6 +720,7 @@ struct FakeSource {
     extract_errors: HashSet<String>,
     rendered_too_little: HashMap<String, String>,
     page_text: HashMap<String, String>,
+    browser_pages: HashSet<String>,
     fetch_status: HashMap<String, u16>,
     modes: Mutex<Vec<String>>,
     scored: Mutex<Option<ScoredJob>>,
@@ -741,6 +742,7 @@ impl FakeSource {
             extract_errors: HashSet::new(),
             rendered_too_little: HashMap::new(),
             page_text: HashMap::new(),
+            browser_pages: HashSet::new(),
             fetch_status: HashMap::new(),
             modes: Mutex::new(Vec::new()),
             scored: Mutex::new(None),
@@ -801,6 +803,12 @@ impl FakeSource {
         self
     }
 
+    fn browser_page_text(mut self, url: &str, text: &str) -> Self {
+        self.page_text.insert(url.into(), text.into());
+        self.browser_pages.insert(url.into());
+        self
+    }
+
     fn http_status(mut self, url: &str, status: u16) -> Self {
         self.fetch_status.insert(url.into(), status);
         self
@@ -840,6 +848,7 @@ impl JobSource for FakeSource {
             text: text.clone(),
             raw: text,
             content_type: "text/html".into(),
+            used_browser: self.browser_pages.contains(url.as_str()),
         })
     }
 
@@ -1735,6 +1744,7 @@ impl PageFetcher for FakeFetcher {
                 text: page.text.clone(),
                 raw: page.raw.clone(),
                 content_type: page.content_type.clone(),
+                used_browser: page.used_browser,
             }),
             Err(error) => Err(match error {
                 FetchError::NeedsBrowser(count) => FetchError::NeedsBrowser(*count),
@@ -1780,12 +1790,14 @@ async fn auto_uses_http_when_it_succeeds(_app: Application) {
         text: "job text".into(),
         raw: "job text".into(),
         content_type: "text/html".into(),
+        used_browser: false,
     }));
     let browser = FakeFetcher::new(Ok(FetchedPage {
         final_url: url.clone(),
         text: "browser text".into(),
         raw: "browser text".into(),
         content_type: "text/html".into(),
+        used_browser: true,
     }));
     let auto = AutoFetcher {
         http: &http,
@@ -1807,6 +1819,7 @@ async fn auto_falls_back_on_needs_browser(_app: Application) {
         text: "browser text".into(),
         raw: "browser text".into(),
         content_type: "text/html".into(),
+        used_browser: true,
     }));
     let auto = AutoFetcher {
         http: &http,
@@ -1829,6 +1842,7 @@ async fn auto_does_not_fall_back_on_404(_app: Application) {
         text: "browser text".into(),
         raw: "browser text".into(),
         content_type: "text/html".into(),
+        used_browser: true,
     }));
     let auto = AutoFetcher {
         http: &http,
@@ -1847,12 +1861,14 @@ async fn auto_close_closes_both_fetchers(_app: Application) {
         text: "job text".into(),
         raw: "job text".into(),
         content_type: "text/html".into(),
+        used_browser: false,
     }));
     let browser = FakeFetcher::new(Ok(FetchedPage {
         final_url: url,
         text: "browser text".into(),
         raw: "browser text".into(),
         content_type: "text/html".into(),
+        used_browser: true,
     }));
     let auto = AutoFetcher {
         http: &http,
@@ -1962,13 +1978,15 @@ async fn auth_wall_does_not_instruct_server_owner_to_run_local_command(_app: App
 
     assert_eq!(run.status, ScanRunStatus::Completed);
     assert_eq!(run.skipped, 1);
+    let expected = app::services::human_help::manual_sign_in_message();
+    assert_eq!(run.error.as_deref(), Some(expected.as_str()));
     let pipeline = Pipeline::first_where(Pipeline::url.eq("https://example.com/jobs/1"))
         .await?
         .expect("skipped pipeline evidence");
     assert_eq!(pipeline.status, PipelineStatus::Skipped);
     let error = pipeline.error.expect("auth wall message");
     let lower = error.to_ascii_lowercase();
-    assert_eq!(error, app::services::human_help::manual_sign_in_message());
+    assert_eq!(error, expected);
     assert!(lower.contains("authentication required"), "{error}");
     assert!(lower.contains("manually"), "{error}");
     assert!(lower.contains("retry"), "{error}");
@@ -1986,9 +2004,11 @@ async fn auth_wall_does_not_instruct_server_owner_to_run_local_command(_app: App
 
 #[laravel::test]
 async fn login_marker_pages_are_skipped_before_ai_extraction(_app: Application) -> laravel::Result<()> {
+    // Browser-fetched login walls are the only pages classified before AI extraction.
+    // HTTP-only pages with login words continue through normal extraction below.
     let cv = cv().await;
     let url = "https://example.com/jobs/login-wall";
-    let source = FakeSource::new(Vec::<(&str, PageExtraction)>::new()).page_text(
+    let source = FakeSource::new(Vec::<(&str, PageExtraction)>::new()).browser_page_text(
         url,
         "Sign in to continue. This account needs a login before the listing can be viewed.",
     );
@@ -2012,6 +2032,33 @@ async fn login_marker_pages_are_skipped_before_ai_extraction(_app: Application) 
     let pipeline = Pipeline::first_where(Pipeline::url.eq(url)).await?.expect("pipeline");
     assert_eq!(pipeline.status, PipelineStatus::Skipped);
     assert_eq!(pipeline.error.as_deref(), Some(expected.as_str()));
+    Ok(())
+}
+
+#[laravel::test]
+async fn http_only_short_login_pages_are_extracted_normally(_app: Application) -> laravel::Result<()> {
+    let cv = cv().await;
+    let url = "https://example.com/jobs/http-login-words";
+    let source = FakeSource::new(vec![(url, job_page())]).page_text(
+        url,
+        "Sign in to see more. This HTTP page mentions login and password in its job text.",
+    );
+
+    let report = scan_url(
+        &source,
+        &cv,
+        url,
+        &ScanOptions {
+            force: false,
+            max_jobs: 20,
+        },
+    )
+    .await?;
+
+    assert!(matches!(&report.outcomes[0], Outcome::Evaluated { .. }));
+    let pipeline = Pipeline::first_where(Pipeline::url.eq(url)).await?.expect("pipeline");
+    assert_eq!(pipeline.status, PipelineStatus::Evaluated);
+    assert!(pipeline.error.is_none());
     Ok(())
 }
 

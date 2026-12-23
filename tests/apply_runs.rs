@@ -711,6 +711,83 @@ async fn apply_tools_never_solve_captchas_or_click_final_submit(_app: Applicatio
 }
 
 #[laravel::test]
+async fn resume_requires_verified_live_tab_and_persists_tab_lost_evidence(app: Application) -> laravel::Result<()> {
+    let (user, pipeline, run_row) = run_with_status(ApplyRunStatus::Queued).await?;
+    let token = apply_resume_token(run_row.id);
+    let run = app
+        .workflow(ApplyToPipeline {
+            apply_run_id: run_row.id,
+            ai_revision: None,
+        })
+        .with_step("prepare", Some(session()))
+        .with_step(
+            "agent phase 1",
+            phase(
+                ApplyStatus::NeedsHuman,
+                "Solve the CAPTCHA manually, then click Resume.",
+            ),
+        )
+        .await;
+
+    run.assert_waiting_for(&token);
+    let mut row = ApplyRun::find_or_fail(run_row.id).await?;
+    update!(row {
+        target_id: Some("closed-tab".to_string()),
+        current_url: Some("https://example.com/jobs/1/apply".to_string()),
+    })
+    .await?;
+    let before = ApplyRun::find_or_fail(run_row.id).await?;
+
+    app.get(format!("/admin/pipelines/{}", pipeline.id))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_json_path("apply_run.status", "needs_human")
+        .assert_json_path("apply_run_tab", "missing");
+
+    app.post(format!("/admin/apply-runs/{}/resume", run_row.id))
+        .acting_as(&user)
+        .await
+        .assert_conflict()
+        .assert_json_path("tab_state", "missing")
+        .assert_json_path("message", "The application tab was closed. Start Apply again.");
+
+    let after = ApplyRun::find_or_fail(run_row.id).await?;
+    assert_eq!(after.status, ApplyRunStatus::NeedsHuman);
+    assert_eq!(
+        after.message.as_deref(),
+        Some("The application tab was closed. Start Apply again.")
+    );
+    assert_eq!(after.target_id, before.target_id);
+    assert_eq!(after.phase, before.phase);
+    run.advance().await.assert_waiting_for(&token);
+    assert_eq!(
+        ApplyRun::find_or_fail(run_row.id).await?.steps.0.len(),
+        before.steps.0.len()
+    );
+
+    app.get(format!("/admin/pipelines/{}", pipeline.id))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_json_path(
+            "apply_run.message",
+            "The application tab was closed. Start Apply again.",
+        )
+        .assert_json_path("apply_run_tab", "missing");
+
+    app.post(format!("/admin/apply-runs/{}/cancel", run_row.id))
+        .acting_as(&user)
+        .await
+        .assert_accepted();
+    assert_eq!(
+        ApplyRun::find_or_fail(run_row.id).await?.status,
+        ApplyRunStatus::Cancelled
+    );
+    Ok(())
+}
+
+#[laravel::test]
 async fn needs_human_stays_reviewable_without_automatic_resubmit(app: Application) -> laravel::Result<()> {
     let (user, pipeline, run_row) = run_with_status(ApplyRunStatus::Queued).await?;
     let token = apply_resume_token(run_row.id);
@@ -820,7 +897,9 @@ async fn another_user_cannot_resume_or_cancel(app: Application) -> laravel::Resu
 
 #[laravel::test]
 async fn a_waiting_run_resumes_to_accepted_and_completes(app: Application) -> laravel::Result<()> {
-    let (user, _pipeline, run_row) = run_with_status(ApplyRunStatus::Queued).await?;
+    use app::services::application::tabs::TabInfo;
+
+    let (user, pipeline, run_row) = run_with_status(ApplyRunStatus::Queued).await?;
     let _queue = queue::fake();
 
     let run = app
@@ -837,9 +916,25 @@ async fn a_waiting_run_resumes_to_accepted_and_completes(app: Application) -> la
 
     let mut row = ApplyRun::find_or_fail(run_row.id).await?;
     update!(row {
-        workflow_run_id: Some(run.id())
+        workflow_run_id: Some(run.id()),
+        target_id: Some("live-tab".to_string()),
+        current_url: Some("https://example.com/jobs/1/apply".to_string()),
     })
     .await?;
+    app::testing::set_apply_tabs_override(
+        run_row.id,
+        vec![TabInfo {
+            target_id: "live-tab".into(),
+            opener_id: None,
+            url: Some("https://example.com/jobs/1/apply".into()),
+        }],
+    );
+
+    app.get(format!("/admin/pipelines/{}", pipeline.id))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_json_path("apply_run_tab", "live");
 
     app.post(format!("/admin/apply-runs/{}/resume", run_row.id))
         .acting_as(&user)
@@ -847,7 +942,14 @@ async fn a_waiting_run_resumes_to_accepted_and_completes(app: Application) -> la
         .assert_accepted();
 
     run.advance().await.assert_completed();
-    assert_eq!(ApplyRun::find_or_fail(run_row.id).await?.status, ApplyRunStatus::Ready);
+    let ready = ApplyRun::find_or_fail(run_row.id).await?;
+    assert_eq!(ready.status, ApplyRunStatus::Ready);
+    app::testing::clear_apply_tabs_override(run_row.id);
+    app.get(format!("/admin/pipelines/{}", pipeline.id))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_json_path("apply_run_tab", serde_json::Value::Null);
     Ok(())
 }
 

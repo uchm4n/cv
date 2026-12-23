@@ -31,8 +31,12 @@ function statusClass(status: string): string {
     }
 }
 
-export default function ScanRunStrip({ runs, serverMode = false, remoteBrowserUrl = null }: ScanRunStripProps) {
-    const connection = useConnectionStatus();
+export function ScanRunStripView({
+    runs,
+    connection = 'connected',
+    serverMode = false,
+    remoteBrowserUrl = null,
+}: ScanRunStripProps & { connection?: string }) {
     const active = runs.filter((run) => run.status === 'queued' || run.status === 'running');
     const visible = active.length > 0 ? active : runs.slice(0, 1);
 
@@ -86,4 +90,10 @@ export default function ScanRunStrip({ runs, serverMode = false, remoteBrowserUr
             ))}
         </div>
     );
+}
+
+export default function ScanRunStrip(props: ScanRunStripProps) {
+    const connection = useConnectionStatus();
+
+    return <ScanRunStripView {...props} connection={connection} />;
 }

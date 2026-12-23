@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use laravel::prelude::*;
 use serde::Serialize;
 
-use crate::models::{CoverLetter, Cv, FieldMapping, Pipeline, ScanSource, ScanSourceSettings};
-use crate::support::apply_runs::{self, ApplyRunCard};
+use crate::models::{ApplyRunStatus, CoverLetter, Cv, FieldMapping, Pipeline, ScanSource, ScanSourceSettings};
+use crate::support::apply_runs::{self, ApplyRunCard, ApplyTabState};
 use crate::support::scan_sources::{detail_metadata, matched_tags};
 
 #[derive(Serialize)]
@@ -15,6 +15,7 @@ pub struct PipelineDetail {
     cover_letter_id: Option<u64>,
     document_conflict: bool,
     apply_run: Option<ApplyRunCard>,
+    apply_run_tab: Option<ApplyTabState>,
     matched_tags: Vec<String>,
     metadata: BTreeMap<String, Vec<String>>,
     metadata_fields: Option<BTreeMap<String, FieldMapping>>,
@@ -33,9 +34,12 @@ pub async fn show(pipeline: Pipeline) -> laravel::Result<Json<PipelineDetail>> {
         tailored.as_ref().is_some_and(|cv| cv.base_cv_id != Some(scan.cv_id))
             || letter.as_ref().is_some_and(|letter| letter.cv_id != scan.cv_id)
     });
-    let apply_run = apply_runs::latest_for_pipeline(pipeline.id)
-        .await?
-        .map(|run| ApplyRunCard::from(&run));
+    let apply_run_row = apply_runs::latest_for_pipeline(pipeline.id).await?;
+    let apply_run_tab = match apply_run_row.as_ref() {
+        Some(run) if run.status == ApplyRunStatus::NeedsHuman => Some(apply_runs::live_tab_state(run).await),
+        _ => None,
+    };
+    let apply_run = apply_run_row.as_ref().map(ApplyRunCard::from);
 
     let tags = match pipeline.source_id {
         Some(source_id) => ScanSourceSettings::first_where(ScanSourceSettings::scan_source_id.eq(source_id))
@@ -62,6 +66,7 @@ pub async fn show(pipeline: Pipeline) -> laravel::Result<Json<PipelineDetail>> {
         cover_letter_id,
         document_conflict,
         apply_run,
+        apply_run_tab,
         matched_tags,
         metadata,
         metadata_fields,

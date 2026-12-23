@@ -436,12 +436,15 @@ export interface PipelineDetail {
     cover_letter_id: number | null;
     document_conflict: boolean;
     apply_run: ApplyRunCard | null;
+    apply_run_tab: ApplyTabState | null;
     matched_tags: string[];
     metadata: Record<string, string[]>;
     metadata_fields: SourceMapping['metadata'] | null;
 }
 
 export type ApplyRunStatus = 'queued' | 'running' | 'needs_human' | 'ready' | 'failed' | 'cancelled';
+
+export type ApplyTabState = 'live' | 'missing' | 'ambiguous' | 'unavailable';
 
 export interface ApplyRunStep {
     step: string;

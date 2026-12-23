@@ -156,7 +156,9 @@ async fn execute_attempt<S: JobSource>(attempt: EvaluationAttempt, row: Pipeline
                     .await;
             }
         };
-        if let Some(reason) = auth_wall_reason(&page.text) {
+        if page.used_browser
+            && let Some(reason) = auth_wall_reason(&page.text)
+        {
             return mark_skipped(&attempt, &reason).await;
         }
         let extraction = match source.extract(&page.text, page.final_url.as_str()).await {

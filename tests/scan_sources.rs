@@ -1605,6 +1605,8 @@ struct FakeEvalSource {
     on_score: StdMutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
     probe_pipeline_id: StdMutex<Option<i64>>,
     probed_started_at: StdMutex<Option<Option<Timestamp>>>,
+    page_text: StdMutex<Option<String>>,
+    used_browser: bool,
 }
 
 impl FakeEvalSource {
@@ -1621,7 +1623,15 @@ impl FakeEvalSource {
             on_score: StdMutex::new(None),
             probe_pipeline_id: StdMutex::new(None),
             probed_started_at: StdMutex::new(None),
+            page_text: StdMutex::new(None),
+            used_browser: false,
         }
+    }
+
+    fn text_and_browser(mut self, text: &str, used_browser: bool) -> Self {
+        *self.page_text.get_mut().unwrap() = Some(text.into());
+        self.used_browser = used_browser;
+        self
     }
 
     fn fail_score(&self, message: &str) {
@@ -1678,11 +1688,19 @@ impl JobSource for FakeEvalSource {
             *self.probed_started_at.lock().unwrap() = Some(row.evaluation_started_at);
         }
 
+        let text = self
+            .page_text
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "posting page text".into());
+
         Ok(FetchedPage {
             final_url: url.clone(),
-            text: "posting page text".into(),
-            raw: "posting page text".into(),
+            text: text.clone(),
+            raw: text,
             content_type: "text/html".into(),
+            used_browser: self.used_browser,
         })
     }
 
@@ -1825,6 +1843,52 @@ async fn evaluation_fetches_extracts_and_scores_thin_payload(_app: Application) 
     assert_eq!(reloaded.payload.as_ref().unwrap()["company"], "Staged Co");
     assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_some());
 
+    Ok(())
+}
+
+#[laravel::test]
+async fn evaluation_pre_extraction_auth_walls_are_browser_only(_app: Application) -> laravel::Result<()> {
+    let staged = staged_payload(Some("short snippet".into()));
+    let browser_pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/browser-login-wall",
+        PipelineStatus::Fetched,
+        Some(staged.clone()),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let browser_source = FakeEvalSource::new(eval_job_extraction())
+        .text_and_browser("Sign in to continue. This account needs a login.", true);
+
+    execute_evaluate_pipeline(&browser_pipeline, &browser_source).await?;
+
+    assert_eq!(browser_source.fetch_calls(), 1);
+    assert_eq!(browser_source.extract_calls(), 0);
+    assert_eq!(browser_source.score_calls(), 0);
+    let skipped = Pipeline::find_or_fail(browser_pipeline.id).await?;
+    assert_eq!(skipped.status, PipelineStatus::Skipped);
+    let expected = app::services::human_help::manual_sign_in_message();
+    assert_eq!(skipped.error.as_deref(), Some(expected.as_str()));
+
+    let http_pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/http-login-words",
+        PipelineStatus::Fetched,
+        Some(staged),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let http_source = FakeEvalSource::new(eval_job_extraction())
+        .text_and_browser("Sign in to continue. This account needs a login.", false);
+
+    execute_evaluate_pipeline(&http_pipeline, &http_source).await?;
+
+    assert_eq!(http_source.fetch_calls(), 1);
+    assert_eq!(http_source.extract_calls(), 1);
+    assert_eq!(http_source.score_calls(), 1);
+    let evaluated = Pipeline::find_or_fail(http_pipeline.id).await?;
+    assert_eq!(evaluated.status, PipelineStatus::Evaluated);
+    assert!(evaluated.error.is_none());
     Ok(())
 }
 

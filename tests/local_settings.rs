@@ -4,10 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use app::config::services::{AiProvider, RuntimePaths};
-use app::jobs::FetchScanSource;
-use app::models::{
-    ApplyRun, ApplyRunStatus, Confidence, Cv, CvType, Decision, Pipeline, PipelineStatus, Scan, ScanSource, User,
-};
+use app::models::{ApplyRun, ApplyRunStatus, Confidence, Cv, CvType, Decision, Pipeline, PipelineStatus, Scan, User};
 use app::standalone::Backend;
 use app::standalone::credentials::{CredentialOps, CredentialStore, FakeBackend};
 use app::standalone::settings::{InstallationSecrets, Settings};
@@ -316,17 +313,38 @@ fn server_query_remote_app() -> Application {
     )
 }
 
-fn server_bad_fetcher_app() -> Application {
-    let dir = server_config_dir();
-    Settings::default().write(&dir, 0).expect("initial settings");
-    server_app_env_extra(
-        dir,
-        Some("https://browser.example.com"),
-        Some(":1"),
-        None,
-        None,
-        &[("SCAN_FETCHER", "playwright")],
-    )
+struct LoginWallSource;
+
+impl app::services::job_scan::source::JobSource for LoginWallSource {
+    async fn fetch(
+        &self,
+        _url: &url::Url,
+    ) -> Result<app::services::job_scan::fetch::FetchedPage, app::services::job_scan::fetch::FetchError> {
+        Err(app::services::job_scan::fetch::FetchError::RenderedTooLittle(
+            "Sign in to continue".into(),
+        ))
+    }
+
+    async fn extract(
+        &self,
+        _text: &str,
+        _source_url: &str,
+    ) -> Result<app::services::job_scan::ai::PageExtraction, app::services::job_scan::ai::AiError> {
+        unreachable!("auth wall is skipped before extraction")
+    }
+
+    async fn score(
+        &self,
+        _cv: &Cv,
+        _job: &app::models::JobPayload,
+        _mode: &app::services::job_scan::ai::ScoreMode,
+    ) -> Result<app::services::job_scan::ai::ScoredJob, app::services::job_scan::ai::AiError> {
+        unreachable!("auth wall is skipped before scoring")
+    }
+
+    fn model_id(&self) -> &str {
+        "test/model"
+    }
 }
 
 #[cfg(unix)]
@@ -2241,44 +2259,39 @@ async fn remote_browser_url_rejects_query_and_token_in_props(app: Application) -
     Ok(())
 }
 
-#[laravel::test(app = server_bad_fetcher_app)]
+#[laravel::test(app = server_surface_app)]
 async fn job_finishing_with_no_listener_stays_successful_and_error_is_readable_after_reconnect(
     app: Application,
 ) -> laravel::Result<()> {
     let owner = server_owner().await?;
-    let source = create!(ScanSource {
+    let cv = Cv::query().first_or_fail().await?;
+    assert!(
+        app::models::LocalSession::active_audiences(owner.id).await?.is_empty(),
+        "no owner session is listening"
+    );
+    let run = create!(app::models::ScanRun {
         user_id: owner.id,
-        url: "https://example.com/listings",
-        enabled: true,
+        cv_id: cv.id,
+        input: laravel::db::Json(vec!["https://example.com/jobs/login-wall".into()]),
     })
     .await?;
     let broadcasts = laravel::broadcast::fake();
 
-    app.job(FetchScanSource {
-        scan_source_id: source.id,
-        force_favicon: false,
-        scheduled: false,
-        ai_revision: None,
-        claim_token: None,
-    })
-    .await
-    .assert_succeeded();
+    let run = app::services::job_scan::runs::execute_scan_run(run, &LoginWallSource, &cv).await?;
 
+    assert_eq!(run.status, app::models::ScanRunStatus::Completed);
+    assert_eq!(run.skipped, 1);
+    let expected = app::services::human_help::manual_sign_in_message();
+    assert_eq!(run.error.as_deref(), Some(expected.as_str()));
     broadcasts.assert_nothing_broadcasted();
-    let source = ScanSource::find_or_fail(source.id).await?;
-    let error = source.last_error.clone().expect("source job error evidence");
-    assert!(error.contains("SCAN_FETCHER"), "unexpected error: {error}");
-    assert!(!error.contains("browser.example.com"));
 
-    let response = server_ingress(app.get("/admin/scheduled-scans"))
-        .acting_as(&owner)
-        .await;
+    let response = server_ingress(app.get("/admin")).acting_as(&owner).await;
     let ok = response.assert_ok();
     let page = ok.assert_inertia();
-    page.component("admin/ScheduledScans");
-    let sources = page.page().props["sources"].as_array().expect("sources prop");
-    assert_eq!(sources.len(), 1);
-    assert_eq!(sources[0]["last_error"].as_str(), Some(error.as_str()));
+    page.component("admin/Dashboard");
+    let runs = page.page().props["scan_runs"].as_array().expect("scan_runs prop");
+    assert_eq!(runs[0]["status"], "completed");
+    assert_eq!(runs[0]["error"].as_str(), Some(expected.as_str()));
     Ok(())
 }
 

@@ -227,6 +227,16 @@ impl BrowserSettings {
     }
 
     pub fn from_config(config: &ScanConfig, base_path: &Path) -> Result<Self, String> {
+        Self::from_config_with(config, base_path, true)
+    }
+
+    /// Builds settings for read-only browser checks without creating or
+    /// changing the profile directory.
+    pub fn existing_from_config(config: &ScanConfig, base_path: &Path) -> Result<Self, String> {
+        Self::from_config_with(config, base_path, false)
+    }
+
+    fn from_config_with(config: &ScanConfig, base_path: &Path, prepare_profile: bool) -> Result<Self, String> {
         let server = crate::config::services::server_mode();
         let profile_dir = resolve_path(base_path, &config.profile_dir);
         let executable = config.executable.as_deref().map(|path| resolve_path(base_path, path));
@@ -234,7 +244,9 @@ impl BrowserSettings {
         let settle = Duration::from_millis(config.settle_ms);
 
         if server {
-            Self::prepare_profile_dir(&profile_dir)?;
+            if prepare_profile {
+                Self::prepare_profile_dir(&profile_dir)?;
+            }
             return Ok(Self::for_server(
                 profile_dir,
                 executable,
@@ -245,7 +257,7 @@ impl BrowserSettings {
         }
 
         let window = BrowserWindow::parse(&config.window)?;
-        if config.ws_url.is_none() {
+        if prepare_profile && config.ws_url.is_none() {
             Self::prepare_profile_dir(&profile_dir)?;
         }
 
@@ -838,6 +850,55 @@ impl BrowserHandle {
         });
 
         Ok(Self { browser })
+    }
+
+    /// Reuses an already-running browser without launching Chrome or touching
+    /// a page. Returns `None` when no verified browser is available.
+    pub async fn open_existing(settings: &BrowserSettings) -> Result<Option<Self>, String> {
+        {
+            let mut host_guard = host().lock().await;
+            let key = host_key(settings);
+            if let Some(existing) = host_guard.as_ref().filter(|existing| existing.key == key) {
+                let browser = existing.browser.lock().await;
+                if browser.pages().await.is_ok() {
+                    return Ok(Some(Self {
+                        browser: existing.browser.clone(),
+                    }));
+                }
+            }
+            if let Some(stale) = host_guard.take() {
+                stale.handler.abort();
+            }
+        }
+
+        let endpoint = if let Some(ws_url) = &settings.ws_url {
+            if !ws_url.starts_with("ws://") && !ws_url.starts_with("wss://") {
+                return Ok(None);
+            }
+            ws_url.clone()
+        } else {
+            let Some(identity) = owned_browser(settings).await? else {
+                return Ok(None);
+            };
+            ws_endpoint(identity.port, &identity.browser_id)
+        };
+
+        let (browser, handler) = match tokio::time::timeout(settings.timeout, connect(settings, endpoint)).await {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(_)) | Err(_) => return Ok(None),
+        };
+        let handler = tokio::spawn(async move {
+            let mut handler = handler;
+            while handler.next().await.is_some() {}
+        });
+        let browser = Arc::new(Mutex::new(browser));
+        *host().lock().await = Some(Host {
+            browser: browser.clone(),
+            handler,
+            key: host_key(settings),
+        });
+
+        Ok(Some(Self { browser }))
     }
 
     pub async fn new_page(&self, url: &str) -> Result<Page, String> {

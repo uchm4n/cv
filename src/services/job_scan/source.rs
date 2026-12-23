@@ -92,6 +92,7 @@ fn knowledge_capture_keeps_stabilized_browser_text() {
             text: text.into(),
             raw: raw.into(),
             content_type: "text/html".into(),
+            used_browser: false,
         };
         preserve_structure(&mut page);
         assert_eq!(page.text, text);
@@ -106,6 +107,7 @@ fn knowledge_capture_keeps_stabilized_line_boundaries() {
         text: text.into(),
         raw: "<main>Required Rust Preferred Go</main>".into(),
         content_type: "text/html".into(),
+        used_browser: false,
     };
     preserve_structure(&mut page);
     assert_eq!(page.text, text);

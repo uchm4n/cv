@@ -50,6 +50,37 @@ where
     crate::models::LocalSession::active_audiences_with_hook(user_id, between_reads).await
 }
 
+#[cfg(debug_assertions)]
+static APPLY_TABS_OVERRIDE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<i64, Vec<crate::services::application::tabs::TabInfo>>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(debug_assertions)]
+fn apply_tabs_overrides()
+-> &'static std::sync::Mutex<std::collections::HashMap<i64, Vec<crate::services::application::tabs::TabInfo>>> {
+    APPLY_TABS_OVERRIDE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Test-only verified tabs for one Apply run (debug builds only).
+#[cfg(debug_assertions)]
+pub fn set_apply_tabs_override(run_id: i64, tabs: Vec<crate::services::application::tabs::TabInfo>) {
+    if let Ok(mut overrides) = apply_tabs_overrides().lock() {
+        overrides.insert(run_id, tabs);
+    }
+}
+
+#[cfg(debug_assertions)]
+pub fn clear_apply_tabs_override(run_id: i64) {
+    if let Ok(mut overrides) = apply_tabs_overrides().lock() {
+        overrides.remove(&run_id);
+    }
+}
+
+#[cfg(debug_assertions)]
+pub fn apply_tabs_override(run_id: i64) -> Option<Vec<crate::services::application::tabs::TabInfo>> {
+    apply_tabs_overrides().lock().ok()?.get(&run_id).cloned()
+}
+
 pub fn postgres_url() -> Option<url::Url> {
     let value = std::env::var("CV_TEST_POSTGRES_URL").ok()?;
     let url = url::Url::parse(&value).expect("Invalid CV_TEST_POSTGRES_URL");
