@@ -122,6 +122,247 @@ fn unmarked_schedule_run_does_not_launch() {
     );
 }
 
+#[cfg(not(windows))]
+fn launcher_status(args: &[&str], home: &Path, envs: &[(&str, &str)]) -> (std::process::ExitStatus, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cv-rust"));
+    command
+        .args(args)
+        .current_dir(home)
+        .env_clear()
+        .env("CV_SUPPRESS_BROWSER_OPEN", "1")
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("xdg-config"))
+        .env("XDG_DATA_HOME", home.join("xdg-data"))
+        .env("XDG_CACHE_HOME", home.join("xdg-cache"))
+        .env("XDG_STATE_HOME", home.join("xdg-state"))
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("TMPDIR", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().expect("spawn launcher invocation");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("launcher invocation {args:?} did not exit");
+            }
+        }
+    };
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut stderr);
+    }
+    (status, stderr)
+}
+
+#[cfg(not(windows))]
+#[test]
+fn invalid_launcher_invocations_use_generic_usage() {
+    let cases: &[&[&str]] = &[
+        &["--set-password"],
+        &["--set-password", "--server"],
+        &["--server", "--server"],
+        &["--server", "--set-password", "--set-password"],
+        &["--server", "--set-password", "--server"],
+        &["--login-startup", "--login-startup"],
+        &["--server", "--login-startup"],
+        &["--login-startup", "--server"],
+        &["serve"],
+        &["schedule:run"],
+        &["--login-startup", "serve"],
+        &["--server", "serve"],
+        &["--server", "--unknown"],
+    ];
+    for args in cases {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let (status, stderr) = launcher_status(args, &home, &[("CV_SERVER_URL", "https://cv.example.com")]);
+        assert_eq!(
+            status.code(),
+            Some(2),
+            "invalid invocation {args:?} must be a usage error: {stderr}"
+        );
+        assert_eq!(
+            stderr.trim(),
+            app::standalone::server::usage(),
+            "invalid invocation {args:?} prints generic usage only"
+        );
+        assert_eq!(
+            std::fs::read_dir(&home).expect("home").count(),
+            0,
+            "invalid invocation {args:?} touches no account state"
+        );
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn server_invocations_fail_closed_without_launching() {
+    let valid_env = [
+        ("CV_SERVER_URL", "https://cv.example.com"),
+        ("CV_REMOTE_BROWSER_URL", "https://browser.example.com"),
+        ("CV_SERVER_CREDENTIALS", "file"),
+    ];
+    #[cfg(target_os = "linux")]
+    {
+        for args in [&["--server"][..], &["--server", "--set-password"][..]] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).expect("home");
+            let (status, stderr) = launcher_status(args, &home, &valid_env);
+            assert_eq!(status.code(), Some(1), "{args:?} must fail closed: {stderr}");
+            assert!(!stderr.contains("cv.example.com"), "no operator input echoed: {stderr}");
+            assert!(
+                !stderr.contains("browser.example.com"),
+                "no operator input echoed: {stderr}"
+            );
+            assert_eq!(
+                std::fs::read_dir(&home).expect("home").count(),
+                0,
+                "{args:?} must not start the tray or create account state"
+            );
+        }
+        // Password enrollment never requires DNS configuration.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let (status, stderr) = launcher_status(&["--server", "--set-password"], &home, &[]);
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "set-password must fail closed without config: {stderr}"
+        );
+        assert_eq!(std::fs::read_dir(&home).expect("home").count(), 0);
+        // Serving requires valid explicit configuration.
+        let invalid = [
+            (&[][..], "missing"),
+            (&[("CV_SERVER_URL", "http://cv.example.com")][..], "http"),
+            (
+                &[
+                    ("CV_SERVER_URL", "https://cv.example.com"),
+                    ("CV_REMOTE_BROWSER_URL", "https://CV.example.com/"),
+                ][..],
+                "same-host",
+            ),
+            (
+                &[
+                    ("CV_SERVER_URL", "https://cv.example.com"),
+                    ("CV_SERVER_CREDENTIALS", "keyring"),
+                ][..],
+                "bad-backend",
+            ),
+        ];
+        for (envs, label) in invalid {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).expect("home");
+            let (status, stderr) = launcher_status(&["--server"], &home, envs);
+            assert_eq!(
+                status.code(),
+                Some(2),
+                "{label} server config must be a config error: {stderr}"
+            );
+            assert!(
+                stderr.contains("server configuration"),
+                "{label} reports generic configuration error: {stderr}"
+            );
+            assert!(
+                !stderr.contains("cv.example.com"),
+                "{label} echoes no operator input: {stderr}"
+            );
+            assert_eq!(
+                std::fs::read_dir(&home).expect("home").count(),
+                0,
+                "{label} touches no account state"
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        for args in [&["--server"][..], &["--server", "--set-password"][..]] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).expect("home");
+            let (status, stderr) = launcher_status(args, &home, &valid_env);
+            assert_eq!(status.code(), Some(2), "{args:?} is unsupported off Linux: {stderr}");
+            assert_eq!(stderr.trim(), app::standalone::server::usage());
+            assert_eq!(
+                std::fs::read_dir(&home).expect("home").count(),
+                0,
+                "{args:?} creates no account state"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_ignores_server_environment() {
+    let _guard = serial_guard();
+    let fixture = fixture();
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_cv-rust"))
+            .current_dir(&fixture.home)
+            .env_clear()
+            .env("CV_TEST_SUPERVISOR", &fixture.home)
+            .env("CV_SUPPRESS_BROWSER_OPEN", "1")
+            .env("CV_SERVER_URL", "http://invalid.example")
+            .env("CV_REMOTE_BROWSER_URL", "not a url")
+            .env("CV_SERVER_CREDENTIALS", "invalid")
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &fixture.home)
+            .env("XDG_CONFIG_HOME", fixture.home.join("xdg-config"))
+            .env("XDG_DATA_HOME", fixture.home.join("xdg-data"))
+            .env("XDG_CACHE_HOME", fixture.home.join("xdg-cache"))
+            .env("XDG_STATE_HOME", fixture.home.join("xdg-state"))
+            .env("LOCALAPPDATA", fixture.home.join("AppData/Local"))
+            .env("TMPDIR", &fixture.home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn desktop launcher"),
+    );
+    let (http, _reverb) = wait_serving(&fixture);
+    assert_eq!(
+        http, fixture.ports.http,
+        "desktop serves normally with hostile server env"
+    );
+    Control::new(fixture.roots.config.clone())
+        .send(Action::Quit)
+        .expect("queue Quit");
+    let deadline = Instant::now() + DEADLINE;
+    let status = loop {
+        match child.0.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.0.kill();
+                let _ = child.0.wait();
+                panic!(
+                    "desktop launcher did not exit after Quit; log:\n{}",
+                    supervisor_log(&fixture)
+                );
+            }
+        }
+    };
+    assert!(
+        status.success(),
+        "desktop exits cleanly; log:\n{}",
+        supervisor_log(&fixture)
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_supervisor_runs_as_tray_only_uielement() {

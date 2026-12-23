@@ -9,6 +9,7 @@ pub mod knowledge;
 pub mod paths;
 pub mod ports;
 pub mod restore;
+pub mod server;
 pub mod settings;
 pub mod startup;
 pub mod storage;
@@ -28,6 +29,7 @@ pub use handoff::Destination;
 pub use paths::{Paths, Roots};
 pub use ports::Ports;
 pub use restore::{PendingPreview, RestorePreview};
+pub use server::{Backend, Launch, ServerConfig, parse, usage};
 pub use settings::{
     AiPreferences, BrowserMode, BrowserWindowPref, InstallationMarker, InstallationSecrets, InstallationState,
     PathOverrides, Settings, SettingsChange,
@@ -87,6 +89,10 @@ pub enum StandaloneError {
     ArchiveTooLarge,
     #[error("workspace restore failed")]
     RestoreFailed,
+    #[error("standalone launch arguments are invalid")]
+    InvalidLaunch,
+    #[error("standalone server configuration is invalid")]
+    InvalidServerConfig,
 }
 
 impl From<std::io::Error> for StandaloneError {
@@ -154,6 +160,13 @@ impl From<StandaloneError> for std::io::Error {
                 "workspace archive exceeds size limits",
             ),
             StandaloneError::RestoreFailed => std::io::Error::other("workspace restore failed"),
+            StandaloneError::InvalidLaunch => {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid standalone launch arguments")
+            }
+            StandaloneError::InvalidServerConfig => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid standalone server configuration",
+            ),
         }
     }
 }

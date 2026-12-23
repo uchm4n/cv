@@ -18,6 +18,7 @@ use super::database;
 use super::handoff::Destination;
 use super::paths::Paths;
 use super::ports::Ports;
+use super::server::{self, Launch, ServerConfig};
 use super::settings::{self, InstallationSecrets};
 use super::{Control, Roots, Settings, startup, storage, tray};
 use crate::services::browser::{BrowserHandle, BrowserSettings, BrowserWindow};
@@ -255,6 +256,9 @@ pub(crate) struct SupervisorOpts {
     skip_database_initialize: bool,
     generation_attempts: usize,
     old_children_timeout: Duration,
+    // Read by server-mode boot plumbing added in the next plan task.
+    #[allow(dead_code)]
+    server: Option<ServerConfig>,
     #[cfg(test)]
     executable: Option<PathBuf>,
 }
@@ -279,6 +283,7 @@ impl Default for SupervisorOpts {
             skip_database_initialize: false,
             generation_attempts: MAX_GENERATION_ATTEMPTS,
             old_children_timeout: Duration::from_secs(10),
+            server: None,
             #[cfg(test)]
             executable: None,
         }
@@ -3977,21 +3982,54 @@ fn supervise(
 /// thread, then supervise it on a background thread while the native
 /// tray owns the main thread. A second launch never boots anything:
 /// it queues Open for the owner and exits.
+fn server_config_from_env() -> Result<ServerConfig, StandaloneError> {
+    let public = std::env::var_os("CV_SERVER_URL").ok_or(StandaloneError::InvalidServerConfig)?;
+    let public = public.to_str().ok_or(StandaloneError::InvalidServerConfig)?;
+    let browser = match std::env::var_os("CV_REMOTE_BROWSER_URL") {
+        Some(value) => Some(value.to_str().ok_or(StandaloneError::InvalidServerConfig)?.to_owned()),
+        None => None,
+    };
+    let credentials = match std::env::var_os("CV_SERVER_CREDENTIALS") {
+        Some(value) => Some(value.to_str().ok_or(StandaloneError::InvalidServerConfig)?.to_owned()),
+        None => None,
+    };
+    ServerConfig::parse(public, browser.as_deref(), credentials.as_deref())
+}
+
 pub fn run() -> ExitCode {
     // Root-cause gate: an unmarked internal/framework invocation
     // (schedule:run, migrate, serve, queue:work, …) must be rejected
-    // before touching any account directory — never reinterpreted as a
-    // launcher boot against ambient roots. The only accepted external
-    // switch is `--login-startup`, suppressing automatic browser
-    // launch on a quiet login start.
-    let mut login_startup = false;
-    for arg in std::env::args_os().skip(1) {
-        if arg != "--login-startup" {
-            eprintln!("standalone launcher accepts only --login-startup");
+    // with generic usage before touching any account directory — never
+    // reinterpreted as a launcher boot against ambient roots. Marked
+    // child/updater dispatch in main.rs runs before this parser.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let launch = match server::parse(&args) {
+        Ok(launch) => launch,
+        Err(_) => {
+            eprintln!("{}", server::usage());
+            return ExitCode::from(2);
+        }
+    };
+    let login_startup = match launch {
+        Launch::Desktop { login_startup } => login_startup,
+        Launch::Server => {
+            if let Err(error) = server_config_from_env() {
+                eprintln!("{error}");
+                return ExitCode::from(2);
+            }
+            // Task 4 owns the foreground server loop; until then a
+            // recognized server invocation stays closed and never
+            // starts the tray.
+            eprintln!("standalone server mode is unavailable");
             return ExitCode::from(1);
         }
-        login_startup = true;
-    }
+        Launch::SetPassword => {
+            // Task 2 owns offline enrollment; stay closed without
+            // starting the tray or requiring DNS configuration.
+            eprintln!("standalone server password setup is unavailable");
+            return ExitCode::from(1);
+        }
+    };
     let roots = match Roots::discover() {
         Ok(roots) => roots,
         Err(_) => return ExitCode::from(1),
@@ -5136,6 +5174,7 @@ mod tests {
             skip_database_initialize: true,
             generation_attempts: 3,
             old_children_timeout: Duration::from_millis(300),
+            server: None,
             executable: None,
         }
     }
