@@ -14,6 +14,7 @@ use crate::models::KnowledgeExtraction;
 use crate::models::{
     JobPayload, PICKED_MAPPING_VERSION, PageType, Pipeline, PipelineStatus, ScanSource, SourceKind, SourceMapping,
 };
+use crate::services::human_help;
 use crate::services::job_scan::ai::truncate_chars;
 use crate::services::job_scan::browser::{BrowserFetcher, BrowserSettings, auth_wall_reason};
 use crate::services::job_scan::fetch::{FetchError, fetch_raw_page, html_to_text, preserves_text, structured_text};
@@ -175,7 +176,7 @@ pub async fn execute_fetch_source<S: SourceFetcher>(
     let fetched = match fetcher.fetch_source(&url, state.needs_browser).await {
         Ok(fetched) => fetched,
         Err(error) => {
-            state.last_error = Some(fetch_error_message(&error));
+            state.last_error = Some(human_help::fetch_error_message(&error));
             state.last_fetched_at = Some(now());
             persist(&mut source, &state).await?;
             return Ok(no_op());
@@ -186,6 +187,14 @@ pub async fn execute_fetch_source<S: SourceFetcher>(
     state.kind = Some(kind);
     if fetched.used_browser {
         state.needs_browser = true;
+        if kind == SourceKind::Html
+            && let Some(reason) = auth_wall_reason(&html_to_text(&fetched.body))
+        {
+            state.last_error = Some(reason);
+            state.last_fetched_at = Some(now());
+            persist(&mut source, &state).await?;
+            return Ok(no_op());
+        }
     }
     let hash = body_hash(&fetched.body);
 
@@ -460,13 +469,6 @@ async fn refresh_duplicate(
         Ok(())
     })
     .await
-}
-
-fn fetch_error_message(error: &FetchError) -> String {
-    match error {
-        FetchError::RenderedTooLittle(text) => auth_wall_reason(text).unwrap_or_else(|| error.to_string()),
-        _ => error.to_string(),
-    }
 }
 
 fn favicon_due(state: &SourceState, force: bool) -> bool {

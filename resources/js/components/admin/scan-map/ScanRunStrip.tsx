@@ -1,11 +1,14 @@
 import { useConnectionStatus } from '@laravel/echo-react';
 
+import { ManualBrowserHelp, hasManualAuthMarker } from '@/components/admin/RemoteBrowserLink';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 import type { ScanRunCard } from '@/types';
 
 interface ScanRunStripProps {
     runs: ScanRunCard[];
+    serverMode?: boolean;
+    remoteBrowserUrl?: string | null;
 }
 
 const statusLabel: Record<string, string> = {
@@ -28,7 +31,7 @@ function statusClass(status: string): string {
     }
 }
 
-export default function ScanRunStrip({ runs }: ScanRunStripProps) {
+export default function ScanRunStrip({ runs, serverMode = false, remoteBrowserUrl = null }: ScanRunStripProps) {
     const connection = useConnectionStatus();
     const active = runs.filter((run) => run.status === 'queued' || run.status === 'running');
     const visible = active.length > 0 ? active : runs.slice(0, 1);
@@ -69,6 +72,15 @@ export default function ScanRunStrip({ runs }: ScanRunStripProps) {
                     </span>
                     {run.error && (
                         <p className="w-full rounded bg-destructive/10 px-2 py-1 text-destructive">{run.error}</p>
+                    )}
+                    {serverMode && run.error && hasManualAuthMarker(run.error) && (
+                        <ManualBrowserHelp
+                            situation="sign_in"
+                            serverMode={serverMode}
+                            remoteBrowserUrl={remoteBrowserUrl}
+                            siteUrl={run.input.length === 1 ? run.input[0] : null}
+                            className="w-full"
+                        />
                     )}
                 </div>
             ))}

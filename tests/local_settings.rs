@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use app::config::services::{AiProvider, RuntimePaths};
-use app::models::{ApplyRun, ApplyRunStatus, Confidence, Cv, CvType, Decision, Pipeline, PipelineStatus, Scan, User};
+use app::jobs::FetchScanSource;
+use app::models::{
+    ApplyRun, ApplyRunStatus, Confidence, Cv, CvType, Decision, Pipeline, PipelineStatus, Scan, ScanSource, User,
+};
 use app::standalone::Backend;
 use app::standalone::credentials::{CredentialOps, CredentialStore, FakeBackend};
 use app::standalone::settings::{InstallationSecrets, Settings};
@@ -224,6 +227,17 @@ fn server_app_env_with(
     profile_dir: Option<&Path>,
     browser_debug_port: Option<&str>,
 ) -> Application {
+    server_app_env_extra(dir, remote_browser, display, profile_dir, browser_debug_port, &[])
+}
+
+fn server_app_env_extra(
+    dir: PathBuf,
+    remote_browser: Option<&str>,
+    display: Option<&str>,
+    profile_dir: Option<&Path>,
+    browser_debug_port: Option<&str>,
+    extra_env: &[(&str, &str)],
+) -> Application {
     app::standalone::settings::ensure_installation(&dir).expect("installation marker fixture");
     let generation = dir.join("generations").join(SERVER_GENERATION);
     std::fs::create_dir_all(&generation).expect("server generation dir");
@@ -260,6 +274,9 @@ fn server_app_env_with(
     if let Some(browser_debug_port) = browser_debug_port {
         builder = builder.with_env("BROWSER_DEBUG_PORT", browser_debug_port);
     }
+    for &(key, value) in extra_env {
+        builder = builder.with_env(key, value);
+    }
     builder.create()
 }
 
@@ -286,6 +303,30 @@ fn server_invalid_remote_app() -> Application {
     let dir = server_config_dir();
     Settings::default().write(&dir, 0).expect("initial settings");
     server_app_env(dir, Some("http://browser.example.com"), None, None)
+}
+
+fn server_query_remote_app() -> Application {
+    let dir = server_config_dir();
+    Settings::default().write(&dir, 0).expect("initial settings");
+    server_app_env(
+        dir,
+        Some("https://browser.example.com/?token=secret-viewer-token"),
+        None,
+        None,
+    )
+}
+
+fn server_bad_fetcher_app() -> Application {
+    let dir = server_config_dir();
+    Settings::default().write(&dir, 0).expect("initial settings");
+    server_app_env_extra(
+        dir,
+        Some("https://browser.example.com"),
+        Some(":1"),
+        None,
+        None,
+        &[("SCAN_FETCHER", "playwright")],
+    )
 }
 
 #[cfg(unix)]
@@ -2159,6 +2200,85 @@ async fn server_remote_browser_url_requires_validated_launch_config(app: Applica
         .equals("remoteBrowserUrl", json!(null))
         .equals("serverOriginUrl", SERVER_ORIGIN);
     assert!(!page.text().contains("browser.example.com"));
+    Ok(())
+}
+
+#[laravel::test(app = server_surface_app)]
+async fn remote_browser_link_appears_only_with_configured_https_origin(app: Application) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    for path in ["/admin", "/admin/scheduled-scans"] {
+        let page = server_ingress(app.get(path)).acting_as(&owner).await;
+        page.assert_ok()
+            .assert_inertia()
+            .equals("serverMode", true)
+            .equals("remoteBrowserUrl", "https://browser.example.com");
+        let text = page.text();
+        assert!(!text.contains("token"), "{path} shared a query token: {text}");
+    }
+    Ok(())
+}
+
+#[laravel::test(app = server_query_remote_app)]
+async fn remote_browser_url_rejects_query_and_token_in_props(app: Application) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let page = server_ingress(app.get("/admin/scheduled-scans"))
+        .acting_as(&owner)
+        .await;
+    page.assert_ok()
+        .assert_inertia()
+        .component("admin/ScheduledScans")
+        .equals("serverMode", true)
+        .equals("remoteBrowserUrl", json!(null));
+    let text = page.text();
+    assert!(
+        !text.contains("browser.example.com"),
+        "invalid remote URL leaked: {text}"
+    );
+    assert!(
+        !text.contains("secret-viewer-token"),
+        "remote query token leaked: {text}"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = server_bad_fetcher_app)]
+async fn job_finishing_with_no_listener_stays_successful_and_error_is_readable_after_reconnect(
+    app: Application,
+) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let source = create!(ScanSource {
+        user_id: owner.id,
+        url: "https://example.com/listings",
+        enabled: true,
+    })
+    .await?;
+    let broadcasts = laravel::broadcast::fake();
+
+    app.job(FetchScanSource {
+        scan_source_id: source.id,
+        force_favicon: false,
+        scheduled: false,
+        ai_revision: None,
+        claim_token: None,
+    })
+    .await
+    .assert_succeeded();
+
+    broadcasts.assert_nothing_broadcasted();
+    let source = ScanSource::find_or_fail(source.id).await?;
+    let error = source.last_error.clone().expect("source job error evidence");
+    assert!(error.contains("SCAN_FETCHER"), "unexpected error: {error}");
+    assert!(!error.contains("browser.example.com"));
+
+    let response = server_ingress(app.get("/admin/scheduled-scans"))
+        .acting_as(&owner)
+        .await;
+    let ok = response.assert_ok();
+    let page = ok.assert_inertia();
+    page.component("admin/ScheduledScans");
+    let sources = page.page().props["sources"].as_array().expect("sources prop");
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["last_error"].as_str(), Some(error.as_str()));
     Ok(())
 }
 

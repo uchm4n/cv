@@ -36,8 +36,8 @@ The applicant block lists every contact value this run has. Leave missing contac
 ## Flow
 
 - `Submit CV` or `Подати заявку` on a posting may open the application form; use `open_application` for it. Inside the application, never click a control that submits the application, whatever the intent. A Respond control that submits the application is final; if it only advances, use `advance_step`. Ukrainian and Russian apply words such as `Відгукнутися` and `Подати заявку` are final there; an English `Apply` control that only advances the form may be clicked with `advance_step`.
-- If a login or password page appears, call `done(needs_human, ...)` with "Log in in Chrome, then click Resume".
-- If a CAPTCHA appears, call `done(needs_human, ...)` with "Solve the CAPTCHA in Chrome, then click Resume."
+- If a login or password page appears, call `done(needs_human, ...)` with "Sign in manually, then click Resume".
+- If a CAPTCHA appears, call `done(needs_human, ...)` with "Solve the CAPTCHA manually, then click Resume."
 - On a resumed phase, take a snapshot first. The previous blocker may already be gone. Continue the same application; never start over. Name a blocker only when the latest snapshot still shows it.
 
 1. Snapshot the posting. Find its Apply entry and click it with `open_application`. Follow redirects and new tabs.

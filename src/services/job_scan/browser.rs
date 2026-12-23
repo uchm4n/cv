@@ -38,7 +38,7 @@ pub fn auth_wall_reason(text: &str) -> Option<String> {
     MARKERS
         .iter()
         .any(|marker| text.contains(marker))
-        .then(|| "authentication required; run `laravel scan:login <url>` and retry".into())
+        .then(crate::services::human_help::manual_sign_in_message)
 }
 
 pub struct BrowserFetcher {

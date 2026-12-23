@@ -17,7 +17,7 @@ interface ScheduledScansProps {
 }
 
 export default function ScheduledScans({ sources, onboarding_step, ai_configured }: ScheduledScansProps) {
-    const { auth, local_standalone } = usePage<SharedData>().props;
+    const { auth, local_standalone, serverMode, remoteBrowserUrl } = usePage<SharedData>().props;
     const user = auth.user;
     const [addOpen, setAddOpen] = useState(false);
     const pending = setupIncomplete(onboarding_step);
@@ -86,6 +86,8 @@ export default function ScheduledScans({ sources, onboarding_step, ai_configured
                             key={source.id}
                             source={source}
                             userId={user?.id ?? 0}
+                            serverMode={serverMode}
+                            remoteBrowserUrl={remoteBrowserUrl}
                             evaluationsBlocked={evaluationsBlocked}
                             evaluationsBlockedLabel={blockedLabel}
                             onChanged={() => router.reload({ only: ['sources'] })}

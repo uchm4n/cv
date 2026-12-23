@@ -3,6 +3,7 @@ import { Link, router, usePage } from '@inertiajs/react';
 import { Check, Download, ExternalLink, FileText, Loader2, Mail, RotateCcw, Send, Sparkles } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 
+import { ManualBrowserHelp, hasManualAuthMarker } from '@/components/admin/RemoteBrowserLink';
 import MetadataValues from '@/components/admin/scheduled-scans/MetadataValues';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -12,8 +13,11 @@ import { cn, xsrfToken, truncateText } from '@/lib/utils';
 import { Highlighted, MARK_CLASS, tagPattern } from '@/components/admin/scheduled-scans/columns';
 import type { ApplyRunCard, ApplyRunFrame, PipelineDetail, SharedData } from '@/types';
 
+import ApplyRunSection from './ApplyRunSection';
 import { canTailor } from './helpers';
 import { shouldRefreshOnReconnect } from './scan-run-helpers';
+
+export { ApplyRunSection };
 
 interface PipelineDetailSheetProps {
     pipelineId: number | null;
@@ -23,6 +27,8 @@ interface PipelineDetailSheetProps {
     applyBlocked?: boolean;
     applyBlockedLabel?: string;
     allowRescan?: boolean;
+    serverMode?: boolean;
+    remoteBrowserUrl?: string | null;
     onEvaluate?: (pipelineId: number) => void | Promise<void>;
     evaluating?: boolean;
     onOpenChange: (open: boolean) => void;
@@ -34,30 +40,6 @@ const decisionLabel: Record<string, string> = {
     research_first: 'Research first',
     skip: 'Skip',
 };
-
-const applyRunStatusLabel: Record<string, string> = {
-    queued: 'Queued',
-    running: 'Working',
-    needs_human: 'Needs you',
-    ready: 'Ready',
-    failed: 'Failed',
-    cancelled: 'Cancelled',
-};
-
-function applyRunStatusClass(status: string): string {
-    switch (status) {
-        case 'running':
-            return 'border-sky-300/60 bg-sky-50 text-sky-950 dark:border-sky-700/50 dark:bg-sky-950/30 dark:text-sky-100';
-        case 'needs_human':
-            return 'border-amber-300/60 bg-amber-50 text-amber-950 dark:border-amber-700/50 dark:bg-amber-950/30 dark:text-amber-100';
-        case 'ready':
-            return 'border-emerald-300/60 bg-emerald-50 text-emerald-950 dark:border-emerald-700/50 dark:bg-emerald-950/30 dark:text-emerald-100';
-        case 'failed':
-            return 'border-destructive/30 bg-destructive/10 text-destructive';
-        default:
-            return 'border-border bg-muted/60 text-muted-foreground';
-    }
-}
 
 function timestamp(value: string | null): string {
     return value ? new Date(value).toLocaleString() : '—';
@@ -95,6 +77,8 @@ export default function PipelineDetailSheet({
     applyBlocked = false,
     applyBlockedLabel,
     allowRescan = true,
+    serverMode: serverModeOverride,
+    remoteBrowserUrl: remoteBrowserUrlOverride,
     onEvaluate,
     evaluating = false,
     onOpenChange,
@@ -112,7 +96,11 @@ export default function PipelineDetailSheet({
     const descriptionRef = useRef<HTMLDivElement>(null);
     const connection = useConnectionStatus();
     const previousConnection = useRef(connection);
-    const { serverMode, realtime_audience } = usePage<SharedData>().props;
+    const pageProps = usePage<SharedData>().props;
+    const serverMode = serverModeOverride ?? pageProps.serverMode;
+    const remoteBrowserUrl =
+        remoteBrowserUrlOverride !== undefined ? remoteBrowserUrlOverride : pageProps.remoteBrowserUrl;
+    const realtime_audience = pageProps.realtime_audience;
     const active = run !== null && ['queued', 'running', 'needs_human'].includes(run.status);
 
     useEffect(() => {
@@ -529,9 +517,19 @@ export default function PipelineDetailSheet({
                                     <p className="text-sm leading-relaxed text-foreground/85">{scan.summary}</p>
                                 )}
                                 {detail.error && (
-                                    <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">
-                                        {detail.error}
-                                    </p>
+                                    <>
+                                        <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">
+                                            {detail.error}
+                                        </p>
+                                        {serverMode && hasManualAuthMarker(detail.error) && (
+                                            <ManualBrowserHelp
+                                                situation="sign_in"
+                                                serverMode={serverMode}
+                                                remoteBrowserUrl={remoteBrowserUrl}
+                                                siteUrl={detail.url}
+                                            />
+                                        )}
+                                    </>
                                 )}
                                 {documentConflict && (
                                     <p
@@ -797,96 +795,15 @@ export default function PipelineDetailSheet({
                             </section>
 
                             {run && (
-                                <section role="status" aria-live="polite" className={cn(sectionClass, 'space-y-3')}>
-                                    <div className="flex flex-wrap items-center gap-2">
-                                        <span
-                                            className={cn(
-                                                'inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold',
-                                                applyRunStatusClass(run.status),
-                                            )}
-                                        >
-                                            {applyRunStatusLabel[run.status] ?? run.status}
-                                        </span>
-                                        {active && (
-                                            <Badge variant="secondary">
-                                                {connection === 'connected' ? 'Live' : 'Reconnecting…'}
-                                            </Badge>
-                                        )}
-                                    </div>
-
-                                    {run.status === 'failed' && (run.message || run.error) && (
-                                        <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">
-                                            {run.error ?? run.message}
-                                        </p>
-                                    )}
-
-                                    {run.status === 'cancelled' && run.message && (
-                                        <p className="rounded-md border border-border bg-muted/60 px-3 py-2 text-sm text-muted-foreground">
-                                            {run.message}
-                                        </p>
-                                    )}
-
-                                    {run.status === 'ready' && (
-                                        <section className="rounded-md border border-emerald-300/60 bg-emerald-50 px-3 py-2 text-sm text-emerald-950 dark:border-emerald-700/50 dark:bg-emerald-950/30 dark:text-emerald-100">
-                                            <h3 className="mb-1 font-semibold">
-                                                Form filled — review and press submit in Chrome.
-                                            </h3>
-                                            {run.message && <p>{run.message}</p>}
-                                        </section>
-                                    )}
-
-                                    {run.status === 'needs_human' && (
-                                        <section className="rounded-md border border-amber-300/60 bg-amber-50 px-3 py-2 text-sm text-amber-950 dark:border-amber-700/50 dark:bg-amber-950/30 dark:text-amber-100">
-                                            <h3 className="mb-1 font-semibold">Needs you:</h3>
-                                            {run.message && <p>{run.message}</p>}
-                                        </section>
-                                    )}
-
-                                    {run.current_url && (
-                                        <p className="text-sm">
-                                            <a
-                                                href={run.current_url}
-                                                target="_blank"
-                                                rel="noreferrer"
-                                                className="text-foreground underline underline-offset-2 hover:text-primary"
-                                            >
-                                                {run.current_url}
-                                            </a>
-                                        </p>
-                                    )}
-
-                                    {run.steps.length > 0 && (
-                                        <section>
-                                            <h3 className="mb-1 text-sm font-semibold">Progress</h3>
-                                            <ol className="space-y-1">
-                                                {run.steps.slice(-6).map((step) => (
-                                                    <li
-                                                        key={`${step.at}-${step.step}`}
-                                                        className="flex items-baseline gap-2 text-sm text-muted-foreground"
-                                                    >
-                                                        <span className="shrink-0 text-xs tabular-nums">
-                                                            {new Date(step.at * 1000).toLocaleTimeString()}
-                                                        </span>
-                                                        <span>{step.step}</span>
-                                                    </li>
-                                                ))}
-                                            </ol>
-                                        </section>
-                                    )}
-
-                                    <div className="flex flex-wrap gap-2">
-                                        {run.status === 'needs_human' && (
-                                            <Button size="sm" variant="outline" onClick={() => void resume()}>
-                                                Resume
-                                            </Button>
-                                        )}
-                                        {active && (
-                                            <Button size="sm" variant="outline" onClick={() => void cancel()}>
-                                                Cancel
-                                            </Button>
-                                        )}
-                                    </div>
-                                </section>
+                                <ApplyRunSection
+                                    run={run}
+                                    connection={connection}
+                                    serverMode={serverMode}
+                                    remoteBrowserUrl={remoteBrowserUrl}
+                                    siteUrl={run.current_url ?? detail.url}
+                                    onResume={() => void resume()}
+                                    onCancel={() => void cancel()}
+                                />
                             )}
 
                             {scan && (

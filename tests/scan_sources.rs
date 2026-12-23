@@ -1158,12 +1158,34 @@ async fn fetch_failure_records_error_and_preserves_mapping_and_hash(_app: Applic
     assert_eq!(reloaded.mapping.as_ref().map(|m| m.0.clone()), Some(html_mapping()));
     assert_eq!(reloaded.body_hash.as_deref(), Some(previous_hash.as_str()));
     assert!(reloaded.last_fetched_at.is_some());
+    let error = reloaded.last_error.as_deref().unwrap_or("");
     assert!(
-        reloaded.last_error.as_deref().unwrap_or("").contains("scan:login"),
+        error.contains("authentication required"),
         "got: {:?}",
         reloaded.last_error
     );
+    assert!(error.contains("manually"), "got: {:?}", reloaded.last_error);
+    assert!(!error.contains("scan:login"), "got: {:?}", reloaded.last_error);
 
+    Ok(())
+}
+
+#[laravel::test]
+async fn http_fetch_status_errors_are_not_rewritten_as_sign_in_walls(_app: Application) -> laravel::Result<()> {
+    let source = insert_source(
+        "https://example.com/listings",
+        Some(SourceKind::Html),
+        Some(html_mapping()),
+        None,
+    )
+    .await?;
+    let fetcher = FakeSourceFetcher::new(vec![Err(FetchError::Status(403))]);
+
+    let outcome = execute_fetch_source(&source, &fetcher, false).await?;
+
+    assert_eq!(outcome.inserted, 0);
+    let reloaded = ScanSource::find_or_fail(source.id).await?;
+    assert_eq!(reloaded.last_error.as_deref(), Some("page returned HTTP 403"));
     Ok(())
 }
 

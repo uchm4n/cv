@@ -804,11 +804,11 @@ pub fn is_consent_label(label: &str) -> bool {
 
 pub fn blocked_reason(snapshot: &PageSnapshot) -> Option<String> {
     if snapshot.has_password {
-        return Some("The page asks for a login. Log in in Chrome, then click Resume.".into());
+        return Some("The page asks for a login. Sign in manually, then click Resume.".into());
     }
 
     if snapshot.has_captcha {
-        return Some("The page has a CAPTCHA. Solve it in Chrome, then click Resume.".into());
+        return Some("The page has a CAPTCHA. Solve it manually, then click Resume.".into());
     }
 
     None

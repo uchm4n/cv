@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { ManualBrowserHelp, hasManualAuthMarker } from '@/components/admin/RemoteBrowserLink';
 import AddSourceDialog from '@/components/admin/scheduled-scans/AddSourceDialog';
 import GroupSettingsDialog from '@/components/admin/scheduled-scans/GroupSettingsDialog';
 import GroupTagsDialog from '@/components/admin/scheduled-scans/GroupTagsDialog';
@@ -55,6 +56,8 @@ function domainOf(url: string): string {
 interface SourceGroupProps {
     source: ScanSourceCard;
     userId: number;
+    serverMode?: boolean;
+    remoteBrowserUrl?: string | null;
     evaluationsBlocked?: boolean;
     evaluationsBlockedLabel?: string;
     onChanged: () => void;
@@ -63,6 +66,8 @@ interface SourceGroupProps {
 export default function SourceGroup({
     source,
     userId,
+    serverMode = false,
+    remoteBrowserUrl = null,
     evaluationsBlocked = false,
     evaluationsBlockedLabel,
     onChanged,
@@ -710,6 +715,17 @@ export default function SourceGroup({
                 </div>
             </div>
 
+            {serverMode && source.last_error && hasManualAuthMarker(source.last_error) && (
+                <div className="border-t px-3 pt-3 sm:px-4">
+                    <ManualBrowserHelp
+                        situation="sign_in"
+                        serverMode={serverMode}
+                        remoteBrowserUrl={remoteBrowserUrl}
+                        siteUrl={source.url}
+                    />
+                </div>
+            )}
+
             {open && (
                 <div className="space-y-3 border-t px-3 pt-3 pb-4 sm:px-4">
                     {!source.has_mapping && (
@@ -882,6 +898,8 @@ export default function SourceGroup({
                 pipelineId={detailId}
                 userId={userId}
                 hasActiveRun={false}
+                serverMode={serverMode}
+                remoteBrowserUrl={remoteBrowserUrl}
                 applyBlocked={evaluationsBlocked}
                 applyBlockedLabel={evaluationsBlockedLabel}
                 open={detailId !== null}

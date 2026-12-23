@@ -177,6 +177,19 @@ pub async fn scan_url<S: JobSource>(
         }
     };
 
+    if let Some(reason) = auth_wall_reason(&page.text) {
+        save_skipped(&normalized, raw_url, None, &page.text, PageType::NotJob, &reason).await?;
+        outcomes.push(Outcome::Skipped {
+            url: normalized,
+            reason,
+        });
+
+        return Ok(InputReport {
+            input_url: raw_url.into(),
+            outcomes,
+        });
+    }
+
     let extraction = match source.extract(&page.text, page.final_url.as_str()).await {
         Ok(extraction) => extraction,
         Err(error) => {
@@ -356,6 +369,23 @@ async fn process_listing<S: JobSource>(
                 continue;
             }
         };
+
+        if let Some(reason) = auth_wall_reason(&page.text) {
+            save_skipped(
+                &normalized,
+                &child_original_url,
+                Some(listing_url),
+                &page.text,
+                PageType::NotJob,
+                &reason,
+            )
+            .await?;
+            outcomes.push(Outcome::Skipped {
+                url: normalized,
+                reason,
+            });
+            continue;
+        }
 
         let extraction = match source.extract(&page.text, page.final_url.as_str()).await {
             Ok(extraction) => extraction,

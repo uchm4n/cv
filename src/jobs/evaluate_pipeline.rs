@@ -151,8 +151,14 @@ async fn execute_attempt<S: JobSource>(attempt: EvaluationAttempt, row: Pipeline
         };
         let page = match source.fetch(&url).await {
             Ok(page) => page,
-            Err(error) => return record_attempt_failure(&attempt, &error.to_string()).await,
+            Err(error) => {
+                return record_attempt_failure(&attempt, &crate::services::human_help::fetch_error_message(&error))
+                    .await;
+            }
         };
+        if let Some(reason) = auth_wall_reason(&page.text) {
+            return mark_skipped(&attempt, &reason).await;
+        }
         let extraction = match source.extract(&page.text, page.final_url.as_str()).await {
             Ok(extraction) => extraction,
             Err(error) => return record_attempt_failure(&attempt, &error.to_string()).await,

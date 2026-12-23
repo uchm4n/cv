@@ -10,7 +10,7 @@ use app::config::services::{Ai, AiProvider};
 use app::models::{
     Confidence, Cv, CvType, Decision, DimensionEvaluation, Evaluation, Evidence, Importance, JobPayload,
     KnowledgeExtraction, KnowledgeTopic, KnowledgeTopicAlias, Match, Observation, PageType, Pipeline, PipelineStatus,
-    Scan, TopicStatus,
+    Scan, ScanRun, ScanRunStatus, TopicStatus, User,
 };
 use app::services::job_scan::ai::{
     AiClient, AiEffort, AiError, ExtractedJob, PageExtraction, ScoreMode, ScoredJob, score_prompt, truncate_chars,
@@ -719,6 +719,8 @@ struct FakeSource {
     redirects: HashMap<String, String>,
     extract_errors: HashSet<String>,
     rendered_too_little: HashMap<String, String>,
+    page_text: HashMap<String, String>,
+    fetch_status: HashMap<String, u16>,
     modes: Mutex<Vec<String>>,
     scored: Mutex<Option<ScoredJob>>,
     score_error: Mutex<Option<String>>,
@@ -738,6 +740,8 @@ impl FakeSource {
             redirects: HashMap::new(),
             extract_errors: HashSet::new(),
             rendered_too_little: HashMap::new(),
+            page_text: HashMap::new(),
+            fetch_status: HashMap::new(),
             modes: Mutex::new(Vec::new()),
             scored: Mutex::new(None),
             score_error: Mutex::new(None),
@@ -791,11 +795,25 @@ impl FakeSource {
         self.rendered_too_little.insert(url.into(), text.into());
         self
     }
+
+    fn page_text(mut self, url: &str, text: &str) -> Self {
+        self.page_text.insert(url.into(), text.into());
+        self
+    }
+
+    fn http_status(mut self, url: &str, status: u16) -> Self {
+        self.fetch_status.insert(url.into(), status);
+        self
+    }
 }
 
 impl JobSource for FakeSource {
     async fn fetch(&self, url: &Url) -> Result<FetchedPage, FetchError> {
         self.fetched.lock().unwrap().push(url.to_string());
+
+        if let Some(status) = self.fetch_status.get(url.as_str()) {
+            return Err(FetchError::Status(*status));
+        }
 
         if let Some(text) = self.rendered_too_little.get(url.as_str()) {
             return Err(FetchError::RenderedTooLittle(text.clone()));
@@ -811,10 +829,16 @@ impl JobSource for FakeSource {
             .and_then(|redirect| Url::parse(redirect).ok())
             .unwrap_or_else(|| url.clone());
 
+        let text = self
+            .page_text
+            .get(url.as_str())
+            .cloned()
+            .unwrap_or_else(|| url.to_string());
+
         Ok(FetchedPage {
             final_url,
-            text: url.to_string(),
-            raw: url.to_string(),
+            text: text.clone(),
+            raw: text,
             content_type: "text/html".into(),
         })
     }
@@ -1905,7 +1929,117 @@ async fn browser_renders_a_public_page(_app: Application) -> laravel::Result<()>
 async fn short_login_pages_are_auth_walls(_app: Application) {
     let reason = auth_wall_reason("Sign in to continue to Upwork").unwrap();
     assert!(reason.contains("authentication required"));
-    assert!(reason.contains("scan:login"));
+    assert!(reason.contains("manually"));
+    assert!(reason.contains("retry"));
+    assert!(!reason.contains("scan:login"));
+    assert!(!reason.contains("laravel"));
+}
+
+fn server_scan_app() -> Application {
+    app::testing::configure()
+        .with_env("APP_URL", "https://cv.example.com")
+        .with_env("STANDALONE_SERVER", "true")
+        .with_env("STANDALONE_SERVER_ORIGIN", "https://cv.example.com")
+        .with_env("STANDALONE_REMOTE_BROWSER_URL", "https://browser.example.com")
+        .create()
+}
+
+#[laravel::test(app = server_scan_app)]
+async fn auth_wall_does_not_instruct_server_owner_to_run_local_command(_app: Application) -> laravel::Result<()> {
+    let _broadcasts = laravel::broadcast::fake();
+    let user = User::factory().create().await?;
+    let cv = cv().await;
+    let run = create!(ScanRun {
+        user_id: user.id,
+        cv_id: cv.id,
+        input: Json(vec!["https://example.com/jobs/1".into()]),
+    })
+    .await?;
+    let source = FakeSource::new(Vec::<(&str, PageExtraction)>::new())
+        .rendered_too_little("https://example.com/jobs/1", "Sign in to continue to example");
+
+    let run = app::services::job_scan::runs::execute_scan_run(run, &source, &cv).await?;
+
+    assert_eq!(run.status, ScanRunStatus::Completed);
+    assert_eq!(run.skipped, 1);
+    let pipeline = Pipeline::first_where(Pipeline::url.eq("https://example.com/jobs/1"))
+        .await?
+        .expect("skipped pipeline evidence");
+    assert_eq!(pipeline.status, PipelineStatus::Skipped);
+    let error = pipeline.error.expect("auth wall message");
+    let lower = error.to_ascii_lowercase();
+    assert_eq!(error, app::services::human_help::manual_sign_in_message());
+    assert!(lower.contains("authentication required"), "{error}");
+    assert!(lower.contains("manually"), "{error}");
+    assert!(lower.contains("retry"), "{error}");
+    for forbidden in [
+        "scan:login",
+        "laravel",
+        "browser.example.com",
+        "tab is still open",
+        "tab remains open",
+    ] {
+        assert!(!lower.contains(forbidden), "unexpected {forbidden}: {error}");
+    }
+    Ok(())
+}
+
+#[laravel::test]
+async fn login_marker_pages_are_skipped_before_ai_extraction(_app: Application) -> laravel::Result<()> {
+    let cv = cv().await;
+    let url = "https://example.com/jobs/login-wall";
+    let source = FakeSource::new(Vec::<(&str, PageExtraction)>::new()).page_text(
+        url,
+        "Sign in to continue. This account needs a login before the listing can be viewed.",
+    );
+
+    let report = scan_url(
+        &source,
+        &cv,
+        url,
+        &ScanOptions {
+            force: false,
+            max_jobs: 20,
+        },
+    )
+    .await?;
+
+    let expected = app::services::human_help::manual_sign_in_message();
+    assert!(matches!(
+        &report.outcomes[0],
+        Outcome::Skipped { reason, .. } if reason == &expected
+    ));
+    let pipeline = Pipeline::first_where(Pipeline::url.eq(url)).await?.expect("pipeline");
+    assert_eq!(pipeline.status, PipelineStatus::Skipped);
+    assert_eq!(pipeline.error.as_deref(), Some(expected.as_str()));
+    Ok(())
+}
+
+#[laravel::test]
+async fn http_fetch_status_errors_are_not_rewritten_as_sign_in_walls(_app: Application) -> laravel::Result<()> {
+    let cv = cv().await;
+    let url = "https://example.com/jobs/http-forbidden";
+    let source = FakeSource::new(Vec::<(&str, PageExtraction)>::new()).http_status(url, 403);
+
+    let report = scan_url(
+        &source,
+        &cv,
+        url,
+        &ScanOptions {
+            force: false,
+            max_jobs: 20,
+        },
+    )
+    .await?;
+
+    assert!(matches!(
+        &report.outcomes[0],
+        Outcome::Failed { error, .. } if error == "page returned HTTP 403"
+    ));
+    let pipeline = Pipeline::first_where(Pipeline::url.eq(url)).await?.expect("pipeline");
+    assert_eq!(pipeline.status, PipelineStatus::Failed);
+    assert_eq!(pipeline.error.as_deref(), Some("page returned HTTP 403"));
+    Ok(())
 }
 
 #[laravel::test]
@@ -1936,7 +2070,7 @@ async fn too_little_rendered_text_is_skipped_without_extraction(_app: Applicatio
 
     assert!(matches!(
         &report.outcomes[0],
-        Outcome::Skipped { reason, .. } if reason.contains("authentication required")
+        Outcome::Skipped { reason, .. } if reason.contains("authentication required") && reason.contains("manually")
     ));
     let pipeline = Pipeline::first_where(Pipeline::url.eq("https://example.com/jobs/1"))
         .await?

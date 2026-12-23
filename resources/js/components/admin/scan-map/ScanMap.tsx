@@ -1,4 +1,4 @@
-import { Link, router } from '@inertiajs/react';
+import { Link, router, usePage } from '@inertiajs/react';
 import { ChevronLeft, ChevronRight, Plus } from 'lucide-react';
 import { useEffect, useState } from 'react';
 
@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useScanRuns } from '@/hooks/useScanRuns';
-import type { CvOption, ScanMapData, ScanRunCard, ScanView } from '@/types';
+import type { CvOption, ScanMapData, ScanRunCard, ScanView, SharedData } from '@/types';
 
 import DayView from './DayView';
 import MonthView from './MonthView';
@@ -64,6 +64,7 @@ export default function ScanMap({
     const [date, setDate] = useState(() => parseDateParam(scanMap.date));
     const [selectedPipelineId, setSelectedPipelineId] = useState<number | null>(null);
     const [scanOpen, setScanOpen] = useState(false);
+    const { serverMode, remoteBrowserUrl } = usePage<SharedData>().props;
     const { runs, hasActiveRun } = useScanRuns(scanRuns, userId, onScanFinished);
 
     useEffect(() => {
@@ -196,7 +197,7 @@ export default function ScanMap({
                         )}
                     </div>
                 </div>
-                <ScanRunStrip runs={runs} />
+                <ScanRunStrip runs={runs} serverMode={serverMode} remoteBrowserUrl={remoteBrowserUrl} />
             </CardHeader>
             <CardContent>
                 {view === 'month' && <MonthView scanMap={scanMap} onSelect={selectPipeline} onMore={showDay} />}
@@ -215,6 +216,8 @@ export default function ScanMap({
                 pipelineId={selectedPipelineId}
                 userId={userId}
                 hasActiveRun={hasActiveRun}
+                serverMode={serverMode}
+                remoteBrowserUrl={remoteBrowserUrl}
                 applyBlocked={scanBlocked !== null}
                 applyBlockedLabel={scanBlocked === 'ai' ? 'Configure AI' : 'Continue setup'}
                 open={selectedPipelineId !== null}

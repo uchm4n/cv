@@ -603,13 +603,163 @@ async fn a_user_can_read_the_latest_apply_run_in_the_pipeline_detail(app: Applic
 
 #[laravel::test]
 async fn resume_requires_needs_human(app: Application) -> laravel::Result<()> {
-    let (user, _pipeline, run) = run_with_status(ApplyRunStatus::Running).await?;
+    let (user, pipeline, run) = run_with_status(ApplyRunStatus::Running).await?;
 
     app.post(format!("/admin/apply-runs/{}/resume", run.id))
         .acting_as(&user)
         .await
         .assert_conflict();
 
+    for status in [ApplyRunStatus::Ready, ApplyRunStatus::Cancelled] {
+        let other = create!(ApplyRun {
+            user_id: user.id,
+            pipeline_id: pipeline.id,
+            status,
+            phase: 1,
+            steps: laravel::db::Json(Vec::<ApplyRunStep>::new()),
+        })
+        .await?;
+        app.post(format!("/admin/apply-runs/{}/resume", other.id))
+            .acting_as(&user)
+            .await
+            .assert_conflict();
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn apply_auth_walls_require_manual_action_without_local_commands(_app: Application) {
+    use app::services::application::browser::{PageSnapshot, blocked_reason};
+
+    let mut snapshot = PageSnapshot {
+        url: "https://example.com/apply".into(),
+        title: "Apply".into(),
+        text: String::new(),
+        language: String::new(),
+        has_form: false,
+        has_password: true,
+        has_captcha: false,
+        generation: String::new(),
+        dialog: None,
+        elements: vec![],
+    };
+
+    let password = blocked_reason(&snapshot).expect("password wall");
+    assert!(password.contains("login"), "{password}");
+    assert!(password.contains("manually"), "{password}");
+    assert!(password.contains("click Resume"), "{password}");
+    assert!(!password.to_ascii_lowercase().contains("scan:login"));
+
+    snapshot.has_password = false;
+    snapshot.has_captcha = true;
+    let captcha = blocked_reason(&snapshot).expect("captcha wall");
+    assert!(captcha.contains("CAPTCHA"), "{captcha}");
+    assert!(captcha.contains("manually"), "{captcha}");
+    assert!(captcha.contains("click Resume"), "{captcha}");
+    assert!(!captcha.to_ascii_lowercase().contains("scan:login"));
+}
+
+#[laravel::test]
+async fn apply_tools_never_solve_captchas_or_click_final_submit(_app: Application) {
+    use app::services::application::browser::{ClickIntent, ClickVerdict, Element, PageSnapshot, click_verdict};
+    use app::services::application::prompt::system_prompt;
+
+    let prompt = system_prompt();
+    assert!(prompt.contains("Never submit an application."));
+    assert!(prompt.contains("Never log in, create an account, enter a password, or solve a CAPTCHA."));
+    assert!(prompt.contains("call `done(needs_human, ...)`"));
+    assert!(prompt.contains("Solve the CAPTCHA manually, then click Resume."));
+
+    let snapshot = PageSnapshot {
+        url: "https://example.com/apply".into(),
+        title: "Apply".into(),
+        text: String::new(),
+        language: String::new(),
+        has_form: true,
+        has_password: false,
+        has_captcha: false,
+        generation: "1".into(),
+        dialog: None,
+        elements: vec![],
+    };
+    let submit = Element {
+        reference: 1,
+        kind: "button".into(),
+        tag: "button".into(),
+        label: "Submit application".into(),
+        nearby: String::new(),
+        group_label: None,
+        name: None,
+        value: None,
+        required: false,
+        checked: false,
+        options: vec![],
+        href: None,
+        apply: false,
+        submit: true,
+        form_action: None,
+        form_method: None,
+        form_field_count: 4,
+        target: None,
+    };
+
+    assert!(matches!(
+        click_verdict(&submit, Some(ClickIntent::AdvanceStep), true, &snapshot),
+        ClickVerdict::Block(_)
+    ));
+}
+
+#[laravel::test]
+async fn needs_human_stays_reviewable_without_automatic_resubmit(app: Application) -> laravel::Result<()> {
+    let (user, pipeline, run_row) = run_with_status(ApplyRunStatus::Queued).await?;
+    let token = apply_resume_token(run_row.id);
+    let run = app
+        .workflow(ApplyToPipeline {
+            apply_run_id: run_row.id,
+            ai_revision: None,
+        })
+        .with_step("prepare", Some(session()))
+        .with_step(
+            "agent phase 1",
+            phase(
+                ApplyStatus::NeedsHuman,
+                "The page has a CAPTCHA. Solve it manually, then click Resume.",
+            ),
+        )
+        .await;
+
+    run.assert_waiting_for(&token);
+    let before = ApplyRun::find_or_fail(run_row.id).await?;
+    assert_eq!(before.status, ApplyRunStatus::NeedsHuman);
+
+    let detail = app
+        .get(format!("/admin/pipelines/{}", pipeline.id))
+        .acting_as(&user)
+        .await;
+    detail
+        .assert_ok()
+        .assert_json_path("apply_run.status", "needs_human")
+        .assert_json_path(
+            "apply_run.message",
+            "The page has a CAPTCHA. Solve it manually, then click Resume.",
+        );
+
+    run.advance().await.assert_waiting_for(&token);
+    let after = ApplyRun::find_or_fail(run_row.id).await?;
+    assert_eq!(after.status, ApplyRunStatus::NeedsHuman);
+    assert_eq!(after.phase, before.phase);
+    assert_eq!(after.steps.0.len(), before.steps.0.len());
+
+    set_status(run_row.id, ApplyRunStatus::Cancelled, Some("Cancelled."), None).await?;
+    app.post(format!("/admin/apply-runs/{}/resume", run_row.id))
+        .acting_as(&user)
+        .await
+        .assert_conflict();
+    app.post(format!("/admin/apply-runs/{}/cancel", run_row.id))
+        .acting_as(&user)
+        .await
+        .assert_conflict();
     Ok(())
 }
 

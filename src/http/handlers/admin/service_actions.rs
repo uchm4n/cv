@@ -105,14 +105,20 @@ async fn server_browser_action(
                 "open-browser" => handle.show_existing_or_blank().await.is_err(),
                 _ => handle.pages().await.is_err(),
             };
-            Ok(accepted(
-                if failed { "failed" } else { "ok" },
-                failed.then(|| {
+            let message = if failed {
+                Some(
                     "The automation browser did not complete the manual check. Check the server display and retry; HTTP scanning and the editor still work."
-                        .to_string()
-                }),
-                true,
-            ))
+                        .to_string(),
+                )
+            } else if action == "open-browser" {
+                Some(
+                    "Opened the server browser profile. Open remote Chrome on the server display, sign in manually, then retry the blocked scan or Apply run; submitting applications stays manual."
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            Ok(accepted(if failed { "failed" } else { "ok" }, message, true))
         }
         Err(_) => Ok(accepted(
             "failed",
