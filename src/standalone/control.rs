@@ -95,6 +95,22 @@ impl Action {
             Action::OpenDashboard | Action::Retry | Action::Restart | Action::Quit | Action::ForceQuit
         )
     }
+
+    /// Server foreground inbox allowlist. Only internal retry, graceful
+    /// service restart, update metadata checks, downloads and dismissal
+    /// are accepted; every GUI, filesystem, workspace-transfer,
+    /// installation and exit action is denied by default. Process
+    /// signals bypass this user-action gate.
+    pub fn allowed_on_server(self) -> bool {
+        matches!(
+            self,
+            Action::Retry
+                | Action::Restart
+                | Action::CheckUpdates
+                | Action::DownloadUpdate(_)
+                | Action::DismissUpdate(_)
+        )
+    }
 }
 
 /// One managed service in the public status. Names and liveness only: no
@@ -474,6 +490,42 @@ mod tests {
         assert_eq!(received.actions, [Action::OpenDashboard]);
         assert_eq!(std::fs::read(&victim).expect("victim intact"), b"precious");
         assert_eq!(std::fs::read_dir(gen_dir.join(INBOX_DIR)).expect("inbox").count(), 0);
+    }
+
+    #[test]
+    fn server_action_allowlist_is_minimal() {
+        let key = [1, 10, 0];
+        for allowed in [
+            Action::Retry,
+            Action::Restart,
+            Action::CheckUpdates,
+            Action::DownloadUpdate(key),
+            Action::DismissUpdate(key),
+        ] {
+            assert!(allowed.allowed_on_server(), "{allowed:?} stays allowed");
+        }
+        for denied in [
+            Action::OpenDashboard,
+            Action::OpenCv,
+            Action::OpenSettings,
+            Action::ToggleScheduled,
+            Action::OpenBrowser,
+            Action::OpenData,
+            Action::OpenLogs,
+            Action::OpenStorage(super::super::storage::StorageKind::Data),
+            Action::Relocate(super::super::storage::StorageKind::Data),
+            Action::ClearCache,
+            Action::ToggleStartup,
+            Action::ShowUpdate,
+            Action::InstallUpdate(key),
+            Action::ExportWorkspace,
+            Action::InspectWorkspace,
+            Action::ConfirmRestore,
+            Action::Quit,
+            Action::ForceQuit,
+        ] {
+            assert!(!denied.allowed_on_server(), "{denied:?} is denied in server mode");
+        }
     }
 
     #[test]

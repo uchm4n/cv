@@ -166,6 +166,9 @@ pub(super) fn spawn_descendant_args(
     #[cfg(all(unix, not(target_os = "macos")))]
     if let Some(xdg) = config_root.and_then(|config| config.parent()) {
         command.env("XDG_CONFIG_HOME", xdg);
+        if let Some(home) = xdg.parent() {
+            command.env("HOME", home);
+        }
     }
     command.output().expect("spawn descendant")
 }
@@ -188,6 +191,7 @@ pub(super) fn supervisor_log(fixture: &Fixture) -> String {
 pub(super) struct Running {
     pub(super) child: Child,
     config: PathBuf,
+    server: bool,
 }
 
 impl Running {
@@ -228,6 +232,23 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
+        if self.server {
+            if !self.exited() {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(self.child.id() as i32, libc::SIGTERM);
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !self.exited() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                if !self.exited() {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                }
+            }
+            return;
+        }
         if !self.exited() && Control::new(self.config.clone()).send(Action::ForceQuit).is_ok() && self.wait_exit() {
             return;
         }
@@ -258,17 +279,50 @@ pub(super) fn launch(fixture: &Fixture, executable: &Path) -> Running {
     Running {
         child,
         config: fixture.roots.config.clone(),
+        server: false,
+    }
+}
+
+/// Spawn a foreground server invocation with a cleared environment (no
+/// `DISPLAY` or session bus), isolated XDG roots and the supplied server
+/// configuration variables.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(super) fn launch_server(executable: &Path, roots: &Roots, home: &Path, envs: &[(&str, &str)]) -> Running {
+    let mut command = Command::new(executable);
+    command
+        .args(["--server"])
+        .current_dir(home)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("xdg-config"))
+        .env("XDG_DATA_HOME", home.join("xdg-data"))
+        .env("XDG_CACHE_HOME", home.join("xdg-cache"))
+        .env("XDG_STATE_HOME", home.join("xdg-state"))
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("TMPDIR", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let child = command.spawn().expect("spawn server binary");
+    Running {
+        child,
+        config: roots.config.clone(),
+        server: true,
     }
 }
 
 pub(super) fn status_text(fixture: &Fixture) -> Option<String> {
-    let generation = std::fs::read_to_string(fixture.roots.config.join("active-generation")).ok()?;
-    std::fs::read_to_string(
-        generations_dir(&fixture.roots.config)
-            .join(generation.trim())
-            .join("status.json"),
-    )
-    .ok()
+    status_text_at(&fixture.roots.config)
+}
+
+pub(super) fn status_text_at(config: &Path) -> Option<String> {
+    let generation = std::fs::read_to_string(config.join("active-generation")).ok()?;
+    std::fs::read_to_string(generations_dir(config).join(generation.trim()).join("status.json")).ok()
 }
 
 pub(super) fn wait_serving(fixture: &Fixture) -> (u16, u16) {

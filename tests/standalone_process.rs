@@ -1451,6 +1451,582 @@ mod server_password_flow {
             "reset password bytes not persisted"
         );
     }
+
+    const SERVER_ENVS: [(&str, &str); 3] = [
+        ("CV_SERVER_URL", "https://cv.example.com"),
+        ("CV_REMOTE_BROWSER_URL", "https://browser.example.com"),
+        ("CV_SERVER_CREDENTIALS", "file"),
+    ];
+    const ROLE_NAMES: [&str; 4] = ["reverb", "http", "queue", "scheduler"];
+
+    struct ServerCase {
+        _dir: tempfile::TempDir,
+        home: PathBuf,
+        roots: app::standalone::Roots,
+        paths: app::standalone::Paths,
+    }
+
+    fn server_case() -> ServerCase {
+        let (dir, home) = fresh_home();
+        let (paths, _) = enroll(&home, FIRST_PASSWORD);
+        let (roots, resolved) = paths_for(&home);
+        assert_eq!(resolved, paths);
+        ServerCase {
+            _dir: dir,
+            home,
+            roots,
+            paths,
+        }
+    }
+
+    fn server_log(paths: &app::standalone::Paths) -> String {
+        std::fs::read_to_string(paths.logs.join("supervisor.log")).unwrap_or_default()
+    }
+
+    fn wait_server_ready(roots: &app::standalone::Roots, paths: &app::standalone::Paths) -> (u16, u16) {
+        let mut found = None;
+        let ready = poll_until(|| {
+            found = status_text_at(&roots.config).and_then(|text| {
+                let http = json_u16_after(&text, "\"http\":")?;
+                let reverb = json_u16_after(&text, "\"reverb\":")?;
+                (connects(http) && connects(reverb)).then_some((http, reverb))
+            });
+            found.is_some()
+        });
+        assert!(ready, "server becomes ready; log:\n{}", server_log(paths));
+        found.expect("serving ports")
+    }
+
+    fn status_now(config: &Path, generation: &str) -> serde_json::Value {
+        std::fs::read_to_string(generations_dir(config).join(generation).join("status.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    fn service_states(status: &serde_json::Value) -> Vec<(String, bool)> {
+        status["services"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|service| Some((service["name"].as_str()?.to_owned(), service["running"].as_bool()?)))
+            .collect()
+    }
+
+    fn is_running(states: &[(String, bool)], name: &str) -> bool {
+        states.iter().any(|(role, running)| role == name && *running)
+    }
+
+    fn wait_exit_within(running: &mut Running, timeout: Duration, label: &str) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match running.child.try_wait() {
+                Ok(Some(status)) => return status,
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                Ok(None) => {
+                    let _ = running.child.kill();
+                    let _ = running.child.wait();
+                    panic!("{label} did not exit within {timeout:?}");
+                }
+                Err(error) => panic!("{label} wait failed: {error}"),
+            }
+        }
+    }
+
+    fn generation_pids(config: &Path, generation: &str) -> Vec<(String, u32)> {
+        let Ok(text) = std::fs::read_to_string(generations_dir(config).join(generation).join("pids.json")) else {
+            return Vec::new();
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Vec::new();
+        };
+        value["children"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|child| {
+                Some((
+                    child["role"].as_str()?.to_owned(),
+                    u32::try_from(child["pid"].as_u64()?).ok()?,
+                ))
+            })
+            .collect()
+    }
+
+    fn role_pids(config: &Path, generation: &str) -> Vec<(String, u32)> {
+        generation_pids(config, generation)
+            .into_iter()
+            .filter(|(role, _)| ROLE_NAMES.contains(&role.as_str()))
+            .collect()
+    }
+
+    fn latest_role_pid(pids: &[(String, u32)], role: &str) -> Option<u32> {
+        pids.iter().rev().find(|(name, _)| name == role).map(|(_, pid)| *pid)
+    }
+
+    fn role_spawn_count(pids: &[(String, u32)], role: &str) -> usize {
+        pids.iter().filter(|(name, _)| name == role).count()
+    }
+
+    fn alive_role_pids(config: &Path, generation: &str) -> Vec<(String, u32)> {
+        role_pids(config, generation)
+            .into_iter()
+            .filter(|(_, pid)| pid_alive(*pid))
+            .collect()
+    }
+
+    fn send_signal(running: &Running, signal: libc::c_int) {
+        let rc = unsafe { libc::kill(running.child.id() as i32, signal) };
+        assert_eq!(rc, 0, "send signal {signal}: {}", std::io::Error::last_os_error());
+    }
+
+    fn kill_pid(pid: u32, signal: libc::c_int) {
+        let rc = unsafe { libc::kill(pid as i32, signal) };
+        assert_eq!(rc, 0, "signal {signal} pid {pid}: {}", std::io::Error::last_os_error());
+    }
+
+    fn hold_admission(paths: &app::standalone::Paths) -> std::fs::File {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(paths.data.join("apply/admission.lock"))
+            .expect("admission lock file");
+        file.lock().expect("hold apply admission");
+        file
+    }
+
+    fn spawn_drain_watcher(
+        config: PathBuf,
+        generation: String,
+        stop: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        std::thread::spawn(move || {
+            let path = generations_dir(&config).join(&generation).join("status.json");
+            let mut order = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(text) = std::fs::read_to_string(&path)
+                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+                {
+                    for (name, running) in service_states(&value) {
+                        if !running && !order.contains(&name) {
+                            order.push(name);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            order
+        })
+    }
+
+    fn config_entries(config: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(config)
+            .expect("config dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn handoff_file_count(config: &Path, generation: &str) -> usize {
+        std::fs::read_dir(generations_dir(config).join(generation).join("handoff"))
+            .map(|entries| entries.filter_map(Result::ok).count())
+            .unwrap_or(0)
+    }
+
+    fn all_actions() -> Vec<Action> {
+        use app::standalone::StorageKind;
+        let key = [1, 10, 0];
+        let mut actions = vec![
+            Action::OpenDashboard,
+            Action::OpenCv,
+            Action::OpenSettings,
+            Action::ToggleScheduled,
+            Action::OpenBrowser,
+            Action::Restart,
+            Action::OpenData,
+            Action::OpenLogs,
+            Action::ClearCache,
+            Action::ToggleStartup,
+            Action::ShowUpdate,
+            Action::CheckUpdates,
+            Action::DownloadUpdate(key),
+            Action::InstallUpdate(key),
+            Action::DismissUpdate(key),
+            Action::ExportWorkspace,
+            Action::InspectWorkspace,
+            Action::ConfirmRestore,
+            Action::Retry,
+            Action::Quit,
+            Action::ForceQuit,
+        ];
+        for kind in [
+            StorageKind::Data,
+            StorageKind::Database,
+            StorageKind::Cache,
+            StorageKind::BrowserProfile,
+            StorageKind::Documents,
+        ] {
+            actions.push(Action::OpenStorage(kind));
+            actions.push(Action::Relocate(kind));
+        }
+        actions
+    }
+
+    fn allowed_on_server(action: Action) -> bool {
+        matches!(
+            action,
+            Action::Retry
+                | Action::Restart
+                | Action::CheckUpdates
+                | Action::DownloadUpdate(_)
+                | Action::DismissUpdate(_)
+        )
+    }
+
+    fn unlock_owner(case: &ServerCase) {
+        let epoch: i64 = connect(&case.paths)
+            .query_row("SELECT session_epoch FROM local_workspaces WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .expect("session epoch");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64;
+        connect(&case.paths)
+            .execute(
+                "INSERT INTO sessions (id, user_id, ip_address, user_agent, payload, last_activity) \
+                 VALUES (?1, (SELECT user_id FROM local_workspaces WHERE id = 1), '127.0.0.1', 'test', ?2, ?3)",
+                rusqlite::params![
+                    "server-foreground-lifecycle",
+                    format!("{{\"local_session_epoch\":{epoch}}}"),
+                    now
+                ],
+            )
+            .expect("insert owner session");
+    }
+
+    #[test]
+    fn server_foreground_lifecycle() {
+        let _guard = serial_guard();
+        let case = server_case();
+        unlock_owner(&case);
+        let exe = Path::new(env!("CARGO_BIN_EXE_cv-rust"));
+
+        // Startup failure: an occupied fixed HTTP port aborts with exit 1
+        // and publishes no active generation.
+        let blocked = TcpListener::bind(("127.0.0.1", 49737)).expect("hold fixed HTTP port");
+        let mut failed = launch_server(exe, &case.roots, &case.home, &SERVER_ENVS);
+        let status = wait_exit_within(&mut failed, Duration::from_secs(20), "startup failure");
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "occupied fixed port is a startup failure; log:\n{}",
+            server_log(&case.paths)
+        );
+        assert!(!case.roots.config.join("active-generation").exists());
+        drop(blocked);
+
+        let mut running = launch_server(exe, &case.roots, &case.home, &SERVER_ENVS);
+        let (http, reverb) = wait_server_ready(&case.roots, &case.paths);
+        assert_eq!((http, reverb), (49737, 49738));
+        let generation = active_generation(&case.roots.config);
+        let status = status_now(&case.roots.config, &generation);
+        let role_names: Vec<String> = service_states(&status).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(role_names, ROLE_NAMES);
+        assert!(service_states(&status).iter().all(|(_, running)| *running));
+        assert_eq!(status["locked"], false);
+        assert_eq!(status["busy"], false);
+
+        // Every forbidden action arriving through the real inbox is denied
+        // without GUI, filesystem, settings, update or lifecycle side effects.
+        let settings_before = std::fs::read(case.paths.config.join("settings.json")).expect("settings");
+        let config_before = config_entries(&case.paths.config);
+        let updates_before = std::fs::read(case.paths.config.join("updates.json")).ok();
+        let blocked_before = server_log(&case.paths)
+            .matches("control action blocked in server mode")
+            .count();
+        assert!(!Action::OpenDashboard.allowed_on_server());
+        assert!(!Action::Quit.allowed_on_server());
+        let mut forbidden = Vec::new();
+        for action in all_actions() {
+            assert_eq!(
+                action.allowed_on_server(),
+                allowed_on_server(action),
+                "{action:?} server allowlist"
+            );
+            if !allowed_on_server(action) {
+                forbidden.push(action);
+            }
+        }
+        for action in &forbidden {
+            Control::new(case.roots.config.clone())
+                .send(*action)
+                .expect("queue forbidden action");
+        }
+        assert!(
+            poll_until(|| {
+                server_log(&case.paths)
+                    .matches("control action blocked in server mode")
+                    .count()
+                    >= blocked_before + forbidden.len()
+            }),
+            "all forbidden actions processed; log:\n{}",
+            server_log(&case.paths)
+        );
+        assert!(!running.exited(), "Quit/ForceQuit never stop the server");
+        assert!(connects(http), "server keeps serving after forbidden actions");
+        let status = status_now(&case.roots.config, &generation);
+        assert!(service_states(&status).iter().all(|(_, running)| *running));
+        assert_eq!(status["busy"], false);
+        assert_eq!(
+            std::fs::read(case.paths.config.join("settings.json")).expect("settings"),
+            settings_before
+        );
+        assert_eq!(config_entries(&case.paths.config), config_before);
+        assert_eq!(
+            std::fs::read(case.paths.config.join("updates.json")).ok(),
+            updates_before
+        );
+        let queued_opens =
+            handoff_file_count(&case.roots.config, &generation) + browser_identity_files(&case.paths.data);
+        assert_eq!(queued_opens, 0);
+
+        // SIGTERM with an in-flight Apply admission lock: scheduler and
+        // queue stop first, admission/browser roles wait for release.
+        let admission = hold_admission(&case.paths);
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = spawn_drain_watcher(case.roots.config.clone(), generation.clone(), stop.clone());
+        send_signal(&running, libc::SIGTERM);
+        assert!(
+            poll_until(|| server_log(&case.paths).contains("shutdown signal received")),
+            "SIGTERM observed; log:\n{}",
+            server_log(&case.paths)
+        );
+        assert!(
+            poll_until(|| {
+                let states = service_states(&status_now(&case.roots.config, &generation));
+                !is_running(&states, "scheduler")
+                    && !is_running(&states, "queue")
+                    && is_running(&states, "http")
+                    && is_running(&states, "reverb")
+            }),
+            "drain stops intake while Apply admission is held; log:\n{}",
+            server_log(&case.paths)
+        );
+        drop(admission);
+        let exit = wait_exit_within(&mut running, Duration::from_secs(30), "SIGTERM drain");
+        stop.store(true, Ordering::Relaxed);
+        let drain_order = watcher.join().expect("drain watcher");
+        assert_eq!(
+            exit.code(),
+            Some(0),
+            "SIGTERM exits 0; log:\n{}",
+            server_log(&case.paths)
+        );
+        assert_eq!(drain_order, ["scheduler", "queue", "http", "reverb"]);
+        assert!(
+            alive_role_pids(&case.roots.config, &generation).is_empty(),
+            "role children reaped"
+        );
+        assert!(!case.roots.config.join("active-generation").exists());
+
+        // SIGINT is the same intentional clean exit.
+        let mut running = launch_server(exe, &case.roots, &case.home, &SERVER_ENVS);
+        let (http, _) = wait_server_ready(&case.roots, &case.paths);
+        let generation = active_generation(&case.roots.config);
+        send_signal(&running, libc::SIGINT);
+        let exit = wait_exit_within(&mut running, Duration::from_secs(30), "SIGINT drain");
+        assert_eq!(
+            exit.code(),
+            Some(0),
+            "SIGINT exits 0; log:\n{}",
+            server_log(&case.paths)
+        );
+        assert!(!connects(http), "SIGINT closes the HTTP listener");
+        assert!(
+            alive_role_pids(&case.roots.config, &generation).is_empty(),
+            "SIGINT reaps role children"
+        );
+
+        // A degraded secondary role is exposed, parent keeps serving, and
+        // the allowed Retry inbox action restores it.
+        let mut running = launch_server(exe, &case.roots, &case.home, &SERVER_ENVS);
+        let (http, _) = wait_server_ready(&case.roots, &case.paths);
+        let generation = active_generation(&case.roots.config);
+        let mut scheduler_pid =
+            latest_role_pid(&role_pids(&case.roots.config, &generation), "scheduler").expect("scheduler pid");
+        let mut scheduler_spawns = role_spawn_count(&role_pids(&case.roots.config, &generation), "scheduler");
+        for _ in 0..3 {
+            kill_pid(scheduler_pid, libc::SIGKILL);
+            let expected = scheduler_spawns + 1;
+            assert!(
+                poll_until(|| {
+                    role_spawn_count(&role_pids(&case.roots.config, &generation), "scheduler") >= expected
+                }),
+                "scheduler respawn recorded; log:\n{}",
+                server_log(&case.paths)
+            );
+            scheduler_spawns = expected;
+            scheduler_pid =
+                latest_role_pid(&role_pids(&case.roots.config, &generation), "scheduler").expect("scheduler pid");
+        }
+        kill_pid(scheduler_pid, libc::SIGKILL);
+        assert!(
+            poll_until(|| {
+                let states = service_states(&status_now(&case.roots.config, &generation));
+                !is_running(&states, "scheduler")
+            }),
+            "degraded scheduler exposed in status; log:\n{}",
+            server_log(&case.paths)
+        );
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!running.exited(), "secondary degradation keeps the parent alive");
+        assert!(connects(http), "http still serves with degraded scheduler");
+        Control::new(case.roots.config.clone())
+            .send(Action::Retry)
+            .expect("queue retry");
+        let expected = scheduler_spawns + 1;
+        assert!(
+            poll_until(|| {
+                role_spawn_count(&role_pids(&case.roots.config, &generation), "scheduler") >= expected
+                    && is_running(
+                        &service_states(&status_now(&case.roots.config, &generation)),
+                        "scheduler",
+                    )
+            }),
+            "Retry restores degraded scheduler; log:\n{}",
+            server_log(&case.paths)
+        );
+
+        // Exhausted HTTP recovery fails the parent with exit 1 and drains
+        // every remaining role (including the retried scheduler).
+        let mut http_pid = latest_role_pid(&role_pids(&case.roots.config, &generation), "http").expect("http pid");
+        let mut http_spawns = role_spawn_count(&role_pids(&case.roots.config, &generation), "http");
+        for _ in 0..3 {
+            kill_pid(http_pid, libc::SIGKILL);
+            let expected = http_spawns + 1;
+            assert!(
+                poll_until(|| { role_spawn_count(&role_pids(&case.roots.config, &generation), "http") >= expected }),
+                "http respawn recorded; log:\n{}",
+                server_log(&case.paths)
+            );
+            http_spawns = expected;
+            assert!(
+                poll_until(|| {
+                    let pids = role_pids(&case.roots.config, &generation);
+                    latest_role_pid(&pids, "http").is_some_and(pid_alive) && connects(49737)
+                }),
+                "replacement http serves; log:\n{}",
+                server_log(&case.paths)
+            );
+            http_pid = latest_role_pid(&role_pids(&case.roots.config, &generation), "http").expect("http pid");
+        }
+        kill_pid(http_pid, libc::SIGKILL);
+        let exit = wait_exit_within(&mut running, DEADLINE, "exhausted HTTP recovery");
+        assert_eq!(
+            exit.code(),
+            Some(1),
+            "exhausted HTTP recovery exits 1; log:\n{}",
+            server_log(&case.paths)
+        );
+        assert!(server_log(&case.paths).contains("restart budget exhausted"));
+        let remaining = alive_role_pids(&case.roots.config, &generation);
+        assert!(remaining.is_empty(), "no orphan role children: {remaining:?}");
+    }
+
+    #[test]
+    fn server_second_launch_is_inert() {
+        let _guard = serial_guard();
+        let case = server_case();
+        let exe = Path::new(env!("CARGO_BIN_EXE_cv-rust"));
+        let mut first = launch_server(exe, &case.roots, &case.home, &SERVER_ENVS);
+        let (http, _) = wait_server_ready(&case.roots, &case.paths);
+        let generation = active_generation(&case.roots.config);
+        let generations_before = generation_names(&case.roots.config);
+        let status = status_now(&case.roots.config, &generation);
+        assert_eq!(service_states(&status).len(), 4);
+
+        let (second_status, stderr) = launcher_status(&["--server"], &case.home, &SERVER_ENVS);
+        assert_eq!(second_status.code(), Some(1), "second server launch exits 1: {stderr}");
+        assert!(!stderr.contains("cv.example.com"));
+        assert!(!stderr.contains("browser.example.com"));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!first.exited(), "active server stays alive");
+        assert!(connects(http), "active server keeps serving");
+        assert_eq!(active_generation(&case.roots.config), generation);
+        assert_eq!(generation_names(&case.roots.config), generations_before);
+        let log = server_log(&case.paths);
+        let queued_opens = handoff_file_count(&case.roots.config, &generation)
+            + browser_identity_files(&case.paths.data)
+            + log.matches("OpenDashboard").count();
+        assert_eq!(queued_opens, 0, "second launch queues no open action; log:\n{log}");
+        send_signal(&first, libc::SIGTERM);
+        let exit = wait_exit_within(&mut first, Duration::from_secs(30), "second launch cleanup");
+        assert_eq!(exit.code(), Some(0), "log:\n{}", server_log(&case.paths));
+        assert!(alive_role_pids(&case.roots.config, &generation).is_empty());
+    }
+
+    #[test]
+    fn server_sigterm_wins_over_restart() {
+        let _guard = serial_guard();
+        let case = server_case();
+        let exe = Path::new(env!("CARGO_BIN_EXE_cv-rust"));
+        let mut running = launch_server(exe, &case.roots, &case.home, &SERVER_ENVS);
+        let (http, _) = wait_server_ready(&case.roots, &case.paths);
+        let generation = active_generation(&case.roots.config);
+        let generations_before = generation_names(&case.roots.config);
+        let admission = hold_admission(&case.paths);
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = spawn_drain_watcher(case.roots.config.clone(), generation.clone(), stop.clone());
+
+        Control::new(case.roots.config.clone())
+            .send(Action::Restart)
+            .expect("queue restart");
+        assert!(
+            poll_until(|| {
+                let status = status_now(&case.roots.config, &generation);
+                let states = service_states(&status);
+                status["busy"].as_bool() == Some(true)
+                    && !is_running(&states, "scheduler")
+                    && !is_running(&states, "queue")
+                    && is_running(&states, "http")
+                    && is_running(&states, "reverb")
+            }),
+            "restart drain waits behind the admission lock; log:\n{}",
+            server_log(&case.paths)
+        );
+        assert!(connects(http), "http stays alive during blocked restart drain");
+        send_signal(&running, libc::SIGTERM);
+        assert!(
+            poll_until(|| server_log(&case.paths).contains("shutdown signal received")),
+            "SIGTERM observed; log:\n{}",
+            server_log(&case.paths)
+        );
+        drop(admission);
+        let exit = wait_exit_within(&mut running, Duration::from_secs(30), "SIGTERM over restart");
+        stop.store(true, Ordering::Relaxed);
+        let drain_order = watcher.join().expect("drain watcher");
+        assert_eq!(
+            exit.code(),
+            Some(0),
+            "SIGTERM cancels the pending restart; log:\n{}",
+            server_log(&case.paths)
+        );
+        assert_eq!(drain_order, ["scheduler", "queue", "http", "reverb"]);
+        assert_eq!(
+            generation_names(&case.roots.config),
+            generations_before,
+            "no replacement generation was spawned"
+        );
+        assert!(!case.roots.config.join("active-generation").exists());
+        let remaining = alive_role_pids(&case.roots.config, &generation);
+        assert!(remaining.is_empty(), "no orphan role children: {remaining:?}");
+    }
 }
 
 #[cfg(unix)]

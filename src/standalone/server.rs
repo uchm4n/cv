@@ -12,6 +12,23 @@ use super::{Paths, StandaloneError, settings};
 
 const USAGE: &str = "usage: cv [--login-startup | --server [--set-password]]";
 
+/// Register SIGINT/SIGTERM to set one atomic flag before any boot work.
+/// signal-hook's flag handler performs only an atomic store: no logging,
+/// allocation or filesystem I/O runs in signal context.
+#[cfg(target_os = "linux")]
+pub(super) fn install_signal_flags() -> Result<std::sync::Arc<std::sync::atomic::AtomicBool>, StandaloneError> {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let flag = Arc::new(AtomicBool::new(false));
+    for signal in [
+        signal_hook::consts::signal::SIGINT,
+        signal_hook::consts::signal::SIGTERM,
+    ] {
+        signal_hook::flag::register(signal, Arc::clone(&flag)).map_err(StandaloneError::Io)?;
+    }
+    Ok(flag)
+}
+
 pub(super) const ENROLLING_FILE: &str = "server-enrolling.json";
 pub(super) const OWNER_FILE: &str = "server-owner.json";
 const SERVER_MARKER_VERSION: u32 = 1;

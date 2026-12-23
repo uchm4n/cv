@@ -257,8 +257,17 @@ pub(crate) struct SupervisorOpts {
     generation_attempts: usize,
     old_children_timeout: Duration,
     server: Option<ServerConfig>,
+    shutdown_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(test)]
     executable: Option<PathBuf>,
+}
+
+impl SupervisorOpts {
+    fn signal_requested(&self) -> bool {
+        self.shutdown_signal
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+    }
 }
 
 impl Default for SupervisorOpts {
@@ -282,6 +291,7 @@ impl Default for SupervisorOpts {
             generation_attempts: MAX_GENERATION_ATTEMPTS,
             old_children_timeout: Duration::from_secs(10),
             server: None,
+            shutdown_signal: None,
             #[cfg(test)]
             executable: None,
         }
@@ -382,6 +392,9 @@ pub struct Supervisor {
     generation_liveness: LivenessHandles,
     generation_liveness_fd: Option<Liveness>,
     drain: Option<Drain>,
+    /// Set when a drain force-killed a role or finished before descendant
+    /// exit was confirmed; preserved for Plan 05's update handoff gate.
+    drain_incomplete: bool,
     pending_update: Option<super::updates::Stage>,
     pending_restart: bool,
     pending_storage: Option<StorageOperation>,
@@ -455,6 +468,7 @@ struct Drain {
     next: usize,
     current: Option<(Role, Instant)>,
     descendants_deadline: Option<Instant>,
+    incomplete: bool,
 }
 
 impl Supervisor {
@@ -470,6 +484,11 @@ impl Supervisor {
         opts: SupervisorOpts,
     ) -> Result<Self, StandaloneError> {
         if opts.server.is_none() && server::server_root_marked(&roots.config) {
+            return Err(StandaloneError::InvalidServerConfig);
+        }
+        if opts.server.is_some() && server::read_owner(&roots.config)?.is_none() {
+            // An unmarked server invocation must fail before creating any
+            // account directory or lock state.
             return Err(StandaloneError::InvalidServerConfig);
         }
         settings::ensure_private_dir(&roots.config).map_err(StandaloneError::Io)?;
@@ -803,6 +822,7 @@ impl Supervisor {
             stopped: false,
             _pending_open: false,
             drain: None,
+            drain_incomplete: false,
             pending_update: None,
             pending_restart: false,
             pending_storage: None,
@@ -890,6 +910,14 @@ impl Supervisor {
     }
 
     pub fn dispatch(&mut self, action: Action) -> Result<(), StandaloneError> {
+        if self.opts.server.is_some() && !action.allowed_on_server() {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                &format!("control action blocked in server mode: {action:?}"),
+            );
+            return Ok(());
+        }
         // Privileged actions are refused while locked even if a stale
         // menu or inbox message asks for them; tray gating uses the
         // same predicate (`Action::allowed_when_locked`).
@@ -1816,6 +1844,17 @@ impl Supervisor {
         Ok(degraded)
     }
 
+    #[cfg(target_os = "linux")]
+    fn cancel_pending_restart(&mut self) {
+        self.pending_storage = None;
+        self.pending_restore = false;
+        self.pending_restart = false;
+        if self.pending_update.take().is_some() {
+            self.update_check_running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     fn respawn(&mut self, role: Role) -> Result<(), StandaloneError> {
         if self.opts.server.is_some() {
             server::require_owner(&self.paths, &self.installation_id)?;
@@ -1979,11 +2018,13 @@ impl Supervisor {
                 self.launcher.terminate(role, &mut self.services[position].1);
             }
         }
+        self.drain_incomplete = false;
         self.drain = Some(Drain {
             admission: try_admission(&self.paths).ok().flatten(),
             next: 0,
             current: None,
             descendants_deadline: None,
+            incomplete: false,
         });
         let _ = self.write_status();
     }
@@ -2031,6 +2072,7 @@ impl Supervisor {
                         let (_, mut child) = self.services.remove(position);
                         self.launcher.kill(role, &mut child);
                         let _ = child.wait();
+                        self.drain.as_mut().expect("drain").incomplete = true;
                         self.drain.as_mut().expect("drain").current = None;
                         self.drain.as_mut().expect("drain").next += 1;
                         let _ = self.write_status();
@@ -2085,7 +2127,12 @@ impl Supervisor {
                     }
                     return Ok(false);
                 }
-                Some(_) => return self.finish_or_restart(),
+                Some(_) => {
+                    if !descendants_gone(self.gen_started, &[]) {
+                        self.drain.as_mut().expect("drain").incomplete = true;
+                    }
+                    return self.finish_or_restart();
+                }
             }
         }
     }
@@ -2100,7 +2147,15 @@ impl Supervisor {
             let _ = child.wait();
         }
         self.services.clear();
+        self.drain_incomplete = true;
         self.finish_stop();
+    }
+
+    /// Whether the last drained generation was force-killed or stopped
+    /// without confirmed descendant exit (Plan 05 refuses updates after
+    /// an incomplete drain).
+    pub fn drain_incomplete(&self) -> bool {
+        self.drain_incomplete
     }
 
     /// Drain completion: stop, then respawn iff a Restart queued behind
@@ -2256,6 +2311,9 @@ impl Supervisor {
     }
 
     fn finish_stop(&mut self) {
+        if self.drain.as_ref().is_some_and(|drain| drain.incomplete) {
+            self.drain_incomplete = true;
+        }
         self.drain = None;
         self.stopped = true;
         self.generation_liveness = empty_liveness_handles();
@@ -2264,6 +2322,13 @@ impl Supervisor {
         clear_inbox(&self.generation_dir);
         child::set_liveness(None);
         let _ = self.write_status();
+        if self.drain_incomplete {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "serving generation stopped with a forced or incomplete drain",
+            );
+        }
         append_log(&self.paths.logs, &self.secrets, "serving generation stopped");
     }
 
@@ -2605,6 +2670,7 @@ impl Supervisor {
         self.pid_records = pid_records;
         self.budgets = std::array::from_fn(|_| RestartBudget::default());
         self.stopped = false;
+        self.drain_incomplete = false;
         if let Err(error) = self.write_pids().map_err(|_| StandaloneError::BootFailed) {
             return Err(restart_failed(
                 &self.roots.config,
@@ -3897,7 +3963,7 @@ fn spawn_generation(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     for attempt in 0..attempts {
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || opts.signal_requested() {
             break;
         }
         let ports = if opts.server.is_some() {
@@ -4000,7 +4066,7 @@ fn spawn_generation(
             failed = true;
         }
 
-        if !failed && Instant::now() < deadline {
+        if !failed && Instant::now() < deadline && !opts.signal_requested() {
             // Recovery first, durable cutover second, admission last:
             // a recovery or worker-init failure leaves rollback intact.
             // Workers are framework-booted but still holding intake in
@@ -4024,7 +4090,7 @@ fn spawn_generation(
             let workers_alive = !services
                 .iter_mut()
                 .any(|(_, child)| !matches!(child.try_wait(), Ok(None)));
-            if workers_alive {
+            if workers_alive && !opts.signal_requested() {
                 let cutover = if super::restore::journal_present(&paths.config) {
                     super::restore::cutover(&paths.config, settings)
                 } else {
@@ -4081,9 +4147,10 @@ fn stability_ok(services: &mut [(Role, Child)], opts: &SupervisorOpts, deadline:
     // window in which no child exits, bounded by the shared deadline.
     let stability = Instant::now() + Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now()));
     loop {
-        if services
-            .iter_mut()
-            .any(|(_, child)| matches!(child.try_wait(), Ok(Some(_))))
+        if opts.signal_requested()
+            || services
+                .iter_mut()
+                .any(|(_, child)| matches!(child.try_wait(), Ok(Some(_))))
         {
             return false;
         }
@@ -4104,9 +4171,10 @@ fn await_ready_files(
     deadline: Instant,
 ) -> bool {
     loop {
-        if services
-            .iter_mut()
-            .any(|(_, child)| matches!(child.try_wait(), Ok(Some(_)) | Err(_)))
+        if opts.signal_requested()
+            || services
+                .iter_mut()
+                .any(|(_, child)| matches!(child.try_wait(), Ok(Some(_)) | Err(_)))
         {
             return false;
         }
@@ -4133,9 +4201,10 @@ fn await_readiness(
     deadline: Instant,
 ) -> bool {
     loop {
-        if services
-            .iter_mut()
-            .any(|(_, child)| matches!(child.try_wait(), Ok(Some(_)) | Err(_)))
+        if opts.signal_requested()
+            || services
+                .iter_mut()
+                .any(|(_, child)| matches!(child.try_wait(), Ok(Some(_)) | Err(_)))
         {
             return false;
         }
@@ -4831,6 +4900,160 @@ fn supervise(
     ExitCode::from(0)
 }
 
+/// Only a validated update handoff reaching a real serving generation may
+/// confirm installation. An unrelated launch never touches Installed state.
+/// Shared by the desktop and foreground server boot paths; Plan 05 replaces
+/// the server side with its verified journal handoff.
+fn complete_boot_update(supervisor: &mut Supervisor) {
+    if let Some(attempt) = std::env::var_os(super::update_install::UPDATE_ATTEMPT_ENV)
+        && let Ok(attempt) = attempt.into_string()
+    {
+        let state = super::updates::load_state(&supervisor.paths.config);
+        if let super::updates::Phase::Installing { install, .. } = &state.phase
+            && install.stage.id == attempt
+        {
+            let install = install.clone();
+            if let Err(error) = super::update_install::complete(&supervisor.paths, &install) {
+                append_log(
+                    &supervisor.paths.logs,
+                    &supervisor.secrets,
+                    &format!("update completion cleanup incomplete; will retry on next launch: {error}"),
+                );
+            }
+        }
+    }
+}
+
+/// Foreground server supervision loop: no tray, no status channel, no
+/// native notifications or automatic dashboard opening. Process signals
+/// and the control inbox share the same tick; a signal cancels pending
+/// restarts and drains through the existing role grace deadlines.
+#[cfg(target_os = "linux")]
+fn supervise_server(mut supervisor: Supervisor, signal: std::sync::Arc<std::sync::atomic::AtomicBool>) -> ExitCode {
+    use std::sync::atomic::Ordering;
+
+    let mut failed = false;
+    let mut stop_requested = false;
+    let mut signal_logged = false;
+    let mut tick: u32 = 0;
+    loop {
+        if signal.load(Ordering::SeqCst) {
+            stop_requested = true;
+        }
+        if stop_requested {
+            supervisor.cancel_pending_restart();
+            if !signal_logged {
+                append_log(
+                    &supervisor.paths.logs,
+                    &supervisor.secrets,
+                    "shutdown signal received; draining",
+                );
+                signal_logged = true;
+            }
+            if !supervisor.is_draining() && !supervisor.stopped {
+                supervisor.begin_drain();
+            }
+        }
+        match supervisor.process_pending() {
+            Ok(_) => {}
+            Err(_) => {
+                failed = true;
+                break;
+            }
+        }
+        if stop_requested {
+            // A Restart queued during the drain must not outlive the signal.
+            supervisor.cancel_pending_restart();
+            if !supervisor.is_draining() && !supervisor.stopped {
+                supervisor.begin_drain();
+            }
+        }
+        if supervisor.is_draining() {
+            match supervisor.poll_drain() {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(_) => {
+                    if !signal.load(Ordering::SeqCst) {
+                        failed = true;
+                    }
+                    break;
+                }
+            }
+        } else if supervisor.stopped {
+            break;
+        } else {
+            match supervisor.monitor_children() {
+                Ok(degraded) => {
+                    if degraded.contains(&Role::Http) {
+                        failed = true;
+                        break;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        tick = tick.wrapping_add(1);
+        if tick.is_multiple_of(5) {
+            supervisor.poll_lock_state();
+            supervisor.poll_scan_activity();
+        }
+        if tick.is_multiple_of(150) {
+            supervisor.poll_update_check();
+        }
+        let _ = supervisor.write_status();
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = supervisor.shutdown();
+    if failed { ExitCode::from(1) } else { ExitCode::from(0) }
+}
+
+/// Foreground standalone server entry point (Linux only): register
+/// atomic SIGINT/SIGTERM flags before boot, run one generation on the
+/// main thread, and exit 0 for an intentional signal drain, 1 for
+/// startup/runtime failure or an already-running server.
+pub fn run_server(roots: Roots, cfg: ServerConfig) -> ExitCode {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::atomic::Ordering;
+
+        let signal = match server::install_signal_flags() {
+            Ok(signal) => signal,
+            Err(error) => {
+                eprintln!("standalone server startup failed: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        let opts = SupervisorOpts {
+            server: Some(cfg),
+            shutdown_signal: Some(signal.clone()),
+            ..SupervisorOpts::default()
+        };
+        let mut supervisor = match Supervisor::start_inner(roots, Box::new(RealLauncher), Box::new(HandoffOpener), opts)
+        {
+            Ok(supervisor) => supervisor,
+            Err(StandaloneError::AlreadyRunning) => {
+                eprintln!("standalone server is already running");
+                return ExitCode::from(1);
+            }
+            Err(error) => {
+                if signal.load(Ordering::SeqCst) {
+                    return ExitCode::from(0);
+                }
+                eprintln!("standalone server startup failed: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        complete_boot_update(&mut supervisor);
+        supervise_server(supervisor, signal)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (roots, cfg);
+        eprintln!("standalone server mode is unavailable");
+        ExitCode::from(1)
+    }
+}
+
 /// Long-running supervisor loop: boot one generation on the main
 /// thread, then supervise it on a background thread while the native
 /// tray owns the main thread. A second launch never boots anything:
@@ -4866,15 +5089,21 @@ pub fn run() -> ExitCode {
     let login_startup = match launch {
         Launch::Desktop { login_startup } => login_startup,
         Launch::Server => {
-            if let Err(error) = server_config_from_env() {
-                eprintln!("{error}");
-                return ExitCode::from(2);
-            }
-            // Task 4 owns the foreground server loop; until then a
-            // recognized server invocation stays closed and never
-            // starts the tray.
-            eprintln!("standalone server mode is unavailable");
-            return ExitCode::from(1);
+            let cfg = match server_config_from_env() {
+                Ok(cfg) => cfg,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::from(2);
+                }
+            };
+            let roots = match Roots::discover() {
+                Ok(roots) => roots,
+                Err(_) => {
+                    eprintln!("standalone server startup failed");
+                    return ExitCode::from(1);
+                }
+            };
+            return run_server(roots, cfg);
         }
         Launch::SetPassword => {
             let roots = match Roots::discover() {
@@ -4941,25 +5170,7 @@ pub fn run() -> ExitCode {
     // login-startup launch (auto-open policy lives in the tray
     // module so tests can assert it without a display).
     let mut supervisor = supervisor;
-    // Only a validated update handoff reaching a real serving generation may
-    // confirm installation. An unrelated launch never touches Installed state.
-    if let Some(attempt) = std::env::var_os(super::update_install::UPDATE_ATTEMPT_ENV)
-        && let Ok(attempt) = attempt.into_string()
-    {
-        let state = super::updates::load_state(&supervisor.paths.config);
-        if let super::updates::Phase::Installing { install, .. } = &state.phase
-            && install.stage.id == attempt
-        {
-            let install = install.clone();
-            if let Err(error) = super::update_install::complete(&supervisor.paths, &install) {
-                append_log(
-                    &supervisor.paths.logs,
-                    &supervisor.secrets,
-                    &format!("update completion cleanup incomplete; will retry on next launch: {error}"),
-                );
-            }
-        }
-    }
+    complete_boot_update(&mut supervisor);
     let loaded = supervisor.loaded_settings();
     // Boot refresh runs under the shared transition lock and re-reads
     // the preference fresh inside it (never the stale snapshot
@@ -6051,6 +6262,7 @@ mod tests {
             generation_attempts: 3,
             old_children_timeout: Duration::from_millis(300),
             server: None,
+            shutdown_signal: None,
             executable: None,
         }
     }
@@ -6593,6 +6805,40 @@ mod tests {
         .unwrap();
         assert!(blocked);
         supervisor.shutdown().unwrap();
+    }
+
+    #[test]
+    fn drain_incomplete_marks_forced_stop() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let mut graceful = start_fake(roots, FakeLauncher::new()).expect("start");
+        assert!(!graceful.drain_incomplete());
+        graceful.shutdown().expect("graceful shutdown");
+        assert!(!graceful.drain_incomplete(), "graceful drain stays complete");
+
+        let (_dir2, roots2) = temp_roots();
+        let mut forced = start_fake(roots2, FakeLauncher::new()).expect("start");
+        forced.force_quit();
+        assert!(forced.drain_incomplete(), "force quit marks the drain incomplete");
+    }
+
+    #[test]
+    fn server_signal_aborts_readiness_before_spawning() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        prepare_server_owner(&roots);
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        opts.shutdown_signal = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let result = start_fake_opts(roots.clone(), launcher, opts);
+        assert!(matches!(result, Err(StandaloneError::BootFailed)));
+        assert!(
+            shared.lock().expect("lock").spawned.is_empty(),
+            "no service spawns after a signal was observed"
+        );
+        assert!(!roots.config.join(control::ACTIVE_GENERATION_FILE).exists());
     }
 
     #[test]
