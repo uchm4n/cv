@@ -13,7 +13,7 @@ use app::standalone::knowledge::KnowledgeCounts;
 use app::standalone::restore::{self, InspectionResult};
 use app::standalone::settings::{AiPreferences, InstallationSecrets, Settings};
 use app::standalone::transfer::{TransferState, TransferStore};
-use app::standalone::{ChildConfig, Paths, Roots, database, update_install};
+use app::standalone::{ChildConfig, Paths, Roots, update_install};
 use laravel::testing::prelude::*;
 use sha2::{Digest as _, Sha256};
 
@@ -762,33 +762,34 @@ fn workspace_export_child_writes_archive() {
     assert_eq!(exported.profiles.len(), 2);
 }
 
-fn server_child_config(paths: &Paths, runtime: PathBuf, config_file: PathBuf, database: &Path) -> ChildConfig {
+fn server_child_config(
+    paths: &Paths,
+    runtime: PathBuf,
+    config_file: PathBuf,
+    live_database: Option<&Path>,
+) -> ChildConfig {
     let secrets = InstallationSecrets::load(&paths.config).expect("secrets");
     let pair = |key: &str, value: &Path| (key.to_string(), value.to_string_lossy().into_owned());
+    let mut overrides = vec![
+        ("APP_KEY".to_string(), secrets.app_key.clone()),
+        ("DATABASE_URL".to_string(), "sqlite::memory:".to_string()),
+        pair("STANDALONE_CONFIG_DIR", &paths.config),
+        pair("STANDALONE_DATA_DIR", &paths.data),
+        pair("STANDALONE_CACHE_DIR", &paths.cache),
+        pair("STANDALONE_LOGS_DIR", &paths.logs),
+        pair("STANDALONE_BACKUPS_DIR", &paths.backups),
+        pair("STANDALONE_DOCUMENTS_DIR", &paths.documents),
+        pair("BROWSER_PROFILE_DIR", &paths.browser_profile),
+        pair("CV_MEDIA_PATH", &paths.media),
+    ];
+    if let Some(database) = live_database {
+        overrides.push(pair("STANDALONE_DATABASE_PATH", database));
+    }
     ChildConfig {
         executable: PathBuf::from(env!("CARGO_BIN_EXE_cv-rust")),
         runtime,
         config_file,
-        overrides: vec![
-            ("APP_KEY".to_string(), secrets.app_key.clone()),
-            (
-                "DATABASE_URL".to_string(),
-                if database.as_os_str() == "memory" {
-                    "sqlite::memory:".to_string()
-                } else {
-                    database::read_only_url(database).expect("read only url")
-                },
-            ),
-            pair("STANDALONE_CONFIG_DIR", &paths.config),
-            pair("STANDALONE_DATA_DIR", &paths.data),
-            pair("STANDALONE_CACHE_DIR", &paths.cache),
-            pair("STANDALONE_LOGS_DIR", &paths.logs),
-            pair("STANDALONE_DATABASE_PATH", database),
-            pair("STANDALONE_BACKUPS_DIR", &paths.backups),
-            pair("STANDALONE_DOCUMENTS_DIR", &paths.documents),
-            pair("BROWSER_PROFILE_DIR", &paths.browser_profile),
-            pair("CV_MEDIA_PATH", &paths.media),
-        ],
+        overrides,
     }
 }
 
@@ -806,15 +807,13 @@ fn server_export_is_a_valid_v3_archive_and_survives_update_retry() {
         .expect("begin export");
     let slot = store.slot_paths(&view.id).expect("slot paths");
 
-    // Mirror the supervisor: private database snapshot + read-only child.
-    let snapshot = fixture.paths.backups.join("export-source-server-test.sqlite");
-    database::snapshot(&fixture.paths.database, &snapshot).expect("snapshot");
+    // The tracked helper owns the live-consistent snapshot/export itself.
     let runtime = app::standalone::assets::prepare(&fixture.paths.data).expect("prepare runtime");
     let config = server_child_config(
         &fixture.paths,
         runtime.clone(),
         fixture.paths.data.join("server-export-child.json"),
-        &snapshot,
+        Some(&fixture.paths.database),
     );
     let destination = slot.export_zip_tmp.to_string_lossy().into_owned();
     let mut child = app::standalone::child::run("workspace:export", &["--destination", &destination], &config)
@@ -822,6 +821,19 @@ fn server_export_is_a_valid_v3_archive_and_survives_update_retry() {
     assert!(
         child.wait().expect("export child exits").success(),
         "real export child writes the slot temp archive"
+    );
+    let export_artifacts: Vec<String> = std::fs::read_dir(&fixture.paths.backups)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("export-") || name.starts_with(".export-"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        export_artifacts.is_empty(),
+        "export helper cleaned its snapshot: {export_artifacts:?}"
     );
 
     let ready = store.complete_export(&view.id).expect("publish export");
@@ -879,6 +891,7 @@ fn server_export_is_a_valid_v3_archive_and_survives_update_retry() {
     let retry_slot = store.slot_paths(&retry.id).expect("retry slot");
     std::fs::write(&retry_slot.export_zip_tmp, b"partial").expect("partial output");
     assert!(store.complete_export(&retry.id).is_err(), "partial output rejected");
+    assert!(!retry_slot.export_zip.exists(), "failed publish leaves no archive");
     let failed = store.fail_job(&retry.id, "export_failed").expect("mark failed");
     assert_eq!(failed.state, TransferState::Failed);
     assert_eq!(failed.error.as_deref(), Some("export_failed"));
@@ -896,9 +909,6 @@ fn server_export_is_a_valid_v3_archive_and_survives_update_retry() {
     assert!(restore::inspect(&retried_slot.export_zip).is_ok());
     assert!(retried_slot.export_zip.is_file());
     assert!(!retry_slot.export_zip_tmp.exists());
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let _ = std::fs::remove_file(PathBuf::from(format!("{}{suffix}", snapshot.display())));
-    }
 }
 
 #[test]
@@ -920,13 +930,45 @@ fn server_inspect_helper_and_native_prepare_pending_share_preview() {
     std::fs::copy(&fixture.destination, &source).expect("copy upload");
 
     let runtime = app::standalone::assets::prepare(&fixture.paths.data).expect("prepare runtime");
-    let mut config = server_child_config(
+    let config = server_child_config(
         &fixture.paths,
         runtime,
         fixture.paths.data.join("server-inspect-child.json"),
-        Path::new("memory"),
+        None,
     );
-    config.overrides.retain(|(key, _)| key != "STANDALONE_DATABASE_PATH");
+    let live_database = fixture.paths.database.to_string_lossy().into_owned();
+    assert!(
+        config
+            .overrides
+            .iter()
+            .all(|(key, value)| key != "STANDALONE_DATABASE_PATH" && !value.contains(&live_database)),
+        "archive helper config carries no live database path: {:?}",
+        config.overrides
+    );
+    let env_value = |key: &str| {
+        config
+            .overrides
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(env_value("DATABASE_URL"), Some("sqlite::memory:"));
+    assert_eq!(
+        env_value("STANDALONE_CONFIG_DIR"),
+        Some(fixture.paths.config.to_string_lossy().as_ref())
+    );
+    #[cfg(unix)]
+    let original_db_mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&fixture.paths.database)
+            .expect("database metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        std::fs::set_permissions(&fixture.paths.database, std::fs::Permissions::from_mode(0o000))
+            .expect("hide live database");
+        mode
+    };
     let source_arg = source.to_string_lossy().into_owned();
     let result_arg = result_path.to_string_lossy().into_owned();
     let mut child = app::standalone::child::run(
@@ -937,7 +979,7 @@ fn server_inspect_helper_and_native_prepare_pending_share_preview() {
     .expect("spawn inspect child");
     assert!(
         child.wait().expect("inspect child exits").success(),
-        "real inspect child writes the advisory result"
+        "real inspect child writes the advisory result without live DB access"
     );
     #[cfg(unix)]
     {
@@ -955,9 +997,32 @@ fn server_inspect_helper_and_native_prepare_pending_share_preview() {
     assert_eq!(result.created_at, preview.created_at);
     assert_eq!(result.uncompressed_size, preview.uncompressed_size);
 
-    // Shared preparation produces the same preview for native inspection
-    // and the server's supervisor path; no archive contents/secrets leak.
-    let pending = restore::prepare_pending(&generation_dir, &source, 1, 9).expect("prepare pending");
+    // Shared preparation helper produces the same preview as direct native
+    // preparation; live DB remains inaccessible and no secrets leak.
+    let owner_arg = "1";
+    let revision_arg = "9";
+    let mut prepare = app::standalone::child::run(
+        "workspace:prepare",
+        &[
+            "--source",
+            &source_arg,
+            "--generation",
+            generation,
+            "--owner",
+            owner_arg,
+            "--revision",
+            revision_arg,
+        ],
+        &config,
+    )
+    .expect("spawn prepare child");
+    assert!(
+        prepare.wait().expect("prepare child exits").success(),
+        "real prepare helper writes the pending preview without live DB access"
+    );
+    let pending = restore::load_pending(&generation_dir)
+        .expect("load pending")
+        .expect("pending preview");
     assert_eq!(pending.digest, preview.digest);
     assert_eq!(pending.digest, result.digest);
     assert_eq!(pending.archive_version, preview.version);
@@ -967,10 +1032,25 @@ fn server_inspect_helper_and_native_prepare_pending_share_preview() {
     assert_eq!(pending.owner_id, 1);
     assert_eq!(pending.settings_revision, 9);
     assert_eq!(pending.preview_id.len(), 32);
-    assert_eq!(
-        restore::load_pending(&generation_dir).expect("load"),
-        Some(pending.clone())
-    );
+    let native_dir = fixture.paths.config.join("generations/native-inspect-generation");
+    std::fs::create_dir_all(&native_dir).expect("native generation dir");
+    let native = restore::prepare_pending(&native_dir, &source, 1, 9).expect("native prepare pending");
+    assert_eq!(native.digest, pending.digest);
+    assert_eq!(native.archive_version, pending.archive_version);
+    assert_eq!(native.summary, pending.summary);
+    assert_eq!(native.warnings, pending.warnings);
+    assert_eq!(native.uncompressed_size, pending.uncompressed_size);
+    assert_eq!(native.owner_id, pending.owner_id);
+    assert_eq!(native.settings_revision, pending.settings_revision);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            &fixture.paths.database,
+            std::fs::Permissions::from_mode(original_db_mode),
+        )
+        .expect("restore live database mode");
+    }
     let result_json = std::fs::read_to_string(&result_path).expect("result json");
     let pending_json = std::fs::read_to_string(generation_dir.join("restore-preview.json")).expect("pending json");
     for canary in fixture.canaries.iter().filter(|canary| !canary.starts_with('/')) {

@@ -46,6 +46,70 @@ pub async fn workspace_inspect(
     }
 }
 
+/// Shared-preview completion helper: turns a validated transfer upload into
+/// the canonical pending preview in the active generation using the same
+/// `restore::prepare_pending` rule as native desktop inspection. Internal
+/// role only: spawned as a marked one-shot child with trusted slot and
+/// generation values; it opens only the designated archive and writes the
+/// designated private generation preview, with no database access.
+#[command("workspace:prepare")]
+pub async fn workspace_prepare(
+    /// Fixed private slot archive path (`<config>/transfers/<id>/upload.zip`).
+    #[arg(long)]
+    source: String,
+    /// Active generation id (`<config>/generations/<id>`).
+    #[arg(long)]
+    generation: String,
+    /// Owning user id bound to the transfer slot.
+    #[arg(long)]
+    owner: String,
+    /// Settings revision bound to the transfer slot.
+    #[arg(long)]
+    revision: String,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let Some((source, dir)) = configured_config_dir().and_then(|config| {
+        let (source, _) = private_slot_source(&config, &source)?;
+        if !crate::standalone::control::valid_generation_id(&generation) {
+            return None;
+        }
+        let dir = config.join("generations").join(&generation);
+        let metadata = fs::symlink_metadata(&dir).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return None;
+        }
+        Some((source, dir))
+    }) else {
+        console.error("Workspace preparation failed.");
+        return Ok(1);
+    };
+    let (Some(owner), Some(revision)) = (parse_canonical_u64(&owner), parse_canonical_u64(&revision)) else {
+        console.error("Workspace preparation failed.");
+        return Ok(1);
+    };
+    let prepared =
+        laravel::task::spawn_blocking(move || restore::prepare_pending(&dir, &source, owner, revision).map_err(|_| ()))
+            .await;
+    match prepared {
+        Ok(Ok(_)) => {
+            console.info("Prepared workspace restore preview.");
+            Ok(0)
+        }
+        _ => {
+            console.error("Workspace preparation failed.");
+            Ok(1)
+        }
+    }
+}
+
+fn parse_canonical_u64(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let parsed = value.parse::<u64>().ok()?;
+    (parsed.to_string() == value).then_some(parsed)
+}
+
 fn configured_config_dir() -> Option<PathBuf> {
     use crate::config::services::RuntimePaths;
     let runtime = laravel::config().section::<RuntimePaths>().clone();
@@ -56,26 +120,21 @@ fn configured_config_dir() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-fn private_slot_paths(config: &Path, source: &str, result: &str) -> Option<(PathBuf, PathBuf)> {
+fn private_slot_source(config: &Path, source: &str) -> Option<(PathBuf, PathBuf)> {
     let source = PathBuf::from(source);
-    let result = PathBuf::from(result);
-    if !source.is_absolute() || !result.is_absolute() {
+    if !source.is_absolute() {
         return None;
     }
     if source
         .components()
-        .chain(result.components())
         .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
     {
         return None;
     }
-    if source.file_name()? != "upload.zip" || result.file_name()? != "preview.json" {
+    if source.file_name()? != "upload.zip" {
         return None;
     }
-    let dir = source.parent()?;
-    if result.parent()? != dir {
-        return None;
-    }
+    let dir = source.parent()?.to_path_buf();
     let id = dir.file_name()?.to_str()?;
     if id.len() != 32 || !id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
@@ -83,7 +142,7 @@ fn private_slot_paths(config: &Path, source: &str, result: &str) -> Option<(Path
     if dir != config.join("transfers").join(id) {
         return None;
     }
-    let dir_meta = fs::symlink_metadata(dir).ok()?;
+    let dir_meta = fs::symlink_metadata(&dir).ok()?;
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return None;
     }
@@ -92,6 +151,21 @@ fn private_slot_paths(config: &Path, source: &str, result: &str) -> Option<(Path
         return None;
     }
     if source_meta.len() == 0 || source_meta.len() > MAX_TRANSFER_BYTES {
+        return None;
+    }
+    Some((source, dir))
+}
+
+fn private_slot_paths(config: &Path, source: &str, result: &str) -> Option<(PathBuf, PathBuf)> {
+    let (source, dir) = private_slot_source(config, source)?;
+    let result = PathBuf::from(result);
+    if !result.is_absolute()
+        || result
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+        || result.file_name()? != "preview.json"
+        || result.parent()? != dir
+    {
         return None;
     }
     match fs::symlink_metadata(&result) {

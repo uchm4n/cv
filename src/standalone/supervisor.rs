@@ -44,6 +44,17 @@ struct PendingTransferJob {
     cleanup_paths: Vec<PathBuf>,
 }
 
+enum TransferJobStage {
+    Export,
+    Inspect,
+    PreparePending {
+        owner_id: u64,
+        revision: u64,
+        digest: String,
+        archive_version: u16,
+    },
+}
+
 #[cfg(target_os = "linux")]
 fn sweep_transfers_at(config: &Path) -> Result<usize, super::transfer::TransferError> {
     let generation = control::active_generation(config).map_err(|_| super::transfer::TransferError::NotFound)?;
@@ -426,6 +437,33 @@ fn remove_transfer_output(path: &Path) -> Result<(), ()> {
 /// Remove only known helper-created sibling temp files after the helper has
 /// fully exited (backup::export's private archive temp and preview's atomic
 /// write temp); unknown slot files stay untouched.
+/// Remove only supervisor/helper snapshot artifacts from the private backups
+/// root after the export helper has fully exited. `backup::export` creates
+/// `export-snapshot-*.sqlite` (plus SQLite sidecars) and `database::snapshot`
+/// stages `.export-snapshot-*.tmp-*`; older builds used `export-source-*`.
+fn cleanup_export_snapshot_temps(backups: &Path) {
+    let Ok(entries) = std::fs::read_dir(backups) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let snapshot_artifact = name.starts_with("export-snapshot-")
+            || name.starts_with(".export-snapshot-")
+            || name.starts_with("export-source-")
+            || name.starts_with(".export-source-");
+        if !snapshot_artifact {
+            continue;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if metadata.file_type().is_file() && !metadata.file_type().is_symlink() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn cleanup_slot_helper_temps(paths: &super::transfer::SlotPaths) {
     let Ok(entries) = std::fs::read_dir(&paths.dir) else {
         return;
@@ -705,6 +743,7 @@ pub struct Supervisor {
     browser_reset_pending: bool,
     browser_result_seen: bool,
     transfer_job: Option<PendingTransferJob>,
+    transfer_stage: TransferJobStage,
     transfer_deadline: Option<Instant>,
     #[cfg(test)]
     test_update_app: Option<laravel::Application>,
@@ -1165,6 +1204,7 @@ impl Supervisor {
             browser_reset_pending: false,
             browser_result_seen: false,
             transfer_job: None,
+            transfer_stage: TransferJobStage::Export,
             transfer_deadline: None,
             #[cfg(test)]
             test_update_app: None,
@@ -1515,6 +1555,42 @@ impl Supervisor {
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn helper_base_config(&self) -> ChildConfig {
+        let mut config = self.base_child.clone();
+        config.overrides.retain(|(key, _)| {
+            matches!(
+                key.as_str(),
+                "APP_KEY"
+                    | "STANDALONE_CONFIG_DIR"
+                    | "STANDALONE_DATA_DIR"
+                    | "STANDALONE_CACHE_DIR"
+                    | "STANDALONE_LOGS_DIR"
+                    | "STANDALONE_BACKUPS_DIR"
+                    | "STANDALONE_DOCUMENTS_DIR"
+                    | "BROWSER_PROFILE_DIR"
+                    | "CV_MEDIA_PATH"
+            )
+        });
+        config.with_database_url("sqlite::memory:".to_owned())
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn archive_helper_config(&self) -> ChildConfig {
+        // Archive-only helpers get no live database path and no serving/session
+        // overrides; the framework sees an in-memory SQLite database only.
+        self.helper_base_config()
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn export_helper_config(&self) -> ChildConfig {
+        // The export helper needs the live database path for its own bounded
+        // SQLite snapshot, but its framework connection stays in-memory.
+        self.helper_base_config()
+            .with_env("STANDALONE_DATABASE_PATH", &self.paths.database.to_string_lossy())
+            .with_env("STANDALONE_BACKUPS_DIR", &self.paths.backups.to_string_lossy())
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn transfer_binding_valid(&self, slot: &super::transfer::SupervisorSlot) -> Result<(), &'static str> {
         let settings = Settings::load(&self.paths.config).map_err(|_| "revision_conflict")?;
         if settings.revision != slot.revision {
@@ -1572,6 +1648,9 @@ impl Supervisor {
         let Some(store) = self.transfer_store() else {
             return;
         };
+        if self.transfer_job.is_none() {
+            cleanup_export_snapshot_temps(&self.paths.backups);
+        }
         if let Some(id) = self.transfer_job.as_ref().map(|job| job.id.clone()) {
             if store.cancel_requested(&id).unwrap_or(false) {
                 self.cancel_transfer_job();
@@ -1594,9 +1673,10 @@ impl Supervisor {
             };
             if let Some(success) = exited {
                 let job = self.transfer_job.take().expect("job checked");
+                let stage = std::mem::replace(&mut self.transfer_stage, TransferJobStage::Export);
                 self.transfer_deadline = None;
                 cleanup_transfer_paths(&job.cleanup_paths);
-                self.finish_transfer_job(job, success);
+                self.finish_transfer_job(job, success, stage);
             }
             return;
         }
@@ -1606,12 +1686,20 @@ impl Supervisor {
         };
         if slot.cancel_requested {
             let _ = store.finish_cancel(&slot.id);
+            if slot.kind == super::transfer::TransferKind::Import {
+                let _ = super::restore::clear_pending(&self.generation_dir);
+            }
             if let Ok(paths) = store.slot_paths(&slot.id) {
-                let output = match slot.kind {
-                    super::transfer::TransferKind::Export => paths.export_zip_tmp,
-                    super::transfer::TransferKind::Import => paths.preview_json,
-                };
-                let _ = remove_transfer_output(&output);
+                cleanup_slot_helper_temps(&paths);
+                match slot.kind {
+                    super::transfer::TransferKind::Export => {
+                        let _ = remove_transfer_output(&paths.export_zip_tmp);
+                        let _ = remove_transfer_output(&paths.export_zip);
+                    }
+                    super::transfer::TransferKind::Import => {
+                        let _ = remove_transfer_output(&paths.preview_json);
+                    }
+                }
             }
             return;
         }
@@ -1631,13 +1719,19 @@ impl Supervisor {
         }
         if let Err(code) = self.transfer_binding_valid(&slot) {
             let _ = store.fail_job(&slot.id, code);
+            if slot.kind == super::transfer::TransferKind::Import {
+                let _ = super::restore::clear_pending(&self.generation_dir);
+            }
             if let Ok(paths) = store.slot_paths(&slot.id) {
-                let output = match slot.kind {
-                    super::transfer::TransferKind::Export => Some(paths.export_zip_tmp),
-                    super::transfer::TransferKind::Import => Some(paths.preview_json),
-                };
-                if let Some(output) = output {
-                    let _ = remove_transfer_output(&output);
+                cleanup_slot_helper_temps(&paths);
+                match slot.kind {
+                    super::transfer::TransferKind::Export => {
+                        let _ = remove_transfer_output(&paths.export_zip_tmp);
+                        let _ = remove_transfer_output(&paths.export_zip);
+                    }
+                    super::transfer::TransferKind::Import => {
+                        let _ = remove_transfer_output(&paths.preview_json);
+                    }
                 }
             }
             return;
@@ -1655,11 +1749,23 @@ impl Supervisor {
         };
         match spawned {
             Ok(job) => {
+                self.transfer_stage = match job.kind {
+                    super::transfer::TransferKind::Export => TransferJobStage::Export,
+                    super::transfer::TransferKind::Import => TransferJobStage::Inspect,
+                };
                 self.transfer_deadline = Some(Instant::now() + TRANSFER_HELPER_TIMEOUT);
                 self.transfer_job = Some(job);
             }
             Err(code) => {
                 let _ = store.fail_job(&slot.id, code);
+                if slot.kind == super::transfer::TransferKind::Import {
+                    let _ = super::restore::clear_pending(&self.generation_dir);
+                    let _ = remove_transfer_output(&paths.preview_json);
+                } else {
+                    cleanup_export_snapshot_temps(&self.paths.backups);
+                    let _ = remove_transfer_output(&paths.export_zip_tmp);
+                    let _ = remove_transfer_output(&paths.export_zip);
+                }
             }
         }
     }
@@ -1673,49 +1779,8 @@ impl Supervisor {
         cleanup_slot_helper_temps(paths);
         remove_transfer_output(&paths.export_zip_tmp).map_err(|()| "unsafe_slot")?;
         remove_transfer_output(&paths.export_zip).map_err(|()| "unsafe_slot")?;
-        if let Ok(entries) = std::fs::read_dir(&self.paths.backups) {
-            for entry in entries.filter_map(Result::ok) {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with("export-source-") && name.ends_with(".sqlite") {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-                for suffix in ["-wal", "-shm", "-journal"] {
-                    if name.starts_with("export-source-") && name.ends_with(&format!(".sqlite{suffix}")) {
-                        let _ = std::fs::remove_file(entry.path());
-                    }
-                }
-            }
-        }
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or_default();
-        let snapshot = self
-            .paths
-            .backups
-            .join(format!("export-source-{stamp}-{}.sqlite", std::process::id()));
-        let mut cleanup_paths = vec![snapshot.clone()];
-        for suffix in ["-wal", "-shm", "-journal"] {
-            cleanup_paths.push(PathBuf::from(format!("{}{suffix}", snapshot.display())));
-        }
-        if database::snapshot(&self.paths.database, &snapshot).is_err() {
-            cleanup_transfer_paths(&cleanup_paths);
-            return Err("snapshot_failed");
-        }
-        let read_only = match database::read_only_url(&snapshot) {
-            Ok(url) => url,
-            Err(_) => {
-                cleanup_transfer_paths(&cleanup_paths);
-                return Err("snapshot_failed");
-            }
-        };
-        let config = self
-            .base_child
-            .clone()
-            .with_database_url(read_only)
-            .with_env("STANDALONE_DATABASE_PATH", &snapshot.to_string_lossy())
-            .with_env("STANDALONE_BACKUPS_DIR", &self.paths.backups.to_string_lossy());
+        cleanup_export_snapshot_temps(&self.paths.backups);
+        let config = self.export_helper_config();
         let register = record_closure(
             self.generation_dir.clone(),
             self.generation.clone(),
@@ -1734,11 +1799,12 @@ impl Supervisor {
                 id: slot.id.clone(),
                 kind: super::transfer::TransferKind::Export,
                 child,
-                cleanup_paths,
+                cleanup_paths: Vec::new(),
             }),
             Err(_) => {
-                cleanup_transfer_paths(&cleanup_paths);
+                cleanup_export_snapshot_temps(&self.paths.backups);
                 let _ = remove_transfer_output(&paths.export_zip_tmp);
+                let _ = remove_transfer_output(&paths.export_zip);
                 Err("export_failed")
             }
         }
@@ -1757,7 +1823,7 @@ impl Supervisor {
         cleanup_slot_helper_temps(paths);
         remove_transfer_output(&paths.preview_json).map_err(|()| "unsafe_slot")?;
         let _ = super::restore::clear_pending(&self.generation_dir);
-        let config = self.base_child.clone().with_database_url("sqlite::memory:".to_owned());
+        let config = self.archive_helper_config();
         let register = record_closure(
             self.generation_dir.clone(),
             self.generation.clone(),
@@ -1787,7 +1853,54 @@ impl Supervisor {
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn finish_transfer_job(&mut self, job: PendingTransferJob, success: bool) {
+    fn spawn_transfer_prepare_job(
+        &self,
+        slot: &super::transfer::SupervisorSlot,
+        paths: &super::transfer::SlotPaths,
+    ) -> Result<PendingTransferJob, &'static str> {
+        let config = self.archive_helper_config();
+        let register = record_closure(
+            self.generation_dir.clone(),
+            self.generation.clone(),
+            self.pid_records.clone(),
+            "workspace:prepare".to_string(),
+        );
+        let source = paths.upload_zip.to_string_lossy().into_owned();
+        let owner = slot.owner_id.to_string();
+        let revision = slot.revision.to_string();
+        let generation = self.generation.clone();
+        match child::run_with_liveness_registered(
+            "workspace:prepare",
+            &[
+                "--source",
+                &source,
+                "--generation",
+                &generation,
+                "--owner",
+                &owner,
+                "--revision",
+                &revision,
+            ],
+            &config,
+            self.generation_liveness_fd.as_ref(),
+            &register,
+        ) {
+            Ok(child) => Ok(PendingTransferJob {
+                id: slot.id.clone(),
+                kind: super::transfer::TransferKind::Import,
+                child,
+                cleanup_paths: Vec::new(),
+            }),
+            Err(_) => {
+                let _ = super::restore::clear_pending(&self.generation_dir);
+                let _ = remove_transfer_output(&paths.preview_json);
+                Err("inspection_failed")
+            }
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn finish_transfer_job(&mut self, job: PendingTransferJob, success: bool, stage: TransferJobStage) {
         let Some(store) = self.transfer_store() else {
             return;
         };
@@ -1795,11 +1908,15 @@ impl Supervisor {
             return;
         };
         cleanup_slot_helper_temps(&paths);
-        match job.kind {
-            super::transfer::TransferKind::Export => {
+        if job.kind == super::transfer::TransferKind::Export {
+            cleanup_export_snapshot_temps(&self.paths.backups);
+        }
+        match stage {
+            TransferJobStage::Export => {
                 if !success {
                     let _ = store.fail_job(&job.id, "export_failed");
                     let _ = remove_transfer_output(&paths.export_zip_tmp);
+                    let _ = remove_transfer_output(&paths.export_zip);
                     return;
                 }
                 if let Ok(Some(slot)) = store.pending_job()
@@ -1808,6 +1925,7 @@ impl Supervisor {
                 {
                     let _ = store.fail_job(&job.id, code);
                     let _ = remove_transfer_output(&paths.export_zip_tmp);
+                    let _ = remove_transfer_output(&paths.export_zip);
                     return;
                 }
                 match store.complete_export(&job.id) {
@@ -1816,6 +1934,7 @@ impl Supervisor {
                     }
                     Ok(_) => {
                         let _ = remove_transfer_output(&paths.export_zip_tmp);
+                        let _ = remove_transfer_output(&paths.export_zip);
                     }
                     Err(error) => {
                         let code = match error {
@@ -1824,23 +1943,39 @@ impl Supervisor {
                         };
                         let _ = store.fail_job(&job.id, code);
                         let _ = remove_transfer_output(&paths.export_zip_tmp);
+                        let _ = remove_transfer_output(&paths.export_zip);
                     }
                 }
             }
-            super::transfer::TransferKind::Import => {
+            TransferJobStage::Inspect => {
                 if !success {
                     let _ = store.fail_job(&job.id, "inspection_failed");
+                    let _ = super::restore::clear_pending(&self.generation_dir);
                     let _ = remove_transfer_output(&paths.preview_json);
                     return;
                 }
-                self.finish_transfer_inspect(&store, &paths, &job.id);
+                self.continue_transfer_inspect(&store, &paths, &job.id);
+            }
+            TransferJobStage::PreparePending {
+                owner_id,
+                revision,
+                digest,
+                archive_version,
+            } => {
+                if !success {
+                    let _ = store.fail_job(&job.id, "inspection_failed");
+                    let _ = super::restore::clear_pending(&self.generation_dir);
+                    let _ = remove_transfer_output(&paths.preview_json);
+                    return;
+                }
+                self.publish_prepared_import(&store, &paths, &job.id, owner_id, revision, &digest, archive_version);
             }
         }
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn finish_transfer_inspect(
-        &self,
+    fn continue_transfer_inspect(
+        &mut self,
         store: &super::transfer::TransferStore,
         paths: &super::transfer::SlotPaths,
         id: &str,
@@ -1851,11 +1986,13 @@ impl Supervisor {
         };
         if slot.cancel_requested {
             let _ = store.finish_cancel(id);
+            let _ = super::restore::clear_pending(&self.generation_dir);
             let _ = remove_transfer_output(&paths.preview_json);
             return;
         }
         if let Err(code) = self.transfer_binding_valid(&slot) {
             let _ = store.fail_job(id, code);
+            let _ = super::restore::clear_pending(&self.generation_dir);
             let _ = remove_transfer_output(&paths.preview_json);
             return;
         }
@@ -1864,38 +2001,95 @@ impl Supervisor {
                 Ok(result) => result,
                 Err(_) => {
                     let _ = store.fail_job(id, "preview_invalid");
+                    let _ = super::restore::clear_pending(&self.generation_dir);
                     let _ = remove_transfer_output(&paths.preview_json);
                     return;
                 }
             };
-        let pending = match super::restore::prepare_pending(
-            &self.generation_dir,
-            &paths.upload_zip,
-            slot.owner_id,
-            slot.revision,
-        ) {
-            Ok(pending) => pending,
-            Err(error) => {
-                let code = match error {
-                    StandaloneError::InvalidArchive => "invalid_archive",
-                    StandaloneError::ArchiveTooLarge => "archive_too_large",
-                    StandaloneError::RevisionConflict => "revision_conflict",
-                    _ => "inspection_failed",
+        match self.spawn_transfer_prepare_job(&slot, paths) {
+            Ok(job) => {
+                self.transfer_stage = TransferJobStage::PreparePending {
+                    owner_id: slot.owner_id,
+                    revision: slot.revision,
+                    digest: result.digest,
+                    archive_version: result.archive_version,
                 };
+                self.transfer_deadline = Some(Instant::now() + TRANSFER_HELPER_TIMEOUT);
+                self.transfer_job = Some(job);
+            }
+            Err(code) => {
                 let _ = store.fail_job(id, code);
+                let _ = super::restore::clear_pending(&self.generation_dir);
+                let _ = remove_transfer_output(&paths.preview_json);
+            }
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    fn publish_prepared_import(
+        &self,
+        store: &super::transfer::TransferStore,
+        paths: &super::transfer::SlotPaths,
+        id: &str,
+        owner_id: u64,
+        revision: u64,
+        digest: &str,
+        archive_version: u16,
+    ) {
+        let slot = match store.pending_job() {
+            Ok(Some(slot)) if slot.id == id => slot,
+            _ => return,
+        };
+        if slot.cancel_requested {
+            let _ = store.finish_cancel(id);
+            let _ = super::restore::clear_pending(&self.generation_dir);
+            let _ = remove_transfer_output(&paths.preview_json);
+            return;
+        }
+        let pending = match super::restore::load_pending(&self.generation_dir) {
+            Ok(Some(pending)) => pending,
+            _ => {
+                let _ = store.fail_job(id, "preview_invalid");
+                let _ = super::restore::clear_pending(&self.generation_dir);
                 let _ = remove_transfer_output(&paths.preview_json);
                 return;
             }
         };
-        if pending.digest != result.digest || pending.archive_version != result.archive_version {
+        if pending.source != paths.upload_zip || pending.digest != digest || pending.archive_version != archive_version
+        {
             let _ = super::restore::clear_pending(&self.generation_dir);
             let _ = store.fail_job(id, "preview_mismatch");
+            let _ = remove_transfer_output(&paths.preview_json);
+            return;
+        }
+        if pending.owner_id != owner_id || pending.settings_revision != revision {
+            let _ = super::restore::clear_pending(&self.generation_dir);
+            let _ = store.fail_job(id, "revision_conflict");
             let _ = remove_transfer_output(&paths.preview_json);
             return;
         }
         if super::restore::ensure_staging_space(&self.paths.backups, pending.uncompressed_size).is_err() {
             let _ = super::restore::clear_pending(&self.generation_dir);
             let _ = store.fail_job(id, "insufficient_space");
+            let _ = remove_transfer_output(&paths.preview_json);
+            return;
+        }
+        // Re-read the binding immediately before publishing Ready, after all
+        // helper/background work and preview validation are complete.
+        let fresh = match store.pending_job() {
+            Ok(Some(slot)) if slot.id == id => slot,
+            _ => return,
+        };
+        if fresh.cancel_requested {
+            let _ = store.finish_cancel(id);
+            let _ = super::restore::clear_pending(&self.generation_dir);
+            let _ = remove_transfer_output(&paths.preview_json);
+            return;
+        }
+        if let Err(code) = self.transfer_binding_valid(&fresh) {
+            let _ = super::restore::clear_pending(&self.generation_dir);
+            let _ = store.fail_job(id, code);
             let _ = remove_transfer_output(&paths.preview_json);
             return;
         }
@@ -1938,15 +2132,24 @@ impl Supervisor {
         };
         Self::kill_transfer_job(&mut job);
         cleanup_transfer_paths(&job.cleanup_paths);
+        if job.kind == super::transfer::TransferKind::Export {
+            cleanup_export_snapshot_temps(&self.paths.backups);
+        } else {
+            let _ = super::restore::clear_pending(&self.generation_dir);
+        }
         if let Some(store) = self.transfer_store() {
             let _ = store.finish_cancel(&job.id);
             if let Ok(paths) = store.slot_paths(&job.id) {
                 cleanup_slot_helper_temps(&paths);
-                let output = match job.kind {
-                    super::transfer::TransferKind::Export => paths.export_zip_tmp,
-                    super::transfer::TransferKind::Import => paths.preview_json,
-                };
-                let _ = remove_transfer_output(&output);
+                match job.kind {
+                    super::transfer::TransferKind::Export => {
+                        let _ = remove_transfer_output(&paths.export_zip_tmp);
+                        let _ = remove_transfer_output(&paths.export_zip);
+                    }
+                    super::transfer::TransferKind::Import => {
+                        let _ = remove_transfer_output(&paths.preview_json);
+                    }
+                }
             }
         }
         append_log(&self.paths.logs, &self.secrets, "workspace transfer helper cancelled");
@@ -1959,6 +2162,11 @@ impl Supervisor {
         };
         Self::kill_transfer_job(&mut job);
         cleanup_transfer_paths(&job.cleanup_paths);
+        if job.kind == super::transfer::TransferKind::Export {
+            cleanup_export_snapshot_temps(&self.paths.backups);
+        } else {
+            let _ = super::restore::clear_pending(&self.generation_dir);
+        }
         if let Some(store) = self.transfer_store() {
             let code = match job.kind {
                 super::transfer::TransferKind::Export => "export_timeout",
@@ -1967,11 +2175,15 @@ impl Supervisor {
             let _ = store.fail_job(&job.id, code);
             if let Ok(paths) = store.slot_paths(&job.id) {
                 cleanup_slot_helper_temps(&paths);
-                let output = match job.kind {
-                    super::transfer::TransferKind::Export => paths.export_zip_tmp,
-                    super::transfer::TransferKind::Import => paths.preview_json,
-                };
-                let _ = remove_transfer_output(&output);
+                match job.kind {
+                    super::transfer::TransferKind::Export => {
+                        let _ = remove_transfer_output(&paths.export_zip_tmp);
+                        let _ = remove_transfer_output(&paths.export_zip);
+                    }
+                    super::transfer::TransferKind::Import => {
+                        let _ = remove_transfer_output(&paths.preview_json);
+                    }
+                }
             }
         }
         append_log(&self.paths.logs, &self.secrets, "workspace transfer helper timed out");
@@ -1984,15 +2196,24 @@ impl Supervisor {
         };
         Self::kill_transfer_job(&mut job);
         cleanup_transfer_paths(&job.cleanup_paths);
+        if job.kind == super::transfer::TransferKind::Export {
+            cleanup_export_snapshot_temps(&self.paths.backups);
+        } else {
+            let _ = super::restore::clear_pending(&self.generation_dir);
+        }
         if let Some(store) = self.transfer_store() {
             let _ = store.fail_job(&job.id, code);
             if let Ok(paths) = store.slot_paths(&job.id) {
                 cleanup_slot_helper_temps(&paths);
-                let output = match job.kind {
-                    super::transfer::TransferKind::Export => paths.export_zip_tmp,
-                    super::transfer::TransferKind::Import => paths.preview_json,
-                };
-                let _ = remove_transfer_output(&output);
+                match job.kind {
+                    super::transfer::TransferKind::Export => {
+                        let _ = remove_transfer_output(&paths.export_zip_tmp);
+                        let _ = remove_transfer_output(&paths.export_zip);
+                    }
+                    super::transfer::TransferKind::Import => {
+                        let _ = remove_transfer_output(&paths.preview_json);
+                    }
+                }
             }
         }
     }
@@ -2005,15 +2226,24 @@ impl Supervisor {
         };
         Self::kill_transfer_job(&mut job);
         cleanup_transfer_paths(&job.cleanup_paths);
+        if job.kind == super::transfer::TransferKind::Export {
+            cleanup_export_snapshot_temps(&self.paths.backups);
+        } else {
+            let _ = super::restore::clear_pending(&self.generation_dir);
+        }
         if let Some(store) = self.transfer_store()
             && let Ok(paths) = store.slot_paths(&job.id)
         {
             cleanup_slot_helper_temps(&paths);
-            let output = match job.kind {
-                super::transfer::TransferKind::Export => paths.export_zip_tmp,
-                super::transfer::TransferKind::Import => paths.preview_json,
-            };
-            let _ = remove_transfer_output(&output);
+            match job.kind {
+                super::transfer::TransferKind::Export => {
+                    let _ = remove_transfer_output(&paths.export_zip_tmp);
+                    let _ = remove_transfer_output(&paths.export_zip);
+                }
+                super::transfer::TransferKind::Import => {
+                    let _ = remove_transfer_output(&paths.preview_json);
+                }
+            }
         }
         append_log(
             &self.paths.logs,
@@ -5579,7 +5809,7 @@ fn verify_previous_generation_exited(
             Ok(_) => {
                 let text = read_bounded_text(&pids_path, 256 * 1024)?;
                 let file: PidsFile = serde_json::from_str(&text).map_err(|_| StandaloneError::BootFailed)?;
-                const KNOWN_ROLES: [&str; 11] = [
+                const KNOWN_ROLES: [&str; 12] = [
                     "reverb",
                     "http",
                     "queue",
@@ -5591,6 +5821,7 @@ fn verify_previous_generation_exited(
                     "workspace:export",
                     "workspace:import",
                     "workspace:inspect",
+                    "workspace:prepare",
                 ];
                 if file.version != 1
                     || file.generation != name
@@ -6350,14 +6581,25 @@ cp __SOURCE__ "$dest"
 cat >/dev/null
 src=""
 res=""
+gen=""
+owner=""
+rev=""
 prev=""
 for arg in "$@"; do
   if [ "$prev" = "--source" ]; then src="$arg"; fi
   if [ "$prev" = "--result" ]; then res="$arg"; fi
+  if [ "$prev" = "--generation" ]; then gen="$arg"; fi
+  if [ "$prev" = "--owner" ]; then owner="$arg"; fi
+  if [ "$prev" = "--revision" ]; then rev="$arg"; fi
   prev="$arg"
 done
 printf '%s\n' "$$" >> __LOG__
 if [ -e __FAIL__ ]; then exit 4; fi
+if [ -n "$gen" ]; then
+  while [ ! -e __PREPARE_GATE__ ]; do sleep 0.02; done
+  printf '{"version":1,"preview_id":"22222222222222222222222222222222","source":"%s","digest":"__DIGEST__","archive_version":3,"summary":{"profiles":0,"pipelines":0,"documents":0,"bytes":__SIZE__},"warnings":[],"created_at":"2026-01-01 00:00:00","uncompressed_size":__UNCOMPRESSED__,"settings_revision":%s,"owner_id":%s,"approved":false}\n' "$src" "$rev" "$owner" > "$(dirname "$CV_STANDALONE_CONFIG_FILE")/restore-preview.json"
+  exit 0
+fi
 while [ ! -e __GATE__ ]; do sleep 0.02; done
 if [ -e __MALFORMED__ ]; then printf 'not-json\n' > "$res"; exit 0; fi
 if [ -e __WRONG__ ]; then
@@ -6683,6 +6925,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         let preview = crate::standalone::restore::inspect(&archive_path).expect("inspect fixture");
         let log = dir.path().join("inspect-run.log");
         let gate = dir.path().join("inspect.gate");
+        let prepare_gate = dir.path().join("prepare.gate");
         let fail = dir.path().join("inspect.fail");
         let malformed = dir.path().join("inspect.malformed");
         let wrong = dir.path().join("inspect.wrong");
@@ -6691,6 +6934,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             ("__LOG__", shell_quote(&log)),
             ("__FAIL__", shell_quote(&fail)),
             ("__GATE__", shell_quote(&gate)),
+            ("__PREPARE_GATE__", shell_quote(&prepare_gate)),
             ("__MALFORMED__", shell_quote(&malformed)),
             ("__WRONG__", shell_quote(&wrong)),
             ("__DIGEST__", preview.digest.clone()),
@@ -6699,7 +6943,24 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         ];
         write_transfer_script(&script, INSPECT_FIXTURE_SCRIPT, &replacements);
         std::fs::write(&gate, b"go").expect("gate open");
+        std::fs::write(&prepare_gate, b"go").expect("prepare gate open");
         let mut supervisor = boot_transfer_supervisor(&roots, &script);
+        let archive_config = supervisor.archive_helper_config();
+        let archive_env = env_of(&archive_config);
+        assert_eq!(archive_env["DATABASE_URL"], "sqlite::memory:");
+        assert_eq!(archive_env["DB_CONNECTION"], "sqlite");
+        assert!(!archive_env.contains_key("STANDALONE_DATABASE_PATH"));
+        assert!(!archive_env.contains_key("STANDALONE_SERVER"));
+        assert!(!archive_env.contains_key("SESSION_COOKIE"));
+        assert!(!archive_env.contains_key("REVERB_APP_SECRET"));
+        let live_database = paths.database.to_string_lossy().into_owned();
+        assert!(
+            archive_config
+                .overrides
+                .iter()
+                .all(|(_, value)| !value.contains(&live_database)),
+            "archive helper config leaked live database path"
+        );
         let revision = supervisor.loaded_settings().revision;
         let store =
             crate::standalone::transfer::TransferStore::new(&paths.config, &supervisor.generation).expect("store");
@@ -6812,7 +7073,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         store.append(&changed.id, 0, &archive).unwrap();
         supervisor.poll_transfer_jobs();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while log_lines(&log) < 5 {
+        while log_lines(&log) < 7 {
             assert!(Instant::now() < deadline, "changed-revision helper starts");
             std::thread::sleep(Duration::from_millis(10));
             supervisor.poll_transfer_jobs();
@@ -6848,7 +7109,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         store.append(&cancelled.id, 0, &archive).unwrap();
         supervisor.poll_transfer_jobs();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while log_lines(&log) < 6 {
+        while log_lines(&log) < 8 {
             assert!(Instant::now() < deadline, "cancel helper starts");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -6880,7 +7141,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         store.append(&restarted.id, 0, &archive).unwrap();
         supervisor.poll_transfer_jobs();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while log_lines(&log) < 7 {
+        while log_lines(&log) < 9 {
             assert!(Instant::now() < deadline, "pre-shutdown inspect starts");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -6914,11 +7175,412 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             assert!(Instant::now() < deadline, "restarted inspection completes: {view:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(log_lines(&log), 8, "restarted inspection runs once more");
+        assert_eq!(log_lines(&log), 11, "restarted inspection + prepare run once more");
         let pending = crate::standalone::restore::load_pending(&supervisor.generation_dir)
             .expect("load pending")
             .expect("pending after restart");
         assert_eq!(pending.digest, preview.digest);
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_inspect_rechecks_binding_after_prepare_helper() {
+        let _guard = unit_guard();
+        for case in ["settings", "epoch", "session"] {
+            let (dir, roots) = temp_roots();
+            let _ = prepare_server_owner(&roots);
+            let paths = Paths::resolve(&roots, &Settings::default()).expect("paths");
+            std::fs::create_dir_all(&paths.backups).expect("backups dir");
+            let audience = "e".repeat(32);
+            seed_transfer_session(&paths, &audience);
+            let archive = minimal_transfer_archive();
+            let archive_path = dir.path().join("upload-source.zip");
+            std::fs::write(&archive_path, &archive).expect("archive");
+            let preview = crate::standalone::restore::inspect(&archive_path).expect("inspect fixture");
+            let log = dir.path().join("inspect-run.log");
+            let gate = dir.path().join("inspect.gate");
+            let prepare_gate = dir.path().join("prepare.gate");
+            let fail = dir.path().join("inspect.fail");
+            let malformed = dir.path().join("inspect.malformed");
+            let wrong = dir.path().join("inspect.wrong");
+            let script = dir.path().join("inspect-fixture.sh");
+            let replacements = vec![
+                ("__LOG__", shell_quote(&log)),
+                ("__FAIL__", shell_quote(&fail)),
+                ("__GATE__", shell_quote(&gate)),
+                ("__PREPARE_GATE__", shell_quote(&prepare_gate)),
+                ("__MALFORMED__", shell_quote(&malformed)),
+                ("__WRONG__", shell_quote(&wrong)),
+                ("__DIGEST__", preview.digest.clone()),
+                ("__SIZE__", archive.len().to_string()),
+                ("__UNCOMPRESSED__", preview.uncompressed_size.to_string()),
+            ];
+            write_transfer_script(&script, INSPECT_FIXTURE_SCRIPT, &replacements);
+            std::fs::write(&gate, b"go").expect("gate open");
+            let mut supervisor = boot_transfer_supervisor(&roots, &script);
+            let revision = supervisor.loaded_settings().revision;
+            let store =
+                crate::standalone::transfer::TransferStore::new(&paths.config, &supervisor.generation).expect("store");
+            let view = store
+                .begin_import(1, &audience, 0, revision, archive.len() as u64)
+                .unwrap();
+            store.append(&view.id, 0, &archive).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while log_lines(&log) < 2 {
+                supervisor.poll_transfer_jobs();
+                assert!(Instant::now() < deadline, "{case}: prepare helper starts");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(store.view(&view.id).unwrap().state, TransferState::Inspecting);
+            assert!(
+                crate::standalone::restore::load_pending(&supervisor.generation_dir)
+                    .unwrap()
+                    .is_none()
+            );
+            match case {
+                "settings" => {
+                    let settings = Settings::load(&paths.config).unwrap_or_default();
+                    let old = settings.revision;
+                    settings.write(&paths.config, old).expect("bump revision");
+                }
+                "epoch" => {
+                    let db = rusqlite::Connection::open(&paths.database).expect("db");
+                    db.execute(
+                        "UPDATE local_workspaces SET session_epoch = session_epoch + 1 WHERE id = 1",
+                        [],
+                    )
+                    .expect("bump epoch");
+                }
+                "session" => {
+                    let db = rusqlite::Connection::open(&paths.database).expect("db");
+                    db.execute("DELETE FROM sessions", []).expect("drop session");
+                }
+                _ => unreachable!(),
+            }
+            std::fs::write(&prepare_gate, b"go").expect("release prepare helper");
+            let failed = wait_transfer_state(
+                &mut supervisor,
+                &store,
+                &view.id,
+                &[TransferState::Ready, TransferState::Failed],
+            );
+            assert_eq!(failed.state, TransferState::Failed, "{case}: {failed:?}");
+            let expected = if case == "settings" {
+                "revision_conflict"
+            } else {
+                "session_invalid"
+            };
+            assert_eq!(failed.error.as_deref(), Some(expected), "{case}");
+            assert!(
+                crate::standalone::restore::load_pending(&supervisor.generation_dir)
+                    .unwrap()
+                    .is_none(),
+                "{case}: pending preview cleared"
+            );
+            let slot = store.slot_paths(&view.id).unwrap();
+            assert!(!slot.preview_json.exists(), "{case}: advisory output removed");
+            assert!(slot.upload_zip.is_file(), "{case}: input preserved");
+            store.remove_ready(&view.id).expect("cleanup failed");
+            supervisor.shutdown().expect("shutdown");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_prepare_helper_cancel_clears_pending_preview() {
+        let _guard = unit_guard();
+        let (dir, roots) = temp_roots();
+        let _ = prepare_server_owner(&roots);
+        let paths = Paths::resolve(&roots, &Settings::default()).expect("paths");
+        std::fs::create_dir_all(&paths.backups).expect("backups dir");
+        let audience = "c".repeat(32);
+        seed_transfer_session(&paths, &audience);
+        let archive = minimal_transfer_archive();
+        let archive_path = dir.path().join("upload-source.zip");
+        std::fs::write(&archive_path, &archive).expect("archive");
+        let preview = crate::standalone::restore::inspect(&archive_path).expect("inspect fixture");
+        let log = dir.path().join("inspect-run.log");
+        let gate = dir.path().join("inspect.gate");
+        let prepare_gate = dir.path().join("prepare.gate");
+        let fail = dir.path().join("inspect.fail");
+        let malformed = dir.path().join("inspect.malformed");
+        let wrong = dir.path().join("inspect.wrong");
+        let script = dir.path().join("inspect-fixture.sh");
+        let replacements = vec![
+            ("__LOG__", shell_quote(&log)),
+            ("__FAIL__", shell_quote(&fail)),
+            ("__GATE__", shell_quote(&gate)),
+            ("__PREPARE_GATE__", shell_quote(&prepare_gate)),
+            ("__MALFORMED__", shell_quote(&malformed)),
+            ("__WRONG__", shell_quote(&wrong)),
+            ("__DIGEST__", preview.digest.clone()),
+            ("__SIZE__", archive.len().to_string()),
+            ("__UNCOMPRESSED__", preview.uncompressed_size.to_string()),
+        ];
+        write_transfer_script(&script, INSPECT_FIXTURE_SCRIPT, &replacements);
+        std::fs::write(&gate, b"go").expect("gate open");
+        let mut supervisor = boot_transfer_supervisor(&roots, &script);
+        let revision = supervisor.loaded_settings().revision;
+        let store =
+            crate::standalone::transfer::TransferStore::new(&paths.config, &supervisor.generation).expect("store");
+        let view = store
+            .begin_import(1, &audience, 0, revision, archive.len() as u64)
+            .unwrap();
+        store.append(&view.id, 0, &archive).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while log_lines(&log) < 2 {
+            supervisor.poll_transfer_jobs();
+            assert!(Instant::now() < deadline, "prepare helper starts");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid: u32 = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .last()
+            .and_then(|line| line.trim().parse().ok())
+            .unwrap();
+        assert!(pid_alive(pid));
+        store.request_cancel(&view.id).expect("request cancel");
+        supervisor.poll_transfer_jobs();
+        let view = store.view(&view.id).expect("view");
+        assert_eq!(view.state, TransferState::Cancelled);
+        assert!(
+            crate::standalone::restore::load_pending(&supervisor.generation_dir)
+                .unwrap()
+                .is_none()
+        );
+        let slot = store.slot_paths(&view.id).unwrap();
+        assert!(!slot.preview_json.exists());
+        assert!(slot.upload_zip.is_file());
+        assert!(poll_dead(&[pid]), "prepare helper killed and reaped");
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[cfg(unix)]
+    fn real_cv_binary() -> PathBuf {
+        if let Ok(path) = std::env::var("CARGO_BIN_EXE_cv-rust")
+            && Path::new(&path).is_file()
+        {
+            return PathBuf::from(path);
+        }
+        if let Ok(executable) = std::env::current_exe() {
+            for ancestor in executable.ancestors() {
+                let candidate = ancestor.join("cv-rust");
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        let fallback = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/cv-rust");
+        assert!(
+            fallback.is_file(),
+            "real cv-rust binary missing; run integration targets before real-child supervisor tests"
+        );
+        fallback
+    }
+
+    #[cfg(unix)]
+    fn export_snapshot_artifacts(backups: &Path) -> Vec<String> {
+        std::fs::read_dir(backups)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| {
+                        name.starts_with("export-")
+                            || name.starts_with(".export-")
+                            || name.contains("export-snapshot")
+                            || name.contains("export-source")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    fn slot_export_temp_artifacts(slot: &Path) -> Vec<String> {
+        std::fs::read_dir(slot)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| {
+                        name.starts_with(".cv-workspace-export-") || name == "export.zip.tmp" || name == "export.zip"
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    fn seed_real_server_workspace(roots: &Roots) -> (Paths, u64, i64, String, u64) {
+        Settings {
+            open_browser_on_launch: false,
+            ..Settings::default()
+        }
+        .write(&roots.config, 0)
+        .expect("fixture settings");
+        let paths = Paths::resolve(roots, &Settings::default()).expect("paths");
+        let runtime = assets::prepare(&paths.data).expect("runtime assets");
+        let (_, secrets) = settings::ensure_installation(&paths.config).expect("installation");
+        let child = ChildConfig {
+            executable: real_cv_binary(),
+            runtime,
+            config_file: paths.data.join("runtime/real-workspace-init.json"),
+            overrides: vec![("APP_KEY".to_owned(), secrets.app_key.clone())],
+        };
+        database::initialize(&paths, &child).expect("initialize real workspace");
+        let db = rusqlite::Connection::open(&paths.database).expect("db");
+        db.execute(
+            "UPDATE users SET role = 'admin', password = ?1 WHERE id = (SELECT user_id FROM local_workspaces WHERE id = 1)",
+            ["$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi"],
+        )
+        .expect("owner hash");
+        db.execute(
+            "UPDATE local_workspaces SET password_enabled = 1, session_epoch = 1 WHERE id = 1",
+            [],
+        )
+        .expect("owner protection");
+        let owner_id: i64 = db
+            .query_row("SELECT user_id FROM local_workspaces WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .expect("owner id");
+        let epoch: i64 = db
+            .query_row("SELECT session_epoch FROM local_workspaces WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .expect("epoch");
+        let audience = "f".repeat(32);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or_default();
+        db.execute(
+            "INSERT INTO sessions (id, user_id, ip_address, user_agent, payload, last_activity) VALUES ('real-export', ?1, '127.0.0.1', 'test', ?2, ?3)",
+            rusqlite::params![
+                owner_id,
+                serde_json::json!({
+                    "local_session_epoch": epoch,
+                    "local_realtime_audience": audience,
+                })
+                .to_string(),
+                now
+            ],
+        )
+        .expect("session");
+        drop(db);
+        let installation_id = settings::installation_id(&paths.config).expect("installation id");
+        server::write_owner(&paths.config, &installation_id).expect("server owner marker");
+        std::fs::create_dir_all(&paths.documents).expect("documents dir");
+        let mut bytes = vec![0u8; 12 * 1024 * 1024];
+        let mut state = 0x9e37_79b9_u32;
+        for chunk in bytes.chunks_mut(4) {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            chunk.copy_from_slice(&state.to_le_bytes());
+        }
+        std::fs::write(paths.documents.join("large.bin"), &bytes).expect("large document fixture");
+        let revision = Settings::load(&paths.config).expect("settings").revision;
+        (
+            paths,
+            u64::try_from(owner_id).expect("owner"),
+            epoch,
+            audience,
+            revision,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_real_export_helper_killed_leaves_no_snapshot_and_retries_once() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let (paths, owner_id, epoch, audience, revision) = seed_real_server_workspace(&roots);
+        let binary = real_cv_binary();
+        let boot = |roots: &Roots| {
+            let mut opts = fast_opts();
+            opts.server = Some(server_config());
+            opts.executable = Some(binary.clone());
+            opts.display = Some(None);
+            start_fake_opts(roots.clone(), FakeLauncher::new(), opts).expect("real helper supervisor boot")
+        };
+        let mut supervisor = boot(&roots);
+        let store =
+            crate::standalone::transfer::TransferStore::new(&paths.config, &supervisor.generation).expect("store");
+        let view = store
+            .begin_export(owner_id, &audience, epoch, revision, true)
+            .expect("begin real export");
+        supervisor.poll_transfer_jobs();
+        assert!(supervisor.transfer_job.is_some(), "real export helper spawned");
+        let slot = store.slot_paths(&view.id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if !export_snapshot_artifacts(&paths.backups).is_empty()
+                || std::fs::read_dir(&slot.dir)
+                    .map(|entries| {
+                        entries
+                            .filter_map(Result::ok)
+                            .any(|entry| entry.file_name().to_string_lossy().starts_with(".cv-workspace-export-"))
+                    })
+                    .unwrap_or(false)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "real export helper never entered snapshot/export stage"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let started = Instant::now();
+        let _ = supervisor.status();
+        assert!(started.elapsed() < Duration::from_secs(1), "status remains responsive");
+        supervisor.shutdown().expect("shutdown during real export");
+        assert_eq!(store.view(&view.id).unwrap().state, TransferState::Preparing);
+        assert!(
+            export_snapshot_artifacts(&paths.backups).is_empty(),
+            "snapshot/temp leftovers"
+        );
+        assert!(
+            slot_export_temp_artifacts(&slot.dir).is_empty(),
+            "partial export/temp leftovers"
+        );
+        assert!(
+            store
+                .open_ready_export_for_download(&view.id, owner_id, &audience, epoch, revision)
+                .is_err(),
+            "partial export remains unavailable"
+        );
+        drop(supervisor);
+
+        // Restart retries once and produces a valid archive with no leftovers.
+        let mut supervisor = boot(&roots);
+        let store =
+            crate::standalone::transfer::TransferStore::new(&paths.config, &supervisor.generation).expect("store");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            supervisor.poll_transfer_jobs();
+            let view_now = store.view(&view.id).expect("view");
+            if view_now.state == TransferState::Ready {
+                break;
+            }
+            assert_eq!(view_now.state, TransferState::Preparing, "retry failed: {view_now:?}");
+            assert!(Instant::now() < deadline, "real export retry completes");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(crate::standalone::restore::inspect(&slot.export_zip).is_ok());
+        assert!(export_snapshot_artifacts(&paths.backups).is_empty());
+        assert!(
+            std::fs::read_dir(&slot.dir)
+                .map(|entries| {
+                    entries.filter_map(Result::ok).all(|entry| {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        name != "export.zip.tmp" && !name.starts_with(".cv-workspace-export-")
+                    })
+                })
+                .unwrap_or(true)
+        );
         supervisor.shutdown().expect("shutdown");
     }
 

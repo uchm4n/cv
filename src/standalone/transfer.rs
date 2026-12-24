@@ -1056,14 +1056,17 @@ impl TransferStore {
             Err(error) => return Err(TransferError::Storage(error)),
         }
         fs::rename(&tmp, &zip).map_err(TransferError::Storage)?;
-        sync_dir(&slot).map_err(TransferError::Storage)?;
+        if let Err(error) = sync_dir(&slot) {
+            rollback_export_publish(&zip, &tmp);
+            return Err(TransferError::Storage(error));
+        }
         record.state = TransferState::Ready;
         record.size = len;
         record.offset = 0;
         record.error = None;
         record.updated_at = unix_now();
         if let Err(error) = self.save_record(&record) {
-            let _ = fs::rename(&zip, &tmp);
+            rollback_export_publish(&zip, &tmp);
             return Err(error);
         }
         Ok(record.view())
@@ -1468,6 +1471,18 @@ impl TransferStore {
             record.offset = prior_offset;
             self.mark_failed_locked(record, "storage");
         }
+    }
+}
+
+fn rollback_export_publish(zip: &Path, tmp: &Path) {
+    if fs::rename(zip, tmp).is_ok() {
+        return;
+    }
+    match fs::symlink_metadata(zip) {
+        Ok(metadata) if metadata.file_type().is_file() && !metadata.file_type().is_symlink() => {
+            let _ = fs::remove_file(zip);
+        }
+        _ => {}
     }
 }
 
