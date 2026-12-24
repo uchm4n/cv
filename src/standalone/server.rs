@@ -1,8 +1,9 @@
 use std::ffi::OsString;
 use std::fs;
+use std::fs::OpenOptions;
 use std::io::{self, Read as _};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::OpenFlags;
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,230 @@ use url::{Host, Url};
 use super::{Paths, StandaloneError, settings};
 
 const USAGE: &str = "usage: cv [--login-startup | --server [--set-password]]";
+
+pub const MAINTENANCE_LOCK_FILE: &str = "server-maintenance.lock";
+pub const MAINTENANCE_OPERATION_FILE: &str = "server-maintenance-operation.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MaintenanceOperation {
+    Restore,
+    Update,
+}
+
+impl MaintenanceOperation {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Restore => "restore",
+            Self::Update => "update",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaintenanceError {
+    Busy,
+    Unavailable,
+}
+
+impl MaintenanceError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Busy => "maintenance_busy",
+            Self::Unavailable => "maintenance_unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for MaintenanceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.code())
+    }
+}
+
+impl std::error::Error for MaintenanceError {}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaintenanceOperationFile {
+    version: u32,
+    operation: MaintenanceOperation,
+}
+
+/// Exclusive maintenance gate for server mode, separate from the short
+/// TransferStore metadata lock: an OS file lock serializes live operations
+/// and a persisted operation marker keeps claimed restore/update work
+/// blocking across process death or restart until its journal resolves.
+pub struct MaintenanceLock {
+    _file: fs::File,
+    config: std::path::PathBuf,
+    operation: Option<MaintenanceOperation>,
+    marker_owned: bool,
+}
+
+impl MaintenanceLock {
+    /// Short exclusive section (settings apply, transfer begin, browser
+    /// profile updates): never held across request network waits.
+    pub fn try_acquire(config: &Path) -> Result<Self, MaintenanceError> {
+        if super::restore::journal_present(config) {
+            return Err(MaintenanceError::Busy);
+        }
+        let file = open_maintenance_lock_file(config)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(MaintenanceError::Busy),
+            Err(std::fs::TryLockError::Error(_)) => return Err(MaintenanceError::Unavailable),
+        }
+        if super::restore::journal_present(config) || read_operation_marker(config)?.is_some() {
+            return Err(MaintenanceError::Busy);
+        }
+        Ok(Self {
+            _file: file,
+            config: config.to_path_buf(),
+            operation: None,
+            marker_owned: false,
+        })
+    }
+
+    /// Begin a claimed long operation from the HTTP process: persist the
+    /// marker and keep it after the guard is persisted, releasing only the
+    /// OS lock for the supervisor to take over.
+    pub fn try_begin_operation(config: &Path, operation: MaintenanceOperation) -> Result<Self, MaintenanceError> {
+        let mut guard = Self::try_acquire(config)?;
+        write_operation_marker(config, operation)?;
+        guard.operation = Some(operation);
+        guard.marker_owned = true;
+        Ok(guard)
+    }
+
+    /// Supervisor takeover for a claimed restore/update. A transient HTTP
+    /// short lock may still be unwinding after writing the marker, so wait
+    /// only briefly for it; conflicting markers fail closed.
+    pub fn acquire_operation(config: &Path, operation: MaintenanceOperation) -> Result<Self, MaintenanceError> {
+        if super::restore::journal_present(config) {
+            return Err(MaintenanceError::Busy);
+        }
+        let file = open_maintenance_lock_file(config)?;
+        let deadline = Instant::now() + Duration::from_millis(750);
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err(MaintenanceError::Busy),
+                Err(std::fs::TryLockError::Error(_)) => return Err(MaintenanceError::Unavailable),
+            }
+        }
+        match read_operation_marker(config)? {
+            Some(existing) if existing != operation => return Err(MaintenanceError::Busy),
+            Some(_) => {}
+            None => {
+                if super::restore::journal_present(config) {
+                    return Err(MaintenanceError::Busy);
+                }
+                write_operation_marker(config, operation)?;
+            }
+        }
+        Ok(Self {
+            _file: file,
+            config: config.to_path_buf(),
+            operation: Some(operation),
+            marker_owned: true,
+        })
+    }
+
+    /// Non-blocking availability check for early request validation.
+    pub fn check_idle(config: &Path) -> Result<(), MaintenanceError> {
+        if super::restore::journal_present(config) {
+            return Err(MaintenanceError::Busy);
+        }
+        if read_operation_marker(config)?.is_some() {
+            return Err(MaintenanceError::Busy);
+        }
+        Ok(())
+    }
+
+    pub fn operation(&self) -> Option<MaintenanceOperation> {
+        self.operation
+    }
+
+    /// Hand ownership to the supervisor: drop the OS lock but leave the
+    /// persisted operation marker in place for journal resolution.
+    pub fn persist_marker(mut self) {
+        self.marker_owned = false;
+    }
+
+    pub fn read_operation_marker(config: &Path) -> Result<Option<MaintenanceOperation>, MaintenanceError> {
+        read_operation_marker(config)
+    }
+
+    pub fn clear_marker_if(config: &Path, operation: MaintenanceOperation) {
+        if read_operation_marker(config).ok().flatten() == Some(operation) {
+            let _ = clear_operation_marker_file(config);
+        }
+    }
+}
+
+impl Drop for MaintenanceLock {
+    fn drop(&mut self) {
+        if self.marker_owned {
+            let _ = clear_operation_marker_file(&self.config);
+        }
+    }
+}
+
+fn open_maintenance_lock_file(config: &Path) -> Result<fs::File, MaintenanceError> {
+    settings::ensure_private_dir(config).map_err(|_| MaintenanceError::Unavailable)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options
+        .open(config.join(MAINTENANCE_LOCK_FILE))
+        .map_err(|_| MaintenanceError::Unavailable)
+}
+
+fn read_operation_marker(config: &Path) -> Result<Option<MaintenanceOperation>, MaintenanceError> {
+    let Some(file) = read_private_json::<MaintenanceOperationFile>(config, MAINTENANCE_OPERATION_FILE)
+        .map_err(|_| MaintenanceError::Unavailable)?
+    else {
+        return Ok(None);
+    };
+    if file.version != SERVER_MARKER_VERSION {
+        return Err(MaintenanceError::Unavailable);
+    }
+    Ok(Some(file.operation))
+}
+
+fn write_operation_marker(config: &Path, operation: MaintenanceOperation) -> Result<(), MaintenanceError> {
+    settings::ensure_private_dir(config).map_err(|_| MaintenanceError::Unavailable)?;
+    let file = MaintenanceOperationFile {
+        version: SERVER_MARKER_VERSION,
+        operation,
+    };
+    let mut bytes = serde_json::to_vec_pretty(&file).map_err(|_| MaintenanceError::Unavailable)?;
+    bytes.push(b'\n');
+    settings::write_private_atomic(&config.join(MAINTENANCE_OPERATION_FILE), &bytes)
+        .map_err(|_| MaintenanceError::Unavailable)
+}
+
+fn clear_operation_marker_file(config: &Path) -> io::Result<()> {
+    match fs::remove_file(config.join(MAINTENANCE_OPERATION_FILE)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(config) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
 
 /// Register SIGINT/SIGTERM to set one atomic flag before any boot work.
 /// signal-hook's flag handler performs only an atomic store: no logging,
@@ -669,5 +894,80 @@ mod tests {
             sub.remote_browser.unwrap().origin().ascii_serialization(),
             "https://browser.cv.example.com"
         );
+    }
+
+    #[test]
+    #[ignore = "helper process for stale_lock_after_process_kill_follows_journal_not_lock_presence_alone"]
+    fn maintenance_lock_child_process_helper() {
+        let Ok(config) = std::env::var("CV_TEST_MAINTENANCE_LOCK_CONFIG") else {
+            return;
+        };
+        let ready = std::env::var("CV_TEST_MAINTENANCE_LOCK_READY").expect("ready file env");
+        let guard = MaintenanceLock::try_begin_operation(Path::new(&config), MaintenanceOperation::Restore)
+            .expect("child lock");
+        fs::write(&ready, b"ready").expect("ready marker");
+        loop {
+            std::hint::black_box(&guard);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn stale_lock_after_process_kill_follows_journal_not_lock_presence_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("config");
+        fs::create_dir_all(&config).expect("config dir");
+        let ready = dir.path().join("child-ready");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--ignored",
+                "--exact",
+                "standalone::server::tests::maintenance_lock_child_process_helper",
+            ])
+            .env("CV_TEST_MAINTENANCE_LOCK_CONFIG", &config)
+            .env("CV_TEST_MAINTENANCE_LOCK_READY", &ready)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn lock holder");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "lock holder became ready");
+            assert!(
+                child.try_wait().expect("child status").is_none(),
+                "lock holder exited before signaling"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(
+            MaintenanceLock::try_acquire(&config),
+            Err(MaintenanceError::Busy)
+        ));
+        child.kill().expect("kill lock holder");
+        child.wait().expect("reap lock holder");
+        assert!(config.join(MAINTENANCE_LOCK_FILE).exists(), "stale lock file remains");
+        assert_eq!(
+            read_operation_marker(&config).expect("marker readable"),
+            Some(MaintenanceOperation::Restore)
+        );
+        assert!(
+            matches!(MaintenanceLock::try_acquire(&config), Err(MaintenanceError::Busy)),
+            "persisted marker blocks after OS lock release"
+        );
+        MaintenanceLock::clear_marker_if(&config, MaintenanceOperation::Restore);
+        assert!(
+            MaintenanceLock::try_acquire(&config).is_ok(),
+            "a stale lock file alone does not block traffic"
+        );
+        let journal = config.join(super::super::restore::JOURNAL_FILE);
+        fs::write(&journal, b"{}").expect("journal fixture");
+        assert!(
+            matches!(MaintenanceLock::try_acquire(&config), Err(MaintenanceError::Busy)),
+            "persisted journal blocks after process death"
+        );
+        fs::remove_file(&journal).expect("remove journal");
+        let guard = MaintenanceLock::try_acquire(&config).expect("resolved journal clears gate");
+        drop(guard);
     }
 }

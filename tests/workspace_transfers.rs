@@ -9,6 +9,7 @@ use app::config::services::RuntimePaths;
 use app::models::{LocalSession, User};
 use app::standalone::backup::MAX_TOTAL_BYTES;
 use app::standalone::restore::{self, InspectionResult, PendingPreview};
+use app::standalone::server::{MaintenanceLock, MaintenanceOperation};
 use app::standalone::settings::{InstallationSecrets, Settings};
 use app::standalone::transfer::{
     MAX_CHUNK_BYTES, MAX_RETAINED_TERMINAL_SLOTS, MAX_TRANSFER_BYTES, TRANSFER_TTL, TransferError, TransferKind,
@@ -148,6 +149,7 @@ fn authed(app: &Application, method: &str, path: &str, session: &TestResponse) -
     let request = match method {
         "GET" => app.get(path),
         "POST" => app.post(path),
+        "PATCH" => app.patch(path),
         "DELETE" => app.delete(path),
         _ => panic!("unsupported test method"),
     };
@@ -2005,5 +2007,243 @@ async fn transfer_http_binds_epoch_current_password_and_private_errors(app: Appl
     let stale = authed(&app, "GET", &format!("/admin/workspace-transfers/{id}"), &session).await;
     stale.assert_status(401);
     assert!(!stale.text().contains(&config.to_string_lossy().into_owned()));
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn maintenance_operations_are_mutually_exclusive(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let config = dir_of();
+    let mut known = Vec::new();
+    let (session, audience) = new_login_with_audience(&app, owner.id, &mut known).await?;
+    let epoch = epoch_of().await?;
+    let revision = Settings::load(&config)?.revision;
+    let guard = MaintenanceLock::try_begin_operation(&config, MaintenanceOperation::Restore)?;
+    assert!(matches!(
+        MaintenanceLock::try_acquire(&config),
+        Err(app::standalone::server::MaintenanceError::Busy)
+    ));
+    assert!(matches!(
+        MaintenanceLock::try_begin_operation(&config, MaintenanceOperation::Update),
+        Err(app::standalone::server::MaintenanceError::Busy)
+    ));
+
+    let settings_before = Settings::load(&config)?;
+    let blocked_settings = authed(&app, "PATCH", "/admin/settings/general", &session)
+        .json(json!({
+            "revision": revision,
+            "contact_name": "Changed Owner",
+            "scheduled_scans": false,
+        }))
+        .await;
+    blocked_settings.assert_status(409);
+    assert_private(&blocked_settings);
+    assert!(!blocked_settings.text().contains(&config.to_string_lossy().into_owned()));
+    let settings_after = Settings::load(&config)?;
+    assert_eq!(settings_after.revision, settings_before.revision);
+    assert_eq!(settings_after.scheduled_scans, settings_before.scheduled_scans);
+    let contact: Option<String> =
+        db::query!("SELECT COALESCE(contact_name, '') AS contact_name FROM local_workspaces WHERE id = 1")
+            .scalar()
+            .await?;
+    assert_ne!(contact.as_deref(), Some("Changed Owner"), "no partial settings update");
+    authed(&app, "PATCH", "/admin/settings/browser", &session)
+        .json(json!({
+            "revision": revision,
+            "browser_mode": "http",
+            "browser_timeout_seconds": 45,
+            "browser_settle_ms": 500,
+        }))
+        .await
+        .assert_status(409);
+    assert_eq!(
+        Settings::load(&config)?.browser_timeout_seconds,
+        settings_before.browser_timeout_seconds
+    );
+
+    for body in [
+        json!({ "kind": "import", "size": 1024 }),
+        json!({ "kind": "export", "current_password": PASSWORD }),
+    ] {
+        let blocked = authed(&app, "POST", "/admin/workspace-transfers", &session)
+            .json(body)
+            .await;
+        blocked.assert_status(409);
+        assert_private(&blocked);
+        assert!(!blocked.text().contains(PASSWORD));
+        assert!(!blocked.text().contains(&config.to_string_lossy().into_owned()));
+        assert!(!config.join("transfers").exists());
+    }
+
+    for body in [
+        json!({ "action": "check-updates" }),
+        json!({ "action": "download-update", "update_version": "1.10.0" }),
+        json!({ "action": "install-update", "update_version": "1.10.0" }),
+    ] {
+        authed(&app, "POST", "/admin/service-actions", &session)
+            .json(body)
+            .await
+            .assert_status(409);
+    }
+
+    let archive = minimal_archive();
+    let (transfer, pending) = seed_ready_import_preview(&config, &archive, owner.id, &audience, epoch, revision);
+    let confirm = authed(&app, "POST", "/admin/service-actions", &session)
+        .json(confirm_body(&pending, &transfer.id, Some(PASSWORD)))
+        .await;
+    confirm.assert_status(409);
+    assert!(inbox_text(&config).is_empty());
+    assert_eq!(
+        TransferStore::new(&config, GENERATION)?.view(&transfer.id)?.state,
+        TransferState::Ready
+    );
+
+    let status = authed(&app, "GET", "/admin/server-maintenance", &session).await;
+    status.assert_ok();
+    assert_private(&status);
+    assert_eq!(json_body(&status)["pending"], "restore");
+
+    authed(
+        &app,
+        "DELETE",
+        &format!("/admin/workspace-transfers/{}", transfer.id),
+        &session,
+    )
+    .await
+    .assert_no_content();
+    drop(guard);
+    assert!(MaintenanceLock::read_operation_marker(&config)?.is_none());
+    let saved = authed(&app, "PATCH", "/admin/settings/general", &session)
+        .json(json!({ "revision": revision, "contact_name": "Changed Owner" }))
+        .await;
+    saved.assert_redirect_to("/admin/settings");
+    assert_eq!(Settings::load(&config)?.revision, revision + 1);
+
+    let started = authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "import", "size": 1024 }))
+        .await;
+    started.assert_status(202);
+    let id = json_body(&started)["id"].as_str().unwrap().to_owned();
+    let probe = MaintenanceLock::try_acquire(&config)?;
+    drop(probe);
+    authed(&app, "DELETE", &format!("/admin/workspace-transfers/{id}"), &session)
+        .await
+        .assert_no_content();
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn settings_change_is_rejected_while_restore_pending(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let config = dir_of();
+    let mut known = Vec::new();
+    let (session, audience) = new_login_with_audience(&app, owner.id, &mut known).await?;
+    let epoch = epoch_of().await?;
+    let revision = Settings::load(&config)?.revision;
+    let archive = minimal_archive();
+    let (transfer, pending) = seed_ready_import_preview(&config, &archive, owner.id, &audience, epoch, revision);
+    let before_contact: Option<String> =
+        db::query!("SELECT COALESCE(contact_name, '') AS contact_name FROM local_workspaces WHERE id = 1")
+            .scalar()
+            .await?;
+    let before = Settings::load(&config)?;
+    let accepted = authed(&app, "POST", "/admin/service-actions", &session)
+        .json(confirm_body(&pending, &transfer.id, Some(PASSWORD)))
+        .await;
+    accepted.assert_ok();
+    assert_eq!(
+        MaintenanceLock::read_operation_marker(&config)?,
+        Some(MaintenanceOperation::Restore)
+    );
+
+    let blocked = authed(&app, "PATCH", "/admin/settings/general", &session)
+        .json(json!({
+            "revision": revision,
+            "contact_name": "Pending Restore Contact",
+            "scheduled_scans": false,
+        }))
+        .await;
+    blocked.assert_status(409);
+    assert_private(&blocked);
+    assert!(!blocked.text().contains(&config.to_string_lossy().into_owned()));
+    assert_eq!(Settings::load(&config)?.revision, before.revision);
+    assert_eq!(Settings::load(&config)?.scheduled_scans, before.scheduled_scans);
+    let after_contact: Option<String> =
+        db::query!("SELECT COALESCE(contact_name, '') AS contact_name FROM local_workspaces WHERE id = 1")
+            .scalar()
+            .await?;
+    assert_eq!(after_contact, before_contact);
+
+    authed(&app, "PATCH", "/admin/settings/browser", &session)
+        .json(json!({
+            "revision": revision,
+            "browser_mode": "http",
+            "browser_timeout_seconds": 45,
+            "browser_settle_ms": 500,
+        }))
+        .await
+        .assert_status(409);
+    authed(&app, "GET", "/admin/settings", &session).await.assert_ok();
+    let status = authed(&app, "GET", "/admin/server-maintenance", &session).await;
+    status.assert_ok();
+    assert_eq!(json_body(&status)["pending"], "restore");
+
+    let store = TransferStore::new(&config, GENERATION)?;
+    store.fail_restore(&transfer.id, "restore_failed")?;
+    MaintenanceLock::clear_marker_if(&config, MaintenanceOperation::Restore);
+    let saved = authed(&app, "PATCH", "/admin/settings/general", &session)
+        .json(json!({ "revision": revision, "contact_name": "Resolved Restore Contact" }))
+        .await;
+    saved.assert_redirect_to("/admin/settings");
+    assert_eq!(Settings::load(&config)?.revision, revision + 1);
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn last_result_contains_no_paths_or_secrets(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let session = login(&app).await;
+    let config = dir_of();
+
+    let initial = authed(&app, "GET", "/admin/server-maintenance", &session).await;
+    initial.assert_ok();
+    assert_private(&initial);
+    assert_eq!(json_body(&initial)["last_result"], Value::Null);
+
+    for outcome in [restore::restore_failed_outcome(), restore::restore_committed_outcome()] {
+        restore::store_maintenance_outcome(&config, &outcome)?;
+        let response = authed(&app, "GET", "/admin/server-maintenance", &session).await;
+        response.assert_ok();
+        assert_private(&response);
+        let body = json_body(&response);
+        let result = body["last_result"].as_object().expect("last_result object");
+        assert_eq!(body["last_result"]["key"], outcome.key);
+        assert_eq!(body["last_result"]["message"], outcome.message);
+        assert_eq!(result.len(), 2, "only key/message leave the server");
+        let text = response.text();
+        for forbidden in [
+            config.to_string_lossy().as_ref(),
+            "transfers",
+            "upload.zip",
+            "restore-journal",
+            "server-maintenance.json",
+            PASSWORD,
+            "secret-canary",
+            "provider",
+            "api_key",
+            "current_password",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "maintenance result leaked {forbidden}: {text}"
+            );
+        }
+    }
+
+    let guest = ingress(app.get("/admin/server-maintenance"))
+        .header("accept", "application/json")
+        .await;
+    guest.assert_status(401);
+    let _ = owner;
     Ok(())
 }

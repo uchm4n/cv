@@ -280,6 +280,8 @@ pub fn routes(route: &mut Router, server: bool) {
                 admin::service_actions::restore_preview,
             );
             #[cfg(feature = "standalone")]
+            route.get("/server-maintenance", admin::service_actions::server_maintenance);
+            #[cfg(feature = "standalone")]
             route.post("/workspace-transfers", admin::workspace_transfers::store);
             #[cfg(feature = "standalone")]
             route.get("/workspace-transfers/current", admin::workspace_transfers::current);

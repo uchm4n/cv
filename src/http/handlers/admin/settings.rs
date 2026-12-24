@@ -7,11 +7,13 @@ use serde::Serialize;
 
 use crate::config::services::{AiProtocol, AiProvider, RuntimePaths, validate_standalone_endpoint};
 use crate::http::handlers::admin::requests::settings::UpdateSettings;
+use crate::http::handlers::admin::service_actions::maintenance_http_error;
 use crate::http::middleware::confirm_owner_password;
 use crate::models::{LocalWorkspace, User};
 use crate::standalone::control::{Action, BrowserCheck, BrowserState, Control, RuntimeStatus, ServiceStatus};
 use crate::standalone::credentials::{self, CredentialError, CredentialOps, CredentialState};
 use crate::standalone::paths::{Paths, Roots};
+use crate::standalone::server::MaintenanceLock;
 use crate::standalone::settings::{
     BrowserMode, BrowserWindowPref, Settings, SettingsApplyError, SettingsChange, port_field_error,
 };
@@ -933,10 +935,15 @@ pub async fn update(
 ) -> laravel::Result<Redirect> {
     let workspace = owner_workspace(&user).await?;
     let config = config_dir()?;
-    let current = load_settings(&config)?;
     if crate::config::services::server_mode() && server_mutation_forbidden(&section, &input) {
         laravel::abort!(403);
     }
+    let _maintenance = if crate::config::services::server_mode() {
+        Some(MaintenanceLock::try_acquire(&config).map_err(maintenance_http_error)?)
+    } else {
+        None
+    };
+    let current = load_settings(&config)?;
     let expected_revision = match input.revision {
         Some(revision) => revision,
         None => return Err(field_error("revision", "The settings revision is required.")),

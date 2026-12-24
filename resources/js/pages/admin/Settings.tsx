@@ -5,6 +5,7 @@ import AiPanel from '@/components/admin/settings/AiPanel';
 import BackupPanel from '@/components/admin/settings/BackupPanel';
 import BrowserPanel from '@/components/admin/settings/BrowserPanel';
 import SecurityPanel from '@/components/admin/settings/SecurityPanel';
+import ServerMaintenanceNotice from '@/components/admin/settings/ServerMaintenanceNotice';
 import StoragePanel from '@/components/admin/settings/StoragePanel';
 import UpdateControls from '@/components/admin/settings/UpdateControls';
 import {
@@ -641,6 +642,8 @@ export default function SettingsPage({
                     </Button>
                 )}
             </header>
+
+            {serverMode && <ServerMaintenanceNotice />}
 
             <UpdateControls initial={settings.update} />
 

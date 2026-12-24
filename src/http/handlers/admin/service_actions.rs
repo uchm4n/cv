@@ -9,11 +9,20 @@ use crate::models::{LocalSession, LocalWorkspace, User};
 use crate::services::browser::{BrowserHandle, BrowserSettings, owned_browser};
 use crate::standalone::backup::BackupSummary;
 use crate::standalone::control::{Action, Control};
-use crate::standalone::restore;
+use crate::standalone::restore::{self, MaintenanceOutcome};
+use crate::standalone::server::{MaintenanceError, MaintenanceLock, MaintenanceOperation};
 use crate::standalone::settings::Settings;
 use crate::standalone::storage::StorageKind;
 use crate::standalone::transfer::{TransferError, TransferStore};
 use crate::standalone::updates::{self, Phase, ReleaseKey, Target};
+
+pub(crate) fn maintenance_http_error(error: MaintenanceError) -> laravel::Error {
+    let status = match error {
+        MaintenanceError::Busy => StatusCode::CONFLICT,
+        MaintenanceError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    laravel::Error::new(status, std::io::Error::other(error.code()))
+}
 
 /// Accepted service/browser operation. `id` is an opaque accepted
 /// operation identifier; control actions are fire-and-forget through
@@ -252,6 +261,37 @@ pub struct RestorePreviewView {
     pub warnings: Vec<String>,
 }
 
+/// Sanitized server maintenance state: the last known restore outcome
+/// (key/message only, never paths or secrets) and whether a claimed
+/// restore/update operation is still pending. Read-only and available
+/// while maintenance is in progress.
+#[derive(Serialize)]
+pub struct ServerMaintenanceView {
+    pub last_result: Option<MaintenanceOutcome>,
+    pub pending: Option<&'static str>,
+}
+
+pub async fn server_maintenance(Authenticated(user): Authenticated<User>) -> laravel::Result<Response> {
+    if !crate::config::services::server_mode() {
+        laravel::abort!(404);
+    }
+    let workspace = LocalWorkspace::owner().await?;
+    if workspace.user_id != user.id {
+        laravel::abort!(403);
+    }
+    let Some(config) = local_config_dir() else {
+        laravel::abort!(404);
+    };
+    let last_result = restore::load_maintenance_outcome(&config)
+        .map_err(|_| laravel::Error::new(503, std::io::Error::other("maintenance result unavailable")))?;
+    let pending = MaintenanceLock::read_operation_marker(&config)
+        .map_err(maintenance_http_error)?
+        .map(MaintenanceOperation::key);
+    Ok(Json(ServerMaintenanceView { last_result, pending })
+        .into_response()
+        .with_header("cache-control", "private, no-store"))
+}
+
 fn restore_preview_dir() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let config = local_config_dir()?;
     let generation = local_generation()?;
@@ -326,6 +366,7 @@ fn claim_and_send_restore(
     audience: String,
     epoch: i64,
     revision: u64,
+    maintenance: MaintenanceLock,
 ) -> Result<(), ClaimConfirmFailure> {
     let store = TransferStore::new(&config, &generation).map_err(ClaimConfirmFailure::Transfer)?;
     let slot = store.slot_paths(&transfer_id).map_err(ClaimConfirmFailure::Transfer)?;
@@ -362,6 +403,7 @@ fn claim_and_send_restore(
         )));
     }
     guard.active = false;
+    maintenance.persist_marker();
     Ok(())
 }
 
@@ -501,6 +543,14 @@ async fn confirm_restore(
     let Some((config, dir)) = restore_preview_dir() else {
         laravel::abort!(404);
     };
+    let maintenance = if server {
+        Some(
+            MaintenanceLock::try_begin_operation(&config, MaintenanceOperation::Restore)
+                .map_err(maintenance_http_error)?,
+        )
+    } else {
+        None
+    };
     let settings = current_settings(&config)?;
     // Binding check server-side: the stored preview must belong to
     // this owner, still match the current settings revision, and
@@ -525,6 +575,7 @@ async fn confirm_restore(
         let owner_id = workspace.user_id;
         let epoch = workspace.session_epoch;
         let revision = settings.revision;
+        let maintenance = maintenance.expect("server restore holds maintenance lock");
         let outcome = tokio::task::spawn_blocking(move || {
             claim_and_send_restore(
                 config_for_task,
@@ -537,6 +588,7 @@ async fn confirm_restore(
                 audience,
                 epoch,
                 revision,
+                maintenance,
             )
         })
         .await;
@@ -612,6 +664,16 @@ pub async fn store(
         }
         return confirm_restore(&user, &input, input.request()).await;
     }
+    let config = crate::config::services::local_config_dir();
+    if server
+        && matches!(
+            action,
+            "restart" | "check-updates" | "dismiss-update" | "download-update" | "install-update"
+        )
+        && let Some(config) = config.as_deref()
+    {
+        MaintenanceLock::check_idle(config).map_err(maintenance_http_error)?;
+    }
     if server
         && (matches!(
             action,
@@ -627,7 +689,6 @@ pub async fn store(
     {
         laravel::abort!(403);
     }
-    let config = crate::config::services::local_config_dir();
 
     let control_action = match action {
         "restart" => Some(Action::Restart),
@@ -688,6 +749,9 @@ pub async fn store(
         let Some(config) = config else {
             laravel::abort!(404);
         };
+        if server && matches!(action, "test-browser" | "open-browser") {
+            MaintenanceLock::check_idle(&config).map_err(maintenance_http_error)?;
+        }
         let settings = match Settings::load(&config) {
             Ok(settings) => settings,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Settings::default(),
@@ -719,6 +783,11 @@ pub async fn store(
 
     let Some(config) = config else {
         laravel::abort!(404);
+    };
+    let _maintenance = if server {
+        Some(MaintenanceLock::try_acquire(&config).map_err(maintenance_http_error)?)
+    } else {
+        None
     };
     // No live supervisor generation is an honest 503, never a fake
     // accepted success.
@@ -809,6 +878,8 @@ mod tests {
     #[test]
     fn claim_and_send_finalizes_digest_mismatch_and_delivery_failure() {
         let success = fixture();
+        let maintenance = MaintenanceLock::try_begin_operation(&success.config, MaintenanceOperation::Restore)
+            .expect("maintenance marker");
         claim_and_send_restore(
             success.config.clone(),
             success.generation.clone(),
@@ -820,13 +891,20 @@ mod tests {
             success.audience.clone(),
             0,
             0,
+            maintenance,
         )
         .expect("claim and send");
+        assert_eq!(
+            MaintenanceLock::read_operation_marker(&success.config).expect("marker"),
+            Some(MaintenanceOperation::Restore)
+        );
         let store = TransferStore::new(&success.config, &success.generation).expect("store");
         assert_eq!(store.view(&success.id).expect("view").state, TransferState::Restoring);
         assert_eq!(inbox_count(&success.config, &success.generation), 1);
 
         let mismatch = fixture();
+        let maintenance = MaintenanceLock::try_begin_operation(&mismatch.config, MaintenanceOperation::Restore)
+            .expect("maintenance marker");
         let result = claim_and_send_restore(
             mismatch.config.clone(),
             mismatch.generation.clone(),
@@ -838,6 +916,7 @@ mod tests {
             mismatch.audience.clone(),
             0,
             0,
+            maintenance,
         );
         assert!(matches!(result, Err(ClaimConfirmFailure::DigestMismatch)));
         let store = TransferStore::new(&mismatch.config, &mismatch.generation).expect("store");
@@ -852,9 +931,16 @@ mod tests {
             "restore_failed"
         );
         assert_eq!(inbox_count(&mismatch.config, &mismatch.generation), 0);
+        assert_eq!(
+            MaintenanceLock::read_operation_marker(&mismatch.config).expect("marker"),
+            None,
+            "failed claim clears the persisted operation marker"
+        );
 
         let unavailable = fixture();
         std::fs::write(unavailable.config.join("active-generation"), "bad-generation").expect("break control");
+        let maintenance = MaintenanceLock::try_begin_operation(&unavailable.config, MaintenanceOperation::Restore)
+            .expect("maintenance marker");
         let result = claim_and_send_restore(
             unavailable.config.clone(),
             unavailable.generation.clone(),
@@ -866,6 +952,7 @@ mod tests {
             unavailable.audience.clone(),
             0,
             0,
+            maintenance,
         );
         assert!(matches!(result, Err(ClaimConfirmFailure::Transfer(_))));
         let store = TransferStore::new(&unavailable.config, &unavailable.generation).expect("store");
@@ -893,6 +980,8 @@ mod tests {
             let digest = fixture.digest.clone();
             let id = fixture.id.clone();
             let audience = fixture.audience.clone();
+            let maintenance = MaintenanceLock::try_begin_operation(&config, MaintenanceOperation::Restore)
+                .expect("maintenance marker");
             let handle = tokio::task::spawn_blocking(move || {
                 claim_and_send_restore(
                     config,
@@ -905,6 +994,7 @@ mod tests {
                     audience,
                     0,
                     0,
+                    maintenance,
                 )
             });
             drop(handle);

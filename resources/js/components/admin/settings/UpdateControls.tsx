@@ -55,7 +55,7 @@ function actionErrorMessage(reason: unknown): string {
         return 'The update service is not available. Try again.';
     }
     if (status === 409) {
-        return 'The update status changed. Refresh and try again.';
+        return 'The update status changed or another maintenance operation is running. Refresh and try again.';
     }
     if (status === 422) {
         return 'The update request was not accepted. Refresh and try again.';

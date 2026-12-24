@@ -144,7 +144,7 @@ export interface UpdateView {
     show_toast: boolean;
 }
 
-class HttpError extends Error {
+export class HttpError extends Error {
     readonly status: number;
 
     constructor(status: number, message: string) {
@@ -380,9 +380,10 @@ export interface RestorePreviewView {
 /** The current pending preview, or null while the native selection
  * is still in progress (404). A settings change since the preview
  * fails with 409 and is surfaced, never silently accepted. */
-export async function restorePreview(): Promise<RestorePreviewView | null> {
+export async function restorePreview(signal?: AbortSignal): Promise<RestorePreviewView | null> {
     const response = await fetch('/admin/service-actions/restore-preview', {
         headers: { Accept: 'application/json' },
+        signal,
     });
     if (response.status === 404) {
         return null;
@@ -401,12 +402,16 @@ export async function restorePreview(): Promise<RestorePreviewView | null> {
 export function confirmRestorePayload(
     preview: RestorePreviewView,
     currentPassword?: string,
+    transferId?: string,
 ): Record<string, string | number> {
     const payload: Record<string, string | number> = {
         preview_id: preview.id,
         digest: preview.digest,
         revision: preview.revision,
     };
+    if (transferId) {
+        payload.transfer_id = transferId;
+    }
     if (currentPassword) {
         payload.current_password = currentPassword;
     }
@@ -420,17 +425,169 @@ export function confirmRestorePayload(
 export async function confirmRestore(
     preview: RestorePreviewView,
     currentPassword?: string,
+    transferId?: string,
 ): Promise<ServiceActionResult> {
     try {
-        return await serviceAction('confirm-restore', confirmRestorePayload(preview, currentPassword));
+        return await serviceAction('confirm-restore', confirmRestorePayload(preview, currentPassword, transferId));
     } catch (reason) {
+        if (reason instanceof HttpError && reason.status === 409) {
+            throw new HttpError(
+                409,
+                'This preview is no longer valid (the archive or settings changed). Choose the archive again.',
+            );
+        }
         if (reason instanceof Error && reason.message.includes('(409)')) {
-            throw new Error(
+            throw new HttpError(
+                409,
                 'This preview is no longer valid (the archive or settings changed). Choose the archive again.',
             );
         }
         throw reason;
     }
+}
+
+export type TransferKind = 'export' | 'import';
+
+export type TransferState =
+    | 'uploading'
+    | 'preparing'
+    | 'inspecting'
+    | 'ready'
+    | 'restoring'
+    | 'failed'
+    | 'cancelled'
+    | 'committed';
+
+/** Public, path-free workspace transfer view. */
+export interface TransferView {
+    id: string;
+    kind: TransferKind;
+    state: TransferState;
+    offset: number;
+    size: number;
+    revision: number;
+    error: string | null;
+}
+
+export interface MaintenanceResultView {
+    key: string;
+    message: string;
+}
+
+export interface ServerMaintenanceView {
+    last_result: MaintenanceResultView | null;
+    pending: string | null;
+}
+
+export type WorkspaceTransferBegin = { kind: 'export'; current_password: string } | { kind: 'import'; size: number };
+
+export function workspaceTransferUrl(id: string): string {
+    return `/admin/workspace-transfers/${encodeURIComponent(id)}`;
+}
+
+export function workspaceTransferDownloadUrl(id: string): string {
+    return `${workspaceTransferUrl(id)}/download`;
+}
+
+async function parseTransferResponse(response: Response): Promise<TransferView> {
+    const payload = (await response.json().catch(() => null)) as
+        | (TransferView & { message?: string; errors?: Record<string, string[]> })
+        | null;
+    if (!response.ok || !payload) {
+        const validation = payload?.errors ? Object.values(payload.errors).flat()[0] : undefined;
+        throw new HttpError(
+            response.status,
+            payload?.message || validation || `Workspace transfer failed (${response.status}).`,
+        );
+    }
+
+    return payload;
+}
+
+export async function currentWorkspaceTransfer(signal?: AbortSignal): Promise<TransferView | null> {
+    const response = await fetch('/admin/workspace-transfers/current', {
+        headers: { Accept: 'application/json' },
+        signal,
+    });
+    if (response.status === 404) {
+        return null;
+    }
+    return parseTransferResponse(response);
+}
+
+export async function showWorkspaceTransfer(id: string, signal?: AbortSignal): Promise<TransferView> {
+    const response = await fetch(workspaceTransferUrl(id), {
+        headers: { Accept: 'application/json' },
+        signal,
+    });
+    return parseTransferResponse(response);
+}
+
+export async function beginWorkspaceTransfer(input: WorkspaceTransferBegin): Promise<TransferView> {
+    const response = await fetch('/admin/workspace-transfers', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'X-XSRF-TOKEN': xsrfToken(),
+        },
+        body: JSON.stringify(input),
+    });
+    return parseTransferResponse(response);
+}
+
+export async function uploadWorkspaceChunk(
+    id: string,
+    offset: number,
+    chunk: Blob,
+    signal?: AbortSignal,
+): Promise<TransferView> {
+    const form = new FormData();
+    form.append('offset', String(offset));
+    form.append('chunk', chunk, 'workspace.zip');
+    const response = await fetch(`${workspaceTransferUrl(id)}/chunks`, {
+        method: 'POST',
+        headers: {
+            Accept: 'application/json',
+            'X-XSRF-TOKEN': xsrfToken(),
+        },
+        body: form,
+        signal,
+    });
+    return parseTransferResponse(response);
+}
+
+export async function cancelWorkspaceTransfer(id: string): Promise<void> {
+    const response = await fetch(workspaceTransferUrl(id), {
+        method: 'DELETE',
+        headers: { Accept: 'application/json', 'X-XSRF-TOKEN': xsrfToken() },
+    });
+    if (response.ok) {
+        return;
+    }
+    const payload = (await response.json().catch(() => null)) as { message?: string } | null;
+    throw new HttpError(
+        response.status,
+        payload?.message || `Cancelling the workspace transfer failed (${response.status}).`,
+    );
+}
+
+export async function fetchServerMaintenance(signal?: AbortSignal): Promise<ServerMaintenanceView> {
+    const response = await fetch('/admin/server-maintenance', {
+        headers: { Accept: 'application/json' },
+        signal,
+    });
+    const payload = (await response.json().catch(() => null)) as (ServerMaintenanceView & { message?: string }) | null;
+    if (!response.ok || !payload) {
+        throw new HttpError(
+            response.status,
+            payload?.message || `Server maintenance status failed (${response.status}).`,
+        );
+    }
+    return {
+        last_result: payload.last_result ?? null,
+        pending: payload.pending ?? null,
+    };
 }
 
 export function formatBytes(bytes: number): string {

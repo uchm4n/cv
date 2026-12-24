@@ -6,6 +6,7 @@ import CvImportDialog from '@/components/admin/CvImportDialog';
 import type { OnboardingStep } from '@/components/admin/onboarding';
 import { ONBOARDING_STEPS, previousStep, setupIncomplete } from '@/components/admin/onboarding';
 import AiPanel from '@/components/admin/settings/AiPanel';
+import BackupPanel from '@/components/admin/settings/BackupPanel';
 import BrowserPanel from '@/components/admin/settings/BrowserPanel';
 import type {
     BrowserCheckView,
@@ -15,6 +16,7 @@ import type {
     SettingsView,
 } from '@/components/admin/settings/preferences';
 import SecurityPanel from '@/components/admin/settings/SecurityPanel';
+import ServerMaintenanceNotice from '@/components/admin/settings/ServerMaintenanceNotice';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import AdminLayout from '@/layouts/AdminLayout';
@@ -255,6 +257,17 @@ function Wizard({
                     </Card>
                 )}
 
+                {step === 'welcome' && serverMode && (
+                    <div className="mt-6">
+                        <p className="mb-3 text-sm text-muted-foreground">
+                            Restoring an existing workspace ZIP is available before any profile or AI key exists. After
+                            the restore you will sign in again with the same password; your AI key is cleared and
+                            scheduled sources stay off.
+                        </p>
+                        <BackupPanel passwordEnabled={panels.security.password_enabled} serverMode />
+                    </div>
+                )}
+
                 {step === 'profile' && (
                     <Card>
                         <CardHeader>
@@ -421,6 +434,7 @@ export default function Onboarding({
         <AdminLayout active="onboarding">
             <Head title="Setup" />
             <div className="mx-auto w-full max-w-3xl">
+                {serverMode && <ServerMaintenanceNotice />}
                 <Wizard
                     key={`${step}-${panels.settings.revision}-${String(aiConfigured)}`}
                     step={step}

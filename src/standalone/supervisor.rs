@@ -747,6 +747,7 @@ pub struct Supervisor {
     transfer_stage: TransferJobStage,
     transfer_deadline: Option<Instant>,
     transfer_temp_swept: bool,
+    maintenance_lock: Option<super::server::MaintenanceLock>,
     #[cfg(test)]
     test_update_app: Option<laravel::Application>,
 }
@@ -889,6 +890,15 @@ impl Supervisor {
         let pre_recover_journal = super::restore::load_journal(&roots.config);
         super::restore::recover(&roots.config).map_err(fail)?;
         storage::rollback(&roots.config).map_err(fail)?;
+        if opts.server.is_some() && std::env::var_os(super::update_install::UPDATE_ATTEMPT_ENV).is_none() {
+            let state = super::updates::load_state(&roots.config);
+            if !matches!(state.phase, super::updates::Phase::Installing { .. }) {
+                super::server::MaintenanceLock::clear_marker_if(
+                    &roots.config,
+                    super::server::MaintenanceOperation::Update,
+                );
+            }
+        }
         let loaded = load_settings(&roots.config).map_err(fail)?;
         let paths = Paths::resolve(&roots, &loaded)
             .map_err(StandaloneError::Io)
@@ -1228,6 +1238,7 @@ impl Supervisor {
             transfer_stage: TransferJobStage::Export,
             transfer_deadline: None,
             transfer_temp_swept: false,
+            maintenance_lock: None,
             #[cfg(test)]
             test_update_app: None,
             generation_liveness: att_handles,
@@ -1542,6 +1553,7 @@ impl Supervisor {
                 self.pending_restore = false;
                 self.pending_restart = false;
                 if self.pending_update.take().is_some() {
+                    self.release_maintenance_operation(super::server::MaintenanceOperation::Update);
                     self.update_check_running
                         .store(false, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -1553,6 +1565,7 @@ impl Supervisor {
                 self.pending_restore = false;
                 self.pending_restart = false;
                 if self.pending_update.take().is_some() {
+                    self.release_maintenance_operation(super::server::MaintenanceOperation::Update);
                     self.update_check_running
                         .store(false, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -2595,6 +2608,30 @@ impl Supervisor {
                 return;
             }
         };
+        if self.opts.server.is_some() {
+            if self.maintenance_lock.is_some() {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "update installation rejected: maintenance operation active",
+                );
+                return;
+            }
+            match super::server::MaintenanceLock::acquire_operation(
+                &self.paths.config,
+                super::server::MaintenanceOperation::Update,
+            ) {
+                Ok(lock) => self.maintenance_lock = Some(lock),
+                Err(_) => {
+                    append_log(
+                        &self.paths.logs,
+                        &self.secrets,
+                        "update installation rejected: maintenance operation active",
+                    );
+                    return;
+                }
+            }
+        }
         self.update_check_running
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.pending_update = Some(stage);
@@ -2673,6 +2710,7 @@ impl Supervisor {
     fn resume_after_failed_update(&mut self) -> Result<bool, StandaloneError> {
         self.pending_update = None;
         self.pending_restart = false;
+        self.release_maintenance_operation(super::server::MaintenanceOperation::Update);
         self.update_check_running
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.spawn_next_generation()?;
@@ -2692,6 +2730,7 @@ impl Supervisor {
             );
             self.pending_update = None;
             self.pending_restart = false;
+            self.release_maintenance_operation(super::server::MaintenanceOperation::Update);
             self.update_check_running
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             return Err(StandaloneError::BootFailed);
@@ -2736,7 +2775,12 @@ impl Supervisor {
             return self.resume_after_failed_update();
         }
         match super::update_install::launch(&self.paths, &install) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                if let Some(lock) = self.maintenance_lock.take() {
+                    lock.persist_marker();
+                }
+                Ok(true)
+            }
             Err(error) => {
                 self.record_install_failure(super::updates::Failure::Install, "helper launch", &error.to_string());
                 self.resume_after_failed_update()
@@ -3024,6 +3068,27 @@ impl Supervisor {
             self.fail_restoring_slot(&store, &slot, "stale session or binding");
             return;
         }
+        if self
+            .maintenance_lock
+            .as_ref()
+            .and_then(super::server::MaintenanceLock::operation)
+            != Some(super::server::MaintenanceOperation::Restore)
+        {
+            if self.maintenance_lock.is_some() {
+                self.fail_restoring_slot(&store, &slot, "maintenance busy");
+                return;
+            }
+            match super::server::MaintenanceLock::acquire_operation(
+                &self.roots.config,
+                super::server::MaintenanceOperation::Restore,
+            ) {
+                Ok(lock) => self.maintenance_lock = Some(lock),
+                Err(_) => {
+                    self.fail_restoring_slot(&store, &slot, "maintenance busy");
+                    return;
+                }
+            }
+        }
         match super::restore::approve_pending(&self.generation_dir, owner_id, self.loaded_settings().revision) {
             Ok(_) => {
                 append_log(
@@ -3162,6 +3227,7 @@ impl Supervisor {
                 "workspace restore failure outcome could not be recorded",
             );
         }
+        self.release_maintenance_operation(super::server::MaintenanceOperation::Restore);
         append_log(
             &self.paths.logs,
             &self.secrets,
@@ -3247,6 +3313,7 @@ impl Supervisor {
                     "workspace restore committed handoff could not be cleared",
                 );
             }
+            self.release_maintenance_operation(super::server::MaintenanceOperation::Restore);
         } else {
             if finalized
                 && super::restore::store_maintenance_outcome(
@@ -3268,6 +3335,24 @@ impl Supervisor {
                     "workspace restore credential rollback record could not be cleared",
                 );
             }
+            self.release_maintenance_operation(super::server::MaintenanceOperation::Restore);
+        }
+    }
+
+    fn release_maintenance_operation(&mut self, operation: super::server::MaintenanceOperation) {
+        if self.opts.server.is_none() {
+            self.maintenance_lock = None;
+            return;
+        }
+        if self
+            .maintenance_lock
+            .as_ref()
+            .and_then(super::server::MaintenanceLock::operation)
+            == Some(operation)
+        {
+            self.maintenance_lock = None;
+        } else {
+            super::server::MaintenanceLock::clear_marker_if(&self.roots.config, operation);
         }
     }
 
@@ -3329,6 +3414,7 @@ impl Supervisor {
                     "workspace restore committed handoff could not be cleared",
                 );
             }
+            self.release_maintenance_operation(super::server::MaintenanceOperation::Restore);
             return;
         }
         if let Some(slot) = &restoring {
@@ -3385,6 +3471,7 @@ impl Supervisor {
         {
             let _ = super::restore::retire_old_credential(&self.roots.config, self.credentials.as_ref());
         }
+        self.release_maintenance_operation(super::server::MaintenanceOperation::Restore);
     }
 
     fn owner_id(&self) -> Option<u64> {
@@ -3518,6 +3605,7 @@ impl Supervisor {
         self.pending_restore = false;
         self.pending_restart = false;
         if self.pending_update.take().is_some() {
+            self.release_maintenance_operation(super::server::MaintenanceOperation::Update);
             self.update_check_running
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         }
@@ -4252,6 +4340,7 @@ impl Supervisor {
             self.pending_restore = false;
         }
         if self.pending_update.take().is_some() {
+            self.release_maintenance_operation(super::server::MaintenanceOperation::Update);
             self.update_check_running
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         }
@@ -4908,6 +4997,7 @@ fn refuse_unresolved_maintenance(
         || std::fs::symlink_metadata(config.join(storage::JOURNAL)).is_ok()
         || settings.is_some_and(|settings| settings.pending_storage.is_some())
         || database::recovery_pending(paths)?
+        || !matches!(super::server::MaintenanceLock::read_operation_marker(config), Ok(None))
     {
         return Err(StandaloneError::BootFailed);
     }
@@ -8489,6 +8579,12 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         assert!(!maintenance_text.contains("old-dest"));
         assert!(!maintenance_text.contains(&harness.old_account));
         assert!(!maintenance_text.contains("current_password"));
+        assert_eq!(
+            crate::standalone::server::MaintenanceLock::read_operation_marker(&harness.paths.config)
+                .expect("maintenance marker"),
+            None,
+            "committed restore clears the persisted maintenance marker"
+        );
         assert!(!crate::standalone::restore::journal_present(&harness.paths.config));
         assert_eq!(
             crate::standalone::restore::pending_credential_cleanup(&harness.paths.config).expect("cleanup"),
@@ -8748,6 +8844,12 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             .expect("maintenance")
             .expect("outcome");
         assert_eq!(outcome.key, "restore_failed");
+        assert_eq!(
+            crate::standalone::server::MaintenanceLock::read_operation_marker(&harness.paths.config)
+                .expect("maintenance marker"),
+            None,
+            "rolled-back restore clears the persisted maintenance marker"
+        );
         assert!(
             FileBackend::new(harness.paths.config.join("credentials"))
                 .expect("backend")

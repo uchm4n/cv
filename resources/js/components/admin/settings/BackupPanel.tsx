@@ -14,6 +14,7 @@ import {
 } from '@/components/ui/dialog';
 
 import { confirmRestore, formatBytes, restorePreview, serviceAction, type RestorePreviewView } from './preferences';
+import WorkspaceTransferPanel from './WorkspaceTransferPanel';
 
 function formatArchiveDate(value: string): string {
     const date = new Date(value);
@@ -135,17 +136,7 @@ export default function BackupPanel({
     }
 
     if (serverMode) {
-        return (
-            <Card>
-                <CardHeader>
-                    <CardTitle>Workspace backup</CardTitle>
-                    <CardDescription>
-                        Native desktop backup dialogs are disabled in server mode. Browser workspace backup and restore
-                        are not available yet.
-                    </CardDescription>
-                </CardHeader>
-            </Card>
-        );
+        return <WorkspaceTransferPanel />;
     }
 
     return (

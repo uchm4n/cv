@@ -6,7 +6,9 @@ use laravel::validation::{InvalidInput, ValidRequest};
 
 use crate::config::services::{local_config_dir, local_generation};
 use crate::http::handlers::admin::requests::workspace_transfers::{BeginWorkspaceTransfer, UploadWorkspaceChunk};
+use crate::http::handlers::admin::service_actions::maintenance_http_error;
 use crate::models::{LocalSession, LocalWorkspace, User};
+use crate::standalone::server::MaintenanceLock;
 use crate::standalone::settings::Settings;
 use crate::standalone::transfer::{MAX_CHUNK_BYTES, TransferError, TransferState, TransferStore, TransferView};
 
@@ -107,7 +109,9 @@ pub async fn store(
                     "Enter your current password to export the workspace.",
                 ));
             };
+            MaintenanceLock::check_idle(&caller.config).map_err(maintenance_http_error)?;
             crate::http::middleware::confirm_owner_password(&user, password).await?;
+            let _maintenance = MaintenanceLock::try_acquire(&caller.config).map_err(maintenance_http_error)?;
             let store = caller.store().map_err(transfer_error)?;
             let view = store
                 .begin_export(caller.owner_id, &caller.audience, caller.epoch, caller.revision, true)
@@ -121,6 +125,7 @@ pub async fn store(
             if size == 0 {
                 return Err(invalid_field("size", "The archive size must be positive."));
             }
+            MaintenanceLock::check_idle(&caller.config).map_err(maintenance_http_error)?;
             match crate::standalone::restore::pending_credential_cleanup(&caller.config) {
                 Ok(Some(_)) => {
                     return Err(laravel::Error::new(
@@ -136,6 +141,7 @@ pub async fn store(
                 }
                 Ok(None) => {}
             }
+            let _maintenance = MaintenanceLock::try_acquire(&caller.config).map_err(maintenance_http_error)?;
             let store = caller.store().map_err(transfer_error)?;
             let view = store
                 .begin_import(caller.owner_id, &caller.audience, caller.epoch, caller.revision, size)
