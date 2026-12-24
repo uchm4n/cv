@@ -451,6 +451,7 @@ impl TransferStore {
         let lock = self.lock_create()?;
         let now = unix_now();
         self.sweep_locked(now, true)?;
+        self.sweep_stale_for_begin_locked(owner_id, epoch, revision)?;
         self.ensure_no_active_locked()?;
         let record = Record {
             version: META_VERSION,
@@ -495,6 +496,7 @@ impl TransferStore {
         // Reclaim expired/failed slots and prefer the active conflict over
         // any disk-space result for a valid begin request.
         self.sweep_locked(now, true)?;
+        self.sweep_stale_for_begin_locked(owner_id, epoch, revision)?;
         self.ensure_no_active_locked()?;
         match restore::ensure_staging_space(&self.config, size) {
             Ok(()) => {}
@@ -716,7 +718,7 @@ impl TransferStore {
         owner_id: u64,
         audience: &str,
         epoch: i64,
-        revision: u64,
+        _revision: u64,
     ) -> Result<TransferView, TransferError> {
         if !valid_id(id) {
             return Err(TransferError::InvalidId);
@@ -728,7 +730,7 @@ impl TransferStore {
         if is_expired(&record, unix_now()) {
             return Err(TransferError::Expired);
         }
-        check_view_binding(&record, owner_id, audience, epoch, revision)?;
+        check_management_binding(&record, owner_id, audience, epoch)?;
         match self.repair_upload_state_locked(id, &mut record) {
             Ok(()) | Err(TransferError::Corrupt) => {}
             Err(error) => return Err(error),
@@ -792,6 +794,9 @@ impl TransferStore {
         self.request_cancel_inner(id, Some((owner_id, audience, epoch, revision)))
     }
 
+    // Management/cancel authority intentionally ignores settings revision so
+    // a changed preview/upload can still be cancelled or deleted by its login.
+
     fn request_cancel_inner(
         &self,
         id: &str,
@@ -808,8 +813,8 @@ impl TransferStore {
         if is_expired(&record, now) {
             return Err(TransferError::Expired);
         }
-        if let Some((owner_id, audience, epoch, revision)) = binding {
-            check_binding(&record, owner_id, audience, epoch, revision)?;
+        if let Some((owner_id, audience, epoch, _revision)) = binding {
+            check_management_binding(&record, owner_id, audience, epoch)?;
         }
         if record.state == TransferState::Uploading {
             match self.repair_upload_state_locked(id, &mut record) {
@@ -852,6 +857,8 @@ impl TransferStore {
         self.remove_ready_inner(id, Some((owner_id, audience, epoch, revision)), true)
     }
 
+    // Delete/cleanup likewise follows login ownership, not settings revision.
+
     fn remove_ready_inner(
         &self,
         id: &str,
@@ -868,8 +875,8 @@ impl TransferStore {
         if check_expiry && is_expired(&record, unix_now()) {
             return Err(TransferError::Expired);
         }
-        if let Some((owner_id, audience, epoch, revision)) = binding {
-            check_view_binding(&record, owner_id, audience, epoch, revision)?;
+        if let Some((owner_id, audience, epoch, _revision)) = binding {
+            check_management_binding(&record, owner_id, audience, epoch)?;
         }
         if record.state == TransferState::Uploading {
             match self.repair_upload_state_locked(id, &mut record) {
@@ -1549,6 +1556,51 @@ impl TransferStore {
         Ok(record)
     }
 
+    /// Reclaim same-owner Uploading/Ready slots whose epoch or settings
+    /// revision went stale, so a settings change, logout or password
+    /// rotation cannot block the owner from starting a fresh transfer.
+    /// Helper-owned states and other concurrent login/owner bindings are
+    /// preserved.
+    fn sweep_stale_for_begin_locked(&self, owner_id: u64, epoch: i64, revision: u64) -> Result<(), TransferError> {
+        let root = self.root();
+        let mut removed = false;
+        for entry in fs::read_dir(&root).map_err(TransferError::Storage)? {
+            let entry = entry.map_err(TransferError::Storage)?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !valid_id(&name) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                continue;
+            }
+            let Ok(record) = self.load_record(&name) else {
+                continue;
+            };
+            if record.owner_id != owner_id
+                || record.restore_confirmed
+                || !matches!(record.state, TransferState::Uploading | TransferState::Ready)
+            {
+                continue;
+            }
+            if record.epoch == epoch && record.revision == revision {
+                continue;
+            }
+            if remove_slot_files(&path)? {
+                removed = true;
+            }
+        }
+        if removed {
+            sync_dir(&root).map_err(TransferError::Storage)?;
+        }
+        Ok(())
+    }
+
     fn ensure_no_active_locked(&self) -> Result<(), TransferError> {
         let root = self.root();
         let now = unix_now();
@@ -1828,21 +1880,14 @@ fn check_binding(
     Ok(())
 }
 
-/// Terminal restore outcomes stay addressable by the current owner after
-/// the restore rotates the session epoch and invalidates the old login.
-fn check_view_binding(
-    record: &Record,
-    owner_id: u64,
-    audience: &str,
-    epoch: i64,
-    revision: u64,
-) -> Result<(), TransferError> {
+/// Management/status/delete authority: the same login generation
+/// (owner+audience+epoch) may view, cancel or clean up its slot even after
+/// the settings revision changes. Terminal restore outcomes stay
+/// addressable by the current owner after epoch rotation. Append, download,
+/// preview and confirm still use `check_binding` with exact revision.
+fn check_management_binding(record: &Record, owner_id: u64, audience: &str, epoch: i64) -> Result<(), TransferError> {
     if record.owner_id == owner_id && record.audience == audience && record.epoch == epoch {
-        return if record.revision == revision {
-            Ok(())
-        } else {
-            Err(TransferError::RevisionConflict)
-        };
+        return Ok(());
     }
     if record.restore_confirmed
         && record.kind == TransferKind::Import
@@ -2060,7 +2105,9 @@ fn remove_slot_files(dir: &Path) -> Result<bool, TransferError> {
         let metadata_temp = name
             .strip_prefix('.')
             .is_some_and(|rest| rest.starts_with(&format!("{META_FILE}.tmp-")));
-        if !KNOWN_SLOT_FILES.contains(&name.as_str()) && !metadata_temp {
+        let helper_temp = name.starts_with(".preview.json.tmp-")
+            || (name.starts_with(".cv-workspace-export-") && name.ends_with(".zip.tmp"));
+        if !KNOWN_SLOT_FILES.contains(&name.as_str()) && !metadata_temp && !helper_temp {
             return Ok(false);
         }
         let metadata = match fs::symlink_metadata(entry.path()) {

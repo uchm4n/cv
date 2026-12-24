@@ -548,6 +548,8 @@ export async function loadTransferPanelState(
 
 export const RESTORE_ACCEPTED_NOTICE =
     'Replacement accepted. CV is restarting to restore the staged workspace. Sign in again with the same password; your AI key is cleared and scheduled sources stay off.';
+export const RESTORE_AMBIGUOUS_NOTICE =
+    'The restore confirmation may have been accepted. Do not submit it again; check the restore status after reconnecting.';
 export const RESTORE_COMMITTED_GUIDANCE =
     'Return to the sign-in page and sign in again with the same password to see the restored workspace.';
 
@@ -619,13 +621,50 @@ export function restoreSubmitAccepted(state: TransferPanelUiState): TransferPane
     };
 }
 
+/** A network error, non-4xx response, 409 race or 5xx leaves the server
+ * outcome unknown: the restore may already be claimed. Only a clear 4xx
+ * rejection can safely reopen the password modal for another attempt. */
+export function isAmbiguousRestoreConfirmation(reason: unknown): boolean {
+    const status = httpStatus(reason);
+    if (status === null || status === 409) {
+        return true;
+    }
+    return status < 400 || status >= 500;
+}
+
 export function restoreSubmitRejected(state: TransferPanelUiState, reason: unknown): TransferPanelUiState {
+    if (isAmbiguousRestoreConfirmation(reason)) {
+        return {
+            ...state,
+            error: null,
+            notice: RESTORE_AMBIGUOUS_NOTICE,
+            confirmOpen: false,
+            restorePassword: { password: '', locked: true },
+            restoreError: null,
+            confirming: false,
+            reconnecting: true,
+            returnToLogin: false,
+        };
+    }
     return {
         ...state,
         restorePassword: initialPasswordSubmit(),
         restoreError: restoreConfirmationErrorMessage(reason),
         confirming: false,
     };
+}
+
+export function statusRefreshIsCurrent(startedGeneration: number, currentGeneration: number): boolean {
+    return startedGeneration === currentGeneration;
+}
+
+export function restoreStatusActionVisible(
+    state: Pick<TransferPanelUiState, 'returnToLogin' | 'reconnecting' | 'maintenance' | 'transfer'>,
+): boolean {
+    return (
+        !state.returnToLogin &&
+        (state.reconnecting || Boolean(state.maintenance?.pending) || state.transfer?.state === 'restoring')
+    );
 }
 
 /** Apply a maintenance/current-transfer status refresh: settled restore

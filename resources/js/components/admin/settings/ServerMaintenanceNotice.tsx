@@ -41,17 +41,28 @@ export default function ServerMaintenanceNotice({ initial = null }: { initial?: 
         };
     }, []);
 
-    if (!view || (!view.last_result && !view.pending)) {
+    const cleanupPending = view?.credential_cleanup_pending === true;
+    if (!view || (!view.last_result && !view.pending && !cleanupPending)) {
         return null;
     }
 
     return (
         <div role="status" aria-live="polite" className="mb-6 space-y-1 rounded-md border p-4 text-sm">
             <p className="font-medium">
-                {view.pending ? pendingMaintenanceLabel(view.pending) : 'Last maintenance result'}
+                {view.pending
+                    ? pendingMaintenanceLabel(view.pending)
+                    : cleanupPending
+                      ? 'Workspace credential cleanup pending'
+                      : 'Last maintenance result'}
             </p>
             {view.pending && <p className="text-muted-foreground">{pendingMaintenanceNotice(view.pending)}</p>}
-            {view.last_result && <p className="text-muted-foreground">{view.last_result.message}</p>}
+            {cleanupPending && (
+                <p className="text-muted-foreground">
+                    CV is still retrying removal of the previous workspace&apos;s saved AI credential. Workspace imports
+                    stay blocked until cleanup finishes.
+                </p>
+            )}
+            {!view.pending && view.last_result && <p className="text-muted-foreground">{view.last_result.message}</p>}
         </div>
     );
 }

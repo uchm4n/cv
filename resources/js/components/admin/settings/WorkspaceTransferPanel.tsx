@@ -38,8 +38,10 @@ import {
     loadMountedTransferPanelState,
     pendingMaintenanceNotice,
     refreshTransferPanelUiState,
+    restoreStatusActionVisible,
     restoreSubmitAccepted,
     restoreSubmitRejected,
+    statusRefreshIsCurrent,
     transferDownloadReady,
     transferErrorMessage,
     transferPercent,
@@ -208,6 +210,8 @@ export default function WorkspaceTransferPanel({
     const mountedRef = useRef(true);
     const operationRef = useRef<AbortController | null>(null);
     const statusAbortRef = useRef<AbortController | null>(null);
+    const previewAbortRef = useRef<AbortController | null>(null);
+    const stateGenerationRef = useRef(0);
     const restorePasswordRef = useRef<HTMLInputElement>(null);
     const exportPasswordRef = useRef<HTMLInputElement>(null);
     const zipInputId = useId();
@@ -246,20 +250,41 @@ export default function WorkspaceTransferPanel({
         if (view.kind !== 'import' || view.state !== 'ready') {
             return;
         }
+        const generation = stateGenerationRef.current;
         try {
             const found = await restorePreview(signal);
-            if (!mountedRef.current || signal?.aborted) {
+            if (
+                !mountedRef.current ||
+                signal?.aborted ||
+                !statusRefreshIsCurrent(generation, stateGenerationRef.current)
+            ) {
                 return;
             }
             if (found) {
                 setPreview(found);
             }
         } catch (reason) {
-            if (!mountedRef.current || signal?.aborted) {
+            if (
+                !mountedRef.current ||
+                signal?.aborted ||
+                isAbortError(reason) ||
+                !statusRefreshIsCurrent(generation, stateGenerationRef.current)
+            ) {
                 return;
             }
             setError(reason instanceof Error ? reason.message : 'The archive preview could not be loaded.');
         }
+    }
+
+    function loadArchivePreview(view: TransferView) {
+        previewAbortRef.current?.abort();
+        const controller = new AbortController();
+        previewAbortRef.current = controller;
+        void loadPreviewFor(view, controller.signal).finally(() => {
+            if (previewAbortRef.current === controller) {
+                previewAbortRef.current = null;
+            }
+        });
     }
 
     async function pollToReady(initial: TransferView, controller: AbortController) {
@@ -312,9 +337,14 @@ export default function WorkspaceTransferPanel({
             preview: initialPreview,
             maintenance: initialMaintenance,
         });
+        const generation = stateGenerationRef.current;
         loadMountedTransferPanelState(undefined, controller.signal, base)
             .then(({ ui, shouldPoll }) => {
-                if (!mountedRef.current || controller.signal.aborted) {
+                if (
+                    !mountedRef.current ||
+                    controller.signal.aborted ||
+                    !statusRefreshIsCurrent(generation, stateGenerationRef.current)
+                ) {
                     return;
                 }
                 applyUi(ui);
@@ -348,6 +378,7 @@ export default function WorkspaceTransferPanel({
             mountedRef.current = false;
             controller.abort();
             statusAbortRef.current?.abort();
+            previewAbortRef.current?.abort();
         };
         // Mount-only discovery: a reload shows the active slot and never resumes bytes.
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -363,6 +394,7 @@ export default function WorkspaceTransferPanel({
             setRestoreError('Enter your current password to restore the workspace.');
             return;
         }
+        stateGenerationRef.current += 1;
         setRestoreState(begin.next);
         setRestoreError(null);
         setConfirming(true);
@@ -383,18 +415,21 @@ export default function WorkspaceTransferPanel({
             if (!mountedRef.current) {
                 return;
             }
-            applyUi(
-                restoreSubmitRejected(
-                    {
-                        ...base,
-                        confirming: true,
-                        restorePassword: begin.next,
-                        restoreError: null,
-                    },
-                    reason,
-                ),
+            const next = restoreSubmitRejected(
+                {
+                    ...base,
+                    confirming: true,
+                    restorePassword: begin.next,
+                    restoreError: null,
+                },
+                reason,
             );
-            window.setTimeout(() => restorePasswordRef.current?.focus(), 0);
+            applyUi(next);
+            if (next.confirmOpen) {
+                window.setTimeout(() => restorePasswordRef.current?.focus(), 0);
+            } else if (next.reconnecting) {
+                void refreshStatus(next);
+            }
         } finally {
             if (mountedRef.current) {
                 setConfirming(false);
@@ -411,6 +446,7 @@ export default function WorkspaceTransferPanel({
             setExportError('Enter your current password to export the workspace.');
             return;
         }
+        stateGenerationRef.current += 1;
         setExportState(begin.next);
         setExportError(null);
         setBusy('export');
@@ -461,6 +497,7 @@ export default function WorkspaceTransferPanel({
             );
             return;
         }
+        stateGenerationRef.current += 1;
         setError(null);
         setNotice('');
         setPreview(null);
@@ -500,10 +537,15 @@ export default function WorkspaceTransferPanel({
         if (!current || current.state === 'restoring') {
             return;
         }
+        stateGenerationRef.current += 1;
         setBusy('cancel');
         setError(null);
         operationRef.current?.abort();
         operationRef.current = null;
+        statusAbortRef.current?.abort();
+        statusAbortRef.current = null;
+        previewAbortRef.current?.abort();
+        previewAbortRef.current = null;
         try {
             await cancelWorkspaceTransfer(current.id);
             if (!mountedRef.current) {
@@ -530,9 +572,12 @@ export default function WorkspaceTransferPanel({
         }
     }
 
-    async function checkStatus() {
+    async function refreshStatus(base: TransferPanelUiState) {
+        if (!mountedRef.current) {
+            return;
+        }
+        const generation = stateGenerationRef.current;
         setBusy('status');
-        const base = currentUi();
         statusAbortRef.current?.abort();
         const controller = new AbortController();
         statusAbortRef.current = controller;
@@ -541,9 +586,15 @@ export default function WorkspaceTransferPanel({
             if (!mountedRef.current || controller.signal.aborted) {
                 return;
             }
+            if (!statusRefreshIsCurrent(generation, stateGenerationRef.current)) {
+                return;
+            }
             applyUi(next);
         } catch (reason) {
             if (!mountedRef.current || controller.signal.aborted || isAbortError(reason)) {
+                return;
+            }
+            if (!statusRefreshIsCurrent(generation, stateGenerationRef.current)) {
                 return;
             }
             applyUi(applyTransferPanelStatusFailure(base, reason));
@@ -555,6 +606,10 @@ export default function WorkspaceTransferPanel({
                 }
             }
         }
+    }
+
+    async function checkStatus() {
+        await refreshStatus(currentUi());
     }
 
     function setExportDialogOpen(open: boolean) {
@@ -581,6 +636,18 @@ export default function WorkspaceTransferPanel({
         (transfer.state === 'ready' || transfer.state === 'restoring');
     const pendingNotice = maintenance?.pending ? pendingMaintenanceNotice(maintenance.pending) : null;
     const showNotice = notice.length > 0 && !(pendingNotice && notice === pendingNotice);
+    const checkStatusLabel =
+        busy === 'status'
+            ? 'Checking status…'
+            : maintenance?.pending === 'update'
+              ? 'Check update status'
+              : 'Check restore status';
+    const statusActionVisible = restoreStatusActionVisible({
+        returnToLogin,
+        reconnecting,
+        maintenance,
+        transfer,
+    });
 
     return (
         <div className="space-y-6">
@@ -761,14 +828,14 @@ export default function WorkspaceTransferPanel({
                                 )}
                             </div>
                             {transfer.kind === 'import' && transfer.state === 'ready' && !showPreview && (
-                                <Button type="button" variant="outline" onClick={() => void loadPreviewFor(transfer)}>
+                                <Button type="button" variant="outline" onClick={() => loadArchivePreview(transfer)}>
                                     Load archive preview
                                 </Button>
                             )}
                         </div>
                     )}
 
-                    {!returnToLogin && (reconnecting || maintenance?.pending || transfer?.state === 'restoring') && (
+                    {statusActionVisible && (
                         <div className="flex flex-wrap items-center gap-2">
                             <Button
                                 type="button"
@@ -776,7 +843,7 @@ export default function WorkspaceTransferPanel({
                                 onClick={() => void checkStatus()}
                                 disabled={busy === 'status'}
                             >
-                                {busy === 'status' ? 'Checking status…' : 'Check restore status'}
+                                {checkStatusLabel}
                             </Button>
                         </div>
                     )}

@@ -55,7 +55,6 @@ enum TransferJobStage {
     },
 }
 
-#[cfg(target_os = "linux")]
 fn sweep_transfers_at(config: &Path) -> Result<usize, super::transfer::TransferError> {
     let generation = control::active_generation(config).map_err(|_| super::transfer::TransferError::NotFound)?;
     let store = super::transfer::TransferStore::new(config, &generation)?;
@@ -1575,17 +1574,23 @@ impl Supervisor {
         }
     }
 
-    /// Sweep expired config-level transfer slots. Task 1 deliberately
-    /// sweeps only; helper job cleanup arrives with the transfer
-    /// monitors in later tasks.
-    #[cfg(target_os = "linux")]
-    fn poll_transfer_sweep(&self) {
+    /// Sweep expired config-level transfer slots and retry unresolved
+    /// restore/credential finalization on the one-minute cadence.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn poll_transfer_sweep(&mut self) {
         if self.opts.server.is_none() {
             return;
         }
         // Preserve every restore input while its journal is unresolved.
         if super::restore::journal_present(&self.paths.config) || self.loaded_settings().pending_storage.is_some() {
             return;
+        }
+        if self.retry_unresolved_restore_finalization() {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "workspace restore finalization retried and failed slot resolved",
+            );
         }
         match self.retry_pending_credential_cleanup() {
             Ok(true) => append_log(
@@ -1600,14 +1605,14 @@ impl Supervisor {
                 "old workspace credential cleanup pending; will retry",
             ),
         }
-        if let Err(error) = sweep_transfers_at(&self.paths.config) {
-            if !matches!(error, super::transfer::TransferError::NotFound) {
-                append_log(
-                    &self.paths.logs,
-                    &self.secrets,
-                    &format!("transfer sweep skipped: {}", error.code()),
-                );
-            }
+        if let Err(error) = sweep_transfers_at(&self.paths.config)
+            && !matches!(error, super::transfer::TransferError::NotFound)
+        {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                &format!("transfer sweep skipped: {}", error.code()),
+            );
         }
         if let Some(store) = self.transfer_store()
             && let Ok(Some(slot)) = store.last_restore_slot()
@@ -1731,18 +1736,6 @@ impl Supervisor {
     pub(crate) fn poll_transfer_jobs(&mut self) {
         if self.opts.server.is_none() || self.stopped || self.drain.is_some() || self.pending_restore {
             return;
-        }
-        if super::restore::pending_credential_cleanup(&self.paths.config)
-            .ok()
-            .flatten()
-            .is_some()
-            && matches!(self.retry_pending_credential_cleanup(), Ok(true))
-        {
-            append_log(
-                &self.paths.logs,
-                &self.secrets,
-                "workspace restore retired the old destination credential",
-            );
         }
         let Some(store) = self.transfer_store() else {
             return;
@@ -3236,6 +3229,43 @@ impl Supervisor {
         true
     }
 
+    /// Retry finalizing a Restoring slot left behind when a failed restore's
+    /// terminal metadata update or store open failed transiently. Only runs
+    /// after the supervisor already owned the Restore maintenance lock and
+    /// no restore drain/journal/candidate handoff is active.
+    fn retry_unresolved_restore_finalization(&mut self) -> bool {
+        if self.opts.server.is_none() || self.pending_restore || self.drain.is_some() || self.stopped {
+            return false;
+        }
+        let config = self.paths.config.clone();
+        if super::restore::journal_present(&config) || self.loaded_settings().pending_storage.is_some() {
+            return false;
+        }
+        if self
+            .maintenance_lock
+            .as_ref()
+            .and_then(super::server::MaintenanceLock::operation)
+            != Some(super::server::MaintenanceOperation::Restore)
+        {
+            return false;
+        }
+        if super::restore::committed_restore_candidate(&config)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return false;
+        }
+        let Some(store) = self.claimed_restore_store() else {
+            return false;
+        };
+        let Ok(Some(slot)) = store.restoring_import() else {
+            return false;
+        };
+        let id = slot.id.clone();
+        self.fail_restoring_slot_by_id(&store, &id, "restore finalization retry")
+    }
+
     fn finish_restore_transfer_state(&mut self, id: Option<String>, committed: bool, clear_credential_record: bool) {
         if self.opts.server.is_none() {
             return;
@@ -3315,11 +3345,10 @@ impl Supervisor {
             }
             self.release_maintenance_operation(super::server::MaintenanceOperation::Restore);
         } else {
-            if finalized
-                && super::restore::store_maintenance_outcome(
-                    &self.roots.config,
-                    &super::restore::restore_failed_outcome(),
-                )
+            if !finalized {
+                return;
+            }
+            if super::restore::store_maintenance_outcome(&self.roots.config, &super::restore::restore_failed_outcome())
                 .is_err()
             {
                 append_log(
@@ -8776,7 +8805,14 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             Some(harness.old_account.clone()),
             "failed deletion keeps retry record"
         );
-        harness.supervisor.poll_transfer_jobs();
+        let fast_tick = Instant::now();
+        for _ in 0..100 {
+            harness.supervisor.poll_transfer_jobs();
+        }
+        assert!(
+            fast_tick.elapsed() < Duration::from_secs(1),
+            "fast supervisor tick stays responsive while cleanup is pending"
+        );
         assert_eq!(
             crate::standalone::restore::pending_credential_cleanup(&harness.paths.config).expect("cleanup"),
             Some(harness.old_account.clone()),
@@ -8788,11 +8824,22 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             backend.get(&harness.old_account).expect("credential read").is_some(),
             "old credential remains until retry succeeds"
         );
-        harness.supervisor.poll_transfer_jobs();
+        for _ in 0..100 {
+            harness.supervisor.poll_transfer_jobs();
+        }
+        assert!(
+            backend.get(&harness.old_account).expect("credential read").is_some(),
+            "fast tick must not retry credential deletion"
+        );
+        assert_eq!(
+            crate::standalone::restore::pending_credential_cleanup(&harness.paths.config).expect("cleanup"),
+            Some(harness.old_account.clone())
+        );
+        harness.supervisor.poll_transfer_sweep();
         assert_eq!(
             backend.get(&harness.old_account).expect("credential read"),
             None,
-            "tick retry eventually deletes the old credential"
+            "sweep retry eventually deletes the old credential"
         );
         assert_eq!(
             crate::standalone::restore::pending_credential_cleanup(&harness.paths.config).expect("cleanup"),
@@ -8805,6 +8852,62 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
                 .key,
             "restore_committed"
         );
+        harness.supervisor.shutdown().expect("shutdown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_restore_failed_finalization_keeps_marker_and_sweep_retries() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _guard = unit_guard();
+        let mut harness = boot_server_restore_harness(0);
+        let slot = crate::standalone::transfer::TransferStore::recovery(&harness.paths.config)
+            .expect("store")
+            .slot_paths(&harness.view_id)
+            .expect("slot");
+        std::fs::write(&slot.upload_zip, b"tampered archive").expect("tamper archive");
+        std::fs::set_permissions(&slot.dir, std::fs::Permissions::from_mode(0o500)).expect("read-only slot");
+        Control::new(harness.paths.config.clone())
+            .send(Action::ConfirmRestore)
+            .expect("queue restore confirmation");
+        harness.supervisor.process_pending().expect("dispatch confirm");
+        assert!(!harness.supervisor.pending_restore);
+        let store =
+            crate::standalone::transfer::TransferStore::new(&harness.paths.config, &harness.supervisor.generation)
+                .expect("store");
+        assert_eq!(
+            store.view(&harness.view_id).expect("view").state,
+            TransferState::Restoring,
+            "failed terminal metadata write leaves Restoring for retry"
+        );
+        assert_eq!(
+            crate::standalone::server::MaintenanceLock::read_operation_marker(&harness.paths.config)
+                .expect("maintenance marker"),
+            Some(crate::standalone::server::MaintenanceOperation::Restore),
+            "marker retained until failed finalization succeeds"
+        );
+        assert!(!crate::standalone::restore::journal_present(&harness.paths.config));
+
+        std::fs::set_permissions(&slot.dir, std::fs::Permissions::from_mode(0o700)).expect("unlock slot");
+        harness.supervisor.poll_transfer_sweep();
+        let view = store.view(&harness.view_id).expect("view");
+        assert_eq!(view.state, TransferState::Failed);
+        assert_eq!(view.error.as_deref(), Some("restore_failed"));
+        let outcome = crate::standalone::restore::load_maintenance_outcome(&harness.paths.config)
+            .expect("maintenance")
+            .expect("outcome");
+        assert_eq!(outcome.key, "restore_failed");
+        assert_eq!(
+            crate::standalone::server::MaintenanceLock::read_operation_marker(&harness.paths.config)
+                .expect("maintenance marker"),
+            None,
+            "sweep retry clears the marker after resolving the slot"
+        );
+        let revision = Settings::load(&harness.paths.config).expect("settings").revision;
+        let next = store
+            .begin_import(1, &"b".repeat(32), harness.epoch, revision, 16)
+            .expect("new transfer possible after sweep resolves failed slot");
+        assert_eq!(next.state, TransferState::Uploading);
         harness.supervisor.shutdown().expect("shutdown");
     }
 

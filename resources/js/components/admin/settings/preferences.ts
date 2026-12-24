@@ -477,6 +477,7 @@ export interface MaintenanceResultView {
 export interface ServerMaintenanceView {
     last_result: MaintenanceResultView | null;
     pending: string | null;
+    credential_cleanup_pending?: boolean;
 }
 
 export type WorkspaceTransferBegin = { kind: 'export'; current_password: string } | { kind: 'import'; size: number };
@@ -587,6 +588,7 @@ export async function fetchServerMaintenance(signal?: AbortSignal): Promise<Serv
     return {
         last_result: payload.last_result ?? null,
         pending: payload.pending ?? null,
+        credential_cleanup_pending: payload.credential_cleanup_pending ?? false,
     };
 }
 

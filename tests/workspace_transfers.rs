@@ -279,8 +279,12 @@ fn limit_export_and_import_store_preconditions_write_nothing() {
     assert!(!metadata.contains(PASSWORD));
 
     assert!(
-        fixture.store.begin_import(7, AUDIENCE_B, 3, 5, 1).is_err(),
+        fixture.store.begin_import(8, AUDIENCE_A, 3, 5, 1).is_err(),
         "only one active slot per installation"
+    );
+    assert!(
+        fixture.store.begin_import(7, AUDIENCE_B, 3, 5, 1).is_err(),
+        "another active login's slot stays a foreign binding"
     );
     assert!(
         fixture.store.begin_export(7, AUDIENCE_A, 3, 5, true).is_err(),
@@ -489,9 +493,20 @@ fn transfer_store_bindings_generation_expiry_and_permissions() {
         "wrong audience"
     );
     assert!(fixture.store.view_for(&id, 7, AUDIENCE_A, 4, 5).is_err(), "wrong epoch");
+    assert_eq!(
+        fixture
+            .store
+            .view_for(&id, 7, AUDIENCE_A, 3, 6)
+            .expect("status view ignores settings revision")
+            .revision,
+        5
+    );
     assert!(
-        fixture.store.view_for(&id, 7, AUDIENCE_A, 3, 6).is_err(),
-        "old revision"
+        matches!(
+            fixture.store.append_for(&id, 0, [1u8; 1], 7, AUDIENCE_A, 3, 6),
+            Err(TransferError::RevisionConflict)
+        ),
+        "append stays bound to the exact settings revision"
     );
     assert!(fixture.store.append_for(&id, 0, [1u8; 1], 8, AUDIENCE_A, 3, 5).is_err());
     assert_eq!(fixture.store.view(&id).unwrap().offset, 0);
@@ -658,6 +673,249 @@ async fn transfer_http_maps_storage_failure_to_503(app: Application) -> laravel:
     assert_private(&response);
     assert!(!response.text().contains(&config.to_string_lossy().into_owned()));
     assert!(fs::read_dir(&outside)?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn management_binding_ignores_revision_and_stale_slots_sweep_on_begin() {
+    let fixture = store_fixture();
+    let upload = fixture.store.begin_import(7, AUDIENCE_A, 3, 5, 1024).expect("begin");
+    let slot = fixture.config.join("transfers").join(&upload.id);
+    let shown = fixture
+        .store
+        .view_for(&upload.id, 7, AUDIENCE_A, 3, 6)
+        .expect("status view ignores settings revision");
+    assert_eq!(shown.revision, 5);
+    assert!(matches!(
+        fixture
+            .store
+            .append_for(&upload.id, 0, chunk(1024, 51), 7, AUDIENCE_A, 3, 6),
+        Err(TransferError::RevisionConflict)
+    ));
+    assert_eq!(fixture.store.view(&upload.id).unwrap().offset, 0);
+    let cancelled = fixture
+        .store
+        .request_cancel_for(&upload.id, 7, AUDIENCE_A, 3, 6)
+        .expect("cancel ignores settings revision");
+    assert_eq!(cancelled.state, TransferState::Cancelled);
+    fixture
+        .store
+        .remove_ready_for(&upload.id, 7, AUDIENCE_A, 3, 6)
+        .expect("delete ignores settings revision");
+    assert!(!slot.exists());
+
+    // Same-owner stale epoch or revision Uploading/Ready slots are reclaimed
+    // when the owner begins a fresh transfer.
+    for (epoch, revision) in [(4, 5), (3, 6)] {
+        let fixture = store_fixture();
+        let stale = fixture.store.begin_import(7, AUDIENCE_A, 3, 5, 16).unwrap();
+        let stale_slot = fixture.config.join("transfers").join(&stale.id);
+        let next = fixture
+            .store
+            .begin_import(7, AUDIENCE_A, epoch, revision, 16)
+            .expect("stale upload swept on begin");
+        assert_ne!(next.id, stale.id, "{epoch}/{revision}");
+        assert!(!stale_slot.exists(), "{epoch}/{revision}");
+    }
+    let fixture = store_fixture();
+    let ready = fixture.store.begin_import(7, AUDIENCE_A, 3, 5, 1).unwrap();
+    let ready = fixture.store.append(&ready.id, 0, [9u8]).unwrap();
+    assert_eq!(ready.state, TransferState::Inspecting);
+    fixture.store.complete_import(&ready.id).unwrap();
+    let ready_slot = fixture.config.join("transfers").join(&ready.id);
+    let next = fixture
+        .store
+        .begin_import(7, AUDIENCE_A, 3, 6, 16)
+        .expect("stale Ready swept on begin");
+    assert_ne!(next.id, ready.id);
+    assert!(!ready_slot.exists());
+
+    // Helper-owned Preparing and foreign-owner active slots stay intact.
+    let fixture = store_fixture();
+    let helper = fixture.store.begin_export(7, AUDIENCE_A, 3, 5, true).unwrap();
+    let helper_slot = fixture.config.join("transfers").join(&helper.id);
+    assert!(matches!(
+        fixture.store.begin_import(7, AUDIENCE_A, 3, 6, 16),
+        Err(TransferError::Active)
+    ));
+    assert!(helper_slot.exists(), "helper-owned slot preserved");
+
+    let fixture = store_fixture();
+    let foreign = fixture.store.begin_import(99, AUDIENCE_A, 3, 5, 16).unwrap();
+    let foreign_slot = fixture.config.join("transfers").join(&foreign.id);
+    assert!(matches!(
+        fixture.store.begin_import(7, AUDIENCE_A, 3, 6, 16),
+        Err(TransferError::Active)
+    ));
+    assert!(foreign_slot.exists(), "foreign binding preserved");
+
+    let fixture = store_fixture();
+    let other_login = fixture.store.begin_import(7, AUDIENCE_B, 3, 5, 16).unwrap();
+    let other_slot = fixture.config.join("transfers").join(&other_login.id);
+    assert!(matches!(
+        fixture.store.begin_import(7, AUDIENCE_A, 3, 5, 16),
+        Err(TransferError::Active)
+    ));
+    assert!(other_slot.exists(), "concurrent login's upload stays intact");
+}
+
+#[laravel::test(app = server_app)]
+async fn settings_revision_change_during_upload_and_ready_allows_cancel_and_reselect(
+    app: Application,
+) -> laravel::Result<()> {
+    let _owner = owner().await?;
+    let session = login(&app).await;
+    let config = dir_of();
+    let revision = Settings::load(&config)?.revision;
+    let created = authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "import", "size": 1024 }))
+        .await;
+    created.assert_status(202);
+    let upload_id = json_body(&created)["id"].as_str().unwrap().to_owned();
+    let upload_slot = config.join("transfers").join(&upload_id);
+
+    let changed = authed(&app, "PATCH", "/admin/settings/general", &session)
+        .json(json!({ "revision": revision, "contact_name": "Changed During Upload" }))
+        .await;
+    changed.assert_redirect_to("/admin/settings");
+    let revision_upload = Settings::load(&config)?.revision;
+    assert!(revision_upload > revision);
+
+    let current = authed(&app, "GET", "/admin/workspace-transfers/current", &session).await;
+    current.assert_ok();
+    assert_eq!(json_body(&current)["id"], upload_id.as_str());
+    let shown = authed(
+        &app,
+        "GET",
+        &format!("/admin/workspace-transfers/{upload_id}"),
+        &session,
+    )
+    .await;
+    shown.assert_ok();
+    assert_eq!(json_body(&shown)["state"], "uploading");
+    let chunk_path = format!("/admin/workspace-transfers/{upload_id}/chunks");
+    authed(&app, "POST", &chunk_path, &session)
+        .form([("offset", "0")])
+        .attach("chunk", Attachment::from_data(chunk(1024, 52), "chunk.bin"))
+        .await
+        .assert_status(409);
+    assert_eq!(
+        json_body(
+            &authed(
+                &app,
+                "GET",
+                &format!("/admin/workspace-transfers/{upload_id}"),
+                &session
+            )
+            .await
+        )["offset"],
+        0
+    );
+    authed(
+        &app,
+        "DELETE",
+        &format!("/admin/workspace-transfers/{upload_id}"),
+        &session,
+    )
+    .await
+    .assert_no_content();
+    authed(
+        &app,
+        "DELETE",
+        &format!("/admin/workspace-transfers/{upload_id}"),
+        &session,
+    )
+    .await
+    .assert_no_content();
+    assert!(!upload_slot.exists());
+
+    let fresh = authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "import", "size": 1024 }))
+        .await;
+    fresh.assert_status(202);
+    let ready_id = json_body(&fresh)["id"].as_str().unwrap().to_owned();
+    let ready_slot = config.join("transfers").join(&ready_id);
+    authed(
+        &app,
+        "POST",
+        &format!("/admin/workspace-transfers/{ready_id}/chunks"),
+        &session,
+    )
+    .form([("offset", "0")])
+    .attach("chunk", Attachment::from_data(chunk(1024, 53), "chunk.bin"))
+    .await
+    .assert_status(202);
+    let store = TransferStore::new(&config, GENERATION)?;
+    assert_eq!(store.complete_import(&ready_id)?.state, TransferState::Ready);
+
+    let changed_ready = authed(&app, "PATCH", "/admin/settings/general", &session)
+        .json(json!({ "revision": revision_upload, "contact_name": "Changed During Ready" }))
+        .await;
+    changed_ready.assert_redirect_to("/admin/settings");
+    let revision_ready = Settings::load(&config)?.revision;
+    assert!(revision_ready > revision_upload);
+
+    let ready_current = authed(&app, "GET", "/admin/workspace-transfers/current", &session).await;
+    ready_current.assert_ok();
+    assert_eq!(json_body(&ready_current)["state"], "ready");
+    authed(&app, "GET", &format!("/admin/workspace-transfers/{ready_id}"), &session)
+        .await
+        .assert_ok();
+    authed(
+        &app,
+        "DELETE",
+        &format!("/admin/workspace-transfers/{ready_id}"),
+        &session,
+    )
+    .await
+    .assert_no_content();
+    assert!(!ready_slot.exists());
+    let reselect = authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "import", "size": 16 }))
+        .await;
+    reselect.assert_status(202);
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn logout_and_epoch_rotation_sweep_stale_upload_on_begin(app: Application) -> laravel::Result<()> {
+    let _owner = owner().await?;
+    let config = dir_of();
+    let first = login(&app).await;
+    let created = authed(&app, "POST", "/admin/workspace-transfers", &first)
+        .json(json!({ "kind": "import", "size": 1024 }))
+        .await;
+    created.assert_status(202);
+    let first_id = json_body(&created)["id"].as_str().unwrap().to_owned();
+    let first_slot = config.join("transfers").join(&first_id);
+    let logout = ingress(app.post("/admin/logout"))
+        .header("origin", ORIGIN)
+        .with_cookies_from(&first)
+        .await;
+    logout.assert_redirect_to("/admin/login");
+    let second = login(&app).await;
+    let after_logout = authed(&app, "POST", "/admin/workspace-transfers", &second)
+        .json(json!({ "kind": "import", "size": 1024 }))
+        .await;
+    after_logout.assert_status(202);
+    let second_id = json_body(&after_logout)["id"].as_str().unwrap().to_owned();
+    assert_ne!(first_id, second_id);
+    assert!(!first_slot.exists(), "logged-out session upload swept on new begin");
+    let second_slot = config.join("transfers").join(&second_id);
+    assert!(second_slot.is_dir());
+
+    db::query!("UPDATE local_workspaces SET session_epoch = session_epoch + 1 WHERE id = 1")
+        .update()
+        .await?;
+    let third = login(&app).await;
+    let after_epoch = authed(&app, "POST", "/admin/workspace-transfers", &third)
+        .json(json!({ "kind": "import", "size": 1024 }))
+        .await;
+    after_epoch.assert_status(202);
+    let third_id = json_body(&after_epoch)["id"].as_str().unwrap().to_owned();
+    assert_ne!(second_id, third_id);
+    assert!(!second_slot.exists(), "old-epoch upload swept on new begin");
+    assert!(config.join("transfers").join(&third_id).is_dir());
     Ok(())
 }
 
@@ -1067,6 +1325,17 @@ async fn download_serves_ready_export_and_delete_removes_slot(app: Application) 
     again.assert_ok();
     assert_eq!(again.bytes(), archive.as_slice());
     assert!(slot.join("export.zip").is_file());
+    let mut changed = Settings::load(&config)?;
+    changed.notifications = false;
+    changed.write(&config, changed.revision)?;
+    authed(
+        &app,
+        "GET",
+        &format!("/admin/workspace-transfers/{id}/download"),
+        &session,
+    )
+    .await
+    .assert_status(409);
     authed(&app, "DELETE", &format!("/admin/workspace-transfers/{id}"), &session)
         .await
         .assert_no_content();
@@ -1254,6 +1523,65 @@ fn transfer_begin_prefers_active_conflict_and_sweeps_before_space_check() {
         Err(other) => panic!("unexpected large begin error: {other:?}"),
     }
     assert!(!stale_slot.exists(), "stale expired slot reclaimed first");
+}
+
+#[test]
+fn terminal_cleanup_removes_known_helper_temps_but_refuses_unknown_and_links() {
+    let fixture = store_fixture();
+    let ready = begin_import(&fixture.store, 1);
+    let ready = fixture.store.append(&ready.id, 0, [1u8]).expect("upload");
+    assert_eq!(ready.state, TransferState::Inspecting);
+    fixture.store.complete_import(&ready.id).expect("ready");
+    let slot = fixture.config.join("transfers").join(&ready.id);
+    fs::write(slot.join(".preview.json.tmp-crash-1"), b"partial preview").unwrap();
+    fs::write(slot.join(".cv-workspace-export-stamp-123.zip.tmp"), b"partial export").unwrap();
+    fixture
+        .store
+        .remove_ready(&ready.id)
+        .expect("helper temps in terminal slot cleaned");
+    assert!(!slot.exists());
+
+    let fixture = store_fixture();
+    let ready = begin_import(&fixture.store, 1);
+    let ready = fixture.store.append(&ready.id, 0, [2u8]).unwrap();
+    fixture.store.complete_import(&ready.id).unwrap();
+    let slot = fixture.config.join("transfers").join(&ready.id);
+    fs::write(slot.join(".preview.json.tmp-crash-2"), b"partial").unwrap();
+    fs::write(slot.join(".cv-workspace-export-other.zip.tmp"), b"partial").unwrap();
+    let metadata_path = slot.join("transfer.json");
+    let mut metadata: Value = serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
+    metadata["updated_at"] = json!(0);
+    fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    fixture
+        .store
+        .sweep_expired(SystemTime::now() + TRANSFER_TTL + Duration::from_secs(2))
+        .expect("sweep");
+    assert!(!slot.exists(), "expired terminal slot with helper temps swept");
+
+    let fixture = store_fixture();
+    let ready = begin_import(&fixture.store, 1);
+    let ready = fixture.store.append(&ready.id, 0, [3u8]).unwrap();
+    fixture.store.complete_import(&ready.id).unwrap();
+    let slot = fixture.config.join("transfers").join(&ready.id);
+    fs::write(slot.join("keep.bin"), b"keep").unwrap();
+    assert!(matches!(
+        fixture.store.remove_ready(&ready.id),
+        Err(TransferError::Unsafe)
+    ));
+    assert!(slot.join("keep.bin").exists());
+    fs::remove_file(slot.join("keep.bin")).unwrap();
+    #[cfg(unix)]
+    {
+        let outside = fixture._dir.path().join("outside-helper");
+        fs::write(&outside, b"sentinel").unwrap();
+        std::os::unix::fs::symlink(&outside, slot.join(".preview.json.tmp-link")).unwrap();
+        assert!(matches!(
+            fixture.store.remove_ready(&ready.id),
+            Err(TransferError::Unsafe)
+        ));
+        assert_eq!(fs::read(&outside).unwrap(), b"sentinel");
+        assert!(slot.exists());
+    }
 }
 
 #[test]
@@ -2011,6 +2339,36 @@ async fn transfer_http_binds_epoch_current_password_and_private_errors(app: Appl
 }
 
 #[laravel::test(app = server_app)]
+async fn confirm_restore_maintenance_check_precedes_password_quota(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let config = dir_of();
+    let mut known = Vec::new();
+    let (session, audience) = new_login_with_audience(&app, owner.id, &mut known).await?;
+    let epoch = epoch_of().await?;
+    let revision = Settings::load(&config)?.revision;
+    let archive = minimal_archive();
+    let (transfer, pending) = seed_ready_import_preview(&config, &archive, owner.id, &audience, epoch, revision);
+    let guard = MaintenanceLock::try_begin_operation(&config, MaintenanceOperation::Restore)?;
+    for _ in 0..6 {
+        let response = authed(&app, "POST", "/admin/service-actions", &session)
+            .json(confirm_body(&pending, &transfer.id, Some("wrong horse battery staple")))
+            .await;
+        response.assert_status(409);
+    }
+    assert!(inbox_text(&config).is_empty());
+    assert_eq!(
+        TransferStore::new(&config, GENERATION)?.view(&transfer.id)?.state,
+        TransferState::Ready
+    );
+    drop(guard);
+    authed(&app, "POST", "/admin/service-actions", &session)
+        .json(confirm_body(&pending, &transfer.id, Some("wrong horse battery staple")))
+        .await
+        .assert_status(422);
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
 async fn maintenance_operations_are_mutually_exclusive(app: Application) -> laravel::Result<()> {
     let owner = owner().await?;
     let config = dir_of();
@@ -2288,6 +2646,7 @@ async fn last_result_contains_no_paths_or_secrets(app: Application) -> laravel::
     initial.assert_ok();
     assert_private(&initial);
     assert_eq!(json_body(&initial)["last_result"], Value::Null);
+    assert_eq!(json_body(&initial)["credential_cleanup_pending"], false);
 
     for outcome in [restore::restore_failed_outcome(), restore::restore_committed_outcome()] {
         restore::store_maintenance_outcome(&config, &outcome)?;
@@ -2318,6 +2677,19 @@ async fn last_result_contains_no_paths_or_secrets(app: Application) -> laravel::
             );
         }
     }
+
+    let cleanup_account = "old-credential-account-canary";
+    let mut record = serde_json::to_vec_pretty(&json!({
+        "version": 1,
+        "old_credential_account": cleanup_account,
+    }))?;
+    record.push(b'\n');
+    fs::write(config.join(restore::RESTORE_MAINTENANCE_FILE), record)?;
+    let cleanup = authed(&app, "GET", "/admin/server-maintenance", &session).await;
+    cleanup.assert_ok();
+    assert_private(&cleanup);
+    assert_eq!(json_body(&cleanup)["credential_cleanup_pending"], true);
+    assert!(!cleanup.text().contains(cleanup_account));
 
     let guest = ingress(app.get("/admin/server-maintenance"))
         .header("accept", "application/json")

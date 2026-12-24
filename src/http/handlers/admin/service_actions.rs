@@ -269,6 +269,7 @@ pub struct RestorePreviewView {
 pub struct ServerMaintenanceView {
     pub last_result: Option<MaintenanceOutcome>,
     pub pending: Option<&'static str>,
+    pub credential_cleanup_pending: bool,
 }
 
 pub async fn server_maintenance(Authenticated(user): Authenticated<User>) -> laravel::Result<Response> {
@@ -287,9 +288,16 @@ pub async fn server_maintenance(Authenticated(user): Authenticated<User>) -> lar
     let pending = MaintenanceLock::read_operation_marker(&config)
         .map_err(maintenance_http_error)?
         .map(MaintenanceOperation::key);
-    Ok(Json(ServerMaintenanceView { last_result, pending })
-        .into_response()
-        .with_header("cache-control", "private, no-store"))
+    let credential_cleanup_pending = restore::pending_credential_cleanup(&config)
+        .map_err(|_| laravel::Error::new(503, std::io::Error::other("restore maintenance state is unavailable")))?
+        .is_some();
+    Ok(Json(ServerMaintenanceView {
+        last_result,
+        pending,
+        credential_cleanup_pending,
+    })
+    .into_response()
+    .with_header("cache-control", "private, no-store"))
 }
 
 fn restore_preview_dir() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
@@ -501,6 +509,7 @@ async fn confirm_restore(
                 }
                 Ok(None) => {}
             }
+            MaintenanceLock::check_idle(&config).map_err(maintenance_http_error)?;
         }
         let Some(password) = input.current_password.as_deref() else {
             let mut errors = InvalidInput::new();

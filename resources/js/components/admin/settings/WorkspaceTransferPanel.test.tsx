@@ -20,15 +20,19 @@ import {
     finishPasswordSubmit,
     initialPasswordSubmit,
     initialTransferPanelUiState,
+    isAmbiguousRestoreConfirmation,
     loadMountedTransferPanelState,
     loadTransferPanelState,
     refreshServerMaintenanceNotice,
     refreshTransferPanelUiState,
     RESELECT_GUIDANCE,
+    RESTORE_AMBIGUOUS_NOTICE,
     restoreConfirmationErrorMessage,
+    restoreStatusActionVisible,
     restoreSubmitAccepted,
     restoreSubmitRejected,
     startExportTransfer,
+    statusRefreshIsCurrent,
     transferDownloadReady,
     transferSettledNotice,
     TRANSFER_POLL_MS,
@@ -334,7 +338,11 @@ describe('server workspace transfers', () => {
         try {
             const mounted = await loadTransferPanelState();
             expect(mounted.transfer).toEqual(oldView);
-            expect(mounted.maintenance).toEqual({ last_result: null, pending: null });
+            expect(mounted.maintenance).toEqual({
+                last_result: null,
+                pending: null,
+                credential_cleanup_pending: false,
+            });
             expect(phase).toBe('stale');
             expect(calls.some((call) => call.includes('/chunks'))).toBe(false);
 
@@ -721,6 +729,65 @@ describe('server workspace transfers', () => {
         expect(authFailure.error).toBeNull();
     });
 
+    it('ambiguous restore confirmation closes the modal, locks the password and exposes status refresh', () => {
+        const opened = initialTransferPanelUiState({
+            transfer: transfer({ state: 'ready' }),
+            preview,
+            confirmOpen: true,
+            restorePassword: { password: 'restore-secret', locked: true },
+            confirming: true,
+        });
+        for (const reason of [
+            new TypeError('connection dropped after confirmation'),
+            new HttpError(502, 'bad gateway'),
+            new HttpError(503, 'unavailable'),
+            new HttpError(504, 'gateway timeout'),
+            new HttpError(409, 'duplicate confirmation race'),
+        ]) {
+            expect(isAmbiguousRestoreConfirmation(reason)).toBe(true);
+            const next = restoreSubmitRejected(opened, reason);
+            expect(next.confirmOpen).toBe(false);
+            expect(next.reconnecting).toBe(true);
+            expect(next.returnToLogin).toBe(false);
+            expect(next.restorePassword).toEqual({ password: '', locked: true });
+            expect(next.restoreError).toBeNull();
+            expect(next.notice).toBe(RESTORE_AMBIGUOUS_NOTICE);
+            expect(next.notice).toContain('Do not submit it again');
+            expect(
+                restoreStatusActionVisible({
+                    returnToLogin: next.returnToLogin,
+                    reconnecting: next.reconnecting,
+                    maintenance: next.maintenance,
+                    transfer: next.transfer,
+                }),
+            ).toBe(true);
+        }
+
+        for (const reason of [
+            new HttpError(422, 'The password is incorrect.'),
+            new HttpError(429, 'slow down'),
+            new HttpError(401, 'unauthenticated'),
+        ]) {
+            expect(isAmbiguousRestoreConfirmation(reason)).toBe(false);
+            const next = restoreSubmitRejected(opened, reason);
+            expect(next.confirmOpen).toBe(true);
+            expect(next.reconnecting).toBe(false);
+            expect(next.restorePassword).toEqual({ password: '', locked: false });
+            expect(next.restoreError).toBe(restoreConfirmationErrorMessage(reason));
+            expect(
+                restoreStatusActionVisible({
+                    returnToLogin: next.returnToLogin,
+                    reconnecting: next.reconnecting,
+                    maintenance: next.maintenance,
+                    transfer: next.transfer,
+                }),
+            ).toBe(false);
+        }
+
+        expect(statusRefreshIsCurrent(2, 2)).toBe(true);
+        expect(statusRefreshIsCurrent(2, 3)).toBe(false);
+    });
+
     it('pending restore or update overrides stale last_result and reloaded restoring stays checkable', () => {
         const restoring = transfer({ id: '9'.repeat(32), state: 'restoring' });
         const staleCommitted = {
@@ -798,6 +865,38 @@ describe('server workspace transfers', () => {
         );
         expect(updateNotice).toContain('Server update in progress');
         expect(updateNotice).toContain('server update is still in progress');
+
+        const pendingWithOldResult = renderToStaticMarkup(
+            <ServerMaintenanceNotice
+                initial={{
+                    last_result: {
+                        key: 'restore_committed',
+                        message: 'Older restore message must stay hidden.',
+                    },
+                    pending: 'restore',
+                }}
+            />,
+        );
+        expect(pendingWithOldResult).toContain('Workspace restore in progress');
+        expect(pendingWithOldResult).not.toContain('Older restore message');
+        expect(pendingWithOldResult).not.toContain('Last maintenance result');
+
+        const cleanupNotice = renderToStaticMarkup(
+            <ServerMaintenanceNotice
+                initial={{ last_result: null, pending: null, credential_cleanup_pending: true }}
+            />,
+        );
+        expect(cleanupNotice).toContain('Workspace credential cleanup pending');
+        expect(cleanupNotice).toContain('imports stay blocked');
+
+        const updateStatusButton = renderToStaticMarkup(
+            <WorkspaceTransferPanel initialMaintenance={{ last_result: null, pending: 'update' }} />,
+        );
+        expect(updateStatusButton).toContain('Check update status');
+        const restoreStatusButton = renderToStaticMarkup(
+            <WorkspaceTransferPanel initialMaintenance={{ last_result: null, pending: 'restore' }} />,
+        );
+        expect(restoreStatusButton).toContain('Check restore status');
     });
 
     it('reloading a restoring current slot with stale outcome stays restoring and checkable', async () => {
@@ -914,6 +1013,7 @@ describe('server workspace transfers', () => {
         try {
             const first = await refreshServerMaintenanceNotice(controller.signal);
             expect(first.pending).toBe('restore');
+            expect(first.credential_cleanup_pending).toBe(false);
             const second = await refreshServerMaintenanceNotice(controller.signal);
             expect(second.last_result?.key).toBe('restore_committed');
             expect(calls.every((call) => call.url === '/admin/server-maintenance')).toBe(true);
