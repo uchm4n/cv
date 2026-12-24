@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vite-plus/test';
 
 import { ManualBrowserHelp, RemoteBrowserLink, hasManualAuthMarker } from '@/components/admin/RemoteBrowserLink';
+import { withoutStaleResumeInstruction } from '@/components/admin/scan-map/ApplyRunSection';
 import { ApplyRunSection } from '@/components/admin/scan-map/PipelineDetailSheet';
 import { ScanRunStripView } from '@/components/admin/scan-map/ScanRunStrip';
 import type { ApplyRunCard, ScanRunCard } from '@/types';
@@ -226,6 +227,16 @@ describe('manual browser guidance', () => {
         expect(lower).toContain('application tab is no longer available');
         expect(lower).toContain('cancel this run and start apply again');
         expect(lower).not.toContain('finish this step manually');
+    });
+
+    it('cleans stale Resume punctuation without leaving double periods or empty text', () => {
+        expect(withoutStaleResumeInstruction('The page has a CAPTCHA. Solve it manually. Then click Resume.')).toBe(
+            'The page has a CAPTCHA. Solve it manually.',
+        );
+        expect(withoutStaleResumeInstruction('Then click Resume.')).toBeNull();
+        expect(withoutStaleResumeInstruction('The page asks for a login. Sign in manually, then click Resume.')).toBe(
+            'The page asks for a login. Sign in manually.',
+        );
     });
 
     it('rewrites stale click Resume guidance for ambiguous and unavailable tabs', () => {

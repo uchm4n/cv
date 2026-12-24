@@ -334,13 +334,14 @@ pub(crate) fn identity_lock_path(profile_dir: &Path) -> PathBuf {
     parent.join(format!(".{name}.browser-identity.lock"))
 }
 
+const UNRESPONSIVE_BROWSER: &str = "the automation browser process is running but its debugging endpoint did not respond; close and reopen it, then retry";
+
 /// The verified owned browser for `settings`, if one is running. An
 /// explicit `BROWSER_WS_URL` browser is external, never owned, so it
-/// reports `None`. A missing or corrupt identity file is treated as no
-/// record. A process whose pid/start no longer matches the record is
-/// stale (`None`); only a same-process facet mismatch (executable,
-/// profile, port, observed browser ID) is an error prompting a
-/// close/reopen. Processes are never killed here.
+/// reports `None`. Missing record or stale pid/start is verified absence
+/// (`None`); corrupt/unreadable records and a live matching process whose
+/// debugging endpoint does not respond are errors (unavailable). Processes
+/// are never killed here.
 pub async fn owned_browser(settings: &BrowserSettings) -> Result<Option<BrowserIdentity>, String> {
     if settings.ws_url.is_some() {
         return Ok(None);
@@ -356,14 +357,15 @@ pub async fn owned_browser(settings: &BrowserSettings) -> Result<Option<BrowserI
 
     Ok(match check_identity(settings, &identity).await {
         OwnedState::Verified(identity) => Some(identity),
-        OwnedState::Missing | OwnedState::Stale => None,
+        OwnedState::Stale => None,
+        OwnedState::Unresponsive => return Err(browser_error(server, UNRESPONSIVE_BROWSER.to_owned())),
         OwnedState::Uncertain(message) => return Err(browser_error(server, message)),
     })
 }
 
 enum OwnedState {
     Verified(BrowserIdentity),
-    Missing,
+    Unresponsive,
     Stale,
     Uncertain(String),
 }
@@ -391,20 +393,31 @@ async fn check_identity(settings: &BrowserSettings, identity: &BrowserIdentity) 
     match observed_browser_id(identity.port).await {
         Some(browser_id) if browser_id == identity.browser_id => OwnedState::Verified(identity.clone()),
         Some(_) => OwnedState::Uncertain(UNCERTAIN_BROWSER.to_owned()),
-        None => OwnedState::Missing,
+        None => OwnedState::Unresponsive,
     }
 }
 
+/// Strict identity read for verification: a missing record is verified
+/// absence, while unreadable/corrupt records are unavailable errors.
 fn load_identity(profile_dir: &Path) -> Result<Option<BrowserIdentity>, String> {
-    // A missing, unreadable, or corrupt record is treated as no record:
-    // the launch path under the identity lock relaunches and overwrites
-    // it, and still never attaches to a foreign listener.
     let path = identity_path(profile_dir);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Ok(None);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("could not read browser identity record: {error}")),
     };
 
-    Ok(serde_json::from_str(&text).ok())
+    let identity = serde_json::from_str(&text).map_err(|_| "browser identity record is corrupt".to_owned())?;
+    Ok(Some(identity))
+}
+
+/// Launch recovery path: a missing/corrupt record is overwritten under the
+/// identity lock after verifying any discovered process, never attaching to
+/// a foreign listener.
+fn load_identity_for_launch(profile_dir: &Path) -> Option<BrowserIdentity> {
+    let path = identity_path(profile_dir);
+    let text = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 fn store_identity(identity: &BrowserIdentity) -> Result<(), String> {
@@ -982,6 +995,14 @@ impl BrowserHandle {
         result.map(Some)
     }
 
+    #[cfg(debug_assertions)]
+    pub fn has_cached_host(settings: &BrowserSettings) -> bool {
+        host()
+            .try_lock()
+            .map(|guard| guard.as_ref().is_some_and(|host| host.key == host_key(settings)))
+            .unwrap_or(false)
+    }
+
     pub async fn new_page(&self, url: &str) -> Result<Page, String> {
         self.browser
             .lock()
@@ -1132,9 +1153,7 @@ async fn owned_endpoint(settings: &BrowserSettings) -> Result<String, String> {
 
         let mut endpoint = None;
         for _attempt in 0..2 {
-            if let Some(identity) =
-                load_identity(&settings.profile_dir).map_err(|error| browser_error(server, error))?
-            {
+            if let Some(identity) = load_identity_for_launch(&settings.profile_dir) {
                 recorded = Some(identity.clone());
                 match check_identity(settings, &identity).await {
                     OwnedState::Verified(identity) => {
@@ -1145,8 +1164,8 @@ async fn owned_endpoint(settings: &BrowserSettings) -> Result<String, String> {
                         break;
                     }
                     OwnedState::Uncertain(message) => return Err(browser_error(server, message)),
-                    OwnedState::Missing => {
-                        return Err(browser_error(server, UNCERTAIN_BROWSER.to_owned()));
+                    OwnedState::Unresponsive => {
+                        return Err(browser_error(server, UNRESPONSIVE_BROWSER.to_owned()));
                     }
                     OwnedState::Stale => {}
                 }

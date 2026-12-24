@@ -38,10 +38,11 @@ export function withoutStaleResumeInstruction(message: string | null): string | 
         .replace(/\s*(?:,|;)?\s*then\s+click\s+Resume\b\.?/gi, '.')
         .replace(/\s*\bclick\s+Resume\b\.?/gi, '')
         .replace(/\s+([.!?])/g, '$1')
+        .replace(/\.{2,}/g, '.')
         .replace(/\s{2,}/g, ' ')
         .trim();
 
-    return cleaned.length > 0 ? cleaned : null;
+    return cleaned.length > 0 && !/^[.!?]+$/.test(cleaned) ? cleaned : null;
 }
 
 export interface ApplyRunSectionProps {

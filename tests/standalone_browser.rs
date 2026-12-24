@@ -685,7 +685,7 @@ async fn stale_pid_identity_relaunches_owned_browser() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn corrupt_identity_file_is_treated_as_missing() {
+async fn corrupt_identity_file_is_unavailable_and_launch_recovers() {
     let _serial = SERIAL.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("profile");
@@ -694,7 +694,8 @@ async fn corrupt_identity_file_is_treated_as_missing() {
     let foreign = start_foreign();
     let settings = settings(profile, Some(stub_chrome(dir.path())), foreign.port);
 
-    assert!(owned_browser(&settings).await.unwrap().is_none());
+    let error = owned_browser(&settings).await.unwrap_err();
+    assert!(error.contains("corrupt"), "{error}");
 
     BrowserHandle::open(&settings).await.unwrap();
     assert_eq!(launched_browsers(&dir.path().join("launches")), 1);

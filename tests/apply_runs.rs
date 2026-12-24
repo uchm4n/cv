@@ -711,6 +711,155 @@ async fn apply_tools_never_solve_captchas_or_click_final_submit(_app: Applicatio
     ));
 }
 
+#[cfg(unix)]
+fn unresponsive_owned_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("cv-apply-runs-unresponsive-owned-{}", std::process::id()))
+}
+
+#[cfg(unix)]
+fn unresponsive_owned_app() -> Application {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unresponsive_owned_dir();
+    let _ = std::fs::remove_dir_all(&dir);
+    let profile = dir.join("profile");
+    std::fs::create_dir_all(&profile).expect("profile fixture");
+    let script = dir.join("slow-browser.py");
+    std::fs::write(&script, "import time\ntime.sleep(30)\n").expect("slow browser fixture");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).expect("script mode");
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+        listener.local_addr().expect("addr").port()
+    };
+
+    app::testing::configure()
+        .with_env("BROWSER_WINDOW", "visible")
+        .with_env("BROWSER_WS_URL", "")
+        .with_env("BROWSER_PROFILE_DIR", profile.to_string_lossy().into_owned())
+        .with_env("BROWSER_PATH", script.to_string_lossy().into_owned())
+        .with_env("BROWSER_DEBUG_PORT", port.to_string())
+        .with_env("BROWSER_TIMEOUT_SECONDS", "2")
+        .create()
+}
+
+#[cfg(unix)]
+struct OwnedProcessFixture {
+    child: std::process::Child,
+    dir: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for OwnedProcessFixture {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+#[laravel::test(app = unresponsive_owned_app)]
+async fn resume_and_detail_classify_unresponsive_owned_browser_as_unavailable(app: Application) -> laravel::Result<()> {
+    let (profile, script, port) = {
+        let config = laravel::config();
+        let scan = config.section::<app::config::services::Scan>();
+        (
+            std::path::PathBuf::from(scan.profile_dir.clone()),
+            std::path::PathBuf::from(scan.executable.clone().expect("test browser script")),
+            scan.debug_port,
+        )
+    };
+    let fixture = OwnedProcessFixture {
+        child: std::process::Command::new("python3")
+            .arg(&script)
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg(format!("--remote-debugging-port={port}"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn unresponsive browser fixture"),
+        dir: unresponsive_owned_dir(),
+    };
+    let pid = fixture.child.id();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let started = {
+        let system = sysinfo::System::new_with_specifics(
+            sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+        )
+        .expect("sysinfo");
+        system
+            .process(sysinfo::Pid::from(pid as usize))
+            .expect("spawned fixture process")
+            .start_time()
+    };
+    let parent = profile.parent().expect("profile parent");
+    let identity_path = parent.join(format!(
+        ".{}.browser-identity.json",
+        profile.file_name().expect("profile name").to_string_lossy()
+    ));
+    let identity = app::services::browser::BrowserIdentity {
+        pid,
+        started,
+        port,
+        profile: profile.clone(),
+        browser_id: "UNRESPONSIVE-BROWSER-ID".into(),
+    };
+    std::fs::write(&identity_path, serde_json::to_vec_pretty(&identity)?).expect("identity fixture");
+
+    let (user, pipeline, run_row) = run_with_status(ApplyRunStatus::Queued).await?;
+    let token = apply_resume_token(run_row.id);
+    let run = app
+        .workflow(ApplyToPipeline {
+            apply_run_id: run_row.id,
+            ai_revision: None,
+        })
+        .with_step("prepare", Some(session()))
+        .with_step("agent phase 1", phase(ApplyStatus::NeedsHuman, "Needs you."))
+        .await;
+
+    run.assert_waiting_for(&token);
+    let mut row = ApplyRun::find_or_fail(run_row.id).await?;
+    update!(row {
+        target_id: Some("live-tab".to_string()),
+        current_url: Some("https://example.com/jobs/1/apply".to_string()),
+    })
+    .await?;
+    let before = ApplyRun::find_or_fail(run_row.id).await?;
+
+    app.get(format!("/admin/pipelines/{}", pipeline.id))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_json_path("apply_run_tab", "unavailable");
+
+    app.post(format!("/admin/apply-runs/{}/resume", run_row.id))
+        .acting_as(&user)
+        .await
+        .assert_conflict()
+        .assert_json_path("tab_state", "unavailable")
+        .assert_json_path(
+            "message",
+            "The automation browser is unavailable; check the server display and retry.",
+        );
+
+    let after = ApplyRun::find_or_fail(run_row.id).await?;
+    assert_eq!(after.status, ApplyRunStatus::NeedsHuman);
+    assert_eq!(after.message.as_deref(), Some("Needs you."));
+    assert_eq!(after.message, before.message);
+    assert_ne!(
+        after.message.as_deref(),
+        Some("The application tab was closed. Start Apply again.")
+    );
+    run.advance().await.assert_waiting_for(&token);
+    app.post(format!("/admin/apply-runs/{}/cancel", run_row.id))
+        .acting_as(&user)
+        .await
+        .assert_accepted();
+    drop(fixture);
+    Ok(())
+}
+
 fn missing_browser_app() -> Application {
     let profile = std::env::temp_dir().join(format!("cv-apply-runs-missing-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&profile);
@@ -1061,6 +1210,9 @@ async fn readonly_live_tab_check_is_bounded(_app: Application) {
         user_agent: None,
     };
 
+    #[cfg(debug_assertions)]
+    assert!(!app::services::browser::BrowserHandle::has_cached_host(&settings));
+
     let started = std::time::Instant::now();
     let result = app::services::application::verify_live_tab_readonly(
         &settings,
@@ -1075,6 +1227,11 @@ async fn readonly_live_tab_check_is_bounded(_app: Application) {
         started.elapsed() < std::time::Duration::from_secs(3),
         "read-only tab check exceeded its bound: {:?}",
         started.elapsed()
+    );
+    #[cfg(debug_assertions)]
+    assert!(
+        !app::services::browser::BrowserHandle::has_cached_host(&settings),
+        "read-only tab check must not populate the process host cache"
     );
     let _ = stop_tx.send(());
     server.join().ok();
