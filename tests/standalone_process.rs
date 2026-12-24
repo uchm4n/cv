@@ -181,6 +181,11 @@ fn invalid_launcher_invocations_use_generic_usage() {
         &["--login-startup", "serve"],
         &["--server", "serve"],
         &["--server", "--unknown"],
+        &["--server", "--recover-update", "serve"],
+        &["--server", "--recover-update", "--restore-data", "--restore-data"],
+        &["--server", "--recover-update", "--set-password"],
+        &["--server", "--restore-data"],
+        &["--recover-update"],
     ];
     for args in cases {
         let dir = tempfile::tempdir().expect("tempdir");

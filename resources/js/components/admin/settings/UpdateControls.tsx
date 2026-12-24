@@ -2,10 +2,17 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react';
 
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
 
 import {
+    UPDATE_RECOVERY_GUIDANCE,
+    UPDATE_RESTARTING_LABEL,
+    UpdateSchemaError,
     fetchUpdate,
+    installUpdateFields,
+    isTransientUpdateStatus,
     serviceAction,
+    shouldReloadForUpdateSchema,
     updateAction,
     updateLabel,
     updateRetryAction,
@@ -15,6 +22,7 @@ import {
 type PendingAction = 'check-updates' | 'download-update' | 'install-update' | 'dismiss-update';
 
 const SUCCESS_MARKER_PREFIX = 'cv.update.success.';
+export const UPDATE_STATUS_RETRY_LIMIT = 20;
 
 function hasSeenUpdateSuccess(version: string): boolean {
     try {
@@ -57,8 +65,9 @@ function actionErrorMessage(reason: unknown): string {
     if (status === 409) {
         return 'The update status changed or another maintenance operation is running. Refresh and try again.';
     }
-    if (status === 422) {
-        return 'The update request was not accepted. Refresh and try again.';
+    if (status === 422 || status === 429) {
+        const message = reason instanceof Error ? reason.message.trim() : '';
+        return message || 'The update request was not accepted. Refresh and try again.';
     }
     const message = reason instanceof Error ? reason.message : '';
     return message || 'The update action could not be started.';
@@ -77,7 +86,13 @@ function stalledMessage(action: PendingAction): string {
     }
 }
 
-export default function UpdateControls({ initial }: { initial?: UpdateView }) {
+export default function UpdateControls({
+    initial,
+    serverMode = false,
+}: {
+    initial?: UpdateView;
+    serverMode?: boolean;
+}) {
     const settings = initial !== undefined;
     const [view, setView] = useState<UpdateView | null>(initial ?? null);
     const [pending, setPending] = useState<PendingAction | null>(null);
@@ -88,6 +103,11 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
         () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
     );
     const [successVersion, setSuccessVersion] = useState<string | null>(null);
+    const [serverPassword, setServerPassword] = useState('');
+    const [passwordError, setPasswordError] = useState<string | null>(null);
+    const [restartWait, setRestartWait] = useState(false);
+    const [restartExhausted, setRestartExhausted] = useState(false);
+    const [schemaUnknown, setSchemaUnknown] = useState(false);
     const labelId = useId();
 
     const viewRef = useRef<UpdateView | null>(initial ?? null);
@@ -101,6 +121,14 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
     const requestIdRef = useRef(0);
     const abortRef = useRef<AbortController | null>(null);
     const inFlightRef = useRef(false);
+    const restartWaitRef = useRef(false);
+    const restartRetriesRef = useRef(0);
+    const restartUnchangedRef = useRef(0);
+
+    const setRestartWaiting = useCallback((value: boolean) => {
+        restartWaitRef.current = value;
+        setRestartWait(value);
+    }, []);
 
     const clearPending = useCallback(() => {
         pendingTokenRef.current += 1;
@@ -118,6 +146,8 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
             viewRef.current = next;
             setView(next);
             setPollError(null);
+            restartRetriesRef.current = 0;
+            setRestartExhausted(false);
             if (previous && JSON.stringify(previous) !== nextKey) {
                 setActionError(null);
             }
@@ -125,6 +155,31 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
             if (next.phase === 'installed' && !hasSeenUpdateSuccess(next.installed_version)) {
                 rememberUpdateSuccess(next.installed_version);
                 setSuccessVersion(next.installed_version);
+            }
+
+            if (restartWaitRef.current) {
+                const versionChanged = Boolean(previous && next.installed_version !== previous.installed_version);
+                const confirmed = next.phase === 'installed' || next.phase === 'failed' || versionChanged;
+                if (confirmed) {
+                    setRestartWaiting(false);
+                    setServerPassword('');
+                    setPasswordError(null);
+                    clearPending();
+                    restartUnchangedRef.current = 0;
+                    return;
+                }
+                if (next.phase === 'installing') {
+                    restartUnchangedRef.current = 0;
+                    return;
+                }
+                restartUnchangedRef.current += 1;
+                if (restartUnchangedRef.current > UPDATE_STATUS_RETRY_LIMIT) {
+                    setRestartWaiting(false);
+                    clearPending();
+                    setRestartExhausted(true);
+                    setActionError('CV has not confirmed startup yet. Check again after the update finishes.');
+                    return;
+                }
             }
 
             const waiting = pendingRef.current;
@@ -137,17 +192,25 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
                 return;
             }
             if (nextKey !== pendingBaselineRef.current) {
+                if (waiting === 'install-update' && restartWaitRef.current) {
+                    return;
+                }
                 clearPending();
+            } else if (waiting === 'install-update' && restartWaitRef.current) {
+                // Bounded retry/wait logic above owns install restart settlement.
             } else if (Date.now() - pendingSinceRef.current >= 10_000) {
                 clearPending();
                 setActionError(stalledMessage(waiting));
             }
         },
-        [clearPending],
+        [clearPending, setRestartWaiting],
     );
 
     const isRestarting = useCallback(
-        () => pendingRef.current === 'install-update' || viewRef.current?.phase === 'installing',
+        () =>
+            pendingRef.current === 'install-update' ||
+            restartWaitRef.current ||
+            viewRef.current?.phase === 'installing',
         [],
     );
 
@@ -176,13 +239,44 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
                 if (controller.signal.aborted || id !== requestIdRef.current || !mountedRef.current) {
                     return;
                 }
-                if (isAuthFailure(reason) || httpStatus(reason) === 404) {
+                if (reason instanceof UpdateSchemaError) {
                     clearPending();
+                    setRestartWaiting(false);
+                    setServerPassword('');
+                    if (
+                        shouldReloadForUpdateSchema(viewRef.current?.installed_version, reason.installedVersion) &&
+                        typeof window !== 'undefined' &&
+                        typeof window.location?.reload === 'function'
+                    ) {
+                        window.location.reload();
+                        return;
+                    }
+                    setSchemaUnknown(true);
+                    stoppedRef.current = true;
+                    setStopped(true);
+                    setActionError(
+                        'The server returned an unrecognized update status. Reload the page before continuing.',
+                    );
+                    return;
+                }
+                const status = httpStatus(reason);
+                if (isAuthFailure(reason) || status === 404) {
+                    clearPending();
+                    setRestartWaiting(false);
                     stoppedRef.current = true;
                     setStopped(true);
                     return;
                 }
                 if (isRestarting()) {
+                    if (isTransientUpdateStatus(status) || status === null) {
+                        restartRetriesRef.current += 1;
+                        if (restartRetriesRef.current > UPDATE_STATUS_RETRY_LIMIT) {
+                            clearPending();
+                            setRestartWaiting(false);
+                            setRestartExhausted(true);
+                            setActionError('CV has not confirmed startup yet. Check again after the update finishes.');
+                        }
+                    }
                     return;
                 }
                 setPollError('Could not refresh update status. Check your connection and try again.');
@@ -193,11 +287,11 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
                 }
             }
         },
-        [applyView, clearPending, isRestarting],
+        [applyView, clearPending, isRestarting, setRestartWaiting],
     );
 
     const runAction = useCallback(
-        async (action: PendingAction) => {
+        async (action: PendingAction, installPassword?: string) => {
             if (pendingRef.current || stoppedRef.current || !mountedRef.current) {
                 return;
             }
@@ -206,6 +300,15 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
             if (action !== 'check-updates' && !version) {
                 return;
             }
+            if (serverMode && action === 'install-update' && !installPassword) {
+                setPasswordError('Enter your current server password.');
+                return;
+            }
+            const secret = installPassword ?? '';
+            if (action === 'install-update') {
+                setServerPassword('');
+                setPasswordError(null);
+            }
             const token = ++pendingTokenRef.current;
             pendingRef.current = action;
             pendingAcceptedRef.current = false;
@@ -213,9 +316,12 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
             pendingBaselineRef.current = current ? JSON.stringify(current) : '';
             setPending(action);
             setActionError(null);
+            setRestartExhausted(false);
             try {
                 if (action === 'check-updates') {
                     await serviceAction(action);
+                } else if (action === 'install-update' && serverMode) {
+                    await serviceAction(action, installUpdateFields(version!, secret));
                 } else {
                     await serviceAction(action, { update_version: version! });
                 }
@@ -223,11 +329,28 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
                 if (!mountedRef.current || pendingTokenRef.current !== token) {
                     return;
                 }
+                if (
+                    action === 'install-update' &&
+                    (isTransientUpdateStatus(httpStatus(reason)) || httpStatus(reason) === null)
+                ) {
+                    // The connection broke after submission: acceptance is unknown,
+                    // so keep waiting and verify through bounded GET polling only.
+                    pendingAcceptedRef.current = true;
+                    pendingSinceRef.current = Date.now();
+                    restartUnchangedRef.current = 0;
+                    setRestartWaiting(true);
+                    await refresh(true);
+                    return;
+                }
                 clearPending();
                 if (isAuthFailure(reason)) {
                     stoppedRef.current = true;
                     setStopped(true);
                     return;
+                }
+                if (action === 'install-update') {
+                    setServerPassword('');
+                    setRestartWaiting(false);
                 }
                 setActionError(actionErrorMessage(reason));
                 return;
@@ -237,9 +360,13 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
             }
             pendingAcceptedRef.current = true;
             pendingSinceRef.current = Date.now();
+            if (action === 'install-update') {
+                restartUnchangedRef.current = 0;
+                setRestartWaiting(true);
+            }
             await refresh(true);
         },
-        [clearPending, refresh],
+        [clearPending, refresh, serverMode, setRestartWaiting],
     );
 
     useEffect(() => {
@@ -263,7 +390,11 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
     }, [refresh]);
 
     const fastPolling =
-        pending !== null || view?.phase === 'checking' || view?.phase === 'downloading' || view?.phase === 'installing';
+        pending !== null ||
+        restartWait ||
+        view?.phase === 'checking' ||
+        view?.phase === 'downloading' ||
+        view?.phase === 'installing';
 
     useEffect(() => {
         if (stopped || !visible) {
@@ -292,12 +423,18 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
         return null;
     }
 
-    const label =
-        pending === 'install-update' && view.phase !== 'failed' && view.phase !== 'installed'
-            ? 'Restarting CV to finish the update…'
+    const restarting = pending === 'install-update' || restartWait || view.phase === 'installing';
+    const label = schemaUnknown
+        ? 'Update status could not be verified.'
+        : restartExhausted
+          ? 'CV has not confirmed startup yet. Check again after the update finishes.'
+          : restarting && view.phase !== 'failed' && view.phase !== 'installed'
+            ? UPDATE_RESTARTING_LABEL
             : updateLabel(view);
     const notice = view.update;
     const failure = view.phase === 'failed' ? view.failure : null;
+    const outcome = view.outcome ?? null;
+    const showRecoveryGuidance = settings && view.phase === 'failed';
     const primaryAction = updateAction(view);
     const retryAction = updateRetryAction(view);
     const canLater =
@@ -348,18 +485,64 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
 
     const offerButtons = (
         <>
-            {primaryAction && (
-                <Button type="button" onClick={() => void runAction(primaryAction)} disabled={busy}>
-                    {primaryAction === 'install-update' ? 'Restart to finish' : 'Update'}
-                </Button>
+            {primaryAction === 'install-update' && serverMode ? (
+                <form
+                    className="flex flex-wrap items-end gap-2"
+                    onSubmit={(event) => {
+                        event.preventDefault();
+                        void runAction('install-update', serverPassword);
+                    }}
+                >
+                    <div className="space-y-1">
+                        <label htmlFor="update-install-password" className="text-sm font-medium">
+                            Current server password
+                        </label>
+                        <Input
+                            id="update-install-password"
+                            type="password"
+                            value={serverPassword}
+                            onChange={(event) => {
+                                setServerPassword(event.target.value);
+                                setPasswordError(null);
+                            }}
+                            autoComplete="current-password"
+                            disabled={busy}
+                            aria-invalid={Boolean(passwordError)}
+                            aria-describedby={passwordError ? 'update-install-password-error' : undefined}
+                        />
+                        {passwordError && (
+                            <p id="update-install-password-error" role="alert" className="text-xs text-destructive">
+                                {passwordError}
+                            </p>
+                        )}
+                    </div>
+                    <Button type="submit" disabled={busy || schemaUnknown}>
+                        {pending === 'install-update' ? 'Restarting…' : 'Restart to finish'}
+                    </Button>
+                </form>
+            ) : (
+                primaryAction && (
+                    <Button
+                        type="button"
+                        onClick={() => void runAction(primaryAction)}
+                        disabled={busy || schemaUnknown}
+                    >
+                        {primaryAction === 'install-update' ? 'Restart to finish' : 'Update'}
+                    </Button>
+                )
             )}
             {retryAction && (
-                <Button type="button" onClick={() => void runAction(retryAction)} disabled={busy}>
+                <Button type="button" onClick={() => void runAction(retryAction)} disabled={busy || schemaUnknown}>
                     Retry
                 </Button>
             )}
             {canLater && (
-                <Button type="button" variant="ghost" onClick={() => void runAction('dismiss-update')} disabled={busy}>
+                <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() => void runAction('dismiss-update')}
+                    disabled={busy || schemaUnknown}
+                >
                     Later
                 </Button>
             )}
@@ -384,6 +567,11 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
                 </CardHeader>
                 <CardContent className="space-y-3">
                     {statusBlock}
+                    {outcome && (
+                        <p role="status" className="text-sm text-muted-foreground">
+                            {outcome.message}
+                        </p>
+                    )}
                     {error && (
                         <p role="alert" className="text-sm text-destructive">
                             {error}
@@ -395,7 +583,7 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
                             type="button"
                             variant="outline"
                             onClick={() => void runAction('check-updates')}
-                            disabled={checkDisabled}
+                            disabled={checkDisabled || schemaUnknown}
                         >
                             {checkLabel}
                         </Button>
@@ -407,6 +595,9 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
                             </Button>
                         )}
                     </div>
+                    {showRecoveryGuidance && (
+                        <p className="text-xs text-muted-foreground">{UPDATE_RECOVERY_GUIDANCE}</p>
+                    )}
                     <p className="text-xs text-muted-foreground">
                         Updates download only when you choose Update and install only when you choose Restart to finish.
                     </p>
@@ -419,6 +610,11 @@ export default function UpdateControls({ initial }: { initial?: UpdateView }) {
         <Card className="fixed right-4 bottom-4 z-50 w-80 max-w-[calc(100vw-2rem)] shadow-lg">
             <CardContent className="space-y-3 p-4 pt-4">
                 {statusBlock}
+                {outcome && (
+                    <p role="status" className="text-sm text-muted-foreground">
+                        {outcome.message}
+                    </p>
+                )}
                 {error && (
                     <p role="alert" className="text-sm text-destructive">
                         {error}

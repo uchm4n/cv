@@ -129,6 +129,11 @@ export type UpdatePhase = 'idle' | 'checking' | 'downloading' | 'ready' | 'insta
 
 export type UpdateFailure = 'check' | 'network' | 'integrity' | 'package' | 'location' | 'backup' | 'install';
 
+export interface UpdateOutcomeView {
+    key: string;
+    message: string;
+}
+
 export interface UpdateView {
     installed_version: string;
     enabled: boolean;
@@ -142,7 +147,12 @@ export interface UpdateView {
     failure: UpdateFailure | null;
     can_update: boolean;
     show_toast: boolean;
+    outcome?: UpdateOutcomeView | null;
 }
+
+export const UPDATE_RESTARTING_LABEL = 'Restarting — waiting for confirmed startup';
+export const UPDATE_RECOVERY_GUIDANCE =
+    'Stop the CV Supervisor program as the service account, then run the preserved previous executable with `--server --recover-update` to inspect; add `--restore-data` only to recover old data.';
 
 export class HttpError extends Error {
     readonly status: number;
@@ -151,6 +161,130 @@ export class HttpError extends Error {
         super(message);
         this.status = status;
     }
+}
+
+/** A loaded old page treats an unrecognized status schema conservatively. */
+export class UpdateSchemaError extends Error {
+    readonly installedVersion: string | null;
+
+    constructor(installedVersion: string | null) {
+        super('Update status schema is unrecognized.');
+        this.name = 'UpdateSchemaError';
+        this.installedVersion = installedVersion;
+    }
+}
+
+export function isTransientUpdateStatus(status: number | null): boolean {
+    return status === 502 || status === 503 || status === 504;
+}
+
+export function shouldReloadForUpdateSchema(
+    currentVersion: string | null | undefined,
+    unrecognizedVersion: string | null,
+): boolean {
+    return Boolean(currentVersion && unrecognizedVersion && currentVersion !== unrecognizedVersion);
+}
+
+export function installUpdateFields(version: string, currentPassword: string): Record<string, string> {
+    return { update_version: version, current_password: currentPassword };
+}
+
+const UPDATE_STATUSES = ['disabled', 'unavailable', 'update_available', 'up_to_date', 'not_checked'] as const;
+const UPDATE_PHASES = ['idle', 'checking', 'downloading', 'ready', 'installing', 'installed', 'failed'] as const;
+const UPDATE_FAILURES = ['check', 'network', 'integrity', 'package', 'location', 'backup', 'install'] as const;
+const UPDATE_VIEW_KEYS = new Set([
+    'installed_version',
+    'enabled',
+    'configured',
+    'status',
+    'last_checked_at',
+    'update',
+    'phase',
+    'received_bytes',
+    'total_bytes',
+    'failure',
+    'can_update',
+    'show_toast',
+    'outcome',
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isUpdateNotice(value: unknown): value is UpdateNoticeView {
+    if (!isRecord(value)) {
+        return false;
+    }
+    const keys = Object.keys(value);
+    return (
+        keys.every((key) => ['version', 'notes_url', 'download_url'].includes(key)) &&
+        typeof value.version === 'string' &&
+        typeof value.notes_url === 'string' &&
+        typeof value.download_url === 'string'
+    );
+}
+
+function isUpdateOutcome(value: unknown): value is UpdateOutcomeView {
+    if (!isRecord(value)) {
+        return false;
+    }
+    const keys = Object.keys(value);
+    return (
+        keys.every((key) => key === 'key' || key === 'message') &&
+        typeof value.key === 'string' &&
+        typeof value.message === 'string'
+    );
+}
+
+/** Strict runtime validation of the sanitized `/admin/update` view. Unknown
+ * fields or phases return null so an old page never guesses at a newer schema. */
+export function parseUpdateView(payload: unknown): UpdateView | null {
+    if (!isRecord(payload)) {
+        return null;
+    }
+    if (Object.keys(payload).some((key) => !UPDATE_VIEW_KEYS.has(key))) {
+        return null;
+    }
+    const valid =
+        typeof payload.installed_version === 'string' &&
+        typeof payload.enabled === 'boolean' &&
+        typeof payload.configured === 'boolean' &&
+        typeof payload.status === 'string' &&
+        (UPDATE_STATUSES as readonly string[]).includes(payload.status) &&
+        (payload.last_checked_at === null ||
+            (typeof payload.last_checked_at === 'number' && Number.isFinite(payload.last_checked_at))) &&
+        (payload.update === null || isUpdateNotice(payload.update)) &&
+        typeof payload.phase === 'string' &&
+        (UPDATE_PHASES as readonly string[]).includes(payload.phase) &&
+        typeof payload.received_bytes === 'number' &&
+        Number.isFinite(payload.received_bytes) &&
+        (payload.total_bytes === null ||
+            (typeof payload.total_bytes === 'number' && Number.isFinite(payload.total_bytes))) &&
+        (payload.failure === null ||
+            (typeof payload.failure === 'string' &&
+                (UPDATE_FAILURES as readonly string[]).includes(payload.failure))) &&
+        typeof payload.can_update === 'boolean' &&
+        typeof payload.show_toast === 'boolean' &&
+        (payload.outcome === undefined || payload.outcome === null || isUpdateOutcome(payload.outcome));
+    if (!valid) {
+        return null;
+    }
+    return {
+        installed_version: payload.installed_version as string,
+        enabled: payload.enabled as boolean,
+        configured: payload.configured as boolean,
+        status: payload.status as UpdateView['status'],
+        last_checked_at: payload.last_checked_at as number | null,
+        update: payload.update as UpdateNoticeView | null,
+        phase: payload.phase as UpdatePhase,
+        received_bytes: payload.received_bytes as number,
+        total_bytes: payload.total_bytes as number | null,
+        failure: payload.failure as UpdateFailure | null,
+        can_update: payload.can_update as boolean,
+        show_toast: payload.show_toast as boolean,
+        ...(payload.outcome !== undefined ? { outcome: payload.outcome as UpdateOutcomeView | null } : {}),
+    };
 }
 
 export async function fetchUpdate(signal: AbortSignal): Promise<UpdateView> {
@@ -162,7 +296,14 @@ export async function fetchUpdate(signal: AbortSignal): Promise<UpdateView> {
         throw new HttpError(response.status, `Update status failed (${response.status}).`);
     }
 
-    return (await response.json()) as UpdateView;
+    const payload: unknown = await response.json().catch(() => null);
+    const view = parseUpdateView(payload);
+    if (!view) {
+        const installedVersion =
+            isRecord(payload) && typeof payload.installed_version === 'string' ? payload.installed_version : null;
+        throw new UpdateSchemaError(installedVersion);
+    }
+    return view;
 }
 
 const failureLabels: Record<UpdateFailure, string> = {
@@ -190,7 +331,7 @@ export function updateLabel(view: UpdateView): string {
         case 'ready':
             return 'Update ready!';
         case 'installing':
-            return 'Restarting CV to finish the update…';
+            return UPDATE_RESTARTING_LABEL;
         case 'installed':
             return `CV has been updated to ${view.installed_version}.`;
         case 'failed':

@@ -32,7 +32,7 @@ pub use paths::{Paths, Roots};
 pub use ports::Ports;
 pub use restore::{PendingPreview, RestorePreview};
 pub use server::{Backend, Launch, ServerConfig, parse, usage};
-pub use server_update::{BootDecision, ServerInstallOutcome, ServerUpdateJournal, ServerUpdateStep};
+pub use server_update::{BootDecision, RecoveryPreview, ServerInstallOutcome, ServerUpdateJournal, ServerUpdateStep};
 pub use settings::{
     AiPreferences, BrowserMode, BrowserWindowPref, InstallationMarker, InstallationSecrets, InstallationState,
     PathOverrides, Settings, SettingsChange,
@@ -102,6 +102,10 @@ pub enum StandaloneError {
     InvalidServerConfig,
     #[error("standalone server mode must run as an unprivileged user")]
     PrivilegedServer,
+    #[error(
+        "server update recovery refused: admission may have occurred; preserve and reconcile the workspace through a compatible running release"
+    )]
+    RecoveryRefused,
 }
 
 impl From<std::io::Error> for StandaloneError {
@@ -179,6 +183,10 @@ impl From<StandaloneError> for std::io::Error {
             StandaloneError::PrivilegedServer => std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "standalone server mode requires an unprivileged user",
+            ),
+            StandaloneError::RecoveryRefused => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "server update recovery requires human reconciliation",
             ),
         }
     }

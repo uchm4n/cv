@@ -52,6 +52,7 @@ pub struct UpdateView {
     pub failure: Option<Failure>,
     pub can_update: bool,
     pub show_toast: bool,
+    pub outcome: Option<crate::standalone::restore::MaintenanceOutcome>,
 }
 
 pub(super) fn update_view(settings: &Settings, config: &Path, runtime: &RuntimePaths) -> UpdateView {
@@ -104,6 +105,9 @@ pub(super) fn update_view(settings: &Settings, config: &Path, runtime: &RuntimeP
     };
     let can_update = settings.update_checks_enabled && updates::compiled_repository().is_some() && target.is_some();
     let show_toast = settings.update_checks_enabled && (installed_phase || (available.is_some() && visible_toast));
+    let outcome = crate::standalone::restore::load_maintenance_outcome(config)
+        .ok()
+        .flatten();
     UpdateView {
         installed_version: env!("CARGO_PKG_VERSION").to_string(),
         enabled: settings.update_checks_enabled,
@@ -117,6 +121,7 @@ pub(super) fn update_view(settings: &Settings, config: &Path, runtime: &RuntimeP
         failure,
         can_update,
         show_toast,
+        outcome,
     }
 }
 

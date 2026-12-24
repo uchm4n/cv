@@ -548,7 +548,7 @@ impl SupervisorOpts {
     }
 }
 
-fn process_is_privileged() -> bool {
+pub(super) fn process_is_privileged() -> bool {
     #[cfg(unix)]
     {
         // SAFETY: geteuid has no preconditions.
@@ -5888,6 +5888,34 @@ fn guard_update_handoff(roots: &Roots) -> Result<(), StandaloneError> {
     }
 }
 
+/// Non-mutating preview check: whether the account lock is currently held.
+/// Opens an existing lock read-only and never creates the lock file.
+pub(super) fn check_account_lock_available(config: &Path) -> Result<(), StandaloneError> {
+    let path = config.join(ACCOUNT_LOCK_FILE);
+    let file = match OpenOptions::new().read(true).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(StandaloneError::Io(error)),
+    };
+    let metadata = std::fs::symlink_metadata(&path).map_err(StandaloneError::Io)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(StandaloneError::BootFailed);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: geteuid has no preconditions.
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return Err(StandaloneError::BootFailed);
+        }
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(StandaloneError::AlreadyRunning),
+        Err(std::fs::TryLockError::Error(_)) => Err(StandaloneError::BootFailed),
+    }
+}
+
 pub(super) fn acquire_account_lock(config: &Path) -> Result<File, StandaloneError> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -7274,6 +7302,23 @@ pub fn run() -> ExitCode {
                 }
             };
             return run_server(roots, cfg);
+        }
+        Launch::RecoverServerUpdate { restore_data } => {
+            if process_is_privileged() {
+                eprintln!(
+                    "standalone server recovery failed: {}",
+                    StandaloneError::PrivilegedServer
+                );
+                return ExitCode::from(1);
+            }
+            let roots = match Roots::discover() {
+                Ok(roots) => roots,
+                Err(_) => {
+                    eprintln!("standalone server recovery failed");
+                    return ExitCode::from(1);
+                }
+            };
+            return super::server_update::run_recovery_cli(roots, restore_data);
         }
         Launch::SetPassword => {
             let roots = match Roots::discover() {

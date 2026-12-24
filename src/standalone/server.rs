@@ -11,7 +11,7 @@ use url::{Host, Url};
 
 use super::{Paths, StandaloneError, settings};
 
-const USAGE: &str = "usage: cv [--login-startup | --server [--set-password]]";
+const USAGE: &str = "usage: cv [--login-startup | --server [--set-password | --recover-update [--restore-data]]]";
 
 pub const MAINTENANCE_LOCK_FILE: &str = "server-maintenance.lock";
 pub const MAINTENANCE_OPERATION_FILE: &str = "server-maintenance-operation.json";
@@ -503,6 +503,7 @@ pub enum Launch {
     Desktop { login_startup: bool },
     Server,
     SetPassword,
+    RecoverServerUpdate { restore_data: bool },
 }
 
 /// CLI grammar for the unmarked standalone binary. Server invocations
@@ -521,6 +522,10 @@ fn parse_on(args: &[OsString], server_supported: bool) -> Result<Launch, Standal
         ["--login-startup"] => Ok(Launch::Desktop { login_startup: true }),
         ["--server"] if server_supported => Ok(Launch::Server),
         ["--server", "--set-password"] if server_supported => Ok(Launch::SetPassword),
+        ["--server", "--recover-update"] if server_supported => Ok(Launch::RecoverServerUpdate { restore_data: false }),
+        ["--server", "--recover-update", "--restore-data"] if server_supported => {
+            Ok(Launch::RecoverServerUpdate { restore_data: true })
+        }
         _ => Err(StandaloneError::InvalidLaunch),
     }
 }
@@ -720,8 +725,18 @@ mod tests {
             parse_on(&os_args(&["--server", "--set-password"]), true).unwrap(),
             Launch::SetPassword
         );
+        assert_eq!(
+            parse_on(&os_args(&["--server", "--recover-update"]), true).unwrap(),
+            Launch::RecoverServerUpdate { restore_data: false }
+        );
+        assert_eq!(
+            parse_on(&os_args(&["--server", "--recover-update", "--restore-data"]), true).unwrap(),
+            Launch::RecoverServerUpdate { restore_data: true }
+        );
         assert!(parse_on(&os_args(&["--server"]), false).is_err());
         assert!(parse_on(&os_args(&["--server", "--set-password"]), false).is_err());
+        assert!(parse_on(&os_args(&["--server", "--recover-update"]), false).is_err());
+        assert!(parse_on(&os_args(&["--server", "--recover-update", "--restore-data"]), false).is_err());
 
         #[cfg(target_os = "linux")]
         {
@@ -729,6 +744,14 @@ mod tests {
             assert_eq!(
                 parse(&["--server".into(), "--set-password".into()]).unwrap(),
                 Launch::SetPassword
+            );
+            assert_eq!(
+                parse(&["--server".into(), "--recover-update".into()]).unwrap(),
+                Launch::RecoverServerUpdate { restore_data: false }
+            );
+            assert_eq!(
+                parse(&["--server".into(), "--recover-update".into(), "--restore-data".into()]).unwrap(),
+                Launch::RecoverServerUpdate { restore_data: true }
             );
             assert!(parse(&["--server".into(), "--login-startup".into()]).is_err());
         }
@@ -750,6 +773,11 @@ mod tests {
             &["--login-startup", "serve"][..],
             &["--server", "serve"][..],
             &["--server", "--set-password", "serve"][..],
+            &["--server", "--recover-update", "--restore-data", "--restore-data"][..],
+            &["--server", "--recover-update", "--set-password"][..],
+            &["--server", "--restore-data"][..],
+            &["--recover-update"][..],
+            &["--server", "--recover-update", "serve"][..],
             &["--server=1"][..],
             &["--login-startup=true"][..],
             &[""][..],

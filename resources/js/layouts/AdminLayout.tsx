@@ -181,7 +181,7 @@ export default function AdminLayout({ active, children }: AdminLayoutProps) {
                 )}
                 <main className="p-4 sm:p-6 lg:p-8">{children}</main>
             </div>
-            {local_standalone && user && active !== 'settings' && <UpdateControls />}
+            {local_standalone && user && active !== 'settings' && <UpdateControls serverMode={serverMode} />}
         </div>
     );
 }

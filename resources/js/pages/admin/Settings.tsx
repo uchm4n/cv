@@ -645,7 +645,7 @@ export default function SettingsPage({
 
             {serverMode && <ServerMaintenanceNotice />}
 
-            <UpdateControls initial={settings.update} />
+            <UpdateControls initial={settings.update} serverMode={serverMode} />
 
             <Tabs defaultValue="general">
                 <TabsList aria-label="Settings sections" className="flex h-auto w-full flex-wrap justify-start">

@@ -20,13 +20,20 @@ use super::updates::{self, Phase, Target};
 use super::{Paths, Roots, StandaloneError};
 
 pub const SERVER_UPDATE_FILE: &str = "server-update.json";
+pub const RECOVERY_JOURNAL_FILE: &str = "server-update-recovery.json";
+pub const RECOVERY_LOCK_FILE: &str = "server-update-recovery.lock";
 const RESUME_FILE: &str = "server-update-resume.json";
 const FAILED_MARKER_FILE: &str = "server-update-failed.json";
 const RECOVERY_FAILED_MARKER: &str = ".server-update-failed";
 const STAGE_FAILED_MARKER: &str = ".cv-update-failed";
 const JOURNAL_VERSION: u32 = 1;
+const RECOVERY_JOURNAL_VERSION: u32 = 1;
 const MAX_JOURNAL_BYTES: u64 = 64 * 1024;
 const MAX_RESUME_BYTES: u64 = 4096;
+const RECOVERY_DEBUG_ENV: &str = "CV_DEBUG_SERVER_RECOVERY_BOUNDARY";
+const WAL_SUFFIX: &str = "-wal";
+const SHM_SUFFIX: &str = "-shm";
+const JOURNAL_SUFFIX: &str = "-journal";
 const ATTEMPT_ENV: &str = update_install::UPDATE_ATTEMPT_ENV;
 const SERVER_SETTINGS_ENV: [&str; 3] = ["CV_SERVER_URL", "CV_REMOTE_BROWSER_URL", "CV_SERVER_CREDENTIALS"];
 
@@ -71,6 +78,86 @@ pub enum BootDecision {
     RollBackAndExecPrevious,
 }
 
+/// Public-safe offline recovery preview. Carries only the recorded step and
+/// whether migration/admission may already have happened; never paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RecoveryPreview {
+    pub step: ServerUpdateStep,
+    pub migration_recorded: bool,
+    pub admission_possible: bool,
+    pub restore_data_required: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ServerRecoveryStep {
+    Prepared,
+    ImageStaged,
+    FailedDatabaseMoved,
+    FailedWalMoved,
+    FailedShmMoved,
+    PreviousDatabaseInstalled,
+    PreviousImageRestored,
+}
+
+impl ServerRecoveryStep {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Prepared => "prepared",
+            Self::ImageStaged => "image_staged",
+            Self::FailedDatabaseMoved => "failed_database_moved",
+            Self::FailedWalMoved => "failed_wal_moved",
+            Self::FailedShmMoved => "failed_shm_moved",
+            Self::PreviousDatabaseInstalled => "previous_database_installed",
+            Self::PreviousImageRestored => "previous_image_restored",
+        }
+    }
+
+    fn is_data(self) -> bool {
+        matches!(
+            self,
+            Self::FailedDatabaseMoved | Self::FailedWalMoved | Self::FailedShmMoved | Self::PreviousDatabaseInstalled
+        )
+    }
+}
+
+/// Private in-progress recovery journal, separate from the update journal
+/// and desktop update state. Every live rename records a step here so an
+/// interrupted recovery converges or refuses without mixing image and DB.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerRecoveryJournal {
+    version: u32,
+    install: Install,
+    attempt: String,
+    previous_digest: String,
+    candidate_digest: String,
+    restore_data: bool,
+    evidence_id: String,
+    preserved_candidate: bool,
+    snapshot_digest: Option<String>,
+    step: ServerRecoveryStep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryMode {
+    OfflineCli,
+    AutomaticRollback,
+}
+
+struct RecoveryState {
+    paths: Paths,
+    install: Install,
+    server_journal: Option<ServerUpdateJournal>,
+    recovery_journal: Option<ServerRecoveryJournal>,
+    previous_digest: String,
+    candidate_digest: String,
+    installed_digest: String,
+    migration_recorded: bool,
+    admission_possible: bool,
+    step: ServerUpdateStep,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResumeState {
@@ -94,8 +181,20 @@ pub fn early_guard() -> Option<ExitCode> {
     if args.len() == 1 && args[0] == "--server" {
         return None;
     }
+    let recovery_invocation = matches!(
+        args.as_slice(),
+        [first, second]
+            if first == "--server" && second == "--recover-update"
+    ) || matches!(
+        args.as_slice(),
+        [first, second, third]
+            if first == "--server" && second == "--recover-update" && third == "--restore-data"
+    );
+    if recovery_invocation {
+        return None;
+    }
     let roots = Roots::discover().ok()?;
-    let journal = journal_present(&roots.config);
+    let journal = journal_present(&roots.config) || recovery_journal_present(&roots.config);
     let server_attempt = std::env::var_os(ATTEMPT_ENV).is_some() && args.len() == 1 && args[0] == "--server";
     if !journal || server_attempt {
         return None;
@@ -305,29 +404,68 @@ fn synthetic_paths(config: &Path, install: &Install) -> Paths {
     }
 }
 
-fn validate_journal(journal: &ServerUpdateJournal) -> Result<(), StandaloneError> {
-    if journal.version != JOURNAL_VERSION
-        || !valid_identifier(&journal.install.installation_id)
-        || journal.install.owner_pid == 0
-        || journal.install.owner_started == 0
-        || !valid_id(&journal.install.stage.id)
-        || !valid_id(&journal.attempt)
-        || !valid_digest(&journal.previous_digest)
-        || !valid_digest(&journal.candidate_digest)
-        || journal.previous_digest == journal.candidate_digest
-        || !valid_path(&journal.install.executable)
-        || !valid_path(&journal.install.database)
-        || !valid_path(&journal.install.backups)
+fn validate_update_identity(
+    install: &Install,
+    previous_digest: &str,
+    candidate_digest: &str,
+    attempt: &str,
+) -> Result<(), StandaloneError> {
+    if !valid_identifier(&install.installation_id)
+        || install.owner_pid == 0
+        || install.owner_started == 0
+        || !valid_id(&install.stage.id)
+        || !valid_id(attempt)
+        || !valid_digest(previous_digest)
+        || !valid_digest(candidate_digest)
+        || previous_digest == candidate_digest
+        || !valid_path(&install.executable)
+        || !valid_path(&install.database)
+        || !valid_path(&install.backups)
     {
         return Err(StandaloneError::InvalidServerConfig);
     }
     let target = Target::current().ok_or(StandaloneError::InvalidServerConfig)?;
-    let stage = &journal.install.stage;
+    let stage = &install.stage;
     let expected_candidate = hex_bytes(&stage.sha256);
     if stage.asset != target.asset_name()
         || updates::release_key(&stage.version).is_none()
-        || expected_candidate != journal.candidate_digest
+        || expected_candidate != candidate_digest
     {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    Ok(())
+}
+
+fn validate_journal(journal: &ServerUpdateJournal) -> Result<(), StandaloneError> {
+    if journal.version != JOURNAL_VERSION {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    validate_update_identity(
+        &journal.install,
+        &journal.previous_digest,
+        &journal.candidate_digest,
+        &journal.attempt,
+    )
+}
+
+fn validate_recovery_journal(journal: &ServerRecoveryJournal) -> Result<(), StandaloneError> {
+    if journal.version != RECOVERY_JOURNAL_VERSION || !valid_id(&journal.evidence_id) {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    validate_update_identity(
+        &journal.install,
+        &journal.previous_digest,
+        &journal.candidate_digest,
+        &journal.attempt,
+    )?;
+    if journal
+        .snapshot_digest
+        .as_deref()
+        .is_some_and(|digest| !valid_digest(digest))
+    {
+        return Err(StandaloneError::InvalidServerConfig);
+    }
+    if journal.step.is_data() && journal.snapshot_digest.is_none() {
         return Err(StandaloneError::InvalidServerConfig);
     }
     Ok(())
@@ -391,6 +529,93 @@ impl ServerUpdateJournal {
         let mut bytes = serde_json::to_vec_pretty(self).map_err(|_| StandaloneError::InvalidServerConfig)?;
         bytes.push(b'\n');
         settings::write_private_atomic(&journal_path(config), &bytes).map_err(StandaloneError::Io)
+    }
+}
+
+fn recovery_journal_path(config: &Path) -> PathBuf {
+    config.join(RECOVERY_JOURNAL_FILE)
+}
+
+fn recovery_journal_present(config: &Path) -> bool {
+    fs::symlink_metadata(recovery_journal_path(config)).is_ok()
+}
+
+fn load_recovery_journal(config: &Path) -> Result<Option<ServerRecoveryJournal>, StandaloneError> {
+    let Some(bytes) = read_bounded_private(&recovery_journal_path(config), MAX_JOURNAL_BYTES)? else {
+        return Ok(None);
+    };
+    let journal: ServerRecoveryJournal =
+        serde_json::from_slice(&bytes).map_err(|_| StandaloneError::InvalidServerConfig)?;
+    validate_recovery_journal(&journal)?;
+    Ok(Some(journal))
+}
+
+impl ServerRecoveryJournal {
+    fn save(&self, config: &Path) -> Result<(), StandaloneError> {
+        validate_recovery_journal(self)?;
+        let mut bytes = serde_json::to_vec_pretty(self).map_err(|_| StandaloneError::InvalidServerConfig)?;
+        bytes.push(b'\n');
+        settings::write_private_atomic(&recovery_journal_path(config), &bytes).map_err(StandaloneError::Io)
+    }
+}
+
+fn remove_recovery_journal(config: &Path) -> Result<(), StandaloneError> {
+    match fs::remove_file(recovery_journal_path(config)) {
+        Ok(()) => {
+            sync_dir(config);
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(StandaloneError::Io(error)),
+    }
+}
+
+fn recovery_lock_path(config: &Path) -> PathBuf {
+    config.join(RECOVERY_LOCK_FILE)
+}
+
+fn check_recovery_lock_available(config: &Path) -> Result<(), StandaloneError> {
+    let path = recovery_lock_path(config);
+    let file = match OpenOptions::new().read(true).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(StandaloneError::Io(error)),
+    };
+    private_regular(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(StandaloneError::AlreadyRunning),
+        Err(std::fs::TryLockError::Error(_)) => Err(StandaloneError::BootFailed),
+    }
+}
+
+fn acquire_recovery_lock(config: &Path) -> Result<File, StandaloneError> {
+    let path = recovery_lock_path(config);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            private_regular(&path)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(StandaloneError::Io(error)),
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).map_err(StandaloneError::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(StandaloneError::Io)?;
+    }
+    private_regular(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(StandaloneError::AlreadyRunning),
+        Err(std::fs::TryLockError::Error(_)) => Err(StandaloneError::BootFailed),
     }
 }
 
@@ -536,6 +761,14 @@ pub(crate) fn update_failed_outcome() -> restore::MaintenanceOutcome {
     }
 }
 
+pub(crate) fn update_recovered_outcome() -> restore::MaintenanceOutcome {
+    restore::MaintenanceOutcome {
+        key: "update_recovered".to_owned(),
+        message: "CV was restored to the previous version after a failed update. The failed update data and executable were kept in private recovery storage."
+            .to_owned(),
+    }
+}
+
 fn record_failed_outcome(config: &Path) {
     if config.is_dir() {
         let _ = restore::store_maintenance_outcome(config, &update_failed_outcome());
@@ -579,7 +812,7 @@ fn verify_recovery_artifacts(paths: &Paths, install: &Install) -> Result<PathBuf
     if !same_device(&snapshot, &install.executable)? {
         return Err(StandaloneError::BootFailed);
     }
-    database::verify_snapshot(&snapshot).map_err(|_| StandaloneError::BootFailed)?;
+    database::verify_recovery_database(&snapshot).map_err(|_| StandaloneError::BootFailed)?;
     let profiles = recovery_profiles_dir(install);
     if fs::symlink_metadata(&profiles).is_ok() {
         let checked_profiles = storage::checked(&profiles).map_err(|_| StandaloneError::BootFailed)?;
@@ -825,6 +1058,10 @@ fn install_command(executable: &Path, attempt: Option<&str>) -> Command {
     #[cfg(debug_assertions)]
     if let Some(value) = std::env::var_os("CV_DEBUG_SERVER_UPDATE_BOUNDARY") {
         command.env("CV_DEBUG_SERVER_UPDATE_BOUNDARY", value);
+    }
+    #[cfg(debug_assertions)]
+    if let Some(value) = std::env::var_os(RECOVERY_DEBUG_ENV) {
+        command.env(RECOVERY_DEBUG_ENV, value);
     }
     command.arg("--server");
     command.current_dir(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
@@ -1272,20 +1509,33 @@ fn cleanup_stale_active_attempt_markers(config: &Path) -> Result<(), StandaloneE
 
 fn active_attempt_marker_present(config: &Path) -> Result<bool, StandaloneError> {
     let generations = config.join(super::control::GENERATIONS_DIR);
-    let entries = match fs::read_dir(&generations) {
-        Ok(entries) => entries,
+    let metadata = match fs::symlink_metadata(&generations) {
+        Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(StandaloneError::Io(error)),
     };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(StandaloneError::BootFailed);
+    }
+    let entries = fs::read_dir(&generations).map_err(|_| StandaloneError::BootFailed)?;
     for entry in entries {
-        let entry = entry.map_err(StandaloneError::Io)?;
+        let entry = entry.map_err(|_| StandaloneError::BootFailed)?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if !super::control::valid_generation_id(&name) {
             continue;
         }
+        let generation_meta = fs::symlink_metadata(entry.path()).map_err(|_| StandaloneError::BootFailed)?;
+        if generation_meta.file_type().is_symlink() || !generation_meta.is_dir() {
+            return Err(StandaloneError::BootFailed);
+        }
         let path = entry.path().join(super::control::ACTIVE_ATTEMPT_FILE);
         match fs::symlink_metadata(&path) {
-            Ok(_) => return Ok(true),
+            Ok(marker) => {
+                if marker.file_type().is_symlink() || !marker.is_file() {
+                    return Err(StandaloneError::BootFailed);
+                }
+                return Ok(true);
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(StandaloneError::Io(error)),
         }
@@ -1468,6 +1718,14 @@ fn verify_candidate_version(journal: &ServerUpdateJournal) -> Result<(), Standal
 /// nonzero without opening the database or replacing anything.
 pub fn try_boot(config: &Path, cfg: &super::ServerConfig) -> Option<Result<BootDecision, StandaloneError>> {
     let attempt = std::env::var_os(ATTEMPT_ENV);
+    if recovery_journal_present(config) {
+        let invalid = load_recovery_journal(config).is_err();
+        return Some(Err(if invalid {
+            StandaloneError::InvalidServerConfig
+        } else {
+            StandaloneError::BootFailed
+        }));
+    }
     if !journal_present(config) {
         if attempt.is_some() {
             record_failed_outcome(config);
@@ -1506,19 +1764,8 @@ pub(crate) fn apply_boot_decision(config: &Path, decision: BootDecision) -> Resu
 }
 
 fn rollback_and_exec(config: &Path, journal: &ServerUpdateJournal) -> Result<(), StandaloneError> {
-    let mut consumed = journal.clone();
-    if consumed.step != ServerUpdateStep::Failed {
-        consumed.step = ServerUpdateStep::Failed;
-        consumed.save(config)?;
-    }
-    let paths = validate_install_against_config(config, &journal.install)?;
-    let current = sha256_hex(&journal.install.executable)?;
-    if current != journal.previous_digest {
-        if current != journal.candidate_digest {
-            return Err(StandaloneError::BootFailed);
-        }
-        restore_previous(&paths, &journal.install, &journal.previous_digest)?;
-    }
+    let running = std::env::current_exe().map_err(StandaloneError::Io)?;
+    recover_automatic_locked(config, &running)?;
     if sha256_hex(&journal.install.executable)? != journal.previous_digest {
         return Err(StandaloneError::BootFailed);
     }
@@ -1667,6 +1914,1163 @@ pub(crate) fn settle_failed_install(paths: &Paths) -> Result<(), StandaloneError
     clear_resume(&paths.config);
     MaintenanceLock::clear_marker_if(&paths.config, MaintenanceOperation::Update);
     Ok(())
+}
+
+// ---- offline and verified automatic recovery ----
+
+fn recovery_step_pause(step: ServerRecoveryStep) {
+    #[cfg(debug_assertions)]
+    if std::env::var(RECOVERY_DEBUG_ENV).ok().as_deref() == Some(step.name()) {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = step;
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, StandaloneError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(StandaloneError::BootFailed);
+            }
+            Ok(Some(metadata))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(StandaloneError::Io(error)),
+    }
+}
+
+fn owned_regular(path: &Path) -> Result<fs::Metadata, StandaloneError> {
+    let metadata = optional_metadata(path)?.ok_or(StandaloneError::BootFailed)?;
+    if !metadata.is_file() {
+        return Err(StandaloneError::BootFailed);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.uid() != current_uid() || metadata.nlink() != 1 {
+            return Err(StandaloneError::BootFailed);
+        }
+    }
+    Ok(metadata)
+}
+
+fn validate_live_database(paths: &Paths) -> Result<(), StandaloneError> {
+    owned_regular(&paths.database)?;
+    for suffix in [WAL_SUFFIX, SHM_SUFFIX, JOURNAL_SUFFIX] {
+        let sidecar = sidecar(&paths.database, suffix);
+        if let Some(metadata) = optional_metadata(&sidecar)? {
+            if !metadata.is_file() {
+                return Err(StandaloneError::BootFailed);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if metadata.uid() != current_uid() || metadata.nlink() != 1 {
+                    return Err(StandaloneError::BootFailed);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn writable_private_dir(path: &Path) -> Result<(), StandaloneError> {
+    let metadata = fs::symlink_metadata(path).map_err(StandaloneError::Io)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(StandaloneError::BootFailed);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.uid() != current_uid() || metadata.permissions().mode() & 0o200 == 0 {
+            return Err(StandaloneError::BootFailed);
+        }
+    }
+    Ok(())
+}
+
+fn recovery_root(paths: &Paths, install: &Install) -> PathBuf {
+    paths.backups.join("update").join(&install.stage.id).join("recovery")
+}
+
+fn evidence_dir(paths: &Paths, install: &Install, evidence_id: &str) -> PathBuf {
+    recovery_root(paths, install).join(evidence_id)
+}
+
+fn create_evidence_dir(paths: &Paths, install: &Install, evidence_id: &str) -> Result<PathBuf, StandaloneError> {
+    if !valid_id(evidence_id) {
+        return Err(StandaloneError::BootFailed);
+    }
+    let recovery_parent = paths.backups.join("update").join(&install.stage.id);
+    let checked = storage::checked(&recovery_parent).map_err(|_| StandaloneError::BootFailed)?;
+    if checked != recovery_parent {
+        return Err(StandaloneError::BootFailed);
+    }
+    private_dir(&recovery_parent)?;
+    writable_private_dir(&recovery_parent)?;
+    let root = recovery_root(paths, install);
+    match fs::symlink_metadata(&root) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(StandaloneError::BootFailed);
+            }
+            private_dir(&root)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir(&root).map_err(StandaloneError::Io)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(StandaloneError::Io)?;
+            }
+            private_dir(&root)?;
+        }
+        Err(error) => return Err(StandaloneError::Io(error)),
+    }
+    if !same_device(&root, paths.database.parent().unwrap_or(&paths.data))?
+        || !same_device(&root, install.executable.parent().ok_or(StandaloneError::BootFailed)?)?
+    {
+        return Err(StandaloneError::BootFailed);
+    }
+    let dir = root.join(evidence_id);
+    match fs::symlink_metadata(&dir) {
+        Ok(_) => return Err(StandaloneError::BootFailed),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(StandaloneError::Io(error)),
+    }
+    fs::create_dir(&dir).map_err(StandaloneError::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(StandaloneError::Io)?;
+    }
+    private_dir(&dir)?;
+    sync_dir(&root);
+    Ok(dir)
+}
+
+fn remove_evidence_dir(paths: &Paths, install: &Install, evidence_id: &str) {
+    let dir = evidence_dir(paths, install, evidence_id);
+    let _ = fs::remove_dir_all(&dir);
+    if let Some(parent) = dir.parent() {
+        let _ = fs::remove_dir(parent);
+    }
+}
+
+fn verify_private_digest(path: &Path, expected: &str) -> Result<(), StandaloneError> {
+    let metadata = private_regular(path)?;
+    if metadata.len() == 0 || sha256_hex(path)? != expected {
+        return Err(StandaloneError::BootFailed);
+    }
+    Ok(())
+}
+
+fn copy_private_database(source: &Path, destination: &Path, expected_digest: &str) -> Result<(), StandaloneError> {
+    if fs::symlink_metadata(destination).is_ok() {
+        return Err(StandaloneError::BootFailed);
+    }
+    let source_meta = private_regular(source)?;
+    if source_meta.len() == 0 {
+        return Err(StandaloneError::BootFailed);
+    }
+    let parent = destination.parent().ok_or(StandaloneError::BootFailed)?;
+    if !same_device(source, parent)? {
+        return Err(StandaloneError::BootFailed);
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut output = options.open(destination).map_err(StandaloneError::Io)?;
+    let copied = (|| -> io::Result<u64> {
+        let mut input = File::open(source)?;
+        let copied = io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+        Ok(copied)
+    })();
+    let copied = match copied {
+        Ok(copied) => copied,
+        Err(error) => {
+            drop(output);
+            let _ = fs::remove_file(destination);
+            return Err(StandaloneError::Io(error));
+        }
+    };
+    drop(output);
+    if copied != source_meta.len() {
+        let _ = fs::remove_file(destination);
+        return Err(StandaloneError::BootFailed);
+    }
+    let result = (|| -> Result<(), StandaloneError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(destination, fs::Permissions::from_mode(0o600)).map_err(StandaloneError::Io)?;
+        }
+        verify_private_digest(destination, expected_digest)?;
+        database::verify_recovery_database(destination)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(destination);
+    }
+    result
+}
+
+fn load_recovery_state(config: &Path, running: &Path, mode: RecoveryMode) -> Result<RecoveryState, StandaloneError> {
+    if settings::installation_state(config).map_err(|_| StandaloneError::BootFailed)?
+        != settings::InstallationState::Ready
+    {
+        return Err(StandaloneError::BootFailed);
+    }
+    if restore::journal_present(config) {
+        return Err(StandaloneError::BootFailed);
+    }
+    let server_journal = ServerUpdateJournal::load_strict(config)?;
+    let recovery_journal = load_recovery_journal(config)?;
+    if server_journal.is_none() && recovery_journal.is_none() {
+        return Err(StandaloneError::BootFailed);
+    }
+    if let (Some(server), Some(recovery)) = (&server_journal, &recovery_journal)
+        && (recovery.attempt != server.attempt
+            || recovery.install != server.install
+            || recovery.previous_digest != server.previous_digest
+            || recovery.candidate_digest != server.candidate_digest)
+    {
+        return Err(StandaloneError::BootFailed);
+    }
+    if let Some(recovery) = &recovery_journal
+        && server_journal.is_none()
+        && recovery.step != ServerRecoveryStep::PreviousImageRestored
+    {
+        return Err(StandaloneError::BootFailed);
+    }
+    let install = server_journal
+        .as_ref()
+        .map(|journal| journal.install.clone())
+        .or_else(|| recovery_journal.as_ref().map(|journal| journal.install.clone()))
+        .ok_or(StandaloneError::BootFailed)?;
+    let previous_digest = server_journal
+        .as_ref()
+        .map(|journal| journal.previous_digest.clone())
+        .or_else(|| recovery_journal.as_ref().map(|journal| journal.previous_digest.clone()))
+        .ok_or(StandaloneError::BootFailed)?;
+    let candidate_digest = server_journal
+        .as_ref()
+        .map(|journal| journal.candidate_digest.clone())
+        .or_else(|| {
+            recovery_journal
+                .as_ref()
+                .map(|journal| journal.candidate_digest.clone())
+        })
+        .ok_or(StandaloneError::BootFailed)?;
+    let attempt = server_journal
+        .as_ref()
+        .map(|journal| journal.attempt.clone())
+        .or_else(|| recovery_journal.as_ref().map(|journal| journal.attempt.clone()))
+        .ok_or(StandaloneError::BootFailed)?;
+    validate_update_identity(&install, &previous_digest, &candidate_digest, &attempt)?;
+    let paths = validate_install_against_config(config, &install)?;
+    database::validate_update_recovery(&paths).map_err(|_| StandaloneError::BootFailed)?;
+    let installation_id = settings::installation_id(config).map_err(|_| StandaloneError::BootFailed)?;
+    if installation_id != install.installation_id {
+        return Err(StandaloneError::BootFailed);
+    }
+    let owner = super::server::read_owner(config)?;
+    if owner.is_none_or(|owner| owner.installation_id != installation_id) {
+        return Err(StandaloneError::BootFailed);
+    }
+    let previous = verify_previous_copy(&install, &previous_digest)?;
+    match mode {
+        RecoveryMode::OfflineCli => {
+            let metadata = fs::symlink_metadata(running).map_err(StandaloneError::Io)?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(StandaloneError::BootFailed);
+            }
+            let checked_running = storage::checked(running).map_err(|_| StandaloneError::BootFailed)?;
+            if checked_running != running || !same_path(running, &previous) {
+                return Err(StandaloneError::BootFailed);
+            }
+            verify_private_digest(running, &previous_digest)?;
+        }
+        RecoveryMode::AutomaticRollback => {
+            let checked_running = storage::checked(running).map_err(|_| StandaloneError::BootFailed)?;
+            let checked_installed = storage::checked(&install.executable).map_err(|_| StandaloneError::BootFailed)?;
+            if checked_running != checked_installed || checked_installed != install.executable {
+                return Err(StandaloneError::BootFailed);
+            }
+        }
+    }
+    let installed_meta = optional_metadata(&install.executable)?.ok_or(StandaloneError::BootFailed)?;
+    if !installed_meta.is_file() {
+        return Err(StandaloneError::BootFailed);
+    }
+    private_or_executable_regular(&install.executable)?;
+    let installed_digest = sha256_hex(&install.executable)?;
+    if installed_digest != previous_digest && installed_digest != candidate_digest {
+        return Err(StandaloneError::BootFailed);
+    }
+    let admission_possible = server_journal
+        .as_ref()
+        .is_some_and(|journal| matches!(journal.step, ServerUpdateStep::Admitting | ServerUpdateStep::Installed))
+        || active_attempt_marker_present(config)?;
+    let migration_recorded = recovery_journal
+        .as_ref()
+        .is_some_and(|recovery| recovery.step.is_data() || recovery.snapshot_digest.is_some())
+        || server_journal
+            .as_ref()
+            .is_some_and(|journal| journal.step == ServerUpdateStep::Migrating)
+        || database::migration_recorded(&paths).map_err(|_| StandaloneError::BootFailed)?;
+    let step = server_journal
+        .as_ref()
+        .map(|journal| journal.step)
+        .unwrap_or(ServerUpdateStep::Failed);
+    Ok(RecoveryState {
+        paths,
+        install,
+        server_journal,
+        recovery_journal,
+        previous_digest,
+        candidate_digest,
+        installed_digest,
+        migration_recorded,
+        admission_possible,
+        step,
+    })
+}
+
+/// Safe offline preview using the preserved previous executable. Never
+/// creates or mutates files, lock files, journals, database sidecars or state.
+pub fn recover_preview(roots: &Roots, running: &Path) -> Result<RecoveryPreview, StandaloneError> {
+    let config = &roots.config;
+    if fs::symlink_metadata(config).is_err() {
+        return Err(StandaloneError::BootFailed);
+    }
+    supervisor::check_account_lock_available(config)?;
+    check_recovery_lock_available(config)?;
+    let state = load_recovery_state(config, running, RecoveryMode::OfflineCli)?;
+    Ok(RecoveryPreview {
+        step: state.step,
+        migration_recorded: state.migration_recorded,
+        admission_possible: state.admission_possible,
+        restore_data_required: state.migration_recorded,
+    })
+}
+
+fn check_data_step_staging(
+    state: &RecoveryState,
+    evidence: &Path,
+    recovery: &ServerRecoveryJournal,
+) -> Result<(), StandaloneError> {
+    let snapshot_digest = recovery.snapshot_digest.as_deref().ok_or(StandaloneError::BootFailed)?;
+    let staged_db = evidence.join("staged.sqlite");
+    match optional_metadata(&staged_db)? {
+        Some(_) => verify_private_digest(&staged_db, snapshot_digest)?,
+        None => {
+            let live_digest = sha256_hex(&state.paths.database)?;
+            if live_digest != snapshot_digest {
+                return Err(StandaloneError::BootFailed);
+            }
+        }
+    }
+    let staged_image = evidence.join("staged-image");
+    if optional_metadata(&staged_image)?.is_some() {
+        verify_private_digest(&staged_image, &recovery.previous_digest)?;
+    }
+    if recovery.preserved_candidate {
+        verify_private_digest(&evidence.join("candidate"), &recovery.candidate_digest)?;
+    }
+    Ok(())
+}
+
+fn stage_new_recovery(
+    state: &RecoveryState,
+    restore_data: bool,
+    data_path: bool,
+    _mode: RecoveryMode,
+) -> Result<(ServerRecoveryJournal, PathBuf), StandaloneError> {
+    let install = &state.install;
+    let previous = verify_previous_copy(install, &state.previous_digest)?;
+    let preserved_candidate = state.installed_digest == state.candidate_digest;
+    let evidence_id = random_attempt_id(&install.stage.id)?;
+    let evidence = evidence_dir(&state.paths, install, &evidence_id);
+    if !data_path && !preserved_candidate {
+        let recovery = ServerRecoveryJournal {
+            version: RECOVERY_JOURNAL_VERSION,
+            install: install.clone(),
+            attempt: state
+                .server_journal
+                .as_ref()
+                .map(|journal| journal.attempt.clone())
+                .ok_or(StandaloneError::BootFailed)?,
+            previous_digest: state.previous_digest.clone(),
+            candidate_digest: state.candidate_digest.clone(),
+            restore_data,
+            evidence_id,
+            preserved_candidate: false,
+            snapshot_digest: None,
+            step: ServerRecoveryStep::Prepared,
+        };
+        recovery.save(&state.paths.config)?;
+        recovery_step_pause(ServerRecoveryStep::Prepared);
+        return Ok((recovery, evidence));
+    }
+    let recovery_parent = paths_recovery_parent(&state.paths, install)?;
+    let recovery_root = recovery_root(&state.paths, install);
+    let database_parent = state.paths.database.parent().ok_or(StandaloneError::BootFailed)?;
+    writable_private_dir(&recovery_parent)?;
+    let free_base = if optional_metadata(&recovery_root)?.is_some() {
+        writable_private_dir(&recovery_root)?;
+        recovery_root.clone()
+    } else {
+        recovery_parent.clone()
+    };
+    writable_private_dir(database_parent)?;
+    writable_private_dir(install.executable.parent().ok_or(StandaloneError::BootFailed)?)?;
+    let mut needed: u64 = fs::symlink_metadata(&previous)
+        .map_err(StandaloneError::Io)?
+        .len()
+        .saturating_add(256 * 1024);
+    if preserved_candidate {
+        needed = needed.saturating_add(
+            fs::symlink_metadata(&install.executable)
+                .map_err(StandaloneError::Io)?
+                .len(),
+        );
+    }
+    let snapshot_digest = if data_path {
+        validate_live_database(&state.paths)?;
+        let snapshot = verify_recovery_artifacts(&state.paths, install)?;
+        database::verify_recovery_database(&snapshot).map_err(|_| StandaloneError::BootFailed)?;
+        if !same_device(&snapshot, &state.paths.database)?
+            || !same_device(&snapshot, database_parent)?
+            || !same_device(&state.paths.backups, &state.paths.database)?
+        {
+            return Err(StandaloneError::BootFailed);
+        }
+        needed = needed.saturating_add(fs::symlink_metadata(&snapshot).map_err(StandaloneError::Io)?.len());
+        let digest = sha256_hex(&snapshot)?;
+        Some((snapshot, digest))
+    } else {
+        if !same_device(
+            &state.paths.backups,
+            install.executable.parent().ok_or(StandaloneError::BootFailed)?,
+        )? {
+            return Err(StandaloneError::BootFailed);
+        }
+        None
+    };
+    if restore::free_bytes(&free_base)? < needed {
+        return Err(StandaloneError::BootFailed);
+    }
+    let created = create_evidence_dir(&state.paths, install, &evidence_id);
+    let evidence = match created {
+        Ok(_) => evidence,
+        Err(error) => return Err(error),
+    };
+    let staged = (|| -> Result<Option<String>, StandaloneError> {
+        let mut staged_snapshot_digest = None;
+        if let Some((snapshot, digest)) = snapshot_digest {
+            let staged_db = evidence.join("staged.sqlite");
+            copy_private_database(&snapshot, &staged_db, &digest)?;
+            staged_snapshot_digest = Some(digest);
+        }
+        if preserved_candidate {
+            copy_private_executable(
+                &install.executable,
+                &evidence.join("candidate"),
+                &state.candidate_digest,
+            )?;
+            if sha256_hex(&install.executable)? != state.installed_digest {
+                return Err(StandaloneError::BootFailed);
+            }
+        }
+        copy_private_executable(&previous, &evidence.join("staged-image"), &state.previous_digest)?;
+        sync_dir(&evidence);
+        Ok(staged_snapshot_digest)
+    })();
+    let snapshot_digest = match staged {
+        Ok(digest) => digest,
+        Err(error) => {
+            remove_evidence_dir(&state.paths, install, &evidence_id);
+            return Err(error);
+        }
+    };
+    let recovery = ServerRecoveryJournal {
+        version: RECOVERY_JOURNAL_VERSION,
+        install: install.clone(),
+        attempt: state
+            .server_journal
+            .as_ref()
+            .map(|journal| journal.attempt.clone())
+            .ok_or(StandaloneError::BootFailed)?,
+        previous_digest: state.previous_digest.clone(),
+        candidate_digest: state.candidate_digest.clone(),
+        restore_data,
+        evidence_id,
+        preserved_candidate,
+        snapshot_digest,
+        step: ServerRecoveryStep::Prepared,
+    };
+    if let Err(error) = recovery.save(&state.paths.config) {
+        remove_evidence_dir(&state.paths, install, &recovery.evidence_id);
+        return Err(error);
+    }
+    recovery_step_pause(ServerRecoveryStep::Prepared);
+    Ok((recovery, evidence))
+}
+
+fn paths_recovery_parent(paths: &Paths, install: &Install) -> Result<PathBuf, StandaloneError> {
+    let parent = paths.backups.join("update").join(&install.stage.id);
+    let checked = storage::checked(&parent).map_err(|_| StandaloneError::BootFailed)?;
+    if checked != parent {
+        return Err(StandaloneError::BootFailed);
+    }
+    private_dir(&parent)?;
+    Ok(parent)
+}
+
+fn save_recovery_step(
+    config: &Path,
+    recovery: &mut ServerRecoveryJournal,
+    step: ServerRecoveryStep,
+) -> Result<(), StandaloneError> {
+    recovery.step = step;
+    recovery.save(config)?;
+    recovery_step_pause(step);
+    Ok(())
+}
+
+fn restore_previous_image(
+    state: &RecoveryState,
+    recovery: &mut ServerRecoveryJournal,
+    evidence: &Path,
+) -> Result<(), StandaloneError> {
+    let install = &state.install;
+    let installed_digest = sha256_hex(&install.executable)?;
+    if installed_digest == state.candidate_digest {
+        let staged_image = evidence.join("staged-image");
+        verify_private_digest(&staged_image, &state.previous_digest)?;
+        if !same_device(&staged_image, &install.executable)? {
+            return Err(StandaloneError::BootFailed);
+        }
+        if sha256_hex(&install.executable)? != state.candidate_digest {
+            return Err(StandaloneError::BootFailed);
+        }
+        fs::rename(&staged_image, &install.executable).map_err(StandaloneError::Io)?;
+        sync_dir(install.executable.parent().ok_or(StandaloneError::BootFailed)?);
+        sync_dir(evidence);
+    } else if installed_digest != state.previous_digest {
+        return Err(StandaloneError::BootFailed);
+    } else {
+        let staged_image = evidence.join("staged-image");
+        if optional_metadata(&staged_image)?.is_some() {
+            verify_private_digest(&staged_image, &state.previous_digest)?;
+            let _ = fs::remove_file(&staged_image);
+            sync_dir(evidence);
+        }
+    }
+    if sha256_hex(&install.executable)? != state.previous_digest {
+        return Err(StandaloneError::BootFailed);
+    }
+    save_recovery_step(&state.paths.config, recovery, ServerRecoveryStep::PreviousImageRestored)
+}
+
+fn execute_image_recovery(
+    state: &RecoveryState,
+    recovery: &mut ServerRecoveryJournal,
+    evidence: &Path,
+    mode: RecoveryMode,
+) -> Result<(), StandaloneError> {
+    if recovery.preserved_candidate {
+        let dir_meta = optional_metadata(evidence)?.ok_or(StandaloneError::BootFailed)?;
+        if !dir_meta.is_dir() {
+            return Err(StandaloneError::BootFailed);
+        }
+        private_dir(evidence)?;
+        verify_private_digest(&evidence.join("candidate"), &recovery.candidate_digest)?;
+    }
+    if recovery.step == ServerRecoveryStep::Prepared {
+        save_recovery_step(&state.paths.config, recovery, ServerRecoveryStep::ImageStaged)?;
+    }
+    if recovery.step == ServerRecoveryStep::ImageStaged {
+        restore_previous_image(state, recovery, evidence)?;
+    }
+    if recovery.step != ServerRecoveryStep::PreviousImageRestored
+        && recovery.step != ServerRecoveryStep::PreviousDatabaseInstalled
+    {
+        return Err(StandaloneError::BootFailed);
+    }
+    if sha256_hex(&state.install.executable)? != state.previous_digest {
+        return Err(StandaloneError::BootFailed);
+    }
+    finish_recovery_reset(state, recovery, evidence, mode)
+}
+
+fn execute_data_recovery(
+    state: &RecoveryState,
+    recovery: &mut ServerRecoveryJournal,
+    evidence: &Path,
+    mode: RecoveryMode,
+) -> Result<(), StandaloneError> {
+    let paths = &state.paths;
+    let install = &state.install;
+    if !same_device(evidence, paths.database.parent().unwrap_or(&paths.data))? {
+        return Err(StandaloneError::BootFailed);
+    }
+    let dir_meta = optional_metadata(evidence)?.ok_or(StandaloneError::BootFailed)?;
+    if !dir_meta.is_dir() {
+        return Err(StandaloneError::BootFailed);
+    }
+    private_dir(evidence)?;
+    let snapshot_digest = recovery
+        .snapshot_digest
+        .as_deref()
+        .ok_or(StandaloneError::BootFailed)?
+        .to_owned();
+    if recovery.preserved_candidate {
+        verify_private_digest(&evidence.join("candidate"), &recovery.candidate_digest)?;
+    }
+    let live_db = &paths.database;
+    let failed_db = evidence.join("database.sqlite");
+    let staged_db = evidence.join("staged.sqlite");
+    let failed_wal = evidence.join("database.sqlite-wal");
+    let failed_shm = evidence.join("database.sqlite-shm");
+    let failed_journal = evidence.join("database.sqlite-journal");
+    let live_wal = sidecar(live_db, WAL_SUFFIX);
+    let live_shm = sidecar(live_db, SHM_SUFFIX);
+    let live_journal = sidecar(live_db, JOURNAL_SUFFIX);
+
+    if recovery.step == ServerRecoveryStep::Prepared {
+        let live_exists = optional_metadata(live_db)?.is_some();
+        let failed_exists = optional_metadata(&failed_db)?.is_some();
+        match (live_exists, failed_exists) {
+            (true, false) => {
+                validate_live_database(paths)?;
+                if optional_metadata(&failed_wal)?.is_some()
+                    || optional_metadata(&failed_shm)?.is_some()
+                    || optional_metadata(&failed_journal)?.is_some()
+                {
+                    return Err(StandaloneError::BootFailed);
+                }
+                verify_private_digest(&staged_db, &snapshot_digest)?;
+                database::verify_recovery_database(&staged_db).map_err(|_| StandaloneError::BootFailed)?;
+                fs::rename(live_db, &failed_db).map_err(StandaloneError::Io)?;
+                sync_dir(paths.database.parent().unwrap_or(&paths.data));
+                sync_dir(evidence);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = fs::set_permissions(&failed_db, fs::Permissions::from_mode(0o600));
+                }
+                private_regular(&failed_db)?;
+                if optional_metadata(&live_journal)?.is_some() {
+                    owned_regular(&live_journal)?;
+                    fs::rename(&live_journal, &failed_journal).map_err(StandaloneError::Io)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        let _ = fs::set_permissions(&failed_journal, fs::Permissions::from_mode(0o600));
+                    }
+                    sync_dir(paths.database.parent().unwrap_or(&paths.data));
+                    sync_dir(evidence);
+                }
+            }
+            (false, true) => {
+                private_regular(&failed_db)?;
+                verify_private_digest(&staged_db, &snapshot_digest)?;
+                database::verify_recovery_database(&staged_db).map_err(|_| StandaloneError::BootFailed)?;
+            }
+            _ => return Err(StandaloneError::BootFailed),
+        }
+        save_recovery_step(&paths.config, recovery, ServerRecoveryStep::FailedDatabaseMoved)?;
+    }
+
+    if recovery.step == ServerRecoveryStep::FailedDatabaseMoved {
+        owned_regular(&failed_db)?;
+        let live_wal_meta = optional_metadata(&live_wal)?;
+        let failed_wal_meta = optional_metadata(&failed_wal)?;
+        match (live_wal_meta, failed_wal_meta) {
+            (Some(_), None) => {
+                owned_regular(&live_wal)?;
+                fs::rename(&live_wal, &failed_wal).map_err(StandaloneError::Io)?;
+                sync_dir(paths.database.parent().unwrap_or(&paths.data));
+                sync_dir(evidence);
+            }
+            (None, Some(_)) => {}
+            (None, None) => {}
+            (Some(_), Some(_)) => return Err(StandaloneError::BootFailed),
+        }
+        if optional_metadata(&failed_wal)?.is_some() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = fs::set_permissions(&failed_wal, fs::Permissions::from_mode(0o600));
+            }
+        }
+        save_recovery_step(&paths.config, recovery, ServerRecoveryStep::FailedWalMoved)?;
+    }
+
+    if recovery.step == ServerRecoveryStep::FailedWalMoved {
+        if optional_metadata(&live_wal)?.is_some() {
+            return Err(StandaloneError::BootFailed);
+        }
+        let live_shm_meta = optional_metadata(&live_shm)?;
+        let failed_shm_meta = optional_metadata(&failed_shm)?;
+        match (live_shm_meta, failed_shm_meta) {
+            (Some(_), None) => {
+                owned_regular(&live_shm)?;
+                fs::rename(&live_shm, &failed_shm).map_err(StandaloneError::Io)?;
+                sync_dir(paths.database.parent().unwrap_or(&paths.data));
+                sync_dir(evidence);
+            }
+            (None, Some(_)) => {}
+            (None, None) => {}
+            (Some(_), Some(_)) => return Err(StandaloneError::BootFailed),
+        }
+        if optional_metadata(&failed_shm)?.is_some() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = fs::set_permissions(&failed_shm, fs::Permissions::from_mode(0o600));
+            }
+        }
+        save_recovery_step(&paths.config, recovery, ServerRecoveryStep::FailedShmMoved)?;
+    }
+
+    if recovery.step == ServerRecoveryStep::FailedShmMoved {
+        if optional_metadata(&live_wal)?.is_some()
+            || optional_metadata(&live_shm)?.is_some()
+            || optional_metadata(&live_journal)?.is_some()
+        {
+            return Err(StandaloneError::BootFailed);
+        }
+        let live_exists = optional_metadata(live_db)?.is_some();
+        let staged_exists = optional_metadata(&staged_db)?.is_some();
+        match (live_exists, staged_exists) {
+            (false, true) => {
+                verify_private_digest(&staged_db, &snapshot_digest)?;
+                fs::rename(&staged_db, live_db).map_err(StandaloneError::Io)?;
+                sync_dir(paths.database.parent().unwrap_or(&paths.data));
+                sync_dir(evidence);
+            }
+            (true, false) => {
+                verify_private_digest(live_db, &snapshot_digest)?;
+            }
+            _ => return Err(StandaloneError::BootFailed),
+        }
+        database::verify_recovery_database(live_db).map_err(|_| StandaloneError::BootFailed)?;
+        save_recovery_step(&paths.config, recovery, ServerRecoveryStep::PreviousDatabaseInstalled)?;
+    }
+
+    if recovery.step == ServerRecoveryStep::PreviousDatabaseInstalled {
+        if optional_metadata(&staged_db)?.is_some()
+            || optional_metadata(&live_wal)?.is_some()
+            || optional_metadata(&live_shm)?.is_some()
+            || optional_metadata(&live_journal)?.is_some()
+        {
+            return Err(StandaloneError::BootFailed);
+        }
+        verify_private_digest(live_db, &snapshot_digest)?;
+        database::verify_recovery_database(live_db).map_err(|_| StandaloneError::BootFailed)?;
+        owned_regular(&failed_db)?;
+        let staged_image = evidence.join("staged-image");
+        if sha256_hex(&install.executable)? == state.candidate_digest {
+            verify_private_digest(&staged_image, &state.previous_digest)?;
+            if !same_device(&staged_image, &install.executable)? {
+                return Err(StandaloneError::BootFailed);
+            }
+            fs::rename(&staged_image, &install.executable).map_err(StandaloneError::Io)?;
+            sync_dir(install.executable.parent().ok_or(StandaloneError::BootFailed)?);
+            sync_dir(evidence);
+        } else if sha256_hex(&install.executable)? != state.previous_digest {
+            return Err(StandaloneError::BootFailed);
+        } else if optional_metadata(&staged_image)?.is_some() {
+            verify_private_digest(&staged_image, &state.previous_digest)?;
+            let _ = fs::remove_file(&staged_image);
+            sync_dir(evidence);
+        }
+        if sha256_hex(&install.executable)? != state.previous_digest {
+            return Err(StandaloneError::BootFailed);
+        }
+        save_recovery_step(&paths.config, recovery, ServerRecoveryStep::PreviousImageRestored)?;
+    }
+
+    if recovery.step == ServerRecoveryStep::PreviousImageRestored {
+        verify_private_digest(live_db, &snapshot_digest)?;
+        database::verify_recovery_database(live_db).map_err(|_| StandaloneError::BootFailed)?;
+        owned_regular(&failed_db)?;
+        if sha256_hex(&install.executable)? != state.previous_digest {
+            return Err(StandaloneError::BootFailed);
+        }
+        finish_recovery_reset(state, recovery, evidence, mode)
+    } else {
+        Err(StandaloneError::BootFailed)
+    }
+}
+
+fn finish_recovery_reset(
+    state: &RecoveryState,
+    recovery: &ServerRecoveryJournal,
+    evidence: &Path,
+    mode: RecoveryMode,
+) -> Result<(), StandaloneError> {
+    let config = &state.paths.config;
+    let outcome = match mode {
+        RecoveryMode::OfflineCli => update_recovered_outcome(),
+        RecoveryMode::AutomaticRollback => update_failed_outcome(),
+    };
+    if !valid_outcome_for_recovery(&outcome) {
+        return Err(StandaloneError::BootFailed);
+    }
+    if recovery.snapshot_digest.is_some() {
+        database::reset_update_recovery(&state.paths)?;
+    }
+    restore::store_maintenance_outcome(config, &outcome)?;
+    let mut update_state = updates::load_state(config);
+    update_state.phase = Phase::Failed(updates::Failure::Install);
+    update_state.cleanup = None;
+    updates::save_state(config, &update_state).map_err(StandaloneError::Io)?;
+    clear_resume(config);
+    clear_failure_markers(config, Some(&state.install));
+    MaintenanceLock::clear_marker_if(config, MaintenanceOperation::Update);
+    remove_journal(config)?;
+    remove_recovery_journal(config)?;
+    if mode == RecoveryMode::AutomaticRollback {
+        remove_evidence_dir(&state.paths, &state.install, &recovery.evidence_id);
+        let _ = update_install::cleanup_server(&state.paths, &state.install);
+        let _ = evidence;
+    } else {
+        sync_dir(evidence);
+    }
+    Ok(())
+}
+
+fn valid_outcome_for_recovery(outcome: &restore::MaintenanceOutcome) -> bool {
+    !outcome.key.is_empty()
+        && !outcome.message.is_empty()
+        && !outcome.message.chars().any(char::is_control)
+        && !outcome.message.contains('/')
+}
+
+fn execute_recovery(state: &RecoveryState, restore_data: bool, mode: RecoveryMode) -> Result<(), StandaloneError> {
+    if state.admission_possible {
+        return Err(StandaloneError::RecoveryRefused);
+    }
+    if mode == RecoveryMode::AutomaticRollback && state.migration_recorded {
+        return Err(StandaloneError::BootFailed);
+    }
+    if matches!(state.step, ServerUpdateStep::Installed | ServerUpdateStep::Admitting) {
+        return Err(StandaloneError::RecoveryRefused);
+    }
+    let (mut recovery, evidence) = if let Some(existing) = &state.recovery_journal {
+        let data_path = existing.step.is_data() || existing.snapshot_digest.is_some();
+        if data_path && !restore_data && mode == RecoveryMode::OfflineCli {
+            return Err(StandaloneError::BootFailed);
+        }
+        let evidence = evidence_dir(&state.paths, &state.install, &existing.evidence_id);
+        if existing.preserved_candidate || existing.snapshot_digest.is_some() {
+            let dir_meta = optional_metadata(&evidence)?.ok_or(StandaloneError::BootFailed)?;
+            if !dir_meta.is_dir() {
+                return Err(StandaloneError::BootFailed);
+            }
+            private_dir(&evidence)?;
+            if existing.snapshot_digest.is_some() {
+                check_data_step_staging(state, &evidence, existing)?;
+            } else if existing.preserved_candidate {
+                verify_private_digest(&evidence.join("candidate"), &existing.candidate_digest)?;
+            }
+        }
+        (existing.clone(), evidence)
+    } else {
+        let data_path = state.migration_recorded;
+        if data_path && !restore_data {
+            return Err(StandaloneError::BootFailed);
+        }
+        let server_step = state.server_journal.as_ref().map(|journal| journal.step);
+        if data_path
+            && !matches!(
+                server_step,
+                Some(ServerUpdateStep::Migrating | ServerUpdateStep::Failed)
+            )
+        {
+            return Err(StandaloneError::BootFailed);
+        }
+        if !data_path
+            && !matches!(
+                server_step,
+                Some(
+                    ServerUpdateStep::Prepared
+                        | ServerUpdateStep::Replaced
+                        | ServerUpdateStep::Starting
+                        | ServerUpdateStep::Failed
+                )
+            )
+        {
+            return Err(StandaloneError::BootFailed);
+        }
+        stage_new_recovery(state, restore_data, data_path, mode)?
+    };
+    let data_path = recovery.step.is_data() || recovery.snapshot_digest.is_some() || state.migration_recorded;
+    if data_path && !restore_data && mode == RecoveryMode::OfflineCli {
+        return Err(StandaloneError::BootFailed);
+    }
+    if data_path {
+        execute_data_recovery(state, &mut recovery, &evidence, mode)
+    } else {
+        execute_image_recovery(state, &mut recovery, &evidence, mode)
+    }
+}
+
+fn preflight_staging(state: &RecoveryState, data_path: bool, preserved_candidate: bool) -> Result<(), StandaloneError> {
+    let install = &state.install;
+    let previous = verify_previous_copy(install, &state.previous_digest)?;
+    if !data_path && !preserved_candidate {
+        return Ok(());
+    }
+    let recovery_parent = paths_recovery_parent(&state.paths, install)?;
+    let recovery_root = recovery_root(&state.paths, install);
+    let database_parent = state.paths.database.parent().ok_or(StandaloneError::BootFailed)?;
+    writable_private_dir(&recovery_parent)?;
+    let free_base = if optional_metadata(&recovery_root)?.is_some() {
+        writable_private_dir(&recovery_root)?;
+        recovery_root.clone()
+    } else {
+        recovery_parent.clone()
+    };
+    writable_private_dir(database_parent)?;
+    writable_private_dir(install.executable.parent().ok_or(StandaloneError::BootFailed)?)?;
+    let mut needed: u64 = fs::symlink_metadata(&previous)
+        .map_err(StandaloneError::Io)?
+        .len()
+        .saturating_add(256 * 1024);
+    if preserved_candidate {
+        needed = needed.saturating_add(
+            fs::symlink_metadata(&install.executable)
+                .map_err(StandaloneError::Io)?
+                .len(),
+        );
+    }
+    if data_path {
+        validate_live_database(&state.paths)?;
+        let snapshot = verify_recovery_artifacts(&state.paths, install)?;
+        database::verify_recovery_database(&snapshot).map_err(|_| StandaloneError::BootFailed)?;
+        if !same_device(&snapshot, &state.paths.database)?
+            || !same_device(&snapshot, database_parent)?
+            || !same_device(&state.paths.backups, &state.paths.database)?
+        {
+            return Err(StandaloneError::BootFailed);
+        }
+        needed = needed.saturating_add(fs::symlink_metadata(&snapshot).map_err(StandaloneError::Io)?.len());
+    } else if !same_device(
+        &state.paths.backups,
+        install.executable.parent().ok_or(StandaloneError::BootFailed)?,
+    )? {
+        return Err(StandaloneError::BootFailed);
+    }
+    if restore::free_bytes(&free_base)? < needed {
+        return Err(StandaloneError::BootFailed);
+    }
+    Ok(())
+}
+
+fn preflight_recovery(state: &RecoveryState, restore_data: bool, mode: RecoveryMode) -> Result<(), StandaloneError> {
+    if state.admission_possible {
+        return Err(StandaloneError::RecoveryRefused);
+    }
+    if mode == RecoveryMode::AutomaticRollback && state.migration_recorded {
+        return Err(StandaloneError::BootFailed);
+    }
+    if matches!(state.step, ServerUpdateStep::Installed | ServerUpdateStep::Admitting) {
+        return Err(StandaloneError::RecoveryRefused);
+    }
+    if let Some(existing) = &state.recovery_journal {
+        let data_path = existing.step.is_data() || existing.snapshot_digest.is_some();
+        if data_path && !restore_data && mode == RecoveryMode::OfflineCli {
+            return Err(StandaloneError::BootFailed);
+        }
+        if existing.preserved_candidate || existing.snapshot_digest.is_some() {
+            let evidence = evidence_dir(&state.paths, &state.install, &existing.evidence_id);
+            let dir_meta = optional_metadata(&evidence)?.ok_or(StandaloneError::BootFailed)?;
+            if !dir_meta.is_dir() {
+                return Err(StandaloneError::BootFailed);
+            }
+            private_dir(&evidence)?;
+            if existing.snapshot_digest.is_some() {
+                check_data_step_staging(state, &evidence, existing)?;
+            } else if existing.preserved_candidate {
+                verify_private_digest(&evidence.join("candidate"), &existing.candidate_digest)?;
+            }
+        }
+        return Ok(());
+    }
+    let data_path = state.migration_recorded;
+    if data_path && !restore_data {
+        return Err(StandaloneError::BootFailed);
+    }
+    let server_step = state.server_journal.as_ref().map(|journal| journal.step);
+    if data_path
+        && !matches!(
+            server_step,
+            Some(ServerUpdateStep::Migrating | ServerUpdateStep::Failed)
+        )
+    {
+        return Err(StandaloneError::BootFailed);
+    }
+    if !data_path
+        && !matches!(
+            server_step,
+            Some(
+                ServerUpdateStep::Prepared
+                    | ServerUpdateStep::Replaced
+                    | ServerUpdateStep::Starting
+                    | ServerUpdateStep::Failed
+            )
+        )
+    {
+        return Err(StandaloneError::BootFailed);
+    }
+    preflight_staging(state, data_path, state.installed_digest == state.candidate_digest)
+}
+
+fn recover_locked(
+    config: &Path,
+    running: &Path,
+    restore_data: bool,
+    mode: RecoveryMode,
+) -> Result<(), StandaloneError> {
+    let state = load_recovery_state(config, running, mode)?;
+    if state.admission_possible {
+        return Err(StandaloneError::RecoveryRefused);
+    }
+    execute_recovery(&state, restore_data, mode)
+}
+
+/// Offline recovery requires the CV Supervisor program stopped (account lock
+/// free), the preserved previous executable at its journal path and digest,
+/// and an exclusive recovery lock. `--restore-data` authorizes data restore.
+pub fn recover(roots: &Roots, running: &Path, restore_data: bool) -> Result<(), StandaloneError> {
+    let config = &roots.config;
+    if fs::symlink_metadata(config).is_err() {
+        return Err(StandaloneError::BootFailed);
+    }
+    supervisor::check_account_lock_available(config)?;
+    check_recovery_lock_available(config)?;
+    let preflight = load_recovery_state(config, running, RecoveryMode::OfflineCli)?;
+    if preflight.admission_possible {
+        return Err(StandaloneError::RecoveryRefused);
+    }
+    if matches!(
+        preflight.step,
+        ServerUpdateStep::Installed | ServerUpdateStep::Admitting
+    ) {
+        return Err(StandaloneError::RecoveryRefused);
+    }
+    preflight_recovery(&preflight, restore_data, RecoveryMode::OfflineCli)?;
+    let account_existed = fs::symlink_metadata(config.join("supervisor.lock")).is_ok();
+    let recovery_lock_existed = fs::symlink_metadata(recovery_lock_path(config)).is_ok();
+    let account_lock = supervisor::acquire_account_lock(config)?;
+    let recovery_lock = match acquire_recovery_lock(config) {
+        Ok(lock) => lock,
+        Err(error) => {
+            drop(account_lock);
+            if !account_existed {
+                let _ = fs::remove_file(config.join("supervisor.lock"));
+            }
+            return Err(error);
+        }
+    };
+    let result = recover_locked(config, running, restore_data, RecoveryMode::OfflineCli);
+    drop(recovery_lock);
+    drop(account_lock);
+    if result.is_err() {
+        if !recovery_lock_existed {
+            let _ = fs::remove_file(recovery_lock_path(config));
+        }
+        if !account_existed {
+            let _ = fs::remove_file(config.join("supervisor.lock"));
+        }
+    }
+    result
+}
+
+/// Automatic pre-migration rollback uses the same verified recovery primitive
+/// while the caller already holds the account lock.
+fn recover_automatic_locked(config: &Path, running: &Path) -> Result<(), StandaloneError> {
+    let recovery_lock = acquire_recovery_lock(config)?;
+    let result = recover_locked(config, running, false, RecoveryMode::AutomaticRollback);
+    drop(recovery_lock);
+    result
+}
+
+pub fn run_recovery_cli(roots: Roots, restore_data: bool) -> ExitCode {
+    let running = match std::env::current_exe() {
+        Ok(running) => running,
+        Err(_) => {
+            eprintln!("standalone server update recovery failed");
+            return ExitCode::from(1);
+        }
+    };
+    if restore_data {
+        return match recover(&roots, &running, true) {
+            Ok(()) => {
+                println!("Server update recovered. The previous version is ready to start.");
+                ExitCode::SUCCESS
+            }
+            Err(StandaloneError::RecoveryRefused) => {
+                eprintln!("{}", StandaloneError::RecoveryRefused);
+                ExitCode::from(1)
+            }
+            Err(error) => {
+                let _ = error;
+                eprintln!(
+                    "Server update recovery failed. Stop the CV Supervisor program and run the preserved previous executable with --server --recover-update to inspect."
+                );
+                ExitCode::from(1)
+            }
+        };
+    }
+    match recover_preview(&roots, &running) {
+        Ok(preview) => {
+            println!("Server update recovery preview");
+            println!("Step: {}", step_name(preview.step));
+            println!(
+                "Migration recorded: {}",
+                if preview.migration_recorded { "yes" } else { "no" }
+            );
+            println!(
+                "Admission may have occurred: {}",
+                if preview.admission_possible { "yes" } else { "no" }
+            );
+            if preview.admission_possible {
+                println!("{}", StandaloneError::RecoveryRefused);
+            } else if preview.restore_data_required {
+                println!("Run with --restore-data to restore the previous database snapshot and executable.");
+            } else {
+                println!("Run with --restore-data to restore the previous executable.");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(_) => {
+            eprintln!(
+                "Server update recovery preview failed. Stop the CV Supervisor program and run the preserved previous executable with --server --recover-update."
+            );
+            ExitCode::from(1)
+        }
+    }
 }
 
 #[cfg(test)]

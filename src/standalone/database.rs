@@ -95,6 +95,42 @@ pub fn migration_required(paths: &Paths) -> Result<bool, StandaloneError> {
     Ok(!pending_migrations(&ran).is_empty())
 }
 
+/// Verify a private snapshot or staged recovery database read-only:
+/// integrity, foreign keys, and no schema newer than this executable.
+/// Read-only so inspecting recovery evidence never writes sidecars.
+pub fn verify_recovery_database(path: &Path) -> Result<(), StandaloneError> {
+    let conn = open_immutable_read_only(path)?;
+    verify_database(&conn)?;
+    let ran = ran_migrations(&conn)?;
+    if ran.is_empty() {
+        return Err(StandaloneError::InvalidDatabase);
+    }
+    refuse_unknown(&ran)?;
+    Ok(())
+}
+
+/// Whether the live database shows evidence that migration may already have
+/// started. A non-complete database recovery record or a schema newer than
+/// this executable is positive evidence; missing/corrupt state fails closed.
+pub fn migration_recorded(paths: &Paths) -> Result<bool, StandaloneError> {
+    if read_recovery(paths)?.is_some_and(|recovery| recovery.state != "complete") {
+        return Ok(true);
+    }
+    let metadata = match fs::symlink_metadata(&paths.database) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(StandaloneError::DatabaseMissing),
+        Err(error) => return Err(StandaloneError::Io(error)),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(StandaloneError::InvalidDatabase);
+    }
+    let conn = open_immutable_read_only(&paths.database)?;
+    verify_database(&conn)?;
+    let ran = ran_migrations(&conn)?;
+    let embedded: BTreeSet<&str> = EMBEDDED_MIGRATIONS.iter().copied().collect();
+    Ok(ran.iter().any(|name| !embedded.contains(name.as_str())))
+}
+
 /// Framework SQLite URL for an absolute database path. The path is
 /// percent-encoded byte-wise (Unicode, spaces, `#`, `?`, `%` all survive),
 /// `mode=rwc` is used only for the first-run bootstrap, and afterwards
@@ -446,6 +482,41 @@ fn pending_migrations(ran: &[String]) -> Vec<&'static str> {
         .collect()
 }
 
+/// Truly non-mutating reader: immutable URI prevents SQLite from creating
+/// `-wal`/`-shm` sidecars merely by inspecting a WAL database while previewing
+/// or validating refusal conditions.
+fn open_immutable_read_only(path: &Path) -> Result<Connection, StandaloneError> {
+    if !path.is_absolute() {
+        return Err(StandaloneError::InvalidDatabase);
+    }
+    let text = path.to_str().ok_or(StandaloneError::InvalidDatabase)?;
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    let uri = format!("file:{encoded}?mode=ro&immutable=1");
+    let conn = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| StandaloneError::InvalidDatabase)?;
+    conn.busy_timeout(Duration::from_millis(5000))
+        .map_err(|_| StandaloneError::InvalidDatabase)?;
+    let listed: String = conn
+        .query_row("PRAGMA database_list", [], |row| row.get(2))
+        .map_err(|_| StandaloneError::InvalidDatabase)?;
+    let canonical = |candidate: &Path| fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    if canonical(Path::new(&listed)) != canonical(path) {
+        return Err(StandaloneError::InvalidDatabase);
+    }
+    Ok(conn)
+}
+
 /// Open read-write (never create) and prove SQLite opened exactly `path`
 /// via `PRAGMA database_list`, on every OS.
 fn open_read_write(path: &Path) -> Result<Connection, StandaloneError> {
@@ -578,6 +649,36 @@ pub fn forget_update_snapshot(paths: &Paths, snapshot: &Path) -> Result<(), Stan
 /// is ever offered as a restore point.
 pub fn verify_snapshot(path: &Path) -> Result<(), StandaloneError> {
     verify_database(&open_read_write(path)?)
+}
+
+/// Strict read-only validation of the database recovery record before any
+/// recovery mutation: malformed records or records naming another database
+/// fail closed instead of surfacing only after paths were switched.
+pub fn validate_update_recovery(paths: &Paths) -> Result<(), StandaloneError> {
+    if let Some(recovery) = read_recovery(paths)?
+        && Path::new(&recovery.database) != paths.database.as_path()
+    {
+        return Err(StandaloneError::InvalidDatabase);
+    }
+    Ok(())
+}
+
+/// After offline recovery restores the verified pre-migration database,
+/// settle an interrupted migration record for this database so the next
+/// normal boot can verify and start it instead of refusing forever.
+pub fn reset_update_recovery(paths: &Paths) -> Result<(), StandaloneError> {
+    let Some(mut recovery) = read_recovery(paths)? else {
+        return Ok(());
+    };
+    if Path::new(&recovery.database) != paths.database.as_path() {
+        return Err(StandaloneError::InvalidDatabase);
+    }
+    if recovery.state != "complete" {
+        recovery.state = "complete".to_owned();
+        recovery.snapshot = None;
+        write_recovery_file(paths, &recovery)?;
+    }
+    Ok(())
 }
 
 fn recovery_path(paths: &Paths) -> PathBuf {
