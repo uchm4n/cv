@@ -3829,18 +3829,19 @@ impl Supervisor {
         )
     }
 
+    #[cfg(test)]
     fn browser_probe_enabled(&self) -> bool {
-        if self.opts.server.is_none() {
-            return false;
-        }
-        #[cfg(test)]
-        {
-            self.opts.browser_probe
-        }
-        #[cfg(not(test))]
-        {
-            cfg!(target_os = "linux")
-        }
+        self.opts.browser_probe && self.opts.server.is_some()
+    }
+
+    #[cfg(all(not(test), target_os = "linux"))]
+    fn browser_probe_enabled(&self) -> bool {
+        self.opts.server.is_some()
+    }
+
+    #[cfg(all(not(test), not(target_os = "linux")))]
+    fn browser_probe_enabled(&self) -> bool {
+        false
     }
 
     fn stop_browser_health(&mut self) {
@@ -7192,16 +7193,11 @@ fn supervise_server(mut supervisor: Supervisor, signal: std::sync::Arc<std::sync
             }
         } else if supervisor.stopped {
             break;
-        } else {
-            match supervisor.monitor_children() {
-                Ok(degraded) => {
-                    if degraded.contains(&Role::Http) {
-                        failed = true;
-                        break;
-                    }
-                }
-                Err(_) => {}
-            }
+        } else if let Ok(degraded) = supervisor.monitor_children()
+            && degraded.contains(&Role::Http)
+        {
+            failed = true;
+            break;
         }
         if tick.is_multiple_of(300) {
             supervisor.poll_transfer_sweep();
@@ -7248,18 +7244,13 @@ pub fn run_server(roots: Roots, cfg: ServerConfig) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        match super::server_update::try_boot(&roots.config, &cfg) {
-            None => {}
-            Some(Err(_)) => {
-                eprintln!("standalone server startup failed");
-                return ExitCode::from(1);
-            }
-            Some(Ok(decision)) => {
-                if super::server_update::apply_boot_decision(&roots.config, decision).is_err() {
-                    eprintln!("standalone server startup failed");
-                    return ExitCode::from(1);
-                }
-            }
+        if let Some(boot) = super::server_update::try_boot(&roots.config, &cfg)
+            && boot
+                .and_then(|decision| super::server_update::apply_boot_decision(&roots.config, decision))
+                .is_err()
+        {
+            eprintln!("standalone server startup failed");
+            return ExitCode::from(1);
         }
         let opts = SupervisorOpts {
             server: Some(cfg),
