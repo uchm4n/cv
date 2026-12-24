@@ -561,7 +561,13 @@ mod process {
             let deadline = Instant::now() + Duration::from_secs(45);
             loop {
                 if let Some(status) = child.try_wait().expect("try wait") {
-                    panic!("server exited before ready: {status}");
+                    let mut stderr = String::new();
+                    if let Some(mut pipe) = child.stderr.take() {
+                        let _ = pipe.read_to_string(&mut stderr);
+                    }
+                    let log = fs::read_to_string(self.paths.logs.join("supervisor.log")).unwrap_or_default();
+                    let journal = fs::read_to_string(self.roots.config.join(SERVER_UPDATE_FILE)).unwrap_or_default();
+                    panic!("server exited before ready: {status}; stderr: {stderr}; log: {log}; journal: {journal}");
                 }
                 if let Ok(generation) = fs::read_to_string(self.roots.config.join("active-generation")) {
                     let status_path = self
@@ -2052,22 +2058,13 @@ mod process {
     }
 
     fn patched_candidate_bytes() -> Vec<u8> {
-        const OLD: &[u8] = b"0.1.17";
-        const NEW: &[u8] = b"99.9.9";
-        let mut bytes = fs::read(env!("CARGO_BIN_EXE_cv-rust")).expect("read production binary");
-        let mut replaced = 0usize;
-        let mut index = 0usize;
-        while index + OLD.len() <= bytes.len() {
-            if &bytes[index..index + OLD.len()] == OLD {
-                bytes[index..index + NEW.len()].copy_from_slice(NEW);
-                replaced += 1;
-                index += OLD.len();
-            } else {
-                index += 1;
-            }
-        }
-        assert!(replaced > 0, "candidate version string found in production binary");
-        bytes
+        let current = current_version();
+        assert_eq!(
+            current.len(),
+            "99.9.9".len(),
+            "candidate version fixture stays same length"
+        );
+        patched_version_bytes(&current, "99.9.9")
     }
 
     fn wait_journal_step(
