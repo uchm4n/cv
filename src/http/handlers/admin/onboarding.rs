@@ -4,8 +4,10 @@ use laravel::validation::InvalidInput;
 
 use crate::config::services::Ai;
 use crate::http::handlers::admin::requests::onboarding::UpdateOnboarding;
+use crate::http::handlers::admin::service_actions::maintenance_http_error;
 use crate::models::{LocalWorkspace, OnboardingStep, User};
 use crate::services::ai::AiClient;
+use crate::standalone::server::MaintenanceLock;
 
 /// Session key holding the live wizard attempt nonce. The nonce lives
 /// only in the owner's session (never in the persisted checkpoint):
@@ -132,6 +134,14 @@ pub async fn update(
     Valid(input): Valid<UpdateOnboarding>,
 ) -> laravel::Result<Redirect> {
     let _workspace = owner_workspace(&user).await?;
+    let _maintenance = if crate::config::services::server_mode() {
+        let Some(config) = crate::config::services::local_config_dir() else {
+            laravel::abort!(404);
+        };
+        Some(MaintenanceLock::try_acquire(&config).map_err(maintenance_http_error)?)
+    } else {
+        None
+    };
     match input.branch.as_deref() {
         None | Some("pdf" | "json" | "manual" | "scratch") => {}
         Some(_) => return Err(field_error("branch", "Choose a known profile branch.")),

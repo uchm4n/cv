@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 
-import { fetchServerMaintenance, type ServerMaintenanceView } from './preferences';
+import type { ServerMaintenanceView } from './preferences';
+import { refreshServerMaintenanceNotice } from './workspaceTransfer';
 
 export default function ServerMaintenanceNotice({ initial = null }: { initial?: ServerMaintenanceView | null }) {
     const [view, setView] = useState<ServerMaintenanceView | null>(initial);
@@ -12,7 +13,7 @@ export default function ServerMaintenanceNotice({ initial = null }: { initial?: 
             controller?.abort();
             const next = new AbortController();
             controller = next;
-            fetchServerMaintenance(next.signal)
+            refreshServerMaintenanceNotice(next.signal)
                 .then((value) => {
                     if (!stopped && !next.signal.aborted) {
                         setView(value);

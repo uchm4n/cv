@@ -7,18 +7,30 @@ import {
     confirmRestore,
     confirmRestorePayload,
     HttpError,
+    workspaceTransferDownloadUrl,
     type RestorePreviewView,
     type TransferView,
 } from './preferences';
 import {
+    applyTransferPanelStatus,
+    applyTransferPanelStatusFailure,
     beginPasswordSubmit,
+    canStartImport,
     chooseImportFile,
     finishPasswordSubmit,
     initialPasswordSubmit,
+    initialTransferPanelUiState,
+    loadMountedTransferPanelState,
     loadTransferPanelState,
+    refreshServerMaintenanceNotice,
+    refreshTransferPanelUiState,
     RESELECT_GUIDANCE,
     restoreConfirmationErrorMessage,
+    restoreSubmitAccepted,
+    restoreSubmitRejected,
     startExportTransfer,
+    transferDownloadReady,
+    transferSettledNotice,
     TRANSFER_POLL_MS,
     UPLOAD_CHUNK_BYTES,
     uploadImportFile,
@@ -532,6 +544,300 @@ describe('server workspace transfers', () => {
         expect(maintenanceHtml).toContain('Last maintenance result');
         expect(maintenanceHtml).toContain('Workspace restored');
         expect(maintenanceHtml).not.toContain('/secret/');
+    });
+
+    it('treats a dropped final response as ready and passes AbortSignal to preview fetches', async () => {
+        const restoreDocument = installXsrfDocument();
+        const originalFetch = globalThis.fetch;
+        const id = '5'.repeat(32);
+        const file = new Blob([new Uint8Array(5)]);
+        const controller = new AbortController();
+        let chunkRequests = 0;
+        let previewSignal: AbortSignal | null | undefined;
+
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = requestUrl(input);
+            const method = init?.method ?? 'GET';
+            if (!(method === 'POST' && url === '/admin/workspace-transfers')) {
+                expect(init?.signal).toBe(controller.signal);
+            }
+            if (method === 'POST' && url === '/admin/workspace-transfers') {
+                return jsonResponse(transfer({ id, size: 5 }), 202);
+            }
+            if (method === 'POST' && url === `/admin/workspace-transfers/${id}/chunks`) {
+                chunkRequests += 1;
+                // The final bytes were accepted and inspection already finished,
+                // but the response was lost before reaching the browser.
+                throw new TypeError('response dropped after final chunk');
+            }
+            if (method === 'GET' && url === `/admin/workspace-transfers/${id}`) {
+                return jsonResponse(transfer({ id, offset: 5, size: 5, state: 'ready' }));
+            }
+            if (method === 'GET' && url === '/admin/service-actions/restore-preview') {
+                previewSignal = init?.signal;
+                return jsonResponse(preview);
+            }
+            throw new Error(`unexpected fetch ${method} ${url}`);
+        }) as typeof fetch;
+
+        try {
+            const result = await uploadImportFile(file, {
+                signal: controller.signal,
+                sleep: async () => undefined,
+            });
+            expect(chunkRequests).toBe(1);
+            expect(result.transfer.state).toBe('ready');
+            expect(result.transfer.offset).toBe(5);
+            expect(result.preview).toEqual(preview);
+            expect(previewSignal).toBe(controller.signal);
+        } finally {
+            globalThis.fetch = originalFetch;
+            restoreDocument();
+        }
+    });
+
+    it('mount state loads current and maintenance with signals and preview refresh', async () => {
+        const restoreDocument = installXsrfDocument();
+        const originalFetch = globalThis.fetch;
+        const id = '6'.repeat(32);
+        const controller = new AbortController();
+        const readyView = transfer({ id, state: 'ready', offset: 100, size: 100 });
+        const calls: Array<{ url: string; signal?: AbortSignal | null }> = [];
+
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = requestUrl(input);
+            calls.push({ url, signal: init?.signal });
+            expect(init?.signal).toBe(controller.signal);
+            if (url === '/admin/workspace-transfers/current') {
+                return jsonResponse(readyView);
+            }
+            if (url === '/admin/server-maintenance') {
+                return jsonResponse({ last_result: null, pending: null });
+            }
+            if (url === '/admin/service-actions/restore-preview') {
+                return jsonResponse(preview);
+            }
+            throw new Error(`unexpected fetch ${url}`);
+        }) as typeof fetch;
+
+        try {
+            const { ui, shouldPoll } = await loadMountedTransferPanelState(undefined, controller.signal);
+            expect(ui.transfer).toEqual(readyView);
+            expect(ui.preview).toEqual(preview);
+            expect(ui.confirmOpen).toBe(false);
+            expect(shouldPoll).toBe(false);
+            expect(calls.map((call) => call.url).sort()).toEqual([
+                '/admin/server-maintenance',
+                '/admin/service-actions/restore-preview',
+                '/admin/workspace-transfers/current',
+            ]);
+            expect(calls.every((call) => call.signal === controller.signal)).toBe(true);
+        } finally {
+            globalThis.fetch = originalFetch;
+            restoreDocument();
+        }
+    });
+
+    it('restore submit/status transitions close the modal and settle committed, failed and null states', () => {
+        const opened = initialTransferPanelUiState({
+            transfer: transfer({ state: 'ready' }),
+            preview,
+            confirmOpen: true,
+            restorePassword: { password: '', locked: true },
+            confirming: true,
+        });
+        const accepted = restoreSubmitAccepted(opened);
+        expect(accepted.confirmOpen).toBe(false);
+        expect(accepted.restorePassword).toEqual({ password: '', locked: false });
+        expect(accepted.reconnecting).toBe(true);
+        expect(accepted.transfer?.state).toBe('restoring');
+        expect(accepted.notice).toContain('Replacement accepted');
+
+        const rejected = restoreSubmitRejected(opened, new HttpError(422, 'The password is incorrect.'));
+        expect(rejected.confirmOpen).toBe(true);
+        expect(rejected.restorePassword).toEqual({ password: '', locked: false });
+        expect(rejected.restoreError).toContain('password');
+        expect(rejected.confirming).toBe(false);
+
+        const pending = applyTransferPanelStatus(accepted, {
+            transfer: null,
+            preview: null,
+            maintenance: { last_result: null, pending: 'restore' },
+        });
+        expect(pending.transfer).toBeNull();
+        expect(pending.confirmOpen).toBe(false);
+        expect(pending.restorePassword.locked).toBe(false);
+        expect(pending.reconnecting).toBe(true);
+        expect(pending.notice).toContain('still in progress');
+
+        const committed = applyTransferPanelStatus(pending, {
+            transfer: null,
+            preview: null,
+            maintenance: {
+                last_result: { key: 'restore_committed', message: 'Workspace restored.' },
+                pending: null,
+            },
+        });
+        expect(committed.transfer).toBeNull();
+        expect(committed.preview).toBeNull();
+        expect(committed.confirmOpen).toBe(false);
+        expect(committed.reconnecting).toBe(false);
+        expect(committed.returnToLogin).toBe(true);
+        expect(committed.notice).toContain('Return to the sign-in page');
+        expect(committed.restorePassword.locked).toBe(false);
+
+        const failed = applyTransferPanelStatus(accepted, {
+            transfer: transfer({ state: 'restoring' }),
+            preview,
+            maintenance: {
+                last_result: {
+                    key: 'restore_failed',
+                    message: 'The workspace restore failed. Your original workspace was kept.',
+                },
+                pending: null,
+            },
+        });
+        expect(failed.transfer).toBeNull();
+        expect(failed.confirmOpen).toBe(false);
+        expect(failed.reconnecting).toBe(false);
+        expect(failed.error).toContain('restore failed');
+        expect(failed.restorePassword.locked).toBe(false);
+        expect(failed.returnToLogin).toBe(false);
+
+        const settledNull = applyTransferPanelStatus(
+            { ...accepted, returnToLogin: false, notice: 'accepted' },
+            { transfer: null, preview: null, maintenance: { last_result: null, pending: null } },
+        );
+        expect(settledNull.transfer).toBeNull();
+        expect(settledNull.confirmOpen).toBe(false);
+        expect(settledNull.reconnecting).toBe(false);
+        expect(settledNull.restorePassword.locked).toBe(false);
+        expect(settledNull.notice).toBe('');
+
+        const authFailure = applyTransferPanelStatusFailure(pending, new HttpError(403, 'denied'));
+        expect(authFailure.notice).toContain('password was not sent again');
+        expect(authFailure.restorePassword.password).toBe('');
+        expect(authFailure.reconnecting).toBe(true);
+        expect(authFailure.error).toBeNull();
+    });
+
+    it('check restore status fetches current and maintenance and settles failed outcomes', async () => {
+        const restoreDocument = installXsrfDocument();
+        const originalFetch = globalThis.fetch;
+        let outcome: unknown = {
+            last_result: {
+                key: 'restore_failed',
+                message: 'The workspace restore failed. Your original workspace was kept.',
+            },
+            pending: null,
+        };
+        globalThis.fetch = (async (input: RequestInfo | URL) => {
+            const url = requestUrl(input);
+            if (url === '/admin/workspace-transfers/current') {
+                return new Response(null, { status: 404 });
+            }
+            if (url === '/admin/server-maintenance') {
+                return jsonResponse(outcome);
+            }
+            throw new Error(`unexpected fetch ${url}`);
+        }) as typeof fetch;
+        try {
+            const accepted = restoreSubmitAccepted(
+                initialTransferPanelUiState({
+                    transfer: transfer({ state: 'restoring' }),
+                    preview,
+                    confirmOpen: true,
+                }),
+            );
+            const failed = await refreshTransferPanelUiState(accepted);
+            expect(failed.transfer).toBeNull();
+            expect(failed.confirmOpen).toBe(false);
+            expect(failed.reconnecting).toBe(false);
+            expect(failed.error).toContain('restore failed');
+            expect(failed.restorePassword).toEqual({ password: '', locked: false });
+            expect(canStartImport(failed.transfer)).toBe(true);
+
+            outcome = {
+                last_result: { key: 'restore_committed', message: 'Workspace restored.' },
+                pending: null,
+            };
+            const committed = await refreshTransferPanelUiState(accepted);
+            expect(committed.returnToLogin).toBe(true);
+            expect(committed.notice).toContain('Return to the sign-in page');
+            expect(committed.transfer).toBeNull();
+            expect(committed.reconnecting).toBe(false);
+
+            outcome = { last_result: null, pending: null };
+            const cleared = await refreshTransferPanelUiState(accepted);
+            expect(cleared.transfer).toBeNull();
+            expect(cleared.confirmOpen).toBe(false);
+            expect(cleared.reconnecting).toBe(false);
+            expect(cleared.restorePassword.locked).toBe(false);
+        } finally {
+            globalThis.fetch = originalFetch;
+            restoreDocument();
+        }
+    });
+
+    it('maintenance notice refresh queries the safe endpoint with AbortSignal', async () => {
+        const originalFetch = globalThis.fetch;
+        const controller = new AbortController();
+        const calls: Array<{ url: string; signal?: AbortSignal | null }> = [];
+        let phase = 0;
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            calls.push({ url: requestUrl(input), signal: init?.signal });
+            phase += 1;
+            return jsonResponse(
+                phase === 1
+                    ? { last_result: null, pending: 'restore' }
+                    : {
+                          last_result: { key: 'restore_committed', message: 'Workspace restored.' },
+                          pending: null,
+                      },
+            );
+        }) as typeof fetch;
+        try {
+            const first = await refreshServerMaintenanceNotice(controller.signal);
+            expect(first.pending).toBe('restore');
+            const second = await refreshServerMaintenanceNotice(controller.signal);
+            expect(second.last_result?.key).toBe('restore_committed');
+            expect(calls.every((call) => call.url === '/admin/server-maintenance')).toBe(true);
+            expect(calls.every((call) => call.signal === controller.signal)).toBe(true);
+        } finally {
+            globalThis.fetch = originalFetch;
+        }
+    });
+
+    it('download ready state follows the latest returned export transfer', () => {
+        const oldView = transfer({ id: '7'.repeat(32), kind: 'export', state: 'preparing', size: 0 });
+        const latest = transfer({ id: '8'.repeat(32), kind: 'export', state: 'ready', size: 4096 });
+        const next = applyTransferPanelStatus(initialTransferPanelUiState({ transfer: oldView }), {
+            transfer: latest,
+            preview: null,
+            maintenance: null,
+        });
+        expect(next.transfer).toEqual(latest);
+        expect(transferDownloadReady(next.transfer)).toBe(true);
+        expect(transferSettledNotice(latest)).toBe('Workspace ZIP is ready to download.');
+        expect(transferSettledNotice(oldView)).toBeNull();
+        expect(transferSettledNotice(transfer({ state: 'failed', error: 'export_failed' }))).toBe('');
+        expect(workspaceTransferDownloadUrl(next.transfer!.id)).toBe(
+            `/admin/workspace-transfers/${latest.id}/download`,
+        );
+        const html = renderToStaticMarkup(<WorkspaceTransferPanel initialTransfer={latest} />);
+        expect(html).toContain(`href="/admin/workspace-transfers/${latest.id}/download"`);
+        expect(html).not.toContain(oldView.id);
+
+        const withStaleOutcome = applyTransferPanelStatus(initialTransferPanelUiState(), {
+            transfer: latest,
+            preview: null,
+            maintenance: {
+                last_result: { key: 'restore_committed', message: 'An older restore completed.' },
+                pending: null,
+            },
+        });
+        expect(withStaleOutcome.transfer).toEqual(latest);
+        expect(withStaleOutcome.returnToLogin).toBe(false);
     });
 
     it('polls with abortable timers and stops without retrying credentials', async () => {

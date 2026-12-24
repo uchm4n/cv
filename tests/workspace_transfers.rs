@@ -2133,6 +2133,85 @@ async fn maintenance_operations_are_mutually_exclusive(app: Application) -> lara
 }
 
 #[laravel::test(app = server_app)]
+async fn password_and_onboarding_changes_are_rejected_while_maintenance_pending(
+    app: Application,
+) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let config = dir_of();
+    let session = login(&app).await;
+    let epoch_before: Option<i64> = db::query!("SELECT session_epoch FROM local_workspaces WHERE id = 1")
+        .scalar()
+        .await?;
+    let step_before: Option<String> = db::query!("SELECT onboarding_step FROM local_workspaces WHERE id = 1")
+        .scalar()
+        .await?;
+    let owner_id = owner.id;
+    let hash_before: Option<String> = db::query!("SELECT password FROM users WHERE id = {owner_id}")
+        .scalar()
+        .await?;
+    let sessions_before: i64 = db::query!("SELECT COUNT(*) FROM sessions")
+        .scalar()
+        .await?
+        .unwrap_or_default();
+
+    let guard = MaintenanceLock::try_begin_operation(&config, MaintenanceOperation::Restore)?;
+    let password_change = ingress(app.put("/admin/settings/password"))
+        .header("origin", ORIGIN)
+        .with_cookies_from(&session)
+        .form([
+            ("current_password", PASSWORD),
+            ("password", "new correct horse battery staple"),
+            ("password_confirmation", "new correct horse battery staple"),
+        ])
+        .await;
+    password_change.assert_status(409);
+    assert_private(&password_change);
+    assert!(!password_change.text().contains(PASSWORD));
+    assert!(!password_change.text().contains("new correct horse battery staple"));
+    assert!(!password_change.text().contains(&config.to_string_lossy().into_owned()));
+
+    let onboarding_change = authed(&app, "PATCH", "/admin/onboarding", &session)
+        .json(json!({ "expected_step": "complete", "action": "reopen" }))
+        .await;
+    onboarding_change.assert_status(409);
+    assert_private(&onboarding_change);
+    assert!(
+        !onboarding_change
+            .text()
+            .contains(&config.to_string_lossy().into_owned())
+    );
+
+    assert_eq!(
+        db::query!("SELECT session_epoch FROM local_workspaces WHERE id = 1")
+            .scalar::<i64>()
+            .await?,
+        epoch_before
+    );
+    assert_eq!(
+        db::query!("SELECT onboarding_step FROM local_workspaces WHERE id = 1")
+            .scalar::<String>()
+            .await?,
+        step_before
+    );
+    assert_eq!(
+        db::query!("SELECT password FROM users WHERE id = {owner_id}")
+            .scalar::<String>()
+            .await?,
+        hash_before
+    );
+    assert_eq!(
+        db::query!("SELECT COUNT(*) FROM sessions")
+            .scalar::<i64>()
+            .await?
+            .unwrap_or_default(),
+        sessions_before
+    );
+    ingress(app.get("/admin")).with_cookies_from(&session).await.assert_ok();
+    drop(guard);
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
 async fn settings_change_is_rejected_while_restore_pending(app: Application) -> laravel::Result<()> {
     let owner = owner().await?;
     let config = dir_of();

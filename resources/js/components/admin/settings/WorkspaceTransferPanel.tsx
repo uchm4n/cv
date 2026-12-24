@@ -25,22 +25,28 @@ import {
     type TransferView,
 } from './preferences';
 import {
+    applyTransferPanelStatusFailure,
     beginPasswordSubmit,
     canStartImport,
     chooseImportFile,
     finishPasswordSubmit,
     httpStatus,
     initialPasswordSubmit,
+    initialTransferPanelUiState,
     isAbortError,
     isBlockingTransfer,
-    loadTransferPanelState,
-    restoreConfirmationErrorMessage,
+    loadMountedTransferPanelState,
+    refreshTransferPanelUiState,
+    restoreSubmitAccepted,
+    restoreSubmitRejected,
     transferDownloadReady,
     transferErrorMessage,
     transferPercent,
+    transferSettledNotice,
     transferStatusLabel,
     waitForTransfer,
     type PasswordSubmitState,
+    type TransferPanelUiState,
 } from './workspaceTransfer';
 
 function formatArchiveDate(value: string): string {
@@ -197,11 +203,42 @@ export default function WorkspaceTransferPanel({
     const [restoreError, setRestoreError] = useState<string | null>(null);
     const [confirming, setConfirming] = useState(false);
     const [reconnecting, setReconnecting] = useState(false);
+    const [returnToLogin, setReturnToLogin] = useState(false);
     const mountedRef = useRef(true);
     const operationRef = useRef<AbortController | null>(null);
     const restorePasswordRef = useRef<HTMLInputElement>(null);
     const exportPasswordRef = useRef<HTMLInputElement>(null);
     const zipInputId = useId();
+
+    function currentUi(): TransferPanelUiState {
+        return {
+            transfer,
+            preview,
+            maintenance,
+            error,
+            notice,
+            confirmOpen,
+            restorePassword: restoreState,
+            restoreError,
+            confirming,
+            reconnecting,
+            returnToLogin,
+        };
+    }
+
+    function applyUi(next: TransferPanelUiState) {
+        setTransfer(next.transfer);
+        setPreview(next.preview);
+        setMaintenance(next.maintenance);
+        setError(next.error);
+        setNotice(next.notice);
+        setConfirmOpen(next.confirmOpen);
+        setRestoreState(next.restorePassword);
+        setRestoreError(next.restoreError);
+        setConfirming(next.confirming);
+        setReconnecting(next.reconnecting);
+        setReturnToLogin(next.returnToLogin);
+    }
 
     async function loadPreviewFor(view: TransferView, signal?: AbortSignal) {
         if (view.kind !== 'import' || view.state !== 'ready') {
@@ -239,6 +276,10 @@ export default function WorkspaceTransferPanel({
                 return;
             }
             setTransfer(final);
+            const settledNotice = transferSettledNotice(final);
+            if (settledNotice !== null) {
+                setNotice(settledNotice);
+            }
             if (final.kind === 'import' && final.state === 'ready') {
                 await loadPreviewFor(final, controller.signal);
             } else if (final.state === 'failed' || final.state === 'cancelled') {
@@ -263,19 +304,20 @@ export default function WorkspaceTransferPanel({
         operationRef.current = controller;
         setLoading(true);
         let polling = false;
-        loadTransferPanelState(undefined, controller.signal)
-            .then((state) => {
+        const base = initialTransferPanelUiState({
+            transfer: initialTransfer,
+            preview: initialPreview,
+            maintenance: initialMaintenance,
+        });
+        loadMountedTransferPanelState(undefined, controller.signal, base)
+            .then(({ ui, shouldPoll }) => {
                 if (!mountedRef.current || controller.signal.aborted) {
                     return;
                 }
-                setTransfer(state.transfer);
-                setPreview(state.preview);
-                setMaintenance(state.maintenance);
-                if (state.transfer && (state.transfer.state === 'preparing' || state.transfer.state === 'inspecting')) {
+                applyUi(ui);
+                if (shouldPoll && ui.transfer) {
                     polling = true;
-                    void pollToReady(state.transfer, controller);
-                } else if (state.transfer?.state === 'restoring') {
-                    setReconnecting(true);
+                    void pollToReady(ui.transfer, controller);
                 }
             })
             .catch((reason) => {
@@ -311,6 +353,7 @@ export default function WorkspaceTransferPanel({
         if (!preview || !transfer || confirming || restoreState.locked || reconnecting) {
             return;
         }
+        const base = currentUi();
         const begin = beginPasswordSubmit(restoreState);
         if (begin.password === null) {
             setRestoreError('Enter your current password to restore the workspace.');
@@ -324,18 +367,29 @@ export default function WorkspaceTransferPanel({
             if (!mountedRef.current) {
                 return;
             }
-            setRestoreState(finishPasswordSubmit(begin.next, true));
-            setTransfer({ ...transfer, state: 'restoring' });
-            setReconnecting(true);
-            setNotice(
-                'Replacement accepted. CV is restarting to restore the staged workspace. Sign in again with the same password; your AI key is cleared and scheduled sources stay off.',
+            applyUi(
+                restoreSubmitAccepted({
+                    ...base,
+                    confirming: true,
+                    restorePassword: begin.next,
+                    restoreError: null,
+                }),
             );
         } catch (reason) {
             if (!mountedRef.current) {
                 return;
             }
-            setRestoreState(finishPasswordSubmit(begin.next, false));
-            setRestoreError(restoreConfirmationErrorMessage(reason));
+            applyUi(
+                restoreSubmitRejected(
+                    {
+                        ...base,
+                        confirming: true,
+                        restorePassword: begin.next,
+                        restoreError: null,
+                    },
+                    reason,
+                ),
+            );
             window.setTimeout(() => restorePasswordRef.current?.focus(), 0);
         } finally {
             if (mountedRef.current) {
@@ -366,6 +420,8 @@ export default function WorkspaceTransferPanel({
             }
             setTransfer(view);
             setPreview(null);
+            setError(null);
+            setReturnToLogin(false);
             setNotice('Preparing the workspace export. This may take a few minutes.');
             setExportOpen(false);
             setExportState(finishPasswordSubmit(begin.next, false));
@@ -404,6 +460,7 @@ export default function WorkspaceTransferPanel({
         setError(null);
         setNotice('');
         setPreview(null);
+        setReturnToLogin(false);
         const controller = new AbortController();
         operationRef.current = controller;
         setBusy('import');
@@ -471,35 +528,18 @@ export default function WorkspaceTransferPanel({
 
     async function checkStatus() {
         setBusy('status');
-        setError(null);
+        const base = currentUi();
         try {
-            const state = await loadTransferPanelState();
+            const next = await refreshTransferPanelUiState(base);
             if (!mountedRef.current) {
                 return;
             }
-            setMaintenance(state.maintenance);
-            if (state.transfer) {
-                setTransfer(state.transfer);
-                if (state.transfer.state === 'ready') {
-                    setPreview(state.preview);
-                }
-            }
-            if (state.maintenance?.last_result) {
-                setNotice(state.maintenance.last_result.message);
-                if (state.maintenance.last_result.key === 'restore_committed') {
-                    setReconnecting(false);
-                }
-            }
+            applyUi(next);
         } catch (reason) {
-            if (!mountedRef.current) {
+            if (!mountedRef.current || isAbortError(reason)) {
                 return;
             }
-            const status = httpStatus(reason);
-            if (status === 401 || status === 403) {
-                setNotice('Sign in again to check the restore result; your password was not sent again.');
-            } else {
-                setError(transferErrorMessage(reason, 'Could not refresh the restore status.'));
-            }
+            applyUi(applyTransferPanelStatusFailure(base, reason));
         } finally {
             if (mountedRef.current) {
                 setBusy(null);
@@ -554,12 +594,6 @@ export default function WorkspaceTransferPanel({
                             finishes or after reconnecting.
                         </p>
                     )}
-                    {maintenance?.last_result && (
-                        <div role="status" className="space-y-1 rounded-md border p-3 text-sm">
-                            <p className="font-medium">Last maintenance result</p>
-                            <p className="text-muted-foreground">{maintenance.last_result.message}</p>
-                        </div>
-                    )}
                     {reconnecting && (
                         <p role="status" className="text-sm text-muted-foreground">
                             Restoring or reconnecting… sign in again with the same password to see the result. The
@@ -569,6 +603,14 @@ export default function WorkspaceTransferPanel({
                     {notice && (
                         <p role="status" className="text-sm text-muted-foreground">
                             {notice}
+                        </p>
+                    )}
+                    {returnToLogin && (
+                        <p role="status" className="text-sm">
+                            <a href="/admin/login" className="font-medium underline underline-offset-4">
+                                Return to sign in
+                            </a>{' '}
+                            to see the restored workspace result.
                         </p>
                     )}
                     {error && (
@@ -711,22 +753,25 @@ export default function WorkspaceTransferPanel({
                                         {cancelLabel}
                                     </Button>
                                 )}
-                                {(reconnecting || maintenance?.pending) && (
-                                    <Button
-                                        type="button"
-                                        variant="outline"
-                                        onClick={() => void checkStatus()}
-                                        disabled={busy === 'status'}
-                                    >
-                                        Check restore status
-                                    </Button>
-                                )}
                             </div>
                             {transfer.kind === 'import' && transfer.state === 'ready' && !showPreview && (
                                 <Button type="button" variant="outline" onClick={() => void loadPreviewFor(transfer)}>
                                     Load archive preview
                                 </Button>
                             )}
+                        </div>
+                    )}
+
+                    {!returnToLogin && (reconnecting || maintenance?.pending || transfer?.state === 'restoring') && (
+                        <div className="flex flex-wrap items-center gap-2">
+                            <Button
+                                type="button"
+                                variant="outline"
+                                onClick={() => void checkStatus()}
+                                disabled={busy === 'status'}
+                            >
+                                {busy === 'status' ? 'Checking status…' : 'Check restore status'}
+                            </Button>
                         </div>
                     )}
 
@@ -792,7 +837,7 @@ export default function WorkspaceTransferPanel({
                             <Dialog
                                 open={confirmOpen}
                                 onOpenChange={(open) => {
-                                    if (!open && (restoreState.locked || reconnecting)) {
+                                    if (!open && (restoreState.locked || confirming)) {
                                         return;
                                     }
                                     setConfirmOpen(open);
@@ -806,12 +851,12 @@ export default function WorkspaceTransferPanel({
                                     <Button
                                         type="button"
                                         variant="destructive"
-                                        disabled={reconnecting || transfer.state === 'restoring'}
+                                        disabled={reconnecting || returnToLogin || transfer.state === 'restoring'}
                                     >
                                         Replace this workspace…
                                     </Button>
                                 </DialogTrigger>
-                                <DialogContent showCloseButton={!restoreState.locked && !reconnecting}>
+                                <DialogContent showCloseButton={!restoreState.locked && !confirming}>
                                     <DialogHeader>
                                         <DialogTitle>Replace this workspace?</DialogTitle>
                                         <DialogDescription>
@@ -823,17 +868,17 @@ export default function WorkspaceTransferPanel({
                                     <RestoreConfirmationFields
                                         preview={preview}
                                         password={restoreState.password}
-                                        locked={restoreState.locked || confirming || reconnecting}
+                                        locked={restoreState.locked || confirming}
                                         error={restoreError}
                                         inputRef={restorePasswordRef}
                                         onPasswordChange={(value) => {
-                                            if (!restoreState.locked && !reconnecting) {
+                                            if (!restoreState.locked && !confirming && !reconnecting) {
                                                 setRestoreState((current) => ({ ...current, password: value }));
                                             }
                                         }}
                                         onSubmit={() => void confirmReplacement()}
                                         onCancel={() => {
-                                            if (!restoreState.locked && !reconnecting) {
+                                            if (!restoreState.locked && !confirming) {
                                                 setConfirmOpen(false);
                                                 setRestoreState(initialPasswordSubmit());
                                                 setRestoreError(null);

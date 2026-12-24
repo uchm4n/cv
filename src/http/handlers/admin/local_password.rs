@@ -6,7 +6,9 @@ use laravel::prelude::*;
 use laravel::validation::{InvalidInput, ValidRequest};
 
 use crate::http::handlers::admin::requests::local_password::{DisablePassword, SetPassword};
+use crate::http::handlers::admin::service_actions::maintenance_http_error;
 use crate::models::{LocalWorkspace, SESSION_EPOCH_KEY, User};
+use crate::standalone::server::MaintenanceLock;
 
 const MIN_PASSWORD_BYTES: usize = 6;
 
@@ -42,6 +44,10 @@ pub async fn update(auth: Auth<User>, session: Session, input: ValidRequest<SetP
     }
 
     if crate::config::services::server_mode() {
+        let Some(config) = crate::config::services::local_config_dir() else {
+            laravel::abort!(404);
+        };
+        let _maintenance = MaintenanceLock::try_acquire(&config).map_err(maintenance_http_error)?;
         let Some(current) = input.current_password.as_ref() else {
             return Err(current_password_error());
         };

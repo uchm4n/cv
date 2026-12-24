@@ -38,7 +38,7 @@ export interface WorkspaceTransferApi {
     show(id: string, signal?: AbortSignal): Promise<TransferView>;
     uploadChunk(id: string, offset: number, chunk: Blob, signal?: AbortSignal): Promise<TransferView>;
     cancel(id: string): Promise<void>;
-    restorePreview(): Promise<RestorePreviewView | null>;
+    restorePreview(signal?: AbortSignal): Promise<RestorePreviewView | null>;
     maintenance(signal?: AbortSignal): Promise<ServerMaintenanceView>;
 }
 
@@ -49,7 +49,7 @@ export const defaultWorkspaceTransferApi: WorkspaceTransferApi = {
     show: (id, signal) => showWorkspaceTransfer(id, signal),
     uploadChunk: (id, offset, chunk, signal) => uploadWorkspaceChunk(id, offset, chunk, signal),
     cancel: (id) => cancelWorkspaceTransfer(id),
-    restorePreview: () => restorePreview(),
+    restorePreview: (signal) => restorePreview(signal),
     maintenance: (signal) => fetchServerMaintenance(signal),
 };
 
@@ -132,7 +132,7 @@ export function reconcileRejectedChunk(
     if (view.kind !== 'import' || view.size !== fileSize) {
         return 'reselect';
     }
-    if (view.state === 'inspecting') {
+    if (view.state === 'inspecting' || view.state === 'ready') {
         return sentOffset + sentLength === fileSize && view.offset === fileSize ? 'complete' : 'reselect';
     }
     if (view.state !== 'uploading') {
@@ -171,6 +171,16 @@ export function transferPercent(view: TransferView): number {
 
 export function transferDownloadReady(view: TransferView | null): boolean {
     return view !== null && view.kind === 'export' && view.state === 'ready';
+}
+
+export function transferSettledNotice(view: TransferView): string | null {
+    if (view.state === 'ready') {
+        return view.kind === 'export' ? 'Workspace ZIP is ready to download.' : '';
+    }
+    if (view.state === 'failed' || view.state === 'cancelled') {
+        return '';
+    }
+    return null;
 }
 
 export function transferFailureMessage(error: string | null): string {
@@ -430,7 +440,7 @@ export async function uploadImportFile(file: Blob, options: TransferFlowOptions 
             throw reselectError();
         }
         const finalChunk = end === file.size;
-        if (finalChunk ? next.state !== 'inspecting' : next.state !== 'uploading') {
+        if (finalChunk ? next.state !== 'inspecting' && next.state !== 'ready' : next.state !== 'uploading') {
             throw reselectError();
         }
         offset = next.offset;
@@ -439,23 +449,26 @@ export async function uploadImportFile(file: Blob, options: TransferFlowOptions 
         options.onProgress?.(view);
     }
 
-    if (view.state !== 'inspecting' || view.offset !== file.size) {
+    if ((view.state !== 'inspecting' && view.state !== 'ready') || view.offset !== file.size) {
         throw reselectError();
     }
-    const ready = await waitForTransfer(
-        view.id,
-        {
-            signal,
-            initial: view,
-            onUpdate: options.onProgress,
-            intervalMs: options.pollIntervalMs,
-        },
-        { api, sleep },
-    );
+    const ready =
+        view.state === 'ready'
+            ? view
+            : await waitForTransfer(
+                  view.id,
+                  {
+                      signal,
+                      initial: view,
+                      onUpdate: options.onProgress,
+                      intervalMs: options.pollIntervalMs,
+                  },
+                  { api, sleep },
+              );
     if (ready.state !== 'ready') {
         throw new WorkspaceTransferError(transferStatusLabel(ready));
     }
-    const preview = await api.restorePreview();
+    const preview = await api.restorePreview(signal);
     if (!preview) {
         throw new WorkspaceTransferError(
             'The archive preview is not ready yet. Cancel the transfer and choose the ZIP file again.',
@@ -522,7 +535,7 @@ export async function loadTransferPanelState(
     let preview: RestorePreviewView | null = null;
     if (transfer && transfer.kind === 'import' && transfer.state === 'ready') {
         try {
-            preview = await api.restorePreview();
+            preview = await api.restorePreview(signal);
         } catch (reason) {
             if (signal?.aborted || isAbortError(reason)) {
                 throw abortError();
@@ -531,6 +544,188 @@ export async function loadTransferPanelState(
         }
     }
     return { transfer, preview, maintenance };
+}
+
+export const RESTORE_ACCEPTED_NOTICE =
+    'Replacement accepted. CV is restarting to restore the staged workspace. Sign in again with the same password; your AI key is cleared and scheduled sources stay off.';
+export const RESTORE_COMMITTED_GUIDANCE =
+    'Return to the sign-in page and sign in again with the same password to see the restored workspace.';
+
+export interface TransferPanelUiState {
+    transfer: TransferView | null;
+    preview: RestorePreviewView | null;
+    maintenance: ServerMaintenanceView | null;
+    error: string | null;
+    notice: string;
+    confirmOpen: boolean;
+    restorePassword: PasswordSubmitState;
+    restoreError: string | null;
+    confirming: boolean;
+    reconnecting: boolean;
+    returnToLogin: boolean;
+}
+
+export function initialTransferPanelUiState(overrides: Partial<TransferPanelUiState> = {}): TransferPanelUiState {
+    return {
+        transfer: null,
+        preview: null,
+        maintenance: null,
+        error: null,
+        notice: '',
+        confirmOpen: false,
+        restorePassword: initialPasswordSubmit(),
+        restoreError: null,
+        confirming: false,
+        reconnecting: false,
+        returnToLogin: false,
+        ...overrides,
+    };
+}
+
+/** Accepted restore confirmation closes the modal, clears/locks the password
+ * state and leaves status/reconnect controls reachable behind the overlay. */
+export function restoreSubmitAccepted(state: TransferPanelUiState): TransferPanelUiState {
+    return {
+        ...state,
+        transfer: state.transfer ? { ...state.transfer, state: 'restoring' } : null,
+        error: null,
+        notice: RESTORE_ACCEPTED_NOTICE,
+        confirmOpen: false,
+        restorePassword: initialPasswordSubmit(),
+        restoreError: null,
+        confirming: false,
+        reconnecting: true,
+        returnToLogin: false,
+    };
+}
+
+export function restoreSubmitRejected(state: TransferPanelUiState, reason: unknown): TransferPanelUiState {
+    return {
+        ...state,
+        restorePassword: initialPasswordSubmit(),
+        restoreError: restoreConfirmationErrorMessage(reason),
+        confirming: false,
+    };
+}
+
+/** Apply a maintenance/current-transfer status refresh: settled restore
+ * outcomes clear modal/lock/transfer state, pending work stays reconnecting,
+ * and a null active transfer clears stale restoring state instead of wedging. */
+export function applyTransferPanelStatus(
+    state: TransferPanelUiState,
+    status: TransferPanelState,
+): TransferPanelUiState {
+    const maintenance = status.maintenance;
+    const result = maintenance?.last_result ?? null;
+    const pending = maintenance?.pending ?? null;
+    const nextTransfer = status.transfer;
+    const restoreFlow =
+        state.reconnecting || state.confirmOpen || state.confirming || state.transfer?.state === 'restoring';
+    if (
+        result &&
+        (result.key === 'restore_committed' || result.key === 'restore_failed') &&
+        (restoreFlow || nextTransfer === null)
+    ) {
+        const committed = result.key === 'restore_committed';
+        return {
+            ...state,
+            transfer: null,
+            preview: null,
+            maintenance,
+            error: committed ? null : result.message,
+            notice: committed ? (restoreFlow ? `${result.message} ${RESTORE_COMMITTED_GUIDANCE}` : result.message) : '',
+            confirmOpen: false,
+            restorePassword: initialPasswordSubmit(),
+            restoreError: null,
+            confirming: false,
+            reconnecting: false,
+            returnToLogin: committed && restoreFlow,
+        };
+    }
+    if (pending) {
+        return {
+            ...state,
+            transfer: nextTransfer,
+            preview: nextTransfer ? status.preview : null,
+            maintenance,
+            error: null,
+            notice: nextTransfer
+                ? state.notice
+                : 'The workspace restore is still in progress. Check the status again shortly or after reconnecting.',
+            confirmOpen: false,
+            restorePassword: initialPasswordSubmit(),
+            restoreError: null,
+            confirming: false,
+            reconnecting: true,
+            returnToLogin: false,
+        };
+    }
+    const stillRestoring = nextTransfer?.state === 'restoring';
+    return {
+        ...state,
+        transfer: nextTransfer,
+        preview: nextTransfer ? status.preview : null,
+        maintenance,
+        error: null,
+        notice: stillRestoring ? state.notice : state.reconnecting ? '' : state.notice,
+        confirmOpen: false,
+        restorePassword: initialPasswordSubmit(),
+        restoreError: null,
+        confirming: false,
+        reconnecting: stillRestoring,
+        returnToLogin: false,
+    };
+}
+
+export function applyTransferPanelStatusFailure(state: TransferPanelUiState, reason: unknown): TransferPanelUiState {
+    const status = httpStatus(reason);
+    if (status === 401 || status === 403) {
+        return {
+            ...state,
+            notice: 'Sign in again to check the restore result; your password was not sent again.',
+            error: null,
+            restorePassword: initialPasswordSubmit(),
+            restoreError: null,
+            confirming: false,
+        };
+    }
+    return {
+        ...state,
+        error: transferErrorMessage(reason, 'Could not refresh the restore status.'),
+    };
+}
+
+export async function loadMountedTransferPanelState(
+    api: WorkspaceTransferApi = defaultWorkspaceTransferApi,
+    signal?: AbortSignal,
+    base: TransferPanelUiState = initialTransferPanelUiState(),
+): Promise<{ ui: TransferPanelUiState; shouldPoll: boolean }> {
+    const state = await loadTransferPanelState(api, signal);
+    const ui = applyTransferPanelStatus(base, state);
+    return {
+        ui,
+        shouldPoll: Boolean(ui.transfer && (ui.transfer.state === 'preparing' || ui.transfer.state === 'inspecting')),
+    };
+}
+
+export async function refreshTransferPanelUiState(
+    base: TransferPanelUiState,
+    api: WorkspaceTransferApi = defaultWorkspaceTransferApi,
+    signal?: AbortSignal,
+): Promise<TransferPanelUiState> {
+    try {
+        const state = await loadTransferPanelState(api, signal);
+        return applyTransferPanelStatus(base, state);
+    } catch (reason) {
+        if (signal?.aborted || isAbortError(reason)) {
+            throw abortError();
+        }
+        return applyTransferPanelStatusFailure(base, reason);
+    }
+}
+
+export async function refreshServerMaintenanceNotice(signal?: AbortSignal): Promise<ServerMaintenanceView> {
+    return fetchServerMaintenance(signal);
 }
 
 export async function checkTransferStatus(
