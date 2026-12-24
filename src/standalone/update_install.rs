@@ -37,13 +37,13 @@ const SERVICE_MARKERS: [&str; 6] = [
 /// Validated private handoff from a stopped installation to its temporary helper.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Install {
-    pub(super) stage: Stage,
-    pub(super) executable: PathBuf,
-    pub(super) installation_id: String,
-    pub(super) database: PathBuf,
-    pub(super) backups: PathBuf,
-    pub(super) owner_pid: u32,
-    pub(super) owner_started: u64,
+    pub stage: Stage,
+    pub executable: PathBuf,
+    pub installation_id: String,
+    pub database: PathBuf,
+    pub backups: PathBuf,
+    pub owner_pid: u32,
+    pub owner_started: u64,
 }
 
 /// Copy the running executable into the staged release's helper location and
@@ -787,7 +787,7 @@ struct StagePlan {
     bundle: Option<PathBuf>,
 }
 
-fn validate_stage_dir(stage_dir: &Path, target: Target) -> io::Result<StagePlan> {
+fn validate_stage_dir_with_previous(stage_dir: &Path, target: Target, allow_previous: bool) -> io::Result<StagePlan> {
     let Some(root) = metadata_if_present(stage_dir)? else {
         return Ok(StagePlan {
             files: Vec::new(),
@@ -811,6 +811,20 @@ fn validate_stage_dir(stage_dir: &Path, target: Target) -> io::Result<StagePlan>
             "asset" | HELPER_NAME => {
                 if !metadata.is_file() {
                     return Err(invalid_update_path("staged update path is not a file"));
+                }
+                files.push(path);
+            }
+            "previous" | "candidate" if allow_previous => {
+                if !metadata.is_file() {
+                    return Err(invalid_update_path("staged update path is not a file"));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if metadata.nlink() != 1 || metadata.permissions().mode() & 0o077 != 0 {
+                        return Err(invalid_update_path("staged update path is not private"));
+                    }
                 }
                 files.push(path);
             }
@@ -864,6 +878,17 @@ fn remove_tree_if_present(path: &Path, first_error: &mut Option<io::Error>) {
 /// The matching completed snapshot reference is released before any deletion.
 /// Repeated removals tolerate missing files.
 pub fn cleanup(paths: &Paths, install: &Install) -> io::Result<()> {
+    cleanup_inner(paths, install, false)
+}
+
+/// Server-mode cleanup: the preserved previous executable and the staged
+/// candidate copy live in the same private `.cv-update-<id>` directory, so
+/// they are verified and removed with the rest of the confirmed attempt.
+pub(crate) fn cleanup_server(paths: &Paths, install: &Install) -> io::Result<()> {
+    cleanup_inner(paths, install, true)
+}
+
+fn cleanup_inner(paths: &Paths, install: &Install, allow_previous: bool) -> io::Result<()> {
     validate_install_ownership(paths, install)?;
     let target = Target::current().ok_or_else(|| invalid_update_path("unsupported update target"))?;
     let update_root = paths.backups.join("update");
@@ -876,7 +901,7 @@ pub fn cleanup(paths: &Paths, install: &Install) -> io::Result<()> {
     let recovery = validate_recovery_dir(&recovery_dir)?;
     let stage_dir = update_download::stage_dir(&install.executable, target, &install.stage.id)
         .map_err(|_| invalid_update_path("invalid staging root"))?;
-    let stage = validate_stage_dir(&stage_dir, target)?;
+    let stage = validate_stage_dir_with_previous(&stage_dir, target, allow_previous)?;
 
     let snapshot = recovery_dir.join("database.sqlite");
     database::forget_update_snapshot(paths, &snapshot).map_err(io::Error::from)?;

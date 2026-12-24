@@ -974,7 +974,7 @@ fn server_update_opt_out_and_metadata_actions_stay_available() {
     assert!(Action::CheckUpdates.allowed_on_server());
     assert!(Action::DownloadUpdate(key).allowed_on_server());
     assert!(Action::DismissUpdate(key).allowed_on_server());
-    assert!(!Action::InstallUpdate(key).allowed_on_server());
+    assert!(Action::InstallUpdate(key).allowed_on_server());
 
     let dir = tempfile::tempdir().expect("tempdir");
     let config = dir.path().join("config");

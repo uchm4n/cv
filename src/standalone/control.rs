@@ -109,6 +109,7 @@ impl Action {
                 | Action::Restart
                 | Action::CheckUpdates
                 | Action::DownloadUpdate(_)
+                | Action::InstallUpdate(_)
                 | Action::DismissUpdate(_)
                 | Action::ConfirmRestore
         )
@@ -524,6 +525,7 @@ mod tests {
             Action::Restart,
             Action::CheckUpdates,
             Action::DownloadUpdate(key),
+            Action::InstallUpdate(key),
             Action::DismissUpdate(key),
             Action::ConfirmRestore,
         ] {
@@ -542,7 +544,6 @@ mod tests {
             Action::ClearCache,
             Action::ToggleStartup,
             Action::ShowUpdate,
-            Action::InstallUpdate(key),
             Action::ExportWorkspace,
             Action::InspectWorkspace,
             Action::Quit,

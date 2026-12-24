@@ -77,7 +77,7 @@ impl MaintenanceLock {
     /// Short exclusive section (settings apply, transfer begin, browser
     /// profile updates): never held across request network waits.
     pub fn try_acquire(config: &Path) -> Result<Self, MaintenanceError> {
-        if super::restore::journal_present(config) {
+        if super::restore::journal_present(config) || super::server_update::journal_present(config) {
             return Err(MaintenanceError::Busy);
         }
         let file = open_maintenance_lock_file(config)?;
@@ -86,7 +86,10 @@ impl MaintenanceLock {
             Err(std::fs::TryLockError::WouldBlock) => return Err(MaintenanceError::Busy),
             Err(std::fs::TryLockError::Error(_)) => return Err(MaintenanceError::Unavailable),
         }
-        if super::restore::journal_present(config) || read_operation_marker(config)?.is_some() {
+        if super::restore::journal_present(config)
+            || super::server_update::journal_present(config)
+            || read_operation_marker(config)?.is_some()
+        {
             return Err(MaintenanceError::Busy);
         }
         Ok(Self {
@@ -112,7 +115,7 @@ impl MaintenanceLock {
     /// short lock may still be unwinding after writing the marker, so wait
     /// only briefly for it; conflicting markers fail closed.
     pub fn acquire_operation(config: &Path, operation: MaintenanceOperation) -> Result<Self, MaintenanceError> {
-        if super::restore::journal_present(config) {
+        if super::restore::journal_present(config) || super::server_update::journal_present(config) {
             return Err(MaintenanceError::Busy);
         }
         let file = open_maintenance_lock_file(config)?;
@@ -131,7 +134,7 @@ impl MaintenanceLock {
             Some(existing) if existing != operation => return Err(MaintenanceError::Busy),
             Some(_) => {}
             None => {
-                if super::restore::journal_present(config) {
+                if super::restore::journal_present(config) || super::server_update::journal_present(config) {
                     return Err(MaintenanceError::Busy);
                 }
                 write_operation_marker(config, operation)?;
@@ -147,7 +150,7 @@ impl MaintenanceLock {
 
     /// Non-blocking availability check for early request validation.
     pub fn check_idle(config: &Path) -> Result<(), MaintenanceError> {
-        if super::restore::journal_present(config) {
+        if super::restore::journal_present(config) || super::server_update::journal_present(config) {
             return Err(MaintenanceError::Busy);
         }
         if read_operation_marker(config)?.is_some() {

@@ -693,7 +693,6 @@ pub async fn store(
                 | "export-workspace"
                 | "inspect-workspace"
                 | "clear-cache"
-                | "install-update"
         ) || ((action.starts_with("move-") || action.starts_with("open-")) && action != "open-browser"))
     {
         laravel::abort!(403);
@@ -779,10 +778,15 @@ pub async fn store(
         if !control_action.allowed_on_server() {
             laravel::abort!(403);
         }
-        if control_action == Action::Restart {
+        if matches!(control_action, Action::Restart | Action::InstallUpdate(_)) {
             let Some(password) = input.current_password.as_deref() else {
                 let mut errors = InvalidInput::new();
-                errors.add("current_password", "Enter your current password to restart services.");
+                let message = if control_action == Action::Restart {
+                    "Enter your current password to restart services."
+                } else {
+                    "Enter your current password to install the update."
+                };
+                errors.add("current_password", message);
                 return Err(errors.into());
             };
             let password = laravel::hash::Password::from(password);

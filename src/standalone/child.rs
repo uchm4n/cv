@@ -432,6 +432,7 @@ fn run_inner(
         .envs(platform_env())
         .env(CHILD_MARKER_ENV, "1")
         .env(CHILD_CONFIG_ENV, &config.config_file)
+        .env_remove(super::update_install::UPDATE_ATTEMPT_ENV)
         .stdin(Stdio::piped())
         .stderr(stderr);
     #[cfg(unix)]
@@ -521,6 +522,29 @@ fn platform_env() -> Vec<(String, OsString)> {
     PLATFORM_ENV
         .iter()
         .filter_map(|key| std::env::var_os(key).map(|value| ((*key).to_owned(), value)))
+        .collect()
+}
+
+/// The only operator environment carried across a same-process server
+/// update exec. Application secrets, AI keys, credential IPC tokens and
+/// child locators are deliberately absent; `CV_SERVER_*` launch settings
+/// are added by the caller from its own explicit allowlist.
+pub(crate) const SERVER_LAUNCHER_ENV: &[&str] = &[
+    "HOME",
+    "PATH",
+    "DISPLAY",
+    "XAUTHORITY",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+];
+
+pub(crate) fn server_launcher_env() -> Vec<(OsString, OsString)> {
+    SERVER_LAUNCHER_ENV
+        .iter()
+        .filter_map(|key| std::env::var_os(key).map(|value| (OsString::from(key), value)))
         .collect()
 }
 

@@ -18,6 +18,10 @@ fn main() -> ExitCode {
     if let Some(code) = app::standalone::child::try_main() {
         return code;
     }
+    #[cfg(feature = "standalone")]
+    if let Some(code) = app::standalone::server_update::early_guard() {
+        return code;
+    }
     // Standalone builds are launcher-first: the supervisor owns the single
     // serving generation for every unmarked invocation (a second launch
     // queues Open and exits). Maintenance commands run only as supervised

@@ -835,19 +835,27 @@ impl Supervisor {
         if opts.server.is_none() && server::server_root_marked(&roots.config) {
             return Err(StandaloneError::InvalidServerConfig);
         }
-        guard_update_handoff(&roots)?;
-        if std::env::var_os(super::update_install::UPDATE_ATTEMPT_ENV).is_some() {
-            let loaded = load_settings(&roots.config)?;
-            let paths = Paths::resolve(&roots, &loaded).map_err(StandaloneError::Io)?;
-            #[cfg(test)]
-            let override_exe = opts.executable.clone();
-            #[cfg(not(test))]
-            let override_exe: Option<PathBuf> = None;
-            let executable = match override_exe {
-                Some(executable) => executable,
-                None => std::env::current_exe().map_err(StandaloneError::Io)?,
-            };
-            update_boot_handoff(&paths, &executable)?;
+        if opts.server.is_none() {
+            guard_update_handoff(&roots)?;
+            if std::env::var_os(super::update_install::UPDATE_ATTEMPT_ENV).is_some() {
+                let loaded = load_settings(&roots.config)?;
+                let paths = Paths::resolve(&roots, &loaded).map_err(StandaloneError::Io)?;
+                #[cfg(test)]
+                let override_exe = opts.executable.clone();
+                #[cfg(not(test))]
+                let override_exe: Option<PathBuf> = None;
+                let executable = match override_exe {
+                    Some(executable) => executable,
+                    None => std::env::current_exe().map_err(StandaloneError::Io)?,
+                };
+                update_boot_handoff(&paths, &executable)?;
+            }
+        } else if std::env::var_os(super::update_install::UPDATE_ATTEMPT_ENV).is_some()
+            && super::server_update::ServerUpdateJournal::load_strict(&roots.config)?.is_none()
+        {
+            // The server update guard handles the attempt; a stray attempt
+            // environment without a journal fails closed.
+            return Err(StandaloneError::BootFailed);
         }
         Self::boot(roots, launcher, opener, opts, lock)
     }
@@ -889,7 +897,10 @@ impl Supervisor {
         let pre_recover_journal = super::restore::load_journal(&roots.config);
         super::restore::recover(&roots.config).map_err(fail)?;
         storage::rollback(&roots.config).map_err(fail)?;
-        if opts.server.is_some() && std::env::var_os(super::update_install::UPDATE_ATTEMPT_ENV).is_none() {
+        if opts.server.is_some()
+            && std::env::var_os(super::update_install::UPDATE_ATTEMPT_ENV).is_none()
+            && !super::server_update::journal_present(&roots.config)
+        {
             let state = super::updates::load_state(&roots.config);
             if !matches!(state.phase, super::updates::Phase::Installing { .. }) {
                 super::server::MaintenanceLock::clear_marker_if(
@@ -1049,8 +1060,23 @@ impl Supervisor {
                 }
             },
         };
-        let update_snapshot = update_boot_handoff(&paths, &executable).map_err(fail)?;
-        if super::updates::recover_on_boot(&paths.config, &executable).is_err() {
+        let server_update_journal = if opts.server.is_some() {
+            super::server_update::ServerUpdateJournal::load_strict(&paths.config).map_err(fail)?
+        } else {
+            None
+        };
+        let update_snapshot = match &server_update_journal {
+            Some(journal) => {
+                let snapshot = super::server_update::recovery_snapshot_path(&journal.install);
+                if !opts.skip_database_initialize && database::migration_required(&paths).map_err(fail)? {
+                    super::server_update::record_migrating(&paths.config).map_err(fail)?;
+                }
+                Some(snapshot)
+            }
+            None if opts.server.is_some() => None,
+            None => update_boot_handoff(&paths, &executable).map_err(fail)?,
+        };
+        if server_update_journal.is_none() && super::updates::recover_on_boot(&paths.config, &executable).is_err() {
             append_log(
                 &paths.logs,
                 &secret_values,
@@ -1251,6 +1277,12 @@ impl Supervisor {
         supervisor.write_status().map_err(|_| StandaloneError::BootFailed)?;
         append_log(&supervisor.paths.logs, &supervisor.secrets, "serving generation ready");
         supervisor.start_browser_health();
+        if supervisor.opts.server.is_some()
+            && let Err(error) = super::server_update::mark_installed(&supervisor.paths.config)
+        {
+            let _ = supervisor.shutdown();
+            return Err(error);
+        }
         Ok(supervisor)
     }
 
@@ -2602,6 +2634,18 @@ impl Supervisor {
             }
         };
         if self.opts.server.is_some() {
+            if super::server_update::journal_present(&self.paths.config)
+                || super::restore::journal_present(&self.paths.config)
+                || self.loaded_settings().pending_storage.is_some()
+                || super::server::require_owner(&self.paths, &self.installation_id).is_err()
+            {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "update installation rejected: pending maintenance or unhealthy owner",
+                );
+                return;
+            }
             if self.maintenance_lock.is_some() {
                 append_log(
                     &self.paths.logs,
@@ -2715,7 +2759,7 @@ impl Supervisor {
     /// pre-replacement failure. Only explicit owner-authorized drains reach
     /// here.
     pub fn finish_update(&mut self, stage: super::updates::Stage) -> Result<bool, StandaloneError> {
-        if !await_descendants_gone(self.gen_started, &[], self.opts.descendant_grace) {
+        if self.drain_incomplete || !await_descendants_gone(self.gen_started, &[], self.opts.descendant_grace) {
             self.record_install_failure(
                 super::updates::Failure::Install,
                 "drain",
@@ -2762,6 +2806,32 @@ impl Supervisor {
             .find(|(role, _)| *role == Role::Http)
             .map(|(_, config)| config.clone())
             .unwrap_or_else(|| self.base_child.clone());
+        if self.opts.server.is_some() {
+            // Server mode replaces the executable in place and execs it in
+            // this same supervised process; never use the detached helper.
+            match super::server_update::install(&self.paths, &install, &http_config) {
+                Ok(_) => {
+                    self.record_install_failure(
+                        super::updates::Failure::Install,
+                        "handoff",
+                        "server update exec returned unexpectedly",
+                    );
+                    if super::server_update::settle_failed_install(&self.paths).is_err() {
+                        return Err(StandaloneError::BootFailed);
+                    }
+                    super::server_update::store_failed_outcome(&self.paths.config);
+                    return self.resume_after_failed_update();
+                }
+                Err(error) => {
+                    self.record_install_failure(super::updates::Failure::Install, "server install", &error.to_string());
+                    if super::server_update::settle_failed_install(&self.paths).is_err() {
+                        return Err(StandaloneError::BootFailed);
+                    }
+                    super::server_update::store_failed_outcome(&self.paths.config);
+                    return self.resume_after_failed_update();
+                }
+            }
+        }
         let backup = run_save_recovery_via_app(&http_config, &self.paths, &stage.id);
         if let Err(error) = backup {
             self.record_install_failure(super::updates::Failure::Backup, "backup", &error.to_string());
@@ -6138,6 +6208,12 @@ fn spawn_generation(
                     teardown_services(services, launcher, opts);
                     return Err(error);
                 }
+                if opts.server.is_some()
+                    && let Err(error) = super::server_update::record_admitting(&paths.config)
+                {
+                    teardown_services(services, launcher, opts);
+                    return Err(error);
+                }
                 if let Err(error) = settings::write_private_atomic(
                     &generation_dir.join(control::ACTIVE_ATTEMPT_FILE),
                     attempt.to_string().as_bytes(),
@@ -6456,7 +6532,7 @@ pub(super) fn process_state(pid: u32, started: u64) -> ProcessState {
 /// (pid + start time) before migration. Unreadable or malformed records,
 /// linked paths, and failed process inspections are startup failures —
 /// never treated as absence of owners.
-fn verify_previous_generation_exited(
+pub(super) fn verify_previous_generation_exited(
     config: &Path,
     exclude_generation: &str,
     timeout: Duration,
@@ -6952,6 +7028,9 @@ fn supervise(
 /// Shared by the desktop and foreground server boot paths; Plan 05 replaces
 /// the server side with its verified journal handoff.
 fn complete_boot_update(supervisor: &mut Supervisor) {
+    if supervisor.opts.server.is_some() {
+        return;
+    }
     if let Some(attempt) = std::env::var_os(super::update_install::UPDATE_ATTEMPT_ENV)
         && let Ok(attempt) = attempt.into_string()
     {
@@ -7087,13 +7166,25 @@ pub fn run_server(roots: Roots, cfg: ServerConfig) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+        match super::server_update::try_boot(&roots.config, &cfg) {
+            None => {}
+            Some(Err(_)) => {
+                eprintln!("standalone server startup failed");
+                return ExitCode::from(1);
+            }
+            Some(Ok(decision)) => {
+                if super::server_update::apply_boot_decision(&roots.config, decision).is_err() {
+                    eprintln!("standalone server startup failed");
+                    return ExitCode::from(1);
+                }
+            }
+        }
         let opts = SupervisorOpts {
             server: Some(cfg),
             shutdown_signal: Some(signal.clone()),
             ..SupervisorOpts::default()
         };
-        let mut supervisor = match Supervisor::start_inner(roots, Box::new(RealLauncher), Box::new(HandoffOpener), opts)
-        {
+        let supervisor = match Supervisor::start_inner(roots, Box::new(RealLauncher), Box::new(HandoffOpener), opts) {
             Ok(supervisor) => supervisor,
             Err(StandaloneError::AlreadyRunning) => {
                 eprintln!("standalone server is already running");
@@ -7107,7 +7198,13 @@ pub fn run_server(roots: Roots, cfg: ServerConfig) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        complete_boot_update(&mut supervisor);
+        if let Err(error) = super::server_update::complete(&supervisor.paths) {
+            append_log(
+                &supervisor.paths.logs,
+                &supervisor.secrets,
+                &format!("server update completion cleanup incomplete; will retry on next launch: {error}"),
+            );
+        }
         supervise_server(supervisor, signal)
     }
     #[cfg(not(target_os = "linux"))]

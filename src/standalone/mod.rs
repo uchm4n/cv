@@ -10,6 +10,7 @@ pub mod paths;
 pub mod ports;
 pub mod restore;
 pub mod server;
+pub mod server_update;
 pub mod settings;
 pub mod startup;
 pub mod storage;
@@ -31,6 +32,7 @@ pub use paths::{Paths, Roots};
 pub use ports::Ports;
 pub use restore::{PendingPreview, RestorePreview};
 pub use server::{Backend, Launch, ServerConfig, parse, usage};
+pub use server_update::{BootDecision, ServerInstallOutcome, ServerUpdateJournal, ServerUpdateStep};
 pub use settings::{
     AiPreferences, BrowserMode, BrowserWindowPref, InstallationMarker, InstallationSecrets, InstallationState,
     PathOverrides, Settings, SettingsChange,

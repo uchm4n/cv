@@ -64,6 +64,37 @@ pub fn embedded_migrations() -> &'static [&'static str] {
     EMBEDDED_MIGRATIONS
 }
 
+/// Read-only check used by the server-update boot guard before any
+/// migration or service start: reports whether the embedded schema has
+/// pending migrations without creating or writing the database. Unknown
+/// future migrations and an interrupted migration record fail closed.
+pub fn migration_required(paths: &Paths) -> Result<bool, StandaloneError> {
+    if recovery_pending(paths)? {
+        return Err(StandaloneError::UpgradeInterrupted);
+    }
+    let metadata = match fs::symlink_metadata(&paths.database) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StandaloneError::DatabaseMissing);
+        }
+        Err(error) => return Err(StandaloneError::Io(error)),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(StandaloneError::InvalidDatabase);
+    }
+    let conn = Connection::open_with_flags(
+        &paths.database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| StandaloneError::InvalidDatabase)?;
+    conn.busy_timeout(Duration::from_millis(5000))
+        .map_err(|_| StandaloneError::InvalidDatabase)?;
+    verify_database(&conn)?;
+    let ran = ran_migrations(&conn)?;
+    refuse_unknown(&ran)?;
+    Ok(!pending_migrations(&ran).is_empty())
+}
+
 /// Framework SQLite URL for an absolute database path. The path is
 /// percent-encoded byte-wise (Unicode, spaces, `#`, `?`, `%` all survive),
 /// `mode=rwc` is used only for the first-run bootstrap, and afterwards

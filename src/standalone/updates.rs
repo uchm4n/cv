@@ -254,17 +254,7 @@ pub fn compiled_repository() -> Option<String> {
 }
 
 pub(super) fn download_repository() -> Option<String> {
-    let test_fixture = {
-        #[cfg(test)]
-        {
-            validate_slug("owner/cv")
-        }
-        #[cfg(not(test))]
-        {
-            None
-        }
-    };
-    compiled_repository().or(test_fixture)
+    repository()
 }
 
 pub fn configured_repository(runtime: Option<&str>) -> Option<String> {

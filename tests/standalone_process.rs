@@ -1711,7 +1711,9 @@ mod server_password_flow {
                 | Action::Restart
                 | Action::CheckUpdates
                 | Action::DownloadUpdate(_)
+                | Action::InstallUpdate(_)
                 | Action::DismissUpdate(_)
+                | Action::ConfirmRestore
         )
     }
 
@@ -2083,6 +2085,90 @@ mod server_password_flow {
         assert!(!case.roots.config.join("active-generation").exists());
         let remaining = alive_role_pids(&case.roots.config, &generation);
         assert!(remaining.is_empty(), "no orphan role children: {remaining:?}");
+    }
+
+    #[test]
+    fn server_update_journal_closes_enrolled_server_for_desktop_and_wrong_attempt() {
+        use app::standalone::server_update::{SERVER_UPDATE_FILE, ServerUpdateJournal, ServerUpdateStep};
+        use app::standalone::settings;
+        use app::standalone::update_install::Install;
+        use app::standalone::updates::{Stage, Target};
+        use sha2::{Digest as _, Sha256};
+
+        let _guard = serial_guard();
+        let case = server_case();
+        let config = case.roots.config.clone();
+        let journal_path = config.join(SERVER_UPDATE_FILE);
+        let db_before = std::fs::read(&case.paths.database).expect("db bytes");
+
+        std::fs::write(&journal_path, b"{corrupt").expect("corrupt journal");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&journal_path, std::fs::Permissions::from_mode(0o600)).expect("journal mode");
+
+        // Desktop launch refuses before touching anything and preserves the
+        // corrupt journal for offline recovery.
+        let (status, stderr) = launcher_status(&["--login-startup"], &case.home, &SERVER_ENVS);
+        assert_eq!(status.code(), Some(1), "desktop with journal refuses: {stderr}");
+        assert!(!stderr.contains(&case.home.to_string_lossy().into_owned()));
+        assert_eq!(std::fs::read(&journal_path).expect("journal"), b"{corrupt");
+
+        // Server launch with corrupt journal halts without opening a generation.
+        let (status, stderr) = launcher_status(&["--server"], &case.home, &SERVER_ENVS);
+        assert_eq!(status.code(), Some(1), "corrupt journal halts: {stderr}");
+        assert!(!stderr.contains(&case.home.to_string_lossy().into_owned()));
+        assert_eq!(std::fs::read(&journal_path).expect("journal"), b"{corrupt");
+        assert_eq!(std::fs::read(&case.paths.database).expect("db"), db_before);
+        assert!(!config.join("active-generation").exists());
+
+        // Well-formed journal with an unknown attempt environment refuses.
+        let installed = PathBuf::from(env!("CARGO_BIN_EXE_cv-rust"));
+        let mut file = std::fs::File::open(&installed).expect("binary");
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash).expect("hash binary");
+        let digest: [u8; 32] = hash.finalize().into();
+        let candidate_hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let target = Target::current().expect("target");
+        let stage = Stage {
+            id: "11111111111111111111111111111111".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            asset: target.asset_name().to_owned(),
+            sha256: digest,
+        };
+        let journal = ServerUpdateJournal {
+            version: 1,
+            install: Install {
+                stage,
+                executable: installed,
+                installation_id: settings::installation_id(&config).expect("installation id"),
+                database: case.paths.database.clone(),
+                backups: case.paths.backups.clone(),
+                owner_pid: 4_000_000_000,
+                owner_started: 1,
+            },
+            previous_digest: "1".repeat(64),
+            candidate_digest: candidate_hex,
+            step: ServerUpdateStep::Replaced,
+            attempt: "2".repeat(32),
+        };
+        std::fs::write(
+            &journal_path,
+            serde_json::to_vec_pretty(&journal).expect("journal json"),
+        )
+        .expect("write journal");
+        std::fs::set_permissions(&journal_path, std::fs::Permissions::from_mode(0o600)).expect("journal mode");
+        let before = std::fs::read(&journal_path).expect("journal");
+        let (status, stderr) = launcher_status(&["--login-startup"], &case.home, &SERVER_ENVS);
+        assert_eq!(status.code(), Some(1), "desktop refuses valid journal: {stderr}");
+        assert_eq!(std::fs::read(&journal_path).expect("journal"), before);
+
+        let wrong = "3".repeat(32);
+        let mut envs: Vec<(&str, &str)> = SERVER_ENVS.to_vec();
+        envs.push(("CV_UPDATE_ATTEMPT", wrong.as_str()));
+        let (status, stderr) = launcher_status(&["--server"], &case.home, &envs);
+        assert_eq!(status.code(), Some(1), "wrong attempt refuses: {stderr}");
+        assert_eq!(std::fs::read(&journal_path).expect("journal"), before);
+        assert_eq!(std::fs::read(&case.paths.database).expect("db"), db_before);
+        assert!(!config.join("active-generation").exists());
     }
 }
 

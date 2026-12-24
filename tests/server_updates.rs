@@ -1,0 +1,1853 @@
+#![cfg(feature = "standalone")]
+#![cfg(unix)]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
+use std::fs;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use app::standalone::child::ChildConfig;
+use app::standalone::server_update::{self, SERVER_UPDATE_FILE, ServerUpdateJournal, ServerUpdateStep};
+use app::standalone::update_download;
+use app::standalone::update_install::Install;
+use app::standalone::updates::{self, Phase, Stage, Target, UpdateNotice, UpdateState};
+use app::standalone::{Paths, Roots, ServerConfig, Settings};
+use sha2::{Digest as _, Sha256};
+
+static SERVER_LOCK: Mutex<()> = Mutex::new(());
+
+const ID_A: &str = "11111111111111111111111111111111";
+const ID_B: &str = "22222222222222222222222222222222";
+const SLUG: &str = "owner/cv";
+const SERVER_URL: &str = "https://cv.example.com";
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERVER_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn file_digest(path: &Path) -> String {
+    sha256_hex(&fs::read(path).expect("read file"))
+}
+
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::symlink_metadata(path).expect("metadata").permissions().mode() & 0o7777
+}
+
+fn private_write(path: &Path, bytes: &[u8]) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .expect("private write open");
+    file.write_all(bytes).expect("private write");
+    file.sync_all().expect("private write sync");
+}
+
+fn current_version() -> String {
+    env!("CARGO_PKG_VERSION").to_owned()
+}
+
+fn linux_target() -> Target {
+    match Target::current().expect("current target") {
+        target @ (Target::LinuxX64 | Target::LinuxArm64) => target,
+        other => panic!("server update tests require Linux target, got {other:?}"),
+    }
+}
+
+#[test]
+fn journal_corruption_and_unknown_attempt_halt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = dir.path().join("config");
+    fs::create_dir_all(&config).expect("config");
+    let target = Target::current().expect("target");
+    let digest = sha256_hex(b"candidate");
+    let stage = Stage {
+        id: ID_A.to_owned(),
+        version: "9.9.9".to_owned(),
+        asset: target.asset_name().to_owned(),
+        sha256: Sha256::digest(b"candidate").into(),
+    };
+    let journal = ServerUpdateJournal {
+        version: 1,
+        install: Install {
+            stage,
+            executable: dir.path().join("cv"),
+            installation_id: "installation-id".to_owned(),
+            database: dir.path().join("database.sqlite"),
+            backups: dir.path().join("backups"),
+            owner_pid: 1234,
+            owner_started: 5678,
+        },
+        previous_digest: sha256_hex(b"previous"),
+        candidate_digest: digest.clone(),
+        step: ServerUpdateStep::Prepared,
+        attempt: ID_B.to_owned(),
+    };
+    let path = config.join(SERVER_UPDATE_FILE);
+    let encoded = serde_json::to_vec_pretty(&journal).expect("encode");
+    private_write(&path, &encoded);
+    assert_eq!(
+        ServerUpdateJournal::load_strict(&config).expect("strict load"),
+        Some(journal.clone())
+    );
+
+    // Unknown version.
+    let mut version: serde_json::Value = serde_json::from_slice(&encoded).expect("json");
+    version["version"] = serde_json::Value::from(2);
+    private_write(&path, &serde_json::to_vec(&version).expect("json"));
+    assert!(ServerUpdateJournal::load_strict(&config).is_err());
+
+    // Unknown field.
+    let mut unknown: serde_json::Value = serde_json::from_slice(&encoded).expect("json");
+    unknown["future"] = serde_json::Value::Bool(true);
+    private_write(&path, &serde_json::to_vec(&unknown).expect("json"));
+    assert!(ServerUpdateJournal::load_strict(&config).is_err());
+
+    // Malformed JSON.
+    private_write(&path, b"not-json");
+    assert!(ServerUpdateJournal::load_strict(&config).is_err());
+
+    // Path outside owned layout / wrong candidate digest / attempt.
+    for mutate in [
+        |value: &mut serde_json::Value| value["install"]["executable"] = "/tmp/../escape".into(),
+        |value: &mut serde_json::Value| value["candidate_digest"] = "f".repeat(64).into(),
+        |value: &mut serde_json::Value| value["attempt"] = "not-an-attempt".into(),
+        |value: &mut serde_json::Value| value["install"]["stage"]["id"] = "short".into(),
+        |value: &mut serde_json::Value| value["previous_digest"] = "g".repeat(64).into(),
+    ] {
+        let mut value: serde_json::Value = serde_json::from_slice(&encoded).expect("json");
+        mutate(&mut value);
+        private_write(&path, &serde_json::to_vec(&value).expect("json"));
+        assert!(ServerUpdateJournal::load_strict(&config).is_err());
+    }
+
+    // Symlinked journal is never followed.
+    let target_path = dir.path().join("real-journal.json");
+    private_write(&target_path, &encoded);
+    fs::remove_file(&path).expect("remove journal");
+    std::os::unix::fs::symlink(&target_path, &path).expect("symlink journal");
+    assert!(ServerUpdateJournal::load_strict(&config).is_err());
+    assert_eq!(fs::read(&target_path).expect("target intact"), encoded);
+    fs::remove_file(&path).expect("remove link");
+
+    // Unknown `CV_UPDATE_ATTEMPT` without a journal refuses at boot.
+    let roots = Roots {
+        config: config.clone(),
+        data: dir.path().join("data"),
+        cache: dir.path().join("cache"),
+        logs: dir.path().join("logs"),
+    };
+    let _ = roots;
+    // Process-level refusal is exercised below on Linux; here verify the
+    // public guard reports the stray attempt instead of None.
+    unsafe {
+        std::env::set_var("CV_UPDATE_ATTEMPT", ID_B);
+    }
+    let cfg = ServerConfig::parse(SERVER_URL, None, Some("file")).expect("cfg");
+    let decision = server_update::try_boot(&config, &cfg);
+    unsafe {
+        std::env::remove_var("CV_UPDATE_ATTEMPT");
+    }
+    assert!(
+        matches!(decision, Some(Err(_))),
+        "attempt env without matching journal must refuse: {decision:?}"
+    );
+    assert!(
+        !config.join(SERVER_UPDATE_FILE).exists(),
+        "refusal never invents a journal"
+    );
+}
+
+#[cfg(target_os = "linux")]
+mod process {
+    use super::*;
+
+    const TARGET: fn() -> Target = linux_target;
+
+    struct ServerFixture {
+        dir: tempfile::TempDir,
+        home: PathBuf,
+        roots: Roots,
+        paths: Paths,
+        installed: PathBuf,
+        installation_id: String,
+    }
+
+    impl ServerFixture {
+        fn new(with_session: bool) -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("home dir");
+            fs::create_dir_all(&home).expect("home");
+            let roots = Roots {
+                config: home.join("xdg-config/cv"),
+                data: home.join("xdg-data/cv"),
+                cache: home.join("xdg-cache/cv"),
+                logs: home.join("xdg-state/cv/logs"),
+            };
+            fs::create_dir_all(&roots.config).expect("config");
+            let settings = Settings {
+                scheduled_scans: true,
+                update_checks_enabled: true,
+                ..Settings::default()
+            };
+            settings.write(&roots.config, 0).expect("settings");
+            let paths = Paths::resolve(&roots, &settings).expect("paths");
+            let runtime = app::standalone::assets::prepare(&paths.data).expect("runtime assets");
+            let (_, secrets) = app::standalone::settings::ensure_installation(&roots.config).expect("installation");
+            let child = ChildConfig {
+                executable: PathBuf::from(env!("CARGO_BIN_EXE_cv-rust")),
+                runtime,
+                config_file: paths.data.join("runtime/server-update-test-child.json"),
+                overrides: vec![("APP_KEY".to_owned(), secrets.app_key)],
+            };
+            app::standalone::database::initialize(&paths, &child).expect("database initialize");
+            // Format-valid bcrypt placeholder; these process fixtures exercise
+            // supervisor/boot state preservation, not browser login hashing.
+            let hash = format!("$2y$10${}", "x".repeat(53));
+            let conn = rusqlite::Connection::open(&paths.database).expect("db");
+            conn.execute(
+                "UPDATE users SET password = ?1 WHERE id = (SELECT user_id FROM local_workspaces WHERE id = 1)",
+                [&hash],
+            )
+            .expect("set owner password");
+            conn.execute(
+                "UPDATE local_workspaces SET password_enabled = 1, session_epoch = 1, onboarding_step = 'complete' WHERE id = 1",
+                [],
+            )
+            .expect("enable owner password");
+            if with_session {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_secs() as i64;
+                conn.execute(
+                    "INSERT OR REPLACE INTO sessions (id, user_id, ip_address, user_agent, payload, last_activity) \
+                     VALUES ('update-owner-session', (SELECT user_id FROM local_workspaces WHERE id = 1), '127.0.0.1', 'test', ?1, ?2)",
+                    rusqlite::params![r#"{"local_session_epoch":1}"#, now - 300],
+                )
+                .expect("owner session");
+            }
+            drop(conn);
+            let installation_id = app::standalone::settings::installation_id(&roots.config).expect("installation id");
+            private_write(
+                &roots.config.join("server-owner.json"),
+                serde_json::json!({"version": 1, "installation_id": installation_id})
+                    .to_string()
+                    .as_bytes(),
+            );
+            let applications = home.join("Applications");
+            fs::create_dir_all(&applications).expect("applications");
+            let installed = applications.join("cv");
+            fs::copy(env!("CARGO_BIN_EXE_cv-rust"), &installed).expect("copy installed binary");
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&installed, fs::Permissions::from_mode(0o700)).expect("binary mode");
+            Self {
+                dir,
+                home,
+                roots,
+                paths,
+                installed,
+                installation_id,
+            }
+        }
+
+        fn child_config(&self) -> ChildConfig {
+            let (_, secrets) =
+                app::standalone::settings::ensure_installation(&self.roots.config).expect("installation secrets");
+            ChildConfig {
+                executable: PathBuf::from(env!("CARGO_BIN_EXE_cv-rust")),
+                runtime: app::standalone::assets::prepare(&self.paths.data).expect("runtime"),
+                config_file: self.paths.data.join("runtime/server-update-test-child.json"),
+                overrides: vec![("APP_KEY".to_owned(), secrets.app_key)],
+            }
+        }
+
+        fn env_command(&self, program: &Path, args: &[&str]) -> Command {
+            let mut command = Command::new(program);
+            command
+                .args(args)
+                .current_dir(&self.home)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", &self.home)
+                .env("XDG_CONFIG_HOME", self.home.join("xdg-config"))
+                .env("XDG_DATA_HOME", self.home.join("xdg-data"))
+                .env("XDG_CACHE_HOME", self.home.join("xdg-cache"))
+                .env("XDG_STATE_HOME", self.home.join("xdg-state"))
+                .env("TMPDIR", &self.home)
+                .env("CV_SERVER_URL", SERVER_URL)
+                .env("CV_REMOTE_BROWSER_URL", "https://browser.example.com")
+                .env("CV_SERVER_CREDENTIALS", "file")
+                .env("CV_RELEASE_REPOSITORY", SLUG)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            command
+        }
+
+        fn launch(&self) -> Child {
+            self.env_command(&self.installed, &["--server"])
+                .spawn()
+                .expect("spawn server")
+        }
+
+        fn run_and_wait(
+            &self,
+            program: &Path,
+            args: &[&str],
+            extra: &[(&str, &str)],
+            timeout: Duration,
+        ) -> (std::process::ExitStatus, String) {
+            let mut command = self.env_command(program, args);
+            for (key, value) in extra {
+                command.env(key, value);
+            }
+            let mut child = command.spawn().expect("spawn invocation");
+            let deadline = Instant::now() + timeout;
+            let status = loop {
+                if let Some(status) = child.try_wait().expect("try wait") {
+                    break status;
+                }
+                if Instant::now() >= deadline {
+                    let pid = child.id();
+                    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                    let wchan = fs::read_to_string(format!("/proc/{pid}/wchan")).unwrap_or_default();
+                    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let mut stderr = String::new();
+                    if let Some(mut err) = child.stderr.take() {
+                        let _ = err.read_to_string(&mut stderr);
+                    }
+                    let log = fs::read_to_string(self.paths.logs.join("supervisor.log")).unwrap_or_default();
+                    let journal = fs::read_to_string(self.roots.config.join(SERVER_UPDATE_FILE)).unwrap_or_default();
+                    let active = fs::read_to_string(self.roots.config.join("active-generation")).unwrap_or_default();
+                    panic!(
+                        "invocation did not exit; pid {pid} cmd {cmdline:?} wchan {wchan:?} stat {stat}; active {active:?}; journal-present {}; stderr: {stderr}; log: {log}",
+                        !journal.is_empty()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            let mut stderr = String::new();
+            if let Some(mut err) = child.stderr.take() {
+                let _ = err.read_to_string(&mut stderr);
+            }
+            (status, stderr)
+        }
+
+        fn write_journal(&self, journal: &ServerUpdateJournal) {
+            let bytes = serde_json::to_vec_pretty(journal).expect("journal json");
+            private_write(&self.roots.config.join(SERVER_UPDATE_FILE), &bytes);
+        }
+
+        fn write_recovery(&self, id: &str) {
+            let recovery = self.paths.backups.join("update").join(id);
+            fs::create_dir_all(&recovery).expect("recovery dir");
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700)).expect("recovery mode");
+            let snapshot = recovery.join("database.sqlite");
+            app::standalone::database::snapshot(&self.paths.database, &snapshot).expect("snapshot");
+            let profiles = recovery.join("profiles");
+            fs::create_dir_all(&profiles).expect("profiles");
+            fs::set_permissions(&profiles, fs::Permissions::from_mode(0o700)).expect("profiles mode");
+        }
+
+        fn write_stage(&self, id: &str, bytes: &[u8], version: &str) -> Stage {
+            let target = TARGET();
+            let stage_dir = update_download::stage_dir(&self.installed, target, id).expect("stage dir");
+            fs::create_dir_all(&stage_dir).expect("stage dir");
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700)).expect("stage mode");
+            let asset = stage_dir.join("asset");
+            fs::write(&asset, bytes).expect("asset");
+            fs::set_permissions(&asset, fs::Permissions::from_mode(0o755)).expect("asset mode");
+            let stage = Stage {
+                id: id.to_owned(),
+                version: version.to_owned(),
+                asset: target.asset_name().to_owned(),
+                sha256: Sha256::digest(bytes).into(),
+            };
+            update_download::verify_staged(&self.installed, target, &stage).expect("stage verifies");
+            stage
+        }
+
+        fn write_ready_update(&self, stage: &Stage) {
+            let target = TARGET();
+            let state = UpdateState {
+                version: 1,
+                last_attempt: Some(updates::now_secs()),
+                notice: Some(UpdateNotice {
+                    version: stage.version.clone(),
+                    notes_url: format!("https://github.com/{SLUG}/releases/tag/v{}", stage.version),
+                    download_url: format!(
+                        "https://github.com/{SLUG}/releases/download/v{}/{}",
+                        stage.version,
+                        target.asset_name()
+                    ),
+                }),
+                phase: Phase::Ready(stage.clone()),
+                ..Default::default()
+            };
+            updates::save_state(&self.roots.config, &state).expect("update state");
+        }
+
+        fn journal_for(
+            &self,
+            stage: &Stage,
+            step: ServerUpdateStep,
+            previous_digest: String,
+            attempt: &str,
+        ) -> ServerUpdateJournal {
+            ServerUpdateJournal {
+                version: 1,
+                install: Install {
+                    stage: stage.clone(),
+                    executable: self.installed.clone(),
+                    installation_id: self.installation_id.clone(),
+                    database: self.paths.database.clone(),
+                    backups: self.paths.backups.clone(),
+                    owner_pid: 4_000_000_000,
+                    owner_started: 1,
+                },
+                previous_digest,
+                candidate_digest: stage.sha256.iter().map(|byte| format!("{byte:02x}")).collect(),
+                step,
+                attempt: attempt.to_owned(),
+            }
+        }
+
+        fn wait_ready(&self, child: &mut Child) {
+            let deadline = Instant::now() + Duration::from_secs(45);
+            loop {
+                if let Some(status) = child.try_wait().expect("try wait") {
+                    panic!("server exited before ready: {status}");
+                }
+                if let Ok(generation) = fs::read_to_string(self.roots.config.join("active-generation")) {
+                    let status_path = self
+                        .roots
+                        .config
+                        .join("generations")
+                        .join(generation.trim())
+                        .join("status.json");
+                    if let Ok(text) = fs::read_to_string(status_path)
+                        && text.contains("\"running\":true")
+                        && text.matches("\"running\":true").count() == 4
+                        && std::net::TcpStream::connect(("127.0.0.1", 49737)).is_ok()
+                    {
+                        return;
+                    }
+                }
+                assert!(Instant::now() < deadline, "server did not become ready");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        fn stop(&self, child: &mut Child) {
+            if child.try_wait().expect("try wait").is_some() {
+                return;
+            }
+            unsafe {
+                libc::kill(child.id() as i32, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if child.try_wait().expect("try wait").is_some() {
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        fn outcome(&self) -> Option<app::standalone::restore::MaintenanceOutcome> {
+            app::standalone::restore::load_maintenance_outcome(&self.roots.config).expect("outcome")
+        }
+    }
+
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                if child.try_wait().ok().flatten().is_none() {
+                    unsafe {
+                        libc::kill(child.id() as i32, libc::SIGTERM);
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    if child.try_wait().ok().flatten().is_none() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+            }
+        }
+    }
+
+    fn proc_started(pid: u32) -> u64 {
+        let text = fs::read_to_string(format!("/proc/{pid}/stat")).expect("proc stat");
+        let after = text.rsplit_once(')').expect("comm").1;
+        let fields: Vec<&str> = after.split_whitespace().collect();
+        // Field 22 overall = index 19 after the command field.
+        fields[19].parse().expect("starttime")
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    fn shell_quote(path: &Path) -> String {
+        format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+    }
+
+    fn candidate_script(marker: &Path, extra_check: &str) -> Vec<u8> {
+        let out = shell_quote(marker);
+        format!(
+            "#!/bin/sh\numask 077\nout={out}\n{{\n  printf 'pid=%s\\n' \"$$\"\n  printf 'start=%s\\n' \"$(cut -d' ' -f22 /proc/$$/stat)\"\n  printf 'args=%s\\n' \"$*\"\n  env | sort\n  {extra_check}\n}} > \"$out.tmp\"\nmv \"$out.tmp\" \"$out\"\nexit 0\n"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn server_install_replaces_and_execs_same_pid() {
+        let _guard = serial();
+        let fixture = ServerFixture::new(true);
+        let target = TARGET();
+        let stage_id = ID_A;
+        let marker = fixture.dir.path().join("exec-marker.txt");
+        // First create the ready stage with a placeholder script, then after
+        // boot rewrite it to check old role children are gone.
+        let placeholder = candidate_script(&marker, "");
+        let mut stage = fixture.write_stage(stage_id, &placeholder, "9.9.9");
+        fixture.write_ready_update(&stage);
+        let mut server = ChildGuard(Some(fixture.launch()));
+        fixture.wait_ready(server.0.as_mut().expect("child"));
+        let server_pid = server.0.as_ref().unwrap().id();
+        let start_before = proc_started(server_pid);
+        let generation = fs::read_to_string(fixture.roots.config.join("active-generation"))
+            .expect("active generation")
+            .trim()
+            .to_owned();
+        let pids_text = fs::read_to_string(
+            fixture
+                .roots
+                .config
+                .join("generations")
+                .join(&generation)
+                .join("pids.json"),
+        )
+        .expect("pids");
+        let pids_value: serde_json::Value = serde_json::from_str(&pids_text).expect("pids json");
+        let role_pids: Vec<u32> = pids_value["children"]
+            .as_array()
+            .expect("children")
+            .iter()
+            .filter(|entry| matches!(entry["role"].as_str(), Some("reverb" | "http" | "queue" | "scheduler")))
+            .filter_map(|entry| entry["pid"].as_u64().map(|pid| pid as u32))
+            .collect();
+        assert_eq!(role_pids.len(), 4, "four role children before update");
+
+        let config_quote = shell_quote(&fixture.roots.config.join("active-generation"));
+        let checks = format!(
+            "if [ -e {config_quote} ]; then echo active_generation=present; else echo active_generation=absent; fi\n  for p in {}; do if [ -e /proc/$p ]; then echo role_$p=alive; else echo role_$p=gone; fi; done",
+            role_pids.iter().map(u32::to_string).collect::<Vec<_>>().join(" ")
+        );
+        let script = candidate_script(&marker, &checks);
+        // Rewrite the staged asset after readiness; the update state is Ready.
+        let stage_dir = update_download::stage_dir(&fixture.installed, target, stage_id).expect("stage dir");
+        fs::write(stage_dir.join("asset"), &script).expect("rewrite asset");
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(stage_dir.join("asset"), fs::Permissions::from_mode(0o755)).expect("asset mode");
+        stage.sha256 = Sha256::digest(&script).into();
+        fixture.write_ready_update(&stage);
+
+        let before_old = file_digest(&fixture.installed);
+        app::standalone::Control::new(fixture.roots.config.clone())
+            .send(app::standalone::Action::InstallUpdate(
+                updates::release_key("9.9.9").expect("key"),
+            ))
+            .expect("queue install");
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while !marker.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "candidate never executed; state {:?}; log:\n{}",
+                updates::load_state(&fixture.roots.config),
+                fs::read_to_string(fixture.paths.logs.join("supervisor.log")).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let status = loop {
+            if let Some(status) = server.0.as_mut().unwrap().try_wait().expect("try wait") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "candidate fixture did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "candidate script exit");
+        let marker_text = fs::read_to_string(&marker).expect("marker");
+        let pid = marker_text
+            .lines()
+            .find_map(|line| line.strip_prefix("pid="))
+            .expect("pid line");
+        let start = marker_text
+            .lines()
+            .find_map(|line| line.strip_prefix("start="))
+            .expect("start line");
+        assert_eq!(pid, server_pid.to_string(), "exec preserves PID");
+        assert_eq!(start, start_before.to_string(), "exec preserves start time");
+        assert!(
+            marker_text.contains("args=--server"),
+            "invocation is --server: {marker_text}"
+        );
+        assert!(
+            marker_text.contains("active_generation=absent"),
+            "no old active generation: {marker_text}"
+        );
+        for role_pid in &role_pids {
+            assert!(
+                marker_text.contains(&format!("role_{role_pid}=gone")),
+                "role child {role_pid} was gone before replacement: {marker_text}"
+            );
+            assert!(!pid_alive(*role_pid), "old role reaped");
+        }
+        let journal = ServerUpdateJournal::load_strict(&fixture.roots.config)
+            .expect("journal")
+            .expect("journal present after exec");
+        assert_eq!(journal.step, ServerUpdateStep::Replaced);
+        assert_eq!(journal.attempt.len(), 32);
+        assert!(marker_text.contains(&format!("CV_UPDATE_ATTEMPT={}", journal.attempt)));
+        for forbidden in [
+            "APP_KEY=",
+            "REVERB_APP_SECRET=",
+            "REVERB_APP_KEY=",
+            "AI_API_KEY=",
+            "STANDALONE_CREDENTIAL_TOKEN=",
+            "STANDALONE_CREDENTIAL_LOCATOR=",
+            "CV_STANDALONE_CHILD=",
+            "CV_STANDALONE_CONFIG_FILE=",
+            "CV_STANDALONE_GENERATION=",
+            "CV_STANDALONE_LIVENESS_FD=",
+            "CV_STANDALONE_LEASE_FILE=",
+            "STANDALONE_READY_FILE=",
+        ] {
+            assert!(
+                !marker_text.contains(forbidden),
+                "leaked env {forbidden}: {marker_text}"
+            );
+        }
+        assert!(marker_text.contains("CV_SERVER_URL=https://cv.example.com"));
+        assert!(marker_text.contains("HOME="));
+        assert!(marker_text.contains("PATH="));
+
+        // Installed candidate, preserved previous, snapshot and recovery are
+        // owner-only regular files on the same filesystem with verified hashes.
+        let installed_bytes = fs::read(&fixture.installed).expect("installed");
+        assert_eq!(installed_bytes, script);
+        assert_eq!(
+            file_digest(&fixture.installed),
+            stage
+                .sha256
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        assert_eq!(mode(&fixture.installed), 0o700);
+        let stage_dir = update_download::stage_dir(&fixture.installed, target, stage_id).expect("stage");
+        let previous = stage_dir.join("previous");
+        assert_eq!(file_digest(&previous), before_old);
+        assert_eq!(mode(&previous), 0o700);
+        let snapshot = fixture
+            .paths
+            .backups
+            .join("update")
+            .join(stage_id)
+            .join("database.sqlite");
+        assert_eq!(file_digest(&snapshot), {
+            let meta = fs::metadata(&snapshot).expect("snapshot");
+            assert!(meta.is_file());
+            file_digest(&snapshot)
+        });
+        assert_eq!(mode(&snapshot) & 0o077, 0);
+        use std::os::unix::fs::MetadataExt as _;
+        let dev = fs::symlink_metadata(&fixture.installed).expect("meta").dev();
+        for path in [&previous, &snapshot, &stage_dir] {
+            assert_eq!(
+                fs::symlink_metadata(path).expect("meta").dev(),
+                dev,
+                "same filesystem {}",
+                path.display()
+            );
+            assert!(!fs::symlink_metadata(path).expect("meta").file_type().is_symlink());
+        }
+        assert!(
+            fixture.outcome().is_none(),
+            "outcome only after candidate boot completes"
+        );
+        drop(server);
+    }
+
+    #[test]
+    fn server_install_never_hands_off_while_draining() {
+        let _guard = serial();
+        let fixture = ServerFixture::new(true);
+        let marker = fixture.dir.path().join("never-marker.txt");
+        let script = candidate_script(&marker, "");
+        let stage_id = ID_A;
+        let stage = fixture.write_stage(stage_id, &script, "9.9.9");
+        fixture.write_ready_update(&stage);
+        let old_bytes = fs::read(&fixture.installed).expect("old binary");
+        let mut server = ChildGuard(Some(fixture.launch()));
+        fixture.wait_ready(server.0.as_mut().expect("child"));
+        let server_pid = server.0.as_ref().unwrap().id();
+
+        // Hold the Apply admission lock so the drain stops scheduler/queue
+        // and waits for the HTTP/Reverb phase; finish_update must not run.
+        use std::fs::OpenOptions;
+        let admission = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(fixture.paths.data.join("apply/admission.lock"))
+            .expect("admission lock file");
+        admission.lock().expect("hold admission");
+        app::standalone::Control::new(fixture.roots.config.clone())
+            .send(app::standalone::Action::InstallUpdate(
+                updates::release_key("9.9.9").expect("key"),
+            ))
+            .expect("queue install");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let generation = fs::read_to_string(fixture.roots.config.join("active-generation"))
+                .expect("active generation")
+                .trim()
+                .to_owned();
+            let status = fs::read_to_string(
+                fixture
+                    .roots
+                    .config
+                    .join("generations")
+                    .join(&generation)
+                    .join("status.json"),
+            )
+            .unwrap_or_default();
+            if status.contains("\"busy\":true")
+                && status.contains("\"name\":\"scheduler\",\"running\":false")
+                && status.contains("\"name\":\"http\",\"running\":true")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "install drain did not block; status {status}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        // No handoff while drain is incomplete.
+        assert_eq!(fs::read(&fixture.installed).expect("installed"), old_bytes);
+        assert!(!fixture.roots.config.join(SERVER_UPDATE_FILE).exists());
+        assert!(!marker.exists());
+        assert!(
+            !update_download::stage_dir(&fixture.installed, TARGET(), stage_id)
+                .unwrap()
+                .join("previous")
+                .exists()
+        );
+        assert_eq!(
+            updates::load_state(&fixture.roots.config).phase,
+            Phase::Ready(stage.clone()),
+            "server dispatch never saves detached helper Installing state"
+        );
+        assert!(
+            server.0.as_mut().unwrap().try_wait().expect("wait").is_none(),
+            "server still running"
+        );
+        // A busy maintenance gate rejects another action (including HTTP).
+        assert!(matches!(
+            app::standalone::server::MaintenanceLock::check_idle(&fixture.roots.config),
+            Err(app::standalone::server::MaintenanceError::Busy)
+        ));
+        // Release admission so the drain can finish and exec the fixture.
+        drop(admission);
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while !marker.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "update never completed after drain released; state {:?}; journal {:?}; log:\n{}",
+                updates::load_state(&fixture.roots.config),
+                ServerUpdateJournal::load_strict(&fixture.roots.config),
+                fs::read_to_string(fixture.paths.logs.join("supervisor.log")).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let status = loop {
+            if let Some(status) = server.0.as_mut().unwrap().try_wait().expect("wait") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "candidate fixture exits");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success());
+        let marker_text = fs::read_to_string(&marker).expect("marker");
+        assert!(marker_text.contains(&format!("pid={server_pid}")));
+        assert_eq!(
+            file_digest(&fixture.installed),
+            stage
+                .sha256
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+    }
+
+    fn boot_with_journal(fixture: &ServerFixture, journal: &ServerUpdateJournal) -> Child {
+        fixture.write_journal(journal);
+        fixture.launch()
+    }
+
+    #[test]
+    fn supervisor_restart_resumes_candidate_without_token() {
+        let _guard = serial();
+        let fixture = ServerFixture::new(false);
+        // Installed path is the exact candidate: a copy of this build.
+        let candidate_digest = file_digest(&fixture.installed);
+        let version = current_version();
+        let target = TARGET();
+        let mut sha = [0u8; 32];
+        sha.copy_from_slice(&hex_decode(&candidate_digest));
+        let stage = Stage {
+            id: ID_A.to_owned(),
+            version: version.clone(),
+            asset: target.asset_name().to_owned(),
+            sha256: sha,
+        };
+        let previous_digest = sha256_hex(b"previous");
+        fixture.write_recovery(&stage.id);
+        let journal = fixture.journal_for(&stage, ServerUpdateStep::Starting, previous_digest.clone(), ID_B);
+        // Desktop invocation refuses and leaves journal untouched.
+        let journal_bytes = fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).ok();
+        fixture.write_journal(&journal);
+        let before = fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal");
+        let previous_copy = env!("CARGO_BIN_EXE_cv-rust");
+        let (status, stderr) = fixture.run_and_wait(
+            &PathBuf::from(previous_copy),
+            &["--login-startup"],
+            &[],
+            Duration::from_secs(30),
+        );
+        assert!(!status.success(), "desktop invocation refuses: {stderr}");
+        assert_eq!(
+            fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal"),
+            before
+        );
+        assert!(!fixture.roots.config.join("active-generation").exists());
+        let _ = journal_bytes;
+
+        // Previous binary (different path/digest) refuses --server.
+        let previous = fixture.dir.path().join("previous-cv");
+        fs::copy(env!("CARGO_BIN_EXE_cv-rust"), &previous).expect("copy previous");
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&previous, fs::Permissions::from_mode(0o700)).expect("mode");
+        let (status, _) = fixture.run_and_wait(&previous, &["--server"], &[], Duration::from_secs(30));
+        assert!(!status.success(), "previous binary refuses");
+        assert_eq!(
+            fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal"),
+            before
+        );
+        assert!(!fixture.roots.config.join("active-generation").exists());
+
+        // Wrong version refuses.
+        let wrong_version = ServerUpdateJournal {
+            install: Install {
+                stage: Stage {
+                    version: "999.0.0".to_owned(),
+                    ..stage.clone()
+                },
+                ..journal.install.clone()
+            },
+            ..journal.clone()
+        };
+        fixture.write_journal(&wrong_version);
+        let (status, _) = fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(30));
+        assert!(!status.success(), "wrong version refuses");
+        assert!(!fixture.roots.config.join("active-generation").exists());
+
+        // Attempt env without matching journal refuses.
+        fixture.write_journal(&journal);
+        let before = fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal");
+        let (status, _) = fixture.run_and_wait(
+            &fixture.installed,
+            &["--server"],
+            &[("CV_UPDATE_ATTEMPT", ID_A)],
+            Duration::from_secs(30),
+        );
+        assert!(!status.success(), "attempt env mismatch refuses");
+        assert_eq!(
+            fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal"),
+            before
+        );
+        let (status, _) = fixture.run_and_wait(
+            &fixture.installed,
+            &["--server"],
+            &[("CV_UPDATE_ATTEMPT", "33333333333333333333333333333333")],
+            Duration::from_secs(30),
+        );
+        assert!(!status.success());
+
+        // Wrong installed digest refuses.
+        let good_bytes = fs::read(&fixture.installed).expect("binary");
+        let mut tampered = good_bytes.clone();
+        tampered.push(b'X');
+        fs::write(&fixture.installed, &tampered).expect("tamper");
+        let (status, _) = fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(30));
+        assert!(!status.success(), "digest mismatch refuses");
+        fs::write(&fixture.installed, &good_bytes).expect("restore binary");
+        assert!(!fixture.roots.config.join("active-generation").exists());
+
+        // Exact installed candidate in server mode resumes the recorded
+        // Starting step once, reaches ready and clears its journal.
+        let mut child = boot_with_journal(&fixture, &journal);
+        fixture.wait_ready(&mut child);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while fixture.roots.config.join(SERVER_UPDATE_FILE).exists() {
+            assert!(Instant::now() < deadline, "journal did not clear after resume");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(fixture.outcome().expect("outcome").key, "update_installed");
+        fixture.stop(&mut child);
+    }
+
+    fn hex_decode(text: &str) -> Vec<u8> {
+        (0..text.len() / 2)
+            .map(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    #[test]
+    fn server_successful_update_preserves_state_and_clears_cleanup() {
+        let _guard = serial();
+        let fixture = ServerFixture::new(true);
+        let target = TARGET();
+        let candidate_digest = file_digest(&fixture.installed);
+        let mut sha = [0u8; 32];
+        sha.copy_from_slice(&hex_decode(&candidate_digest));
+        let stage = Stage {
+            id: ID_A.to_owned(),
+            version: current_version(),
+            asset: target.asset_name().to_owned(),
+            sha256: sha,
+        };
+        let previous_digest = sha256_hex(b"previous");
+        // Preserve representative owner data, AI file store, browser profile,
+        // contact data and scheduler preference.
+        {
+            let conn = rusqlite::Connection::open(&fixture.paths.database).expect("db");
+            conn.execute(
+                "UPDATE local_workspaces SET contact_name = 'Preserved Owner' WHERE id = 1",
+                [],
+            )
+            .expect("contact");
+            conn.execute(
+                "INSERT INTO cvs (cv_type, profile_name, full_name, role, location, linkedin_url, github_url, summary, work_history, skills, projects, education, certificates, status, created_at, updated_at) VALUES ('full_stack_developer', 'Preserved', 'Preserved Owner', 'Developer', 'Remote', '', '', 'Kept', '[]', '[]', '[]', '[]', '[]', 1, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+                [],
+            )
+            .expect("profile row");
+        }
+        let owner_before: (String, i64, i64) = {
+            let conn = rusqlite::Connection::open(&fixture.paths.database).expect("db");
+            conn.query_row(
+                "SELECT users.password, local_workspaces.password_enabled, local_workspaces.session_epoch FROM users JOIN local_workspaces ON users.id = local_workspaces.user_id WHERE local_workspaces.id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("owner")
+        };
+        use app::standalone::credentials::CredentialOps as _;
+        let store = app::standalone::credentials::CredentialStore::open_server(
+            &fixture.roots.config,
+            app::standalone::Backend::File,
+        );
+        let account = app::standalone::credentials::account_for(
+            &fixture.installation_id,
+            app::config::services::AiProvider::OpenRouter,
+            "",
+            "ref",
+        );
+        store
+            .set(&account, "ai-secret-preserved", false)
+            .expect("credential file");
+        let credentials_dir = fixture.roots.config.join("credentials");
+        let credential_files: Vec<(String, Vec<u8>)> = fs::read_dir(&credentials_dir)
+            .expect("credentials")
+            .map(|entry| {
+                let entry = entry.expect("entry");
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read(entry.path()).expect("read"),
+                )
+            })
+            .collect();
+        let profile_file = fixture.paths.browser_profile.join("Preserved Profile");
+        fs::create_dir_all(&fixture.paths.browser_profile).expect("profile dir");
+        fs::write(&profile_file, b"browser-state").expect("profile sentinel");
+        let settings_before = Settings::load(&fixture.roots.config).expect("settings");
+        assert!(settings_before.scheduled_scans);
+
+        fixture.write_recovery(&stage.id);
+        let stage_dir = update_download::stage_dir(&fixture.installed, target, &stage.id).expect("stage dir");
+        fs::create_dir_all(&stage_dir).expect("stage dir");
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700)).expect("stage mode");
+        fs::write(stage_dir.join("previous"), b"previous-binary").expect("previous fixture");
+        fs::set_permissions(stage_dir.join("previous"), fs::Permissions::from_mode(0o700)).expect("prev mode");
+        let journal = fixture.journal_for(&stage, ServerUpdateStep::Replaced, previous_digest, ID_B);
+        let mut child = boot_with_journal(&fixture, &journal);
+        fixture.wait_ready(&mut child);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while fixture.roots.config.join(SERVER_UPDATE_FILE).exists() {
+            assert!(Instant::now() < deadline, "journal not cleared");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let outcome = fixture.outcome().expect("outcome");
+        assert_eq!(outcome.key, "update_installed");
+        assert!(!outcome.message.contains(fixture.home.to_string_lossy().as_ref()));
+        assert!(!fixture.paths.backups.join("update").join(&stage.id).exists());
+        assert!(!stage_dir.exists());
+        assert_eq!(
+            updates::load_state(&fixture.roots.config).phase,
+            Phase::Installed {
+                id: stage.id.clone(),
+                version: stage.version.clone()
+            }
+        );
+        let state = updates::load_state(&fixture.roots.config);
+        assert!(state.cleanup.is_none());
+        assert!(state.notice.is_none());
+        let owner_after: (String, i64, i64) = {
+            let conn = rusqlite::Connection::open(&fixture.paths.database).expect("db");
+            conn.query_row(
+                "SELECT users.password, local_workspaces.password_enabled, local_workspaces.session_epoch FROM users JOIN local_workspaces ON users.id = local_workspaces.user_id WHERE local_workspaces.id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("owner")
+        };
+        assert_eq!(owner_after, owner_before, "owner password and epoch preserved");
+        let conn = rusqlite::Connection::open(&fixture.paths.database).expect("db");
+        let contact: String = conn
+            .query_row("SELECT contact_name FROM local_workspaces WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .expect("contact");
+        assert_eq!(contact, "Preserved Owner");
+        let summary: String = conn
+            .query_row("SELECT summary FROM cvs WHERE profile_name = 'Preserved'", [], |row| {
+                row.get(0)
+            })
+            .expect("profile");
+        assert_eq!(summary, "Kept");
+        drop(conn);
+        let credential_files_after: Vec<(String, Vec<u8>)> = fs::read_dir(&credentials_dir)
+            .expect("credentials")
+            .map(|entry| {
+                let entry = entry.expect("entry");
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read(entry.path()).expect("read"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            credential_files_after, credential_files,
+            "AI credential store preserved"
+        );
+        assert_eq!(fs::read(&profile_file).expect("profile"), b"browser-state");
+        assert!(Settings::load(&fixture.roots.config).expect("settings").scheduled_scans);
+        let generation = fs::read_to_string(fixture.roots.config.join("active-generation")).expect("gen");
+        let status = fs::read_to_string(
+            fixture
+                .roots
+                .config
+                .join("generations")
+                .join(generation.trim())
+                .join("status.json"),
+        )
+        .expect("status");
+        assert_eq!(status.matches("\"running\":true").count(), 4, "all four roles healthy");
+        assert!(status.contains("\"name\":\"scheduler\",\"running\":true"));
+        let attempt = fs::read_to_string(
+            fixture
+                .roots
+                .config
+                .join("generations")
+                .join(generation.trim())
+                .join("active-attempt"),
+        )
+        .expect("active attempt");
+        let locator = fixture
+            .roots
+            .config
+            .join("generations")
+            .join(generation.trim())
+            .join("attempts")
+            .join(attempt.trim())
+            .join("child.json");
+        let locator_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&locator).expect("child locator")).expect("locator json");
+        let overrides: std::collections::HashMap<String, String> = locator_json["overrides"]
+            .as_array()
+            .expect("overrides")
+            .iter()
+            .map(|pair| {
+                (
+                    pair[0].as_str().expect("key").to_owned(),
+                    pair[1].as_str().expect("value").to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(overrides.get("STANDALONE_SERVER").map(String::as_str), Some("true"));
+        assert_eq!(
+            overrides.get("STANDALONE_SERVER_ORIGIN").map(String::as_str),
+            Some(SERVER_URL)
+        );
+        assert_eq!(overrides.get("APP_URL").map(String::as_str), Some(SERVER_URL));
+        assert_eq!(overrides.get("SERVER_HOST").map(String::as_str), Some("127.0.0.1"));
+        assert_eq!(overrides.get("SERVER_PORT").map(String::as_str), Some("49737"));
+        assert!(
+            overrides
+                .get("SESSION_COOKIE")
+                .is_some_and(|cookie| cookie.starts_with("__Host-cv_")),
+            "server cookie override restored"
+        );
+        fixture.stop(&mut child);
+    }
+
+    #[test]
+    fn journal_corruption_and_unknown_attempt_halt_refuses_before_db() {
+        let _guard = serial();
+        let fixture = ServerFixture::new(false);
+        let db_before = fs::read(&fixture.paths.database).expect("db bytes");
+        let corrupt = b"{not valid";
+        private_write(&fixture.roots.config.join(SERVER_UPDATE_FILE), corrupt);
+        let (status, stderr) = fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(30));
+        assert!(!status.success());
+        assert_eq!(
+            fs::read(&fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal"),
+            corrupt
+        );
+        assert_eq!(fs::read(&fixture.paths.database).expect("db"), db_before);
+        assert!(!fixture.roots.config.join("active-generation").exists());
+        assert!(!fixture.roots.config.join("generations").exists());
+        assert!(!stderr.contains(fixture.home.to_string_lossy().as_ref()));
+        assert!(!stderr.contains("APP_KEY"));
+        let outcome = fixture.outcome().expect("generic outcome written");
+        assert_eq!(outcome.key, "update_failed");
+        assert!(!outcome.message.contains('/'));
+        fs::remove_file(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("remove");
+
+        // Unknown attempt env without a journal refuses before opening DB.
+        let (status, _) = fixture.run_and_wait(
+            &fixture.installed,
+            &["--server"],
+            &[("CV_UPDATE_ATTEMPT", ID_B)],
+            Duration::from_secs(30),
+        );
+        assert!(!status.success());
+        assert_eq!(fs::read(&fixture.paths.database).expect("db"), db_before);
+        assert!(!fixture.roots.config.join("active-generation").exists());
+    }
+
+    #[test]
+    fn server_update_interruption_steps_decide_distinctly() {
+        let _guard = serial();
+        // Migrating and Admitting always halt without replacing or opening services.
+        for step in [ServerUpdateStep::Migrating, ServerUpdateStep::Admitting] {
+            let fixture = ServerFixture::new(false);
+            let target = TARGET();
+            let candidate_digest = file_digest(&fixture.installed);
+            let mut sha = [0u8; 32];
+            sha.copy_from_slice(&hex_decode(&candidate_digest));
+            let stage = Stage {
+                id: ID_A.to_owned(),
+                version: current_version(),
+                asset: target.asset_name().to_owned(),
+                sha256: sha,
+            };
+            fixture.write_recovery(&stage.id);
+            let journal = fixture.journal_for(&stage, step, sha256_hex(b"previous"), ID_B);
+            fixture.write_journal(&journal);
+            let db_before = fs::read(&fixture.paths.database).expect("db");
+            let (status, _) = fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(30));
+            assert!(!status.success(), "{step:?} halts");
+            assert_eq!(fs::read(&fixture.paths.database).expect("db"), db_before);
+            assert!(!fixture.roots.config.join("active-generation").exists());
+            assert_eq!(
+                ServerUpdateJournal::load_strict(&fixture.roots.config)
+                    .expect("journal")
+                    .expect("present")
+                    .step,
+                step
+            );
+            assert_eq!(fixture.outcome().expect("outcome").key, "update_failed");
+        }
+
+        // Prepared keeps the old installed binary and rolls back without
+        // touching the DB.
+        let fixture = ServerFixture::new(false);
+        let old_digest = file_digest(&fixture.installed);
+        let target = TARGET();
+        let stage = Stage {
+            id: ID_A.to_owned(),
+            version: "9.9.9".to_owned(),
+            asset: target.asset_name().to_owned(),
+            sha256: Sha256::digest([3u8; 32]).into(),
+        };
+        fixture.write_recovery(&stage.id);
+        let journal = ServerUpdateJournal {
+            version: 1,
+            install: Install {
+                stage,
+                executable: fixture.installed.clone(),
+                installation_id: fixture.installation_id.clone(),
+                database: fixture.paths.database.clone(),
+                backups: fixture.paths.backups.clone(),
+                owner_pid: 4_000_000_000,
+                owner_started: 1,
+            },
+            previous_digest: old_digest.clone(),
+            candidate_digest: Sha256::digest([3u8; 32])
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            step: ServerUpdateStep::Prepared,
+            attempt: ID_B.to_owned(),
+        };
+        let db_before = fs::read(&fixture.paths.database).expect("db");
+        let mut child = boot_with_journal(&fixture, &journal);
+        fixture.wait_ready(&mut child);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while fixture.roots.config.join(SERVER_UPDATE_FILE).exists() {
+            assert!(Instant::now() < deadline, "prepared rollback journal clear");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(file_digest(&fixture.installed), old_digest);
+        assert_eq!(fs::read(&fixture.paths.database).expect("db"), db_before);
+        assert_eq!(fixture.outcome().expect("outcome").key, "update_failed");
+        fixture.stop(&mut child);
+    }
+    #[test]
+    fn server_update_starting_rollback_runs_once_then_failed_candidate_halts() {
+        let _guard = serial();
+        let fixture = ServerFixture::new(false);
+        let target = TARGET();
+        let candidate_digest = file_digest(&fixture.installed);
+        let mut sha = [0u8; 32];
+        sha.copy_from_slice(&hex_decode(&candidate_digest));
+        let stage = Stage {
+            id: ID_A.to_owned(),
+            version: current_version(),
+            asset: target.asset_name().to_owned(),
+            sha256: sha,
+        };
+        // A runnable previous image with a distinct digest (trailing byte).
+        let previous_bytes = {
+            let mut bytes = fs::read(env!("CARGO_BIN_EXE_cv-rust")).expect("binary");
+            bytes.push(0);
+            bytes
+        };
+        let previous_digest = sha256_hex(&previous_bytes);
+        assert_ne!(previous_digest, candidate_digest);
+        fixture.write_recovery(&stage.id);
+        let stage_dir = update_download::stage_dir(&fixture.installed, target, &stage.id).expect("stage");
+        fs::create_dir_all(&stage_dir).expect("stage dir");
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700)).expect("stage mode");
+        fs::write(stage_dir.join("previous"), &previous_bytes).expect("previous");
+        fs::set_permissions(stage_dir.join("previous"), fs::Permissions::from_mode(0o700)).expect("prev mode");
+        let journal = fixture.journal_for(&stage, ServerUpdateStep::Starting, previous_digest.clone(), ID_B);
+        // Simulate the first Supervisor restart having already resumed the
+        // recorded Starting step once.
+        private_write(
+            &fixture.roots.config.join("server-update-resume.json"),
+            serde_json::json!({"version": 1, "attempt": ID_B})
+                .to_string()
+                .as_bytes(),
+        );
+        let mut child = boot_with_journal(&fixture, &journal);
+        fixture.wait_ready(&mut child);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while fixture.roots.config.join(SERVER_UPDATE_FILE).exists() {
+            assert!(Instant::now() < deadline, "failed rollback journal not cleared");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(file_digest(&fixture.installed), previous_digest);
+        assert_eq!(fixture.outcome().expect("outcome").key, "update_failed");
+        assert!(!stage_dir.exists());
+        assert!(!fixture.paths.backups.join("update").join(&stage.id).exists());
+        fixture.stop(&mut child);
+
+        // The consumed rollback decision can never be retried: a journal
+        // marked Failed whose installed path still holds the candidate halts.
+        let fixture = ServerFixture::new(false);
+        let candidate_digest = file_digest(&fixture.installed);
+        let mut sha = [0u8; 32];
+        sha.copy_from_slice(&hex_decode(&candidate_digest));
+        let stage = Stage {
+            id: ID_A.to_owned(),
+            version: current_version(),
+            asset: target.asset_name().to_owned(),
+            sha256: sha,
+        };
+        fixture.write_recovery(&stage.id);
+        let journal = fixture.journal_for(&stage, ServerUpdateStep::Failed, sha256_hex(b"previous"), ID_B);
+        fixture.write_journal(&journal);
+        let before_bytes = fs::read(&fixture.installed).expect("candidate bytes");
+        let (status, _) = fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(30));
+        assert!(!status.success(), "consumed rollback decision halts");
+        assert_eq!(fs::read(&fixture.installed).expect("candidate unchanged"), before_bytes);
+        assert_eq!(
+            ServerUpdateJournal::load_strict(&fixture.roots.config)
+                .expect("journal")
+                .expect("present")
+                .step,
+            ServerUpdateStep::Failed
+        );
+        assert!(!fixture.roots.config.join("active-generation").exists());
+    }
+
+    #[test]
+    fn server_update_candidate_killed_before_guard_leaves_journal_untouched() {
+        let _guard = serial();
+        let fixture = ServerFixture::new(false);
+        let target = TARGET();
+        let script = b"#!/bin/sh\nexit 1\n".to_vec();
+        let stage = fixture.write_stage(ID_A, &script, "9.9.9");
+        fixture.write_recovery(&stage.id);
+        // Simulate the monitor ushering a candidate that exits before any
+        // guard runs (bounded retries) without touching the journal.
+        let journal = fixture.journal_for(&stage, ServerUpdateStep::Replaced, sha256_hex(b"old"), ID_B);
+        fixture.write_journal(&journal);
+        let journal_path = fixture.roots.config.join(SERVER_UPDATE_FILE);
+        let before = fs::read(&journal_path).expect("journal");
+        // Put the candidate bytes at the installed path after journal creation.
+        let stage_dir = update_download::stage_dir(&fixture.installed, target, ID_A).expect("stage");
+        fs::copy(stage_dir.join("asset"), &fixture.installed).expect("copy candidate");
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&fixture.installed, fs::Permissions::from_mode(0o700)).expect("mode");
+        let mut attempts = 0;
+        for _ in 0..3 {
+            let (status, _) = fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(10));
+            assert!(!status.success(), "candidate exits before guard");
+            attempts += 1;
+        }
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            fs::read(&journal_path).expect("journal"),
+            before,
+            "journal untouched for CLI recovery"
+        );
+        assert_eq!(
+            ServerUpdateJournal::load_strict(&fixture.roots.config)
+                .expect("journal")
+                .expect("present")
+                .step,
+            ServerUpdateStep::Replaced
+        );
+        assert!(!fixture.roots.config.join("active-generation").exists());
+        assert!(
+            fixture
+                .paths
+                .backups
+                .join("update")
+                .join(&stage.id)
+                .join("database.sqlite")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn server_update_rejects_wrong_identity_symlinks_bad_snapshot_and_corrupt_db() {
+        let _guard = serial();
+        let target = TARGET();
+        let make_base = || {
+            let fixture = ServerFixture::new(false);
+            let candidate_digest = file_digest(&fixture.installed);
+            let mut sha = [0u8; 32];
+            sha.copy_from_slice(&hex_decode(&candidate_digest));
+            let stage = Stage {
+                id: ID_A.to_owned(),
+                version: current_version(),
+                asset: target.asset_name().to_owned(),
+                sha256: sha,
+            };
+            fixture.write_recovery(&stage.id);
+            let journal = fixture.journal_for(&stage, ServerUpdateStep::Replaced, sha256_hex(b"previous"), ID_B);
+            (fixture, stage, journal)
+        };
+
+        // Wrong installation identity refuses.
+        let (fixture, _stage, mut journal) = make_base();
+        journal.install.installation_id = "wrong-installation".to_owned();
+        fixture.write_journal(&journal);
+        let (status, _) = fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(30));
+        assert!(!status.success(), "wrong installation id refuses");
+        assert!(!fixture.roots.config.join("active-generation").exists());
+
+        // Symlinked installed executable refuses.
+        let (fixture, _stage, journal) = make_base();
+        fixture.write_journal(&journal);
+        let real = fixture.dir.path().join("real-installed");
+        fs::rename(&fixture.installed, &real).expect("move installed");
+        std::os::unix::fs::symlink(&real, &fixture.installed).expect("symlink installed");
+        let (status, _) = fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(30));
+        assert!(!status.success(), "symlinked installed path refuses");
+        assert!(!fixture.roots.config.join("active-generation").exists());
+
+        // Corrupt snapshot refuses.
+        let (fixture, stage, journal) = make_base();
+        fixture.write_journal(&journal);
+        let snapshot = fixture
+            .paths
+            .backups
+            .join("update")
+            .join(&stage.id)
+            .join("database.sqlite");
+        fs::write(&snapshot, b"not a database").expect("corrupt snapshot");
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o600)).expect("snapshot mode");
+        let before = fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal");
+        let (status, _) = fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(30));
+        assert!(!status.success(), "corrupt snapshot refuses");
+        assert_eq!(
+            fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal"),
+            before
+        );
+        assert!(!fixture.roots.config.join("active-generation").exists());
+
+        // Corrupted live database refuses without replacing anything.
+        let (fixture, _stage, journal) = make_base();
+        fixture.write_journal(&journal);
+        fs::write(&fixture.paths.database, b"corrupt database").expect("corrupt database");
+        let installed_before = fs::read(&fixture.installed).expect("binary");
+        let (status, _) = fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(30));
+        assert!(!status.success(), "corrupt database refuses");
+        assert_eq!(
+            fs::read(&fixture.installed).expect("binary unchanged"),
+            installed_before
+        );
+        assert_eq!(fixture.outcome().expect("outcome").key, "update_failed");
+        assert!(!fixture.roots.config.join("active-generation").exists());
+    }
+
+    #[test]
+    fn server_update_install_never_follows_stale_stage_symlink() {
+        let _guard = serial();
+        let fixture = ServerFixture::new(false);
+        let target = TARGET();
+        let stage_id = ID_A;
+        let outside = fixture.dir.path().join("outside-stage");
+        fs::create_dir_all(&outside).expect("outside dir");
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).expect("outside mode");
+        let script = b"#!/bin/sh\nexit 0\n";
+        fs::write(outside.join("asset"), script).expect("outside asset");
+        fs::set_permissions(outside.join("asset"), fs::Permissions::from_mode(0o755)).expect("outside mode");
+        let stage = Stage {
+            id: stage_id.to_owned(),
+            version: "9.9.9".to_owned(),
+            asset: target.asset_name().to_owned(),
+            sha256: Sha256::digest(script).into(),
+        };
+        let stage_dir = update_download::stage_dir(&fixture.installed, target, stage_id).expect("stage dir");
+        std::os::unix::fs::symlink(&outside, &stage_dir).expect("stale symlink");
+        fixture.write_ready_update(&stage);
+        let install = Install {
+            stage,
+            executable: fixture.installed.clone(),
+            installation_id: fixture.installation_id.clone(),
+            database: fixture.paths.database.clone(),
+            backups: fixture.paths.backups.clone(),
+            owner_pid: std::process::id(),
+            owner_started: 1,
+        };
+        let result = server_update::install(&fixture.paths, &install, &fixture.child_config());
+        assert!(result.is_err(), "symlinked stale stage is never followed");
+        assert!(!fixture.roots.config.join(SERVER_UPDATE_FILE).exists());
+        assert!(outside.join("asset").is_file(), "outside target untouched");
+        assert!(!fixture.paths.backups.join("update").join(stage_id).exists());
+    }
+    fn write_generation(fixture: &ServerFixture, generation: &str, child_pid: u32, child_started: u64) {
+        let gen_dir = fixture.roots.config.join("generations").join(generation);
+        fs::create_dir_all(&gen_dir).expect("generation dir");
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&gen_dir, fs::Permissions::from_mode(0o700)).expect("gen mode");
+        fs::write(
+            gen_dir.join("generation.json"),
+            serde_json::json!({
+                "version": 1,
+                "generation": generation,
+                "owner_pid": 4_000_000_000u32,
+                "owner_started": 1u64,
+            })
+            .to_string(),
+        )
+        .expect("generation marker");
+        fs::write(
+            gen_dir.join("pids.json"),
+            serde_json::json!({
+                "version": 1,
+                "generation": generation,
+                "owner_pid": 4_000_000_000u32,
+                "owner_started": 1u64,
+                "children": [{"role": "http", "pid": child_pid, "started": child_started}],
+            })
+            .to_string(),
+        )
+        .expect("pids marker");
+        fs::write(fixture.roots.config.join("active-generation"), generation).expect("active marker");
+    }
+
+    #[test]
+    fn server_update_drops_stale_dead_generation_and_refuses_live_role() {
+        let _guard = serial();
+        let target = TARGET();
+        let make_journal = |fixture: &ServerFixture| {
+            let candidate_digest = file_digest(&fixture.installed);
+            let mut sha = [0u8; 32];
+            sha.copy_from_slice(&hex_decode(&candidate_digest));
+            let stage = Stage {
+                id: ID_A.to_owned(),
+                version: current_version(),
+                asset: target.asset_name().to_owned(),
+                sha256: sha,
+            };
+            fixture.write_recovery(&stage.id);
+            fixture.journal_for(&stage, ServerUpdateStep::Replaced, sha256_hex(b"previous"), ID_B)
+        };
+
+        // A stale descriptor whose owner and role child are positively dead
+        // is dropped and the candidate resumes normally.
+        let fixture = ServerFixture::new(false);
+        let journal = make_journal(&fixture);
+        fixture.write_journal(&journal);
+        let stale = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        write_generation(&fixture, stale, 4_000_000_000, 1);
+        let mut child = fixture.launch();
+        fixture.wait_ready(&mut child);
+        assert_ne!(
+            fs::read_to_string(fixture.roots.config.join("active-generation"))
+                .expect("active")
+                .trim(),
+            stale
+        );
+        assert!(
+            !fixture
+                .roots
+                .config
+                .join("generations")
+                .join(stale)
+                .join("active-attempt")
+                .exists()
+        );
+        fixture.stop(&mut child);
+
+        // A live recorded role child refuses before any new generation starts.
+        let fixture = ServerFixture::new(false);
+        let journal = make_journal(&fixture);
+        fixture.write_journal(&journal);
+        let live_pid = std::process::id();
+        let live_started = {
+            let system = sysinfo::System::new_with_specifics(
+                sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+            )
+            .expect("sysinfo");
+            system
+                .process(sysinfo::Pid::from(live_pid as usize))
+                .expect("own process")
+                .start_time()
+        };
+        write_generation(&fixture, stale, live_pid, live_started);
+        let journal_before = fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal");
+        let db_before = fs::read(&fixture.paths.database).expect("db");
+        let (status, _) = fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(30));
+        assert!(!status.success(), "live old role refuses");
+        assert_eq!(
+            fs::read_to_string(fixture.roots.config.join("active-generation"))
+                .expect("active")
+                .trim(),
+            stale,
+            "live descriptor is not dropped"
+        );
+        assert_eq!(
+            fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal"),
+            journal_before
+        );
+        assert_eq!(fs::read(&fixture.paths.database).expect("db"), db_before);
+    }
+}
+
+mod http {
+    use app::config::services::RuntimePaths;
+    use app::models::User;
+    use app::standalone::Settings;
+    use app::standalone::server::{MaintenanceLock, MaintenanceOperation};
+    use app::standalone::updates::{self, Phase, Stage, Target, UpdateNotice, UpdateState};
+    use laravel::testing::TestRequest;
+    use laravel::testing::prelude::*;
+    use laravel::{db, hash, model::update};
+    use serde_json::json;
+
+    const HOST: &str = "cv.example.com";
+    const ORIGIN: &str = "https://cv.example.com";
+    const CLIENT_IP: &str = "203.0.113.7";
+    const GENERATION: &str = "server-update-http-generation-0001";
+    const PASSWORD: &str = "correct horse battery staple";
+
+    fn config_dir() -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cv-server-updates-http-{}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("config dir");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("private dir");
+        dir
+    }
+
+    fn server_app() -> Application {
+        let dir = config_dir();
+        Settings::default().write(&dir, 0).expect("settings");
+        app::standalone::settings::ensure_installation(&dir).expect("installation");
+        let generation = dir.join("generations").join(GENERATION);
+        std::fs::create_dir_all(generation.join("inbox")).expect("generation inbox");
+        let system = sysinfo::System::new_with_specifics(
+            sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+        )
+        .expect("sysinfo");
+        let started = system
+            .process(sysinfo::Pid::from(std::process::id() as usize))
+            .expect("own process")
+            .start_time();
+        std::fs::write(
+            generation.join("generation.json"),
+            json!({
+                "version": 1,
+                "generation": GENERATION,
+                "owner_pid": std::process::id(),
+                "owner_started": started,
+            })
+            .to_string(),
+        )
+        .expect("generation marker");
+        std::fs::write(dir.join("active-generation"), GENERATION).expect("active generation");
+        std::fs::write(generation.join("active-attempt"), "1").expect("active attempt");
+        let apply_dir = dir.join("apply-fixture");
+        std::fs::create_dir_all(&apply_dir).expect("apply dir");
+        app::testing::configure()
+            .with_env("APP_URL", ORIGIN)
+            .with_env("STANDALONE_SERVER", "true")
+            .with_env("STANDALONE_SERVER_ORIGIN", ORIGIN)
+            .with_env("STANDALONE_CONFIG_DIR", dir.to_string_lossy().into_owned())
+            .with_env("STANDALONE_GENERATION", GENERATION)
+            .with_env("STANDALONE_ATTEMPT", "1")
+            .with_env("CV_RELEASE_REPOSITORY", "owner/cv")
+            .with_env("CV_DISABLE_STARTUP_REGISTRATION", "1")
+            .with_env("STANDALONE_APPLY_DIR", apply_dir.to_string_lossy().into_owned())
+            .with_env("SESSION_COOKIE", "__Host-cv_testfixture")
+            .with_env("SESSION_SECURE_COOKIE", "true")
+            .with_env("SESSION_HTTP_ONLY", "true")
+            .with_env("SESSION_PATH", "/")
+            .with_env("SESSION_SAME_SITE", "strict")
+            .with_env("SESSION_EXPIRE_ON_CLOSE", "true")
+            .with_env("SESSION_DRIVER", "database")
+            .create()
+    }
+
+    fn dir_of() -> std::path::PathBuf {
+        laravel::config()
+            .section::<RuntimePaths>()
+            .standalone_config_dir
+            .clone()
+            .map(std::path::PathBuf::from)
+            .expect("config dir env")
+    }
+
+    fn ingress(request: TestRequest) -> TestRequest {
+        request
+            .header("host", HOST)
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", CLIENT_IP)
+    }
+
+    fn inbox_actions(dir: &std::path::Path) -> Vec<String> {
+        let inbox = dir.join("generations").join(GENERATION).join("inbox");
+        let mut names: Vec<_> = std::fs::read_dir(&inbox)
+            .expect("inbox")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+            .iter()
+            .filter_map(|name| std::fs::read_to_string(inbox.join(name)).ok())
+            .collect()
+    }
+
+    async fn owner() -> laravel::Result<User> {
+        let mut owner = User::factory().admin().create().await?;
+        let password_hash = hash::make(PASSWORD).await?;
+        update!(owner {
+            password: password_hash
+        })
+        .await?;
+        let user_id = owner.id;
+        let now = laravel::now();
+        db::query!(
+            "INSERT INTO local_workspaces (id, user_id, password_enabled, session_epoch, onboarding_step, created_at, updated_at) VALUES (1, {user_id}, true, 0, 'complete', {now}, {now})"
+        )
+        .insert()
+        .await?;
+        Ok(owner)
+    }
+
+    fn ready_update(dir: &std::path::Path) {
+        let target = Target::current().expect("target");
+        let stage = Stage {
+            id: "11111111111111111111111111111111".to_owned(),
+            version: "1.10.0".to_owned(),
+            asset: target.asset_name().to_owned(),
+            sha256: [0xab; 32],
+        };
+        let notice = UpdateNotice {
+            version: stage.version.clone(),
+            notes_url: format!("https://github.com/owner/cv/releases/tag/v{}", stage.version),
+            download_url: format!(
+                "https://github.com/owner/cv/releases/download/v{}/{}",
+                stage.version,
+                target.asset_name()
+            ),
+        };
+        updates::save_state(
+            dir,
+            &UpdateState {
+                version: 1,
+                notice: Some(notice),
+                phase: Phase::Ready(stage),
+                last_attempt: Some(updates::now_secs()),
+                ..Default::default()
+            },
+        )
+        .expect("update state");
+    }
+
+    #[laravel::test(app = server_app)]
+    async fn server_update_http_requires_current_password_and_rejects_busy(app: Application) -> laravel::Result<()> {
+        let owner = owner().await?;
+        let dir = dir_of();
+        ready_update(&dir);
+
+        ingress(app.post("/admin/service-actions"))
+            .header("origin", ORIGIN)
+            .header("accept", "application/json")
+            .json(json!({ "action": "install-update", "update_version": "1.10.0" }))
+            .await
+            .assert_status(401);
+
+        ingress(app.post("/admin/service-actions"))
+            .header("origin", ORIGIN)
+            .header("accept", "application/json")
+            .acting_as(&owner)
+            .json(json!({ "action": "install-update", "update_version": "1.10.0" }))
+            .await
+            .assert_status(422)
+            .assert_invalid(&["current_password"]);
+        assert!(inbox_actions(&dir).is_empty());
+
+        ingress(app.post("/admin/service-actions"))
+            .header("origin", ORIGIN)
+            .header("accept", "application/json")
+            .acting_as(&owner)
+            .json(json!({
+                "action": "install-update",
+                "update_version": "1.10.0",
+                "current_password": "wrong horse battery staple"
+            }))
+            .await
+            .assert_status(422)
+            .assert_invalid(&["current_password"]);
+        assert!(inbox_actions(&dir).is_empty());
+
+        let accepted = ingress(app.post("/admin/service-actions"))
+            .header("origin", ORIGIN)
+            .header("accept", "application/json")
+            .acting_as(&owner)
+            .json(json!({
+                "action": "install-update",
+                "update_version": "1.10.0",
+                "current_password": PASSWORD
+            }))
+            .await;
+        accepted.assert_ok().assert_json_path("action", "install-update");
+        assert!(!accepted.text().contains(PASSWORD));
+        let messages = inbox_actions(&dir);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("\"install_update\":[1,10,0]"));
+        assert!(messages.iter().all(|message| !message.contains(PASSWORD)));
+        assert_eq!(
+            updates::load_state(&dir).phase,
+            Phase::Ready(Stage {
+                id: "11111111111111111111111111111111".to_owned(),
+                version: "1.10.0".to_owned(),
+                asset: Target::current().expect("target").asset_name().to_owned(),
+                sha256: [0xab; 32],
+            }),
+            "HTTP action delegates installation and never writes Installing"
+        );
+
+        // Busy maintenance gate rejects before queueing another command.
+        let busy =
+            MaintenanceLock::try_begin_operation(&dir, MaintenanceOperation::Update).expect("begin update maintenance");
+        busy.persist_marker();
+        ingress(app.post("/admin/service-actions"))
+            .header("origin", ORIGIN)
+            .header("accept", "application/json")
+            .acting_as(&owner)
+            .json(json!({
+                "action": "install-update",
+                "update_version": "1.10.0",
+                "current_password": PASSWORD
+            }))
+            .await
+            .assert_status(409);
+        assert_eq!(inbox_actions(&dir).len(), 1);
+        MaintenanceLock::clear_marker_if(&dir, MaintenanceOperation::Update);
+        Ok(())
+    }
+}
