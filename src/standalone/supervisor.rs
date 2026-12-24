@@ -1066,15 +1066,23 @@ impl Supervisor {
             None
         };
         let update_snapshot = match &server_update_journal {
-            Some(journal) => {
+            Some(journal)
+                if matches!(
+                    journal.step,
+                    super::server_update::ServerUpdateStep::Prepared
+                        | super::server_update::ServerUpdateStep::Replaced
+                        | super::server_update::ServerUpdateStep::Starting
+                        | super::server_update::ServerUpdateStep::Migrating
+                ) =>
+            {
                 let snapshot = super::server_update::recovery_snapshot_path(&journal.install);
                 if !opts.skip_database_initialize && database::migration_required(&paths).map_err(fail)? {
                     super::server_update::record_migrating(&paths.config).map_err(fail)?;
                 }
                 Some(snapshot)
             }
-            None if opts.server.is_some() => None,
-            None => update_boot_handoff(&paths, &executable).map_err(fail)?,
+            Some(_) if opts.server.is_some() => None,
+            _ => update_boot_handoff(&paths, &executable).map_err(fail)?,
         };
         if server_update_journal.is_none() && super::updates::recover_on_boot(&paths.config, &executable).is_err() {
             append_log(

@@ -17,6 +17,7 @@ const MAX_RETRY_SECONDS: i64 = 7 * DAY_SECONDS;
 pub type ReleaseKey = [u64; 3];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Stage {
     pub id: String,
     pub version: String,
@@ -254,7 +255,27 @@ pub fn compiled_repository() -> Option<String> {
 }
 
 pub(super) fn download_repository() -> Option<String> {
-    repository()
+    let compiled = compiled_repository();
+    #[cfg(any(test, debug_assertions))]
+    {
+        // Debug/test builds may point the fixture supervisor at a local
+        // repository slug; release builds retain the compiled-only gate.
+        let runtime = std::env::var("CV_RELEASE_REPOSITORY").ok();
+        compiled.or_else(|| runtime.as_deref().and_then(validate_slug)).or({
+            #[cfg(test)]
+            {
+                validate_slug("owner/cv")
+            }
+            #[cfg(not(test))]
+            {
+                None
+            }
+        })
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        compiled
+    }
 }
 
 pub fn configured_repository(runtime: Option<&str>) -> Option<String> {

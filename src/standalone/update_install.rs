@@ -36,6 +36,7 @@ const SERVICE_MARKERS: [&str; 6] = [
 
 /// Validated private handoff from a stopped installation to its temporary helper.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Install {
     pub stage: Stage,
     pub executable: PathBuf,

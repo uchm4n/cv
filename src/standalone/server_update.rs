@@ -304,6 +304,11 @@ fn validate_journal(journal: &ServerUpdateJournal) -> Result<(), StandaloneError
     Ok(())
 }
 
+#[cfg(unix)]
+fn private_metadata_ok(mode: u32, uid: u32, nlink: u64, expected_uid: u32) -> bool {
+    mode & 0o077 == 0 && uid == expected_uid && nlink == 1
+}
+
 fn read_bounded_private(path: &Path, max: u64) -> Result<Option<Vec<u8>>, StandaloneError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -312,6 +317,19 @@ fn read_bounded_private(path: &Path, max: u64) -> Result<Option<Vec<u8>>, Standa
     };
     if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > max {
         return Err(StandaloneError::InvalidServerConfig);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        if !private_metadata_ok(
+            metadata.permissions().mode(),
+            metadata.uid(),
+            metadata.nlink(),
+            current_uid(),
+        ) {
+            return Err(StandaloneError::InvalidServerConfig);
+        }
     }
     let mut bytes = Vec::new();
     File::open(path)
@@ -423,7 +441,7 @@ pub(crate) fn recovery_profiles_dir(install: &Install) -> PathBuf {
     install.backups.join("update").join(&install.stage.id).join("profiles")
 }
 
-fn verify_recovery(paths: &Paths, install: &Install) -> Result<PathBuf, StandaloneError> {
+fn verify_recovery_artifacts(paths: &Paths, install: &Install) -> Result<PathBuf, StandaloneError> {
     validate_install_paths(paths, install)?;
     let root = paths.backups.join("update");
     let dir = root.join(&install.stage.id);
@@ -439,6 +457,9 @@ fn verify_recovery(paths: &Paths, install: &Install) -> Result<PathBuf, Standalo
     }
     let metadata = private_regular(&snapshot)?;
     if metadata.len() == 0 {
+        return Err(StandaloneError::BootFailed);
+    }
+    if !same_device(&snapshot, &install.executable)? {
         return Err(StandaloneError::BootFailed);
     }
     database::verify_snapshot(&snapshot).map_err(|_| StandaloneError::BootFailed)?;
@@ -723,6 +744,15 @@ fn verify_previous_copy(install: &Install, previous_digest: &str) -> Result<Path
     Ok(previous)
 }
 
+fn verify_boot_recovery(paths: &Paths, journal: &ServerUpdateJournal) -> Result<PathBuf, StandaloneError> {
+    let snapshot = verify_recovery_artifacts(paths, &journal.install)?;
+    if !same_device(&snapshot, &journal.install.executable)? {
+        return Err(StandaloneError::BootFailed);
+    }
+    verify_previous_copy(&journal.install, &journal.previous_digest)?;
+    Ok(snapshot)
+}
+
 fn restore_previous(paths: &Paths, install: &Install, previous_digest: &str) -> Result<(), StandaloneError> {
     validate_install_paths(paths, install)?;
     let installed = storage::checked(&install.executable).map_err(|_| StandaloneError::BootFailed)?;
@@ -799,6 +829,34 @@ pub(crate) fn recovery_save(
     runtime.block_on(app.scope(async move || update_install::save_recovery(&paths, &id).await))
 }
 
+fn commit_replaced(
+    paths: &Paths,
+    install: &Install,
+    journal: &mut ServerUpdateJournal,
+    previous_digest: &str,
+    save: &mut dyn FnMut(&ServerUpdateJournal) -> Result<(), StandaloneError>,
+) -> Result<(), StandaloneError> {
+    journal.step = ServerUpdateStep::Replaced;
+    match save(journal) {
+        Ok(()) => Ok(()),
+        Err(error) => match restore_previous(paths, install, previous_digest) {
+            Ok(()) => {
+                if sha256_hex(&install.executable).ok().as_deref() != Some(previous_digest) {
+                    return Err(StandaloneError::BootFailed);
+                }
+                let _ = remove_journal(&paths.config);
+                cleanup_attempt(paths, install);
+                Err(error)
+            }
+            Err(_) => {
+                // Restore failed: preserve journal, previous copy and recovery
+                // files for offline CLI recovery; never clean them here.
+                Err(StandaloneError::BootFailed)
+            }
+        },
+    }
+}
+
 /// Install a verified staged Linux server release in place and hand off to
 /// the exact installed executable with `exec` in the same process.
 pub fn install(
@@ -831,7 +889,7 @@ pub fn install(
         return Err(error);
     }
     let prepared = (|| -> Result<(PathBuf, PathBuf, PathBuf), StandaloneError> {
-        let snapshot = verify_recovery(paths, install)?;
+        let snapshot = verify_recovery_artifacts(paths, install)?;
         let dir = stage_dir(install)?;
         if !same_device(&snapshot, &dir)? {
             return Err(StandaloneError::BootFailed);
@@ -904,12 +962,9 @@ pub fn install(
     if let Ok(dir) = stage_dir(install) {
         sync_dir(&dir);
     }
-    journal.step = ServerUpdateStep::Replaced;
-    if let Err(error) = journal.save(&paths.config) {
-        let _ = restore_previous(paths, install, &current_digest);
-        let _ = remove_journal(&paths.config);
-        cleanup_attempt(paths, install);
-        return Err(error);
+    {
+        let mut save = |journal: &ServerUpdateJournal| journal.save(&paths.config);
+        commit_replaced(paths, install, &mut journal, &current_digest, &mut save)?;
     }
     // After Replaced only a successful exec continues. Any returned error
     // attempts a verified local restore before recording failure.
@@ -938,6 +993,11 @@ fn digest_of(path: &Path) -> Result<String, StandaloneError> {
 }
 
 fn verify_boot_basics(config: &Path, journal: &ServerUpdateJournal) -> Result<(Paths, String), StandaloneError> {
+    if settings::installation_state(config).map_err(|_| StandaloneError::BootFailed)?
+        != settings::InstallationState::Ready
+    {
+        return Err(StandaloneError::BootFailed);
+    }
     let paths = validate_install_against_config(config, &journal.install)?;
     let installation_id = settings::installation_id(config).map_err(|_| StandaloneError::BootFailed)?;
     if installation_id != journal.install.installation_id {
@@ -1121,7 +1181,7 @@ fn boot_guard(
             {
                 return Err(StandaloneError::BootFailed);
             }
-            verify_recovery(&paths, &journal.install)?;
+            verify_boot_recovery(&paths, &journal)?;
             match journal.step {
                 ServerUpdateStep::Prepared | ServerUpdateStep::Replaced => {
                     prepare_candidate_step(config, &paths, &mut journal)?;
@@ -1139,7 +1199,7 @@ fn boot_guard(
             }
             match journal.step {
                 ServerUpdateStep::Prepared if installed_is_candidate => {
-                    verify_recovery(&paths, &journal.install)?;
+                    verify_boot_recovery(&paths, &journal)?;
                     verify_candidate_version(&journal)?;
                     // Crash after rename before Replaced was recorded.
                     let migration = database::migration_required(&paths).map_err(|_| StandaloneError::BootFailed)?;
@@ -1158,13 +1218,14 @@ fn boot_guard(
                     if !installed_is_previous {
                         return Err(StandaloneError::BootFailed);
                     }
+                    verify_boot_recovery(&paths, &journal)?;
                     Ok(BootDecision::RollBackAndExecPrevious)
                 }
                 ServerUpdateStep::Replaced => {
                     if !installed_is_candidate {
                         return Err(StandaloneError::BootFailed);
                     }
-                    verify_recovery(&paths, &journal.install)?;
+                    verify_boot_recovery(&paths, &journal)?;
                     verify_candidate_version(&journal)?;
                     let migration = database::migration_required(&paths).map_err(|_| StandaloneError::BootFailed)?;
                     if migration {
@@ -1182,7 +1243,7 @@ fn boot_guard(
                     if !installed_is_candidate {
                         return Err(StandaloneError::BootFailed);
                     }
-                    verify_recovery(&paths, &journal.install)?;
+                    verify_boot_recovery(&paths, &journal)?;
                     verify_candidate_version(&journal)?;
                     if database::migration_required(&paths).map_err(|_| StandaloneError::BootFailed)? {
                         return Err(StandaloneError::BootFailed);
@@ -1249,6 +1310,7 @@ pub fn try_boot(config: &Path, cfg: &super::ServerConfig) -> Option<Result<BootD
 }
 
 pub(crate) fn apply_boot_decision(config: &Path, decision: BootDecision) -> Result<(), StandaloneError> {
+    let _lock = supervisor::acquire_account_lock(config).map_err(|_| StandaloneError::BootFailed)?;
     match decision {
         BootDecision::RunNormal => Ok(()),
         BootDecision::ExecInstalled => {
@@ -1355,6 +1417,14 @@ fn save_installed_state(paths: &Paths, journal: &ServerUpdateJournal) -> Result<
     updates::save_state(&paths.config, &state).map_err(StandaloneError::Io)
 }
 
+fn save_failed_state(paths: &Paths, journal: &ServerUpdateJournal) -> Result<(), StandaloneError> {
+    let mut state = updates::load_state(&paths.config);
+    state.phase = Phase::Failed(updates::Failure::Install);
+    state.cleanup = None;
+    let _ = journal;
+    updates::save_state(&paths.config, &state).map_err(StandaloneError::Io)
+}
+
 /// Finalize a verified server update after the new generation has passed
 /// proof, worker, recovery and admission checks. Cleanup happens first;
 /// the sanitized outcome and journal clear are persisted only after safe
@@ -1386,6 +1456,7 @@ pub(crate) fn complete(paths: &Paths) -> Result<(), StandaloneError> {
                 return Err(StandaloneError::BootFailed);
             }
             update_install::cleanup_server(paths, &journal.install).map_err(StandaloneError::Io)?;
+            save_failed_state(paths, &journal)?;
             restore::store_maintenance_outcome(&paths.config, &update_failed_outcome())?;
             remove_journal(&paths.config)?;
             clear_resume(&paths.config);
@@ -1404,13 +1475,17 @@ pub(crate) fn settle_failed_install(paths: &Paths) -> Result<(), StandaloneError
         return Ok(());
     };
     if journal.step != ServerUpdateStep::Failed {
-        return Ok(());
+        // An unresolved Prepared/Replaced/... journal after install returned
+        // an error may still name the failed candidate at the installed path;
+        // fail closed and preserve every recovery file for CLI recovery.
+        return Err(StandaloneError::BootFailed);
     }
     let installed = storage::checked(&journal.install.executable).map_err(|_| StandaloneError::BootFailed)?;
     if sha256_hex(&installed)? != journal.previous_digest {
         return Err(StandaloneError::BootFailed);
     }
     update_install::cleanup_server(paths, &journal.install).map_err(StandaloneError::Io)?;
+    save_failed_state(paths, &journal)?;
     restore::store_maintenance_outcome(&paths.config, &update_failed_outcome())?;
     remove_journal(&paths.config)?;
     clear_resume(&paths.config);
@@ -1422,6 +1497,11 @@ pub(crate) fn settle_failed_install(paths: &Paths) -> Result<(), StandaloneError
 mod tests {
     use super::super::updates::Stage;
     use super::*;
+    use sha2::{Digest as _, Sha256};
+
+    fn bytes_digest_hex(bytes: &[u8]) -> String {
+        Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    }
 
     #[test]
     fn journal_round_trip_rejects_unknown_fields_and_versions() {
@@ -1459,5 +1539,174 @@ mod tests {
         value["unknown"] = serde_json::Value::Bool(true);
         fs::write(journal_path(&config), serde_json::to_vec(&value).expect("json")).expect("write");
         assert!(ServerUpdateJournal::load_strict(&config).is_err());
+    }
+    #[test]
+    fn private_metadata_rules_reject_owner_mode_and_hardlink_violations() {
+        assert!(private_metadata_ok(0o600, 1000, 1, 1000));
+        assert!(private_metadata_ok(0o700, 1000, 1, 1000));
+        assert!(!private_metadata_ok(0o644, 1000, 1, 1000));
+        assert!(!private_metadata_ok(0o640, 1000, 1, 1000));
+        assert!(!private_metadata_ok(0o604, 1000, 1, 1000));
+        assert!(!private_metadata_ok(0o600, 1001, 1, 1000));
+        assert!(!private_metadata_ok(0o600, 1000, 2, 1000));
+    }
+
+    fn replaced_fixture(
+        journal_written: bool,
+        previous_matches: bool,
+    ) -> (tempfile::TempDir, Paths, Install, ServerUpdateJournal, String) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical tempdir");
+        let config = root.join("config");
+        let data = root.join("data");
+        fs::create_dir_all(&config).expect("config");
+        fs::create_dir_all(&data).expect("data");
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).expect("config mode");
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).expect("data mode");
+        let paths = Paths {
+            config: config.clone(),
+            data: data.clone(),
+            cache: data.clone(),
+            logs: data.clone(),
+            database: data.join("database.sqlite"),
+            browser_profile: data.join("browser-profile"),
+            documents: data.join("documents"),
+            media: data.join("intro_media"),
+            backups: data.join("backups"),
+        };
+        settings::ensure_installation(&config).expect("installation fixture");
+        let installation_id = settings::installation_id(&config).expect("installation id");
+        let target = Target::current().expect("target");
+        let stage_id = "c".repeat(32);
+        let old_bytes = b"previous-verified-bytes";
+        let candidate_bytes = b"candidate-installed-bytes";
+        let install = Install {
+            stage: Stage {
+                id: stage_id.clone(),
+                version: "9.9.9".to_owned(),
+                asset: target.asset_name().to_owned(),
+                sha256: Sha256::digest(b"candidate-installed-bytes").into(),
+            },
+            executable: data.join("cv"),
+            installation_id,
+            database: paths.database.clone(),
+            backups: paths.backups.clone(),
+            owner_pid: 1,
+            owner_started: 1,
+        };
+        fs::write(&install.executable, candidate_bytes).expect("installed candidate");
+        fs::set_permissions(&install.executable, fs::Permissions::from_mode(0o700)).expect("exe mode");
+        let stage_dir = data.join(format!(".cv-update-{stage_id}"));
+        fs::create_dir_all(&stage_dir).expect("stage dir");
+        fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700)).expect("stage mode");
+        let previous_bytes = if previous_matches {
+            old_bytes.as_slice()
+        } else {
+            b"wrong-previous-bytes".as_slice()
+        };
+        fs::write(stage_dir.join("previous"), previous_bytes).expect("previous");
+        fs::set_permissions(stage_dir.join("previous"), fs::Permissions::from_mode(0o700)).expect("prev mode");
+        fs::write(stage_dir.join("asset"), b"asset").expect("asset");
+        fs::set_permissions(stage_dir.join("asset"), fs::Permissions::from_mode(0o755)).expect("asset mode");
+        let recovery = paths.backups.join("update").join(&stage_id);
+        fs::create_dir_all(&recovery).expect("recovery");
+        fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700)).expect("recovery mode");
+        fs::write(recovery.join("database.sqlite"), b"recovery marker").expect("recovery marker");
+        let previous_digest = bytes_digest_hex(b"previous-verified-bytes");
+        let journal = ServerUpdateJournal {
+            version: JOURNAL_VERSION,
+            install,
+            previous_digest: previous_digest.clone(),
+            candidate_digest: bytes_digest_hex(b"candidate-installed-bytes"),
+            step: ServerUpdateStep::Prepared,
+            attempt: "d".repeat(32),
+        };
+        if journal_written {
+            journal.save(&config).expect("journal write");
+        }
+        (dir, paths, journal.install.clone(), journal, previous_digest)
+    }
+
+    #[test]
+    fn replaced_journal_save_failure_restores_old_and_cleans_when_restore_succeeds() {
+        let (_dir, paths, install, mut journal, previous_digest) = replaced_fixture(false, true);
+        let mut save = |_: &ServerUpdateJournal| Err(StandaloneError::Io(io::Error::other("journal save failed")));
+        let result = commit_replaced(&paths, &install, &mut journal, &previous_digest, &mut save);
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read(&install.executable).expect("installed"),
+            b"previous-verified-bytes"
+        );
+        assert!(
+            !journal_path(&paths.config).exists(),
+            "journal cleared after verified restore"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let stage_dir = paths.data.join(format!(".cv-update-{}", install.stage.id));
+            assert!(!stage_dir.exists(), "stage cleaned after verified restore");
+            let recovery = paths.backups.join("update").join(&install.stage.id);
+            assert!(!recovery.exists(), "recovery cleaned after verified restore");
+        }
+    }
+
+    #[test]
+    fn replaced_journal_save_failure_preserves_recovery_when_restore_fails() {
+        let (_dir, paths, install, mut journal, previous_digest) = replaced_fixture(true, false);
+        let before = fs::read(journal_path(&paths.config)).expect("journal before");
+        let mut save = |_: &ServerUpdateJournal| Err(StandaloneError::Io(io::Error::other("journal save failed")));
+        let result = commit_replaced(&paths, &install, &mut journal, &previous_digest, &mut save);
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read(&install.executable).expect("installed"),
+            b"candidate-installed-bytes"
+        );
+        assert_eq!(
+            fs::read(journal_path(&paths.config)).expect("journal preserved"),
+            before,
+            "journal remains for CLI recovery"
+        );
+        assert_eq!(
+            ServerUpdateJournal::load_strict(&paths.config)
+                .expect("journal readable")
+                .expect("journal present")
+                .step,
+            ServerUpdateStep::Prepared
+        );
+        let stage_dir = paths.data.join(format!(".cv-update-{}", install.stage.id));
+        assert!(stage_dir.join("previous").is_file(), "previous preserved");
+        let recovery = paths.backups.join("update").join(&install.stage.id);
+        assert!(recovery.join("database.sqlite").is_file(), "recovery preserved");
+    }
+
+    #[test]
+    fn apply_boot_decision_requires_account_lock_before_mutation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("config");
+        fs::create_dir_all(&config).expect("config");
+        let journal_path = config.join(SERVER_UPDATE_FILE);
+        let bytes = b"{}";
+        settings::write_private_atomic(&journal_path, bytes).expect("journal fixture");
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(config.join("supervisor.lock"))
+            .expect("lock file");
+        lock_file.lock().expect("hold account lock");
+        let result = apply_boot_decision(&config, BootDecision::RollBackAndExecPrevious);
+        assert!(result.is_err(), "held account lock refuses decision application");
+        assert_eq!(fs::read(&journal_path).expect("journal untouched"), bytes);
+    }
+    #[test]
+    fn settle_failed_install_halts_resolved_steps_without_cleanup() {
+        let (_dir, paths, _install, journal, _digest) = replaced_fixture(true, true);
+        assert_eq!(journal.step, ServerUpdateStep::Prepared);
+        assert!(settle_failed_install(&paths).is_err(), "unresolved journal halts");
+        assert!(journal_path(&paths.config).exists(), "journal preserved");
+        let recovery = paths.backups.join("update").join(&journal.install.stage.id);
+        assert!(recovery.join("database.sqlite").is_file(), "recovery preserved");
     }
 }
