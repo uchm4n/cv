@@ -276,6 +276,29 @@ describe('manual browser guidance', () => {
         }
     });
 
+    it('uses server or desktop wording for unavailable application tabs', () => {
+        const server = renderToStaticMarkup(
+            <ApplyRunSection
+                run={applyRun({ status: 'needs_human', message: 'Needs a human answer.' })}
+                connection="connected"
+                serverMode
+                tabState="unavailable"
+            />,
+        );
+        expect(server).toContain('Check the server display');
+
+        const desktop = renderToStaticMarkup(
+            <ApplyRunSection
+                run={applyRun({ status: 'needs_human', message: 'Needs a human answer.' })}
+                connection="connected"
+                serverMode={false}
+                tabState="unavailable"
+            />,
+        );
+        expect(desktop).toContain('Check the browser window');
+        expect(desktop).not.toContain('server display');
+    });
+
     it('surfaces verified live tab state truthfully and withholds resume when unverified', () => {
         const live = renderToStaticMarkup(
             <ApplyRunSection

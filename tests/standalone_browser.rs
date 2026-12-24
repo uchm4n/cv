@@ -173,6 +173,9 @@ with open(PID_FILE, "a") as f:
     f.write(str(os.getpid()) + "\n")
 
 def result_for(method):
+    if method == "Target.getTargets" and os.path.exists(COUNT_FILE + ".hang-pages"):
+        time.sleep(30)
+        return {"targetInfos": []}
     if method == "Browser.getVersion":
         return {"protocolVersion": "1.3", "product": "FakeChrome/1.0", "revision": "1", "userAgent": "FakeChrome/1.0", "jsVersion": "13"}
     if method == "Target.getTargets":
@@ -183,9 +186,6 @@ def result_for(method):
         return {"browserContextId": "FAKE_CONTEXT"}
     if method == "Target.createTarget":
         return {"targetId": "FAKE_TARGET"}
-    if method == "Target.getTargets" and os.path.exists(COUNT_FILE + ".hang-pages"):
-        time.sleep(30)
-        return {"targetInfos": []}
     return {}
 
 class Conn:
@@ -474,6 +474,10 @@ async fn cached_host_pages_checks_are_bounded() {
         .expect("bounded cached verification replaces a hanging host");
     let open_elapsed = started.elapsed();
     assert!(
+        open_elapsed >= Duration::from_millis(600),
+        "cached pages() verification must actually hit the hanging CDP call, took {open_elapsed:?}"
+    );
+    assert!(
         open_elapsed < Duration::from_secs(5),
         "cached pages() verification must be bounded, took {open_elapsed:?}"
     );
@@ -485,6 +489,10 @@ async fn cached_host_pages_checks_are_bounded() {
         .expect("bounded existing verification")
         .expect("owned browser present");
     let existing_elapsed = started.elapsed();
+    assert!(
+        existing_elapsed >= Duration::from_millis(600),
+        "open_existing cached pages() verification must hit the hanging CDP call, took {existing_elapsed:?}"
+    );
     assert!(
         existing_elapsed < Duration::from_secs(5),
         "open_existing cached pages() verification must be bounded, took {existing_elapsed:?}"
@@ -1696,6 +1704,14 @@ mod server_browser_health {
             std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o755))
                 .expect("loose credentials root");
         }
+        {
+            let db = rusqlite::Connection::open(&fixture.paths.database).expect("db");
+            db.execute(
+                "INSERT INTO cvs (cv_type, profile_name, full_name, role, location, linkedin_url, github_url, summary, work_history, skills, projects, education, certificates, status, created_at, updated_at) VALUES ('full_stack_developer', 'Server credentials check', 'Integration User', 'Integration Role', 'Remote', '', '', 'Public CV remains available', '[]', '[]', '[]', '[]', '[]', 1, '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+                [],
+            )
+            .expect("seed active CV");
+        }
 
         let mut running = fixture.launch(None);
         wait_server_ready(&fixture);
@@ -1715,9 +1731,13 @@ mod server_browser_health {
         );
         let public = http_get("/");
         assert!(
-            public.starts_with("HTTP/1.1 503") || public.starts_with("HTTP/1.1 200"),
-            "public route served from application: {}",
+            public.starts_with("HTTP/1.1 200"),
+            "public CV must serve with active content: {}",
             public.lines().next().unwrap_or("")
+        );
+        assert!(
+            public.contains("Integration Role"),
+            "public page carries the active CV content"
         );
         assert_eq!(
             std::fs::read(&settings_path).expect("settings bytes"),

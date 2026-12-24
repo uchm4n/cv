@@ -141,8 +141,10 @@ export default function ApplyRunSection({
                     )}
                     {tabState === 'unavailable' && (
                         <p className="mt-1">
-                            Chrome is not running or could not be verified. Check the server display, then reload this
-                            page.
+                            Chrome is not running or could not be verified.{' '}
+                            {serverMode
+                                ? 'Check the server display, then reload this page.'
+                                : 'Check the browser window, then reload this page.'}
                         </p>
                     )}
                     {tabUnverified && tabState !== 'ambiguous' && tabState !== 'unavailable' && (
