@@ -33,6 +33,15 @@ const READINESS_TIMEOUT: Duration = Duration::from_secs(30);
 const BROWSER_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const BROWSER_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 
+#[cfg(target_os = "linux")]
+fn sweep_transfers_at(config: &Path) -> Result<usize, super::transfer::TransferError> {
+    let generation = control::active_generation(config).map_err(|_| super::transfer::TransferError::NotFound)?;
+    let store = super::transfer::TransferStore::new(config, &generation)?;
+    store
+        .sweep_expired(std::time::SystemTime::now())
+        .map(|removed| removed.len())
+}
+
 #[derive(Clone)]
 struct BrowserProbeRequest {
     settings: Settings,
@@ -1433,18 +1442,14 @@ impl Supervisor {
         if self.opts.server.is_none() {
             return;
         }
-        let Ok(generation) = control::active_generation(&self.paths.config) else {
-            return;
-        };
-        let Ok(store) = super::transfer::TransferStore::new(&self.paths.config, &generation) else {
-            return;
-        };
-        if let Err(error) = store.sweep_expired(std::time::SystemTime::now()) {
-            append_log(
-                &self.paths.logs,
-                &self.secrets,
-                &format!("transfer sweep skipped: {}", error.code()),
-            );
+        if let Err(error) = sweep_transfers_at(&self.paths.config) {
+            if !matches!(error, super::transfer::TransferError::NotFound) {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    &format!("transfer sweep skipped: {}", error.code()),
+                );
+            }
         }
     }
 
@@ -5752,6 +5757,34 @@ mod tests {
 
     fn unit_guard() -> std::sync::MutexGuard<'static, ()> {
         UNIT_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn server_sweeps_expired_transfer_slots_and_preserves_unknown_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("config");
+        let generation = "gen-sweep-0001";
+        std::fs::create_dir_all(config.join("generations").join(generation)).expect("generation dir");
+        std::fs::create_dir_all(&config).expect("config dir");
+        std::fs::write(config.join("active-generation"), format!("{generation}\n")).expect("active marker");
+        let store = crate::standalone::transfer::TransferStore::new(&config, generation).expect("store");
+        let view = store
+            .begin_import(7, &"a".repeat(32), 1, 1, 1024)
+            .expect("begin import");
+        let slot = config.join("transfers").join(&view.id);
+        let metadata_path = slot.join("transfer.json");
+        let mut metadata: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&metadata_path).expect("metadata")).expect("json");
+        metadata["updated_at"] = serde_json::json!(0);
+        std::fs::write(&metadata_path, serde_json::to_vec(&metadata).expect("encode")).expect("expire metadata");
+        let unknown = config.join("transfers").join("unknown.txt");
+        std::fs::write(&unknown, b"keep").expect("unknown file");
+
+        assert_eq!(sweep_transfers_at(&config).expect("sweep"), 1);
+        assert!(!slot.exists(), "expired slot swept by supervisor helper");
+        assert_eq!(std::fs::read(&unknown).expect("unknown preserved"), b"keep");
+        assert_eq!(sweep_transfers_at(&config).expect("second sweep"), 0);
     }
 
     fn update_install_fixture(root: &Path, original: &[u8]) -> laravel::Result<(PathBuf, Vec<u8>)> {

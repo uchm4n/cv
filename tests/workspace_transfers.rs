@@ -10,7 +10,8 @@ use app::models::User;
 use app::standalone::backup::MAX_TOTAL_BYTES;
 use app::standalone::settings::Settings;
 use app::standalone::transfer::{
-    MAX_CHUNK_BYTES, MAX_TRANSFER_BYTES, TRANSFER_TTL, TransferKind, TransferState, TransferStore, TransferView,
+    MAX_CHUNK_BYTES, MAX_RETAINED_TERMINAL_SLOTS, MAX_TRANSFER_BYTES, TRANSFER_TTL, TransferError, TransferKind,
+    TransferState, TransferStore, TransferView,
 };
 use laravel::db;
 use laravel::hash;
@@ -614,6 +615,247 @@ fn cleanup_refuses_missing_or_foreign_binding() {
     assert!(slot.join("upload.zip").is_file());
     assert!(fixture.store.remove_ready(&view.id).is_err());
     assert!(slot.join("upload.zip").is_file());
+}
+
+#[cfg(unix)]
+#[laravel::test(app = server_app)]
+async fn transfer_http_maps_storage_failure_to_503(app: Application) -> laravel::Result<()> {
+    let _owner = owner().await?;
+    let session = login(&app).await;
+    let config = dir_of();
+    let outside = config.join("outside-transfers");
+    fs::create_dir_all(&outside)?;
+    std::os::unix::fs::symlink(&outside, config.join("transfers"))?;
+
+    let response = authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "import", "size": 1024 }))
+        .await;
+    response.assert_status(503);
+    assert_private(&response);
+    assert!(!response.text().contains(&config.to_string_lossy().into_owned()));
+    assert!(fs::read_dir(&outside)?.next().is_none());
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn transfer_http_cancel_after_partial_upload_keeps_then_removes_slot(app: Application) -> laravel::Result<()> {
+    let _owner = owner().await?;
+    let session = login(&app).await;
+    let config = dir_of();
+    let created = authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "import", "size": 12 * 1024 * 1024 }))
+        .await;
+    created.assert_status(202);
+    let id = json_body(&created)["id"].as_str().unwrap().to_owned();
+    let chunk_path = format!("/admin/workspace-transfers/{id}/chunks");
+    authed(&app, "POST", &chunk_path, &session)
+        .form([("offset", "0")])
+        .attach("chunk", Attachment::from_data(chunk(8 * 1024 * 1024, 21), "chunk.bin"))
+        .await
+        .assert_status(200);
+
+    let cancelled = authed(&app, "DELETE", &format!("/admin/workspace-transfers/{id}"), &session).await;
+    cancelled.assert_no_content();
+    assert_private(&cancelled);
+    let kept = authed(&app, "GET", &format!("/admin/workspace-transfers/{id}"), &session).await;
+    kept.assert_ok();
+    let kept_body = json_body(&kept);
+    assert_eq!(kept_body["state"], "cancelled");
+    assert_eq!(kept_body["offset"], 8 * 1024 * 1024);
+    let slot = config.join("transfers").join(&id);
+    assert_eq!(
+        fs::metadata(slot.join("upload.part")).expect("kept upload part").len(),
+        8 * 1024 * 1024
+    );
+
+    let removed = authed(&app, "DELETE", &format!("/admin/workspace-transfers/{id}"), &session).await;
+    removed.assert_no_content();
+    authed(&app, "GET", &format!("/admin/workspace-transfers/{id}"), &session)
+        .await
+        .assert_status(404);
+    authed(&app, "GET", "/admin/workspace-transfers/current", &session)
+        .await
+        .assert_status(404);
+    authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "import", "size": 1024 }))
+        .await
+        .assert_status(202);
+    Ok(())
+}
+
+#[test]
+fn transfer_crash_after_final_rename_fails_without_resurrection() {
+    for (label, size, pre_chunks) in [
+        ("zero offset", 1024u64, Vec::<usize>::new()),
+        ("nonzero offset", 12 * 1024 * 1024, vec![8 * 1024 * 1024]),
+    ] {
+        let fixture = store_fixture();
+        let view = begin_import(&fixture.store, size);
+        let slot = fixture.config.join("transfers").join(&view.id);
+        let mut uploaded = Vec::new();
+        let mut offset = 0u64;
+        for (index, len) in pre_chunks.into_iter().enumerate() {
+            let data = chunk(len, 30 + index as u8);
+            offset += data.len() as u64;
+            uploaded.extend_from_slice(&data);
+            fixture
+                .store
+                .append(&view.id, offset - data.len() as u64, data)
+                .expect("pre chunk");
+        }
+        let final_bytes = chunk((size - offset) as usize, 39);
+        uploaded.extend_from_slice(&final_bytes);
+        fs::write(slot.join("upload.part"), &uploaded).expect("write completed upload.part");
+        // Simulate a crash after upload.part -> upload.zip rename but before
+        // the metadata commit to Inspecting.
+        fs::rename(slot.join("upload.part"), slot.join("upload.zip")).expect("rename crash state");
+        assert!(!slot.join("upload.part").exists());
+        assert_eq!(fs::read(slot.join("upload.zip")).unwrap(), uploaded, "{label}");
+
+        let recover = fixture.store.recover_tail(&view.id);
+        assert!(recover.is_err(), "{label}: recovery rejects crash state");
+        let failed = fixture.store.view(&view.id).expect("failed view");
+        assert_eq!(failed.state, TransferState::Failed, "{label}");
+        assert!(failed.error.is_some(), "{label}");
+        assert!(!slot.join("upload.part").exists(), "{label}: no resurrection");
+        assert_eq!(fs::read(slot.join("upload.zip")).unwrap(), uploaded, "{label}");
+        assert!(
+            fixture.store.append(&view.id, failed.offset, [1u8; 1]).is_err(),
+            "{label}: append rejects failed slot"
+        );
+        assert!(!slot.join("upload.part").exists(), "{label}: append no resurrection");
+        assert_eq!(fs::read(slot.join("upload.zip")).unwrap(), uploaded, "{label}");
+
+        fixture.store.remove_ready(&view.id).expect("cleanup failed slot");
+        assert!(!slot.exists(), "{label}: cleanup removes slot");
+        begin_import(&fixture.store, 1);
+    }
+
+    // Append alone also detects the crash state and marks Failed; the next
+    // begin sweeps that failed slot rather than wedging.
+    let fixture = store_fixture();
+    let view = begin_import(&fixture.store, 1024);
+    let slot = fixture.config.join("transfers").join(&view.id);
+    let uploaded = chunk(1024, 44);
+    fs::write(slot.join("upload.part"), &uploaded).unwrap();
+    fs::rename(slot.join("upload.part"), slot.join("upload.zip")).unwrap();
+    assert!(fixture.store.append(&view.id, 0, [2u8; 1]).is_err());
+    let failed = fixture.store.view(&view.id).expect("failed");
+    assert_eq!(failed.state, TransferState::Failed);
+    assert!(!slot.join("upload.part").exists());
+    assert_eq!(fs::read(slot.join("upload.zip")).unwrap(), uploaded);
+    let next = begin_import(&fixture.store, 1);
+    assert_ne!(next.id, view.id);
+    assert!(!slot.exists(), "failed crash slot swept by next begin");
+
+    // Direct cancellation of the corrupt upload state marks Failed (never
+    // resurrects or needs two DELETE passes to become removable).
+    let fixture = store_fixture();
+    let view = begin_import(&fixture.store, 1024);
+    let slot = fixture.config.join("transfers").join(&view.id);
+    fs::write(slot.join("upload.part"), chunk(1024, 45)).unwrap();
+    fs::rename(slot.join("upload.part"), slot.join("upload.zip")).unwrap();
+    let cancelled = fixture.store.request_cancel(&view.id).expect("cancel corrupt upload");
+    assert_eq!(cancelled.state, TransferState::Failed);
+    assert!(!slot.join("upload.part").exists());
+    fixture.store.remove_ready(&view.id).expect("one cleanup pass");
+    assert!(!slot.exists());
+}
+
+#[test]
+fn transfer_begin_prefers_active_conflict_and_sweeps_before_space_check() {
+    let fixture = store_fixture();
+    let active = begin_import(&fixture.store, 1024);
+    let err = fixture
+        .store
+        .begin_import(7, AUDIENCE_A, 3, 5, MAX_TRANSFER_BYTES)
+        .expect_err("active slot wins over size/space checks");
+    assert!(matches!(err, TransferError::Active), "got {err:?}");
+    assert!(fixture.config.join("transfers").join(&active.id).exists());
+
+    // Expired stale slot is reclaimed before the space check for a large
+    // valid request (whether or not the volume can satisfy it).
+    let fixture = store_fixture();
+    let stale = begin_import(&fixture.store, 1024);
+    let stale_slot = fixture.config.join("transfers").join(&stale.id);
+    let metadata_path = stale_slot.join("transfer.json");
+    let mut metadata: Value = serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
+    metadata["updated_at"] = json!(0);
+    fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    match fixture.store.begin_import(7, AUDIENCE_A, 3, 5, MAX_TRANSFER_BYTES) {
+        Ok(view) => assert_ne!(view.id, stale.id),
+        Err(TransferError::InsufficientSpace) => {}
+        Err(other) => panic!("unexpected large begin error: {other:?}"),
+    }
+    assert!(!stale_slot.exists(), "stale expired slot reclaimed first");
+}
+
+#[test]
+fn transfer_sweep_bounds_orphans_and_terminal_slots() {
+    let fixture = store_fixture();
+    let root = fixture.config.join("transfers");
+    let later = SystemTime::now() + TRANSFER_TTL + Duration::from_secs(5);
+
+    // Orphans with missing or corrupt metadata are reclaimed after TTL when
+    // they contain only known regular files; unknown files are preserved.
+    let missing = root.join("1".repeat(32));
+    fs::create_dir_all(&missing).unwrap();
+    fs::write(missing.join("upload.part"), b"orphan").unwrap();
+    let corrupt = root.join("2".repeat(32));
+    fs::create_dir_all(&corrupt).unwrap();
+    fs::write(corrupt.join("transfer.json"), b"not json").unwrap();
+    let unknown_orphan = root.join("3".repeat(32));
+    fs::create_dir_all(&unknown_orphan).unwrap();
+    fs::write(unknown_orphan.join("keep.txt"), b"keep").unwrap();
+    let unknown_root = root.join("ignored.bin");
+    fs::write(&unknown_root, b"keep").unwrap();
+
+    fixture.store.sweep_expired(later).expect("sweep orphans");
+    assert!(!missing.exists());
+    assert!(!corrupt.exists());
+    assert!(unknown_orphan.join("keep.txt").exists(), "unknown slot file preserved");
+    assert_eq!(fs::read(&unknown_root).unwrap(), b"keep");
+
+    // Terminal slots for the active generation are capped; a terminal slot
+    // bound to another generation is left alone.
+    let fixture = store_fixture();
+    let old = begin_import(&fixture.store, 1024);
+    let old_cancelled = fixture.store.request_cancel(&old.id).unwrap();
+    assert_eq!(old_cancelled.state, TransferState::Cancelled);
+    let old_slot = fixture.config.join("transfers").join(&old.id);
+    assert!(old_slot.exists());
+    let next_generation = "gen-transfer-0002";
+    fs::create_dir_all(fixture.config.join("generations").join(next_generation)).unwrap();
+    let store = TransferStore::new(&fixture.config, next_generation).expect("next generation store");
+    let mut ids = Vec::new();
+    for _ in 0..(MAX_RETAINED_TERMINAL_SLOTS + 5) {
+        let view = store
+            .begin_import(7, AUDIENCE_A, 3, 5, 1024)
+            .expect("begin after cancel");
+        store.request_cancel(&view.id).expect("cancel");
+        ids.push(view.id);
+    }
+    let mut retained_current = 0usize;
+    for entry in fs::read_dir(fixture.config.join("transfers")).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.len() != 32 {
+            continue;
+        }
+        let metadata: Value =
+            serde_json::from_str(&fs::read_to_string(entry.path().join("transfer.json")).unwrap()).unwrap();
+        if metadata["generation"] == next_generation {
+            retained_current += 1;
+        }
+    }
+    assert!(
+        retained_current <= MAX_RETAINED_TERMINAL_SLOTS,
+        "terminal slots capped, got {retained_current}"
+    );
+    assert!(old_slot.exists(), "other generation binding retained");
+    assert!(!fixture.config.join("transfers").join(ids.first().unwrap()).exists());
+    assert!(fixture.config.join("transfers").join(ids.last().unwrap()).exists());
+    assert_eq!(ids.len(), MAX_RETAINED_TERMINAL_SLOTS + 5);
 }
 
 #[laravel::test(app = server_app)]

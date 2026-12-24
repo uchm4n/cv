@@ -67,8 +67,8 @@ fn invalid_field(field: &str, message: &str) -> laravel::Error {
     errors.into()
 }
 
-fn transfer_error(error: TransferError) -> laravel::Error {
-    let status = match &error {
+fn transfer_status(error: &TransferError) -> StatusCode {
+    match error {
         TransferError::NotFound
         | TransferError::InvalidId
         | TransferError::InvalidGeneration
@@ -79,7 +79,11 @@ fn transfer_error(error: TransferError) -> laravel::Error {
         TransferError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         TransferError::InsufficientSpace => StatusCode::INSUFFICIENT_STORAGE,
         TransferError::Corrupt | TransferError::Unsafe | TransferError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
-    };
+    }
+}
+
+fn transfer_error(error: TransferError) -> laravel::Error {
+    let status = transfer_status(&error);
     laravel::Error::new(status, std::io::Error::other(error.code()))
 }
 
@@ -221,4 +225,34 @@ pub async fn destroy(
     Ok(NoContent
         .into_response()
         .with_header("cache-control", "private, no-store"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_errors_map_to_typed_http_statuses() {
+        let cases = [
+            (TransferError::TooLarge, StatusCode::PAYLOAD_TOO_LARGE),
+            (TransferError::InvalidInput, StatusCode::UNPROCESSABLE_ENTITY),
+            (TransferError::PasswordRequired, StatusCode::UNPROCESSABLE_ENTITY),
+            (TransferError::Active, StatusCode::CONFLICT),
+            (TransferError::Conflict, StatusCode::CONFLICT),
+            (TransferError::RevisionConflict, StatusCode::CONFLICT),
+            (TransferError::InsufficientSpace, StatusCode::INSUFFICIENT_STORAGE),
+            (
+                TransferError::Storage(std::io::Error::other("x")),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (TransferError::Corrupt, StatusCode::SERVICE_UNAVAILABLE),
+            (TransferError::Unsafe, StatusCode::SERVICE_UNAVAILABLE),
+            (TransferError::NotFound, StatusCode::NOT_FOUND),
+            (TransferError::InvalidId, StatusCode::NOT_FOUND),
+            (TransferError::Expired, StatusCode::NOT_FOUND),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(transfer_status(&error), expected, "{error:?}");
+        }
+    }
 }

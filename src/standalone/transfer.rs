@@ -14,6 +14,9 @@ use super::restore;
 pub const MAX_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_TRANSFER_BYTES: u64 = MAX_TOTAL_BYTES + 16 * 1024 * 1024;
 pub const TRANSFER_TTL: Duration = Duration::from_secs(30 * 60);
+/// Bound on retained safe terminal slots (cancelled/failed/committed) for
+/// the active generation; Ready slots remain until TTL expiry.
+pub const MAX_RETAINED_TERMINAL_SLOTS: usize = 8;
 
 const TRANSFERS_DIR: &str = "transfers";
 const STORE_LOCK_FILE: &str = ".lock";
@@ -447,15 +450,17 @@ impl TransferStore {
             return Err(TransferError::TooLarge);
         }
         self.ensure_generation()?;
+        let lock = self.lock_create()?;
+        let now = unix_now();
+        // Reclaim expired/failed slots and prefer the active conflict over
+        // any disk-space result for a valid begin request.
+        self.sweep_locked(now, true)?;
+        self.ensure_no_active_locked()?;
         match restore::ensure_staging_space(&self.config, size) {
             Ok(()) => {}
             Err(StandaloneError::ArchiveTooLarge) => return Err(TransferError::InsufficientSpace),
             Err(_) => return Err(TransferError::Storage(io::Error::other("free space check failed"))),
         }
-        let lock = self.lock_create()?;
-        let now = unix_now();
-        self.sweep_locked(now, true)?;
-        self.ensure_no_active_locked()?;
         let record = Record {
             version: META_VERSION,
             id: String::new(),
@@ -528,6 +533,7 @@ impl TransferStore {
         if record.generation != self.generation {
             return Err(TransferError::Conflict);
         }
+        self.repair_upload_state_locked(id, &mut record)?;
         if expected_offset != record.offset {
             return Err(TransferError::Conflict);
         }
@@ -550,21 +556,6 @@ impl TransferStore {
         let slot = self.slot_dir_for_read(id)?;
         let part = slot.join(UPLOAD_PART);
         let prior_offset = record.offset;
-        match fs::symlink_metadata(&part) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if prior_offset != 0 {
-                    self.mark_failed_locked(&mut record, "storage");
-                    return Err(TransferError::Corrupt);
-                }
-                create_private_empty_file(&part)?;
-                let _ = sync_dir(&slot);
-            }
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-                return Err(TransferError::Unsafe);
-            }
-            Ok(_) => {}
-            Err(error) => return Err(TransferError::Storage(error)),
-        }
         let mut file = open_private_write_nofollow(&part)?;
         let current_len = file.metadata().map_err(TransferError::Storage)?.len();
         if current_len < prior_offset {
@@ -621,13 +612,23 @@ impl TransferStore {
                 self.rollback_path_tail(&part, &mut record, prior_offset);
                 return Err(TransferError::Storage(error));
             }
-            let _ = sync_dir(&slot);
+            if let Err(error) = sync_dir(&slot) {
+                if fs::rename(&zip, &part).is_ok() {
+                    self.rollback_path_tail(&part, &mut record, prior_offset);
+                } else {
+                    record.offset = prior_offset;
+                    self.mark_failed_locked(&mut record, "storage");
+                }
+                return Err(TransferError::Storage(error));
+            }
             record.offset = new_offset;
             record.state = TransferState::Inspecting;
             record.error = None;
             record.updated_at = unix_now();
             if let Err(error) = self.save_record(&record) {
-                if fs::rename(&zip, &part).is_ok() {
+                if self.disk_record_matches(&record) {
+                    self.mark_failed_locked(&mut record, "storage");
+                } else if fs::rename(&zip, &part).is_ok() {
                     self.rollback_path_tail(&part, &mut record, prior_offset);
                 } else {
                     record.offset = prior_offset;
@@ -639,7 +640,11 @@ impl TransferStore {
             record.offset = new_offset;
             record.updated_at = unix_now();
             if let Err(error) = self.save_record(&record) {
-                rollback_tail(self, &mut file, &mut record, prior_offset);
+                if self.disk_record_matches(&record) {
+                    self.mark_failed_locked(&mut record, "storage");
+                } else {
+                    rollback_tail(self, &mut file, &mut record, prior_offset);
+                }
                 return Err(error);
             }
         }
@@ -653,9 +658,13 @@ impl TransferStore {
         let Some(_lock) = self.lock_existing()? else {
             return Err(TransferError::NotFound);
         };
-        let record = self.load_record(id)?;
+        let mut record = self.load_record(id)?;
         if is_expired(&record, unix_now()) {
             return Err(TransferError::Expired);
+        }
+        match self.repair_upload_state_locked(id, &mut record) {
+            Ok(()) | Err(TransferError::Corrupt) => {}
+            Err(error) => return Err(error),
         }
         Ok(record.view())
     }
@@ -674,11 +683,15 @@ impl TransferStore {
         let Some(_lock) = self.lock_existing()? else {
             return Err(TransferError::NotFound);
         };
-        let record = self.load_record(id)?;
+        let mut record = self.load_record(id)?;
         if is_expired(&record, unix_now()) {
             return Err(TransferError::Expired);
         }
         check_binding(&record, owner_id, audience, epoch, revision)?;
+        match self.repair_upload_state_locked(id, &mut record) {
+            Ok(()) | Err(TransferError::Corrupt) => {}
+            Err(error) => return Err(error),
+        }
         Ok(record.view())
     }
 
@@ -703,9 +716,13 @@ impl TransferStore {
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
                 continue;
             }
-            let Ok(record) = self.load_record(&name) else {
+            let Ok(mut record) = self.load_record(&name) else {
                 continue;
             };
+            match self.repair_upload_state_locked(&name, &mut record) {
+                Ok(()) | Err(TransferError::Corrupt) => {}
+                Err(_) => continue,
+            }
             if !record.state.is_active() || is_expired(&record, now) {
                 continue;
             }
@@ -753,6 +770,13 @@ impl TransferStore {
         if let Some((owner_id, audience, epoch, revision)) = binding {
             check_binding(&record, owner_id, audience, epoch, revision)?;
         }
+        if record.state == TransferState::Uploading {
+            match self.repair_upload_state_locked(id, &mut record) {
+                Ok(()) => {}
+                Err(TransferError::Corrupt) => return Ok(record.view()),
+                Err(error) => return Err(error),
+            }
+        }
         match record.state {
             TransferState::Uploading => {
                 record.state = TransferState::Cancelled;
@@ -799,12 +823,18 @@ impl TransferStore {
         let Some(_lock) = self.lock_existing()? else {
             return Err(TransferError::NotFound);
         };
-        let record = self.load_record(id)?;
+        let mut record = self.load_record(id)?;
         if check_expiry && is_expired(&record, unix_now()) {
             return Err(TransferError::Expired);
         }
         if let Some((owner_id, audience, epoch, revision)) = binding {
             check_binding(&record, owner_id, audience, epoch, revision)?;
+        }
+        if record.state == TransferState::Uploading {
+            match self.repair_upload_state_locked(id, &mut record) {
+                Ok(()) | Err(TransferError::Corrupt) => {}
+                Err(error) => return Err(error),
+            }
         }
         if !record.state.is_terminal() {
             return Err(TransferError::Conflict);
@@ -813,7 +843,7 @@ impl TransferStore {
         if !remove_slot_files(&slot)? {
             return Err(TransferError::Unsafe);
         }
-        let _ = sync_dir(&self.root());
+        sync_dir(&self.root()).map_err(TransferError::Storage)?;
         Ok(())
     }
 
@@ -831,22 +861,9 @@ impl TransferStore {
         if record.state != TransferState::Uploading {
             return Err(TransferError::Conflict);
         }
+        self.repair_upload_state_locked(id, &mut record)?;
         let slot = self.slot_dir_for_read(id)?;
         let part = slot.join(UPLOAD_PART);
-        match fs::symlink_metadata(&part) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if record.offset == 0 {
-                    return Ok(record.view());
-                }
-                self.mark_failed_locked(&mut record, "recovery_failed");
-                return Err(TransferError::Corrupt);
-            }
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-                return Err(TransferError::Unsafe);
-            }
-            Ok(_) => {}
-            Err(error) => return Err(TransferError::Storage(error)),
-        }
         let file = open_private_write_nofollow(&part)?;
         let current_len = file.metadata().map_err(TransferError::Storage)?.len();
         if current_len < record.offset {
@@ -916,7 +933,7 @@ impl TransferStore {
             Err(error) => return Err(TransferError::Storage(error)),
         }
         create_private_dir(&root)?;
-        let _ = sync_dir(&self.config);
+        sync_dir(&self.config).map_err(TransferError::Storage)?;
         Ok(())
     }
 
@@ -1032,8 +1049,8 @@ impl TransferStore {
                 return Err(TransferError::Corrupt);
             }
             write_metadata_atomic(&dir.join(META_FILE), &dir, &bytes)?;
-            let _ = sync_dir(&dir);
-            let _ = sync_dir(&root);
+            sync_dir(&dir).map_err(TransferError::Storage)?;
+            sync_dir(&root).map_err(TransferError::Storage)?;
             Ok(())
         })();
         if setup.is_err() {
@@ -1073,6 +1090,7 @@ impl TransferStore {
     fn sweep_locked(&self, now: u64, remove_failed: bool) -> Result<Vec<String>, TransferError> {
         let root = self.root();
         let mut removed = Vec::new();
+        let mut retained: Vec<Record> = Vec::new();
         for entry in fs::read_dir(&root).map_err(TransferError::Storage)? {
             let entry = entry.map_err(TransferError::Storage)?;
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -1088,23 +1106,110 @@ impl TransferStore {
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
                 continue;
             }
-            let Ok(record) = self.load_record(&name) else {
-                continue;
-            };
-            let expired =
-                !record.state.is_protected() && now >= record.updated_at.saturating_add(TRANSFER_TTL.as_secs());
-            let failed = remove_failed && record.state == TransferState::Failed;
-            if !expired && !failed {
-                continue;
+            match self.load_record(&name) {
+                Ok(mut record) => {
+                    if record.state == TransferState::Uploading {
+                        match self.repair_upload_state_locked(&name, &mut record) {
+                            Ok(()) | Err(TransferError::Corrupt) => {}
+                            Err(_) => continue,
+                        }
+                    }
+                    let expired =
+                        !record.state.is_protected() && now >= record.updated_at.saturating_add(TRANSFER_TTL.as_secs());
+                    let failed = remove_failed && record.state == TransferState::Failed;
+                    if expired || failed {
+                        if remove_slot_files(&path)? {
+                            removed.push(name);
+                        }
+                    } else {
+                        retained.push(record);
+                    }
+                }
+                Err(TransferError::NotFound | TransferError::Corrupt | TransferError::Unsafe) => {
+                    // Orphan/corrupt slot without readable metadata: only
+                    // reclaim once the directory itself is past TTL, and
+                    // only when every entry is a known regular file.
+                    if let Some(modified) = modified_secs(&path)
+                        && now >= modified.saturating_add(TRANSFER_TTL.as_secs())
+                        && remove_slot_files(&path)?
+                    {
+                        removed.push(name);
+                    }
+                }
+                Err(_) => {}
             }
-            if remove_slot_files(&path)? {
-                removed.push(name);
+        }
+        // Bound retained safe terminal slots for this generation. Never
+        // touch active/helper/Ready slots or records from another generation.
+        let mut candidates: Vec<Record> = retained
+            .into_iter()
+            .filter(|record| {
+                record.generation == self.generation
+                    && matches!(
+                        record.state,
+                        TransferState::Cancelled | TransferState::Failed | TransferState::Committed
+                    )
+            })
+            .collect();
+        let cap = if remove_failed {
+            MAX_RETAINED_TERMINAL_SLOTS.saturating_sub(1)
+        } else {
+            MAX_RETAINED_TERMINAL_SLOTS
+        };
+        if candidates.len() > cap {
+            candidates.sort_by(|left, right| {
+                left.updated_at
+                    .cmp(&right.updated_at)
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            let excess = candidates.len() - cap;
+            for record in candidates.into_iter().take(excess) {
+                let path = root.join(&record.id);
+                if remove_slot_files(&path)? {
+                    removed.push(record.id);
+                }
             }
         }
         if !removed.is_empty() {
-            let _ = sync_dir(&root);
+            sync_dir(&root).map_err(TransferError::Storage)?;
         }
         Ok(removed)
+    }
+
+    fn disk_record_matches(&self, record: &Record) -> bool {
+        self.load_record(&record.id).is_ok_and(|disk| {
+            disk.state == record.state
+                && disk.offset == record.offset
+                && disk.updated_at == record.updated_at
+                && disk.error == record.error
+        })
+    }
+
+    fn repair_upload_state_locked(&self, id: &str, record: &mut Record) -> Result<(), TransferError> {
+        if record.state != TransferState::Uploading || record.kind != TransferKind::Import {
+            return Ok(());
+        }
+        let slot = self.slot_dir_for_read(id)?;
+        let corrupt = match fs::symlink_metadata(slot.join(UPLOAD_ZIP)) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(TransferError::Storage(error)),
+        };
+        let part = slot.join(UPLOAD_PART);
+        let part_error = match fs::symlink_metadata(&part) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => Some(TransferError::Unsafe),
+            Ok(_) => None,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(TransferError::Corrupt),
+            Err(error) => Some(TransferError::Storage(error)),
+        };
+        if corrupt || matches!(part_error, Some(TransferError::Corrupt)) {
+            self.mark_failed_locked(record, "recovery_failed");
+            return Err(TransferError::Corrupt);
+        }
+        if let Some(error) = part_error {
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn mark_failed_locked(&self, record: &mut Record, code: &'static str) {
@@ -1156,6 +1261,16 @@ fn valid_binding_text(value: &str) -> bool {
 
 fn is_expired(record: &Record, now: u64) -> bool {
     !record.state.is_protected() && now >= record.updated_at.saturating_add(TRANSFER_TTL.as_secs())
+}
+
+fn modified_secs(path: &Path) -> Option<u64> {
+    let modified = fs::symlink_metadata(path).ok()?.modified().ok()?;
+    Some(
+        modified
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0),
+    )
 }
 
 fn check_binding(
@@ -1354,7 +1469,7 @@ fn write_metadata_atomic(path: &Path, dir: &Path, bytes: &[u8]) -> Result<(), Tr
             Err(error) => return Err(TransferError::Storage(error)),
         }
         fs::rename(&temp, path).map_err(TransferError::Storage)?;
-        let _ = sync_dir(dir);
+        sync_dir(dir).map_err(TransferError::Storage)?;
         Ok(())
     })();
     if result.is_err() {
