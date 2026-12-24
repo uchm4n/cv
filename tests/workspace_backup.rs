@@ -675,8 +675,8 @@ fn workspace_archive_is_logical_and_secret_free() {
         )),
         Some((0, 0, 0, 0, 0, 0, Some(7), Some(7)))
     );
-    assert!(entries.contains(&"records.json".to_string()));
-    assert!(!entries.contains(&"database.sqlite".to_string()));
+    assert!(entries.iter().any(|name| name == "records.json"));
+    assert!(!entries.iter().any(|name| name == "database.sqlite"));
     for canary in &fixture.canaries {
         assert!(
             !all_bytes
@@ -1123,10 +1123,10 @@ fn archive_includes_reviewable_history() {
     assert_eq!(preferences.ai_model.as_deref(), Some("canary-model"));
 
     // User files: persistent documents and intro media only.
-    assert!(entries.contains(&"files/documents/resume.txt".to_string()));
-    assert!(entries.contains(&"files/documents/sub/notes.txt".to_string()));
-    assert!(entries.contains(&"files/intro_media/intro.mp3".to_string()));
-    assert!(entries.contains(&"files/intro_media/intro.mp4".to_string()));
+    assert!(entries.iter().any(|name| name == "files/documents/resume.txt"));
+    assert!(entries.iter().any(|name| name == "files/documents/sub/notes.txt"));
+    assert!(entries.iter().any(|name| name == "files/intro_media/intro.mp3"));
+    assert!(entries.iter().any(|name| name == "files/intro_media/intro.mp4"));
     assert!(!entries.iter().any(|name| name.contains("evil-link")));
     assert!(!entries.iter().any(|name| name.contains("other.txt")));
 }

@@ -1195,11 +1195,13 @@ mod server_browser_health {
             } else {
                 dir.path().join("missing-chrome")
             };
-            let mut prefs = app::standalone::Settings::default();
-            prefs.browser_executable = Some(configured.clone());
-            prefs.browser_timeout_seconds = 2;
-            prefs.browser_settle_ms = 10;
-            prefs.open_browser_on_launch = false;
+            let prefs = app::standalone::Settings {
+                browser_executable: Some(configured.clone()),
+                browser_timeout_seconds: 2,
+                browser_settle_ms: 10,
+                open_browser_on_launch: false,
+                ..Default::default()
+            };
             prefs.write(&roots.config, 0).expect("fixture settings");
             let loaded = app::standalone::Settings::load(&roots.config).expect("load settings");
             let paths = app::standalone::Paths::resolve(&roots, &loaded).expect("paths");
