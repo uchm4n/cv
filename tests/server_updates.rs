@@ -268,6 +268,25 @@ mod process {
     use super::*;
 
     const TARGET: fn() -> Target = linux_target;
+    const OWNER_PASSWORD: &str = "correct horse battery staple";
+    const OWNER_PASSWORD_HASH: &str = "$2y$10$tJsOIWwGOiYYNiK4XUsI/uMXNVFePavdtfU4IV0FgdeFb06s6pANO";
+
+    fn verify_owner_password(paths: &Paths, password: &str) -> bool {
+        let conn = rusqlite::Connection::open(&paths.database).expect("db");
+        let hash: String = conn
+            .query_row(
+                "SELECT password FROM users WHERE id = (SELECT user_id FROM local_workspaces WHERE id = 1)",
+                [],
+                |row| row.get(0),
+            )
+            .expect("owner password hash");
+        drop(conn);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(laravel::hash::check(password, hash))
+    }
 
     struct ServerFixture {
         dir: tempfile::TempDir,
@@ -313,13 +332,10 @@ mod process {
                 overrides: vec![("APP_KEY".to_owned(), secrets.app_key)],
             };
             app::standalone::database::initialize(&paths, &child).expect("database initialize");
-            // Format-valid bcrypt placeholder; these process fixtures exercise
-            // supervisor/boot state preservation, not browser login hashing.
-            let hash = format!("$2y$10${}", "x".repeat(53));
             let conn = rusqlite::Connection::open(&paths.database).expect("db");
             conn.execute(
                 "UPDATE users SET password = ?1 WHERE id = (SELECT user_id FROM local_workspaces WHERE id = 1)",
-                [&hash],
+                [OWNER_PASSWORD_HASH],
             )
             .expect("set owner password");
             conn.execute(
@@ -2646,10 +2662,15 @@ mod process {
             (ServerUpdateStep::Prepared, false),
             (ServerUpdateStep::Replaced, true),
             (ServerUpdateStep::Starting, true),
+            (ServerUpdateStep::Failed, true),
         ] {
             let (fixture, stage, previous_digest, previous, _candidate, _previous_bytes) =
                 recovery_fixture(step, installed_candidate);
             write_recovery_markers(&fixture, ID_A);
+            assert!(
+                verify_owner_password(&fixture.paths, OWNER_PASSWORD),
+                "fixture password must be a valid bcrypt enrollment hash"
+            );
             let db_before: (String, Vec<u8>) = {
                 let conn = rusqlite::Connection::open(&fixture.paths.database).expect("db");
                 let contact: String = conn
@@ -2659,6 +2680,16 @@ mod process {
                     .expect("contact");
                 (contact, fs::read(&fixture.paths.database).expect("db bytes"))
             };
+            let before_false = fingerprint_tree(fixture.dir.path());
+            assert!(
+                server_update::recover(&fixture.roots, &previous, false).is_err(),
+                "direct recover without --restore-data refuses {step:?} candidate={installed_candidate}"
+            );
+            assert_eq!(
+                fingerprint_tree(fixture.dir.path()),
+                before_false,
+                "refused no-flag recovery leaves executable, DB, state and journals untouched for {step:?}"
+            );
             let (status, stdout, stderr) = run_recovery_cli(
                 &fixture,
                 &previous,
@@ -2686,6 +2717,10 @@ mod process {
             let outcome = fixture.outcome().expect("outcome");
             assert_eq!(outcome.key, "update_recovered");
             assert!(!outcome.message.contains('/'));
+            assert!(
+                verify_owner_password(&fixture.paths, OWNER_PASSWORD),
+                "old password hash still verifies after {step:?} recovery"
+            );
             if installed_candidate {
                 let evidence = fixture.paths.backups.join("update").join(ID_A).join("recovery");
                 let candidates = find_files_with_digest(
@@ -2789,6 +2824,10 @@ mod process {
         assert!(!fixture.roots.config.join(RECOVERY_JOURNAL_FILE).exists());
         assert_recovery_markers_cleared(&fixture, ID_A);
         assert_eq!(fixture.outcome().expect("outcome").key, "update_recovered");
+        assert!(
+            verify_owner_password(&fixture.paths, OWNER_PASSWORD),
+            "old password hash still verifies after migrating recovery"
+        );
         // Old schema/data restored; post-migration writes are not in the live DB.
         {
             let conn = rusqlite::Connection::open(&fixture.paths.database).expect("db");
@@ -3115,6 +3154,72 @@ mod process {
     }
 
     #[test]
+    fn recovery_converges_after_db_rename_before_journal_or_permission_normalization() {
+        let _guard = serial();
+        use std::os::unix::fs::PermissionsExt as _;
+        let (fixture, _stage, previous_digest, previous, _candidate, _previous_bytes) =
+            recovery_fixture(ServerUpdateStep::Migrating, true);
+        let snapshot = fixture.paths.backups.join("update").join(ID_A).join("database.sqlite");
+        let snapshot_digest = file_digest(&snapshot);
+        {
+            let conn = rusqlite::Connection::open(&fixture.paths.database).expect("db");
+            conn.execute("CREATE TABLE post_window_write (note TEXT NOT NULL)", [])
+                .expect("schema");
+            conn.execute("INSERT INTO post_window_write (note) VALUES ('window write')", [])
+                .expect("write");
+        }
+        let mut paused = recovery_cli_command(
+            &fixture,
+            &previous,
+            &["--server", "--recover-update", "--restore-data"],
+            &[("CV_DEBUG_SERVER_RECOVERY_BOUNDARY", "prepared")],
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn paused recovery");
+        wait_recovery_step(&fixture, "prepared", &mut paused);
+        kill_wait(&mut paused);
+
+        let recovery_text = fs::read_to_string(fixture.roots.config.join(RECOVERY_JOURNAL_FILE)).expect("journal");
+        let recovery_value: serde_json::Value = serde_json::from_str(&recovery_text).expect("json");
+        let evidence_id = recovery_value["evidence_id"].as_str().expect("evidence id").to_owned();
+        let evidence = fixture
+            .paths
+            .backups
+            .join("update")
+            .join(ID_A)
+            .join("recovery")
+            .join(&evidence_id);
+        let failed_db = evidence.join("database.sqlite");
+        fs::rename(&fixture.paths.database, &failed_db).expect("simulate rename before journal save");
+        fs::set_permissions(&failed_db, fs::Permissions::from_mode(0o644)).expect("simulate pre-chmod mode");
+        let live_journal = PathBuf::from(format!("{}-journal", fixture.paths.database.display()));
+        private_write(&live_journal, b"window-journal");
+        fs::set_permissions(&live_journal, fs::Permissions::from_mode(0o644)).expect("journal mode");
+
+        let (status, _stdout, stderr) = run_recovery_cli(
+            &fixture,
+            &previous,
+            &["--server", "--recover-update", "--restore-data"],
+            &[],
+        );
+        assert!(status.success(), "kill-window recovery converges: {stderr}");
+        assert_eq!(file_digest(&fixture.installed), previous_digest);
+        assert_eq!(file_digest(&fixture.paths.database), snapshot_digest);
+        assert!(!fixture.roots.config.join(RECOVERY_JOURNAL_FILE).exists());
+        assert_eq!(mode(&failed_db) & 0o077, 0, "failed DB mode normalized");
+        let failed_journal = evidence.join("database.sqlite-journal");
+        assert_eq!(fs::read(&failed_journal).expect("failed journal"), b"window-journal");
+        assert_eq!(mode(&failed_journal) & 0o077, 0, "failed journal mode normalized");
+        let failed_conn = rusqlite::Connection::open(&failed_db).expect("failed db");
+        let note: String = failed_conn
+            .query_row("SELECT note FROM post_window_write", [], |row| row.get(0))
+            .expect("failed DB preserves window write");
+        assert_eq!(note, "window write");
+    }
+
+    #[test]
     fn recovery_refusals_leave_state_untouched() {
         let _guard = serial();
         use std::os::unix::fs::PermissionsExt as _;
@@ -3236,7 +3341,117 @@ mod process {
         assert!(!status.success());
         assert_eq!(fingerprint_tree(fixture.dir.path()), before);
         drop(lock);
+
+        // Wrong executable path for CLI recovery (candidate binary and an
+        // unrelated copy of the previous bytes) refuses untouched.
+        let (fixture, _stage, _previous_digest, previous, _candidate, _previous_bytes) =
+            recovery_fixture(ServerUpdateStep::Replaced, true);
+        let before = fingerprint_tree(fixture.dir.path());
+        let (status, _, _) = run_recovery_cli(
+            &fixture,
+            &fixture.installed,
+            &["--server", "--recover-update", "--restore-data"],
+            &[],
+        );
+        assert!(!status.success(), "candidate CLI recovery refuses");
+        assert_eq!(fingerprint_tree(fixture.dir.path()), before, "candidate path untouched");
+        let unrelated = fixture.dir.path().join("unrelated-cli-previous");
+        fs::copy(&previous, &unrelated).expect("copy unrelated");
+        fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o700)).expect("mode");
+        let before = fingerprint_tree(fixture.dir.path());
+        let (status, _, _) = run_recovery_cli(
+            &fixture,
+            &unrelated,
+            &["--server", "--recover-update", "--restore-data"],
+            &[],
+        );
+        assert!(!status.success(), "unrelated executable path refuses");
+        assert_eq!(fingerprint_tree(fixture.dir.path()), before, "unrelated path untouched");
+
+        // Foreign mode/permission recovery files refuse untouched.
+        let (fixture, _stage, _previous_digest, previous, _candidate, _previous_bytes) =
+            recovery_fixture(ServerUpdateStep::Replaced, true);
+        fs::set_permissions(&previous, fs::Permissions::from_mode(0o644)).expect("loosen previous");
+        let before = fingerprint_tree(fixture.dir.path());
+        assert!(
+            server_update::recover(&fixture.roots, &previous, true).is_err(),
+            "world-readable preserved previous refuses"
+        );
+        assert_eq!(fingerprint_tree(fixture.dir.path()), before);
+
+        let (fixture, stage, _previous_digest, previous, _candidate, _previous_bytes) =
+            recovery_fixture(ServerUpdateStep::Migrating, true);
+        let snapshot = fixture
+            .paths
+            .backups
+            .join("update")
+            .join(&stage.id)
+            .join("database.sqlite");
+        fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o644)).expect("loosen snapshot");
+        let before = fingerprint_tree(fixture.dir.path());
+        let (status, _, _) = run_recovery_cli(
+            &fixture,
+            &previous,
+            &["--server", "--recover-update", "--restore-data"],
+            &[],
+        );
+        assert!(!status.success(), "world-readable snapshot refuses");
+        assert_eq!(fingerprint_tree(fixture.dir.path()), before);
+
+        // Unwritable database parent refuses before locks/journals mutate.
+        let (fixture, _stage, _previous_digest, previous, _candidate, _previous_bytes) =
+            recovery_fixture(ServerUpdateStep::Migrating, true);
+        fs::set_permissions(&fixture.paths.data, fs::Permissions::from_mode(0o500)).expect("lock data");
+        let before = fingerprint_tree(fixture.dir.path());
+        let (status, _, _) = run_recovery_cli(
+            &fixture,
+            &previous,
+            &["--server", "--recover-update", "--restore-data"],
+            &[],
+        );
+        let after = fingerprint_tree(fixture.dir.path());
+        fs::set_permissions(&fixture.paths.data, fs::Permissions::from_mode(0o700)).expect("unlock data");
+        assert!(!status.success(), "unwritable database parent refuses");
+        assert_eq!(after, before, "database permission refusal untouched");
         let _ = target;
+    }
+
+    #[test]
+    fn recovery_rejects_foreign_owned_files_as_root() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        use std::os::unix::ffi::OsStrExt as _;
+        let chown = |path: &Path, uid: u32| {
+            let raw = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
+            let rc = unsafe { libc::chown(raw.as_ptr(), uid, uid) };
+            assert_eq!(rc, 0, "chown foreign owner");
+        };
+        let (fixture, _stage, _previous_digest, previous, _candidate, _previous_bytes) =
+            recovery_fixture(ServerUpdateStep::Replaced, true);
+        chown(&previous, 65534);
+        let before = fingerprint_tree(fixture.dir.path());
+        assert!(
+            server_update::recover(&fixture.roots, &previous, true).is_err(),
+            "foreign-owned previous executable refuses"
+        );
+        assert_eq!(fingerprint_tree(fixture.dir.path()), before);
+
+        let (fixture, stage, _previous_digest, previous, _candidate, _previous_bytes) =
+            recovery_fixture(ServerUpdateStep::Migrating, true);
+        let snapshot = fixture
+            .paths
+            .backups
+            .join("update")
+            .join(&stage.id)
+            .join("database.sqlite");
+        chown(&snapshot, 65534);
+        let before = fingerprint_tree(fixture.dir.path());
+        assert!(
+            server_update::recover(&fixture.roots, &previous, true).is_err(),
+            "foreign-owned snapshot refuses"
+        );
+        assert_eq!(fingerprint_tree(fixture.dir.path()), before);
     }
 }
 

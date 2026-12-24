@@ -10,7 +10,7 @@ import StoragePanel from '@/components/admin/settings/StoragePanel';
 import UpdateControls from '@/components/admin/settings/UpdateControls';
 import {
     serverWebsocketEndpoint,
-    serviceAction,
+    submitServiceRestart,
     type CredentialView,
     type PathView,
     type ProviderView,
@@ -393,7 +393,7 @@ export function NetworkPanel({
         setRestartError(null);
         setRestartNotice(null);
         try {
-            await serviceAction('restart', { current_password: restartPassword });
+            await submitServiceRestart(restartPassword);
             setRestartPassword('');
             setRestartOpen(false);
             setRestartNotice('Restart requested. This page will reconnect after services restart.');

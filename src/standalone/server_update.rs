@@ -2520,6 +2520,17 @@ fn execute_image_recovery(
     finish_recovery_reset(state, recovery, evidence, mode)
 }
 
+fn normalize_recovery_file(path: &Path) -> Result<(), StandaloneError> {
+    owned_regular(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(StandaloneError::Io)?;
+    }
+    private_regular(path)?;
+    Ok(())
+}
+
 fn execute_data_recovery(
     state: &RecoveryState,
     recovery: &mut ServerRecoveryJournal,
@@ -2571,30 +2582,26 @@ fn execute_data_recovery(
                 fs::rename(live_db, &failed_db).map_err(StandaloneError::Io)?;
                 sync_dir(paths.database.parent().unwrap_or(&paths.data));
                 sync_dir(evidence);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let _ = fs::set_permissions(&failed_db, fs::Permissions::from_mode(0o600));
-                }
-                private_regular(&failed_db)?;
-                if optional_metadata(&live_journal)?.is_some() {
-                    owned_regular(&live_journal)?;
-                    fs::rename(&live_journal, &failed_journal).map_err(StandaloneError::Io)?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt as _;
-                        let _ = fs::set_permissions(&failed_journal, fs::Permissions::from_mode(0o600));
-                    }
-                    sync_dir(paths.database.parent().unwrap_or(&paths.data));
-                    sync_dir(evidence);
-                }
             }
             (false, true) => {
-                private_regular(&failed_db)?;
                 verify_private_digest(&staged_db, &snapshot_digest)?;
                 database::verify_recovery_database(&staged_db).map_err(|_| StandaloneError::BootFailed)?;
             }
             _ => return Err(StandaloneError::BootFailed),
+        }
+        normalize_recovery_file(&failed_db)?;
+        if optional_metadata(&failed_journal)?.is_some() {
+            normalize_recovery_file(&failed_journal)?;
+        }
+        if optional_metadata(&live_journal)?.is_some() {
+            if optional_metadata(&failed_journal)?.is_some() {
+                return Err(StandaloneError::BootFailed);
+            }
+            owned_regular(&live_journal)?;
+            fs::rename(&live_journal, &failed_journal).map_err(StandaloneError::Io)?;
+            sync_dir(paths.database.parent().unwrap_or(&paths.data));
+            sync_dir(evidence);
+            normalize_recovery_file(&failed_journal)?;
         }
         save_recovery_step(&paths.config, recovery, ServerRecoveryStep::FailedDatabaseMoved)?;
     }
@@ -2615,11 +2622,7 @@ fn execute_data_recovery(
             (Some(_), Some(_)) => return Err(StandaloneError::BootFailed),
         }
         if optional_metadata(&failed_wal)?.is_some() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = fs::set_permissions(&failed_wal, fs::Permissions::from_mode(0o600));
-            }
+            normalize_recovery_file(&failed_wal)?;
         }
         save_recovery_step(&paths.config, recovery, ServerRecoveryStep::FailedWalMoved)?;
     }
@@ -2642,11 +2645,7 @@ fn execute_data_recovery(
             (Some(_), Some(_)) => return Err(StandaloneError::BootFailed),
         }
         if optional_metadata(&failed_shm)?.is_some() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = fs::set_permissions(&failed_shm, fs::Permissions::from_mode(0o600));
-            }
+            normalize_recovery_file(&failed_shm)?;
         }
         save_recovery_step(&paths.config, recovery, ServerRecoveryStep::FailedShmMoved)?;
     }
@@ -2770,6 +2769,9 @@ fn execute_recovery(state: &RecoveryState, restore_data: bool, mode: RecoveryMod
     if state.admission_possible {
         return Err(StandaloneError::RecoveryRefused);
     }
+    if mode == RecoveryMode::OfflineCli && !restore_data {
+        return Err(StandaloneError::BootFailed);
+    }
     if mode == RecoveryMode::AutomaticRollback && state.migration_recorded {
         return Err(StandaloneError::BootFailed);
     }
@@ -2891,6 +2893,9 @@ fn preflight_recovery(state: &RecoveryState, restore_data: bool, mode: RecoveryM
     if state.admission_possible {
         return Err(StandaloneError::RecoveryRefused);
     }
+    if mode == RecoveryMode::OfflineCli && !restore_data {
+        return Err(StandaloneError::BootFailed);
+    }
     if mode == RecoveryMode::AutomaticRollback && state.migration_recorded {
         return Err(StandaloneError::BootFailed);
     }
@@ -2980,30 +2985,17 @@ pub fn recover(roots: &Roots, running: &Path, restore_data: bool) -> Result<(), 
         return Err(StandaloneError::RecoveryRefused);
     }
     preflight_recovery(&preflight, restore_data, RecoveryMode::OfflineCli)?;
-    let account_existed = fs::symlink_metadata(config.join("supervisor.lock")).is_ok();
-    let recovery_lock_existed = fs::symlink_metadata(recovery_lock_path(config)).is_ok();
     let account_lock = supervisor::acquire_account_lock(config)?;
     let recovery_lock = match acquire_recovery_lock(config) {
         Ok(lock) => lock,
         Err(error) => {
             drop(account_lock);
-            if !account_existed {
-                let _ = fs::remove_file(config.join("supervisor.lock"));
-            }
             return Err(error);
         }
     };
     let result = recover_locked(config, running, restore_data, RecoveryMode::OfflineCli);
     drop(recovery_lock);
     drop(account_lock);
-    if result.is_err() {
-        if !recovery_lock_existed {
-            let _ = fs::remove_file(recovery_lock_path(config));
-        }
-        if !account_existed {
-            let _ = fs::remove_file(config.join("supervisor.lock"));
-        }
-    }
     result
 }
 

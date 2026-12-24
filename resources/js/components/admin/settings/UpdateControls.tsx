@@ -7,22 +7,33 @@ import { Input } from '@/components/ui/input';
 import {
     UPDATE_RECOVERY_GUIDANCE,
     UPDATE_RESTARTING_LABEL,
+    UPDATE_RESTART_RETRY_LIMIT,
     UpdateSchemaError,
+    canStartPendingAction,
+    consumeServerPassword,
     fetchUpdate,
-    installUpdateFields,
-    isTransientUpdateStatus,
+    handleUpdateSchemaFailure,
+    idleRestartTracker,
+    installAcceptanceUnknown,
+    observeRestartFailure,
+    observeRestartView,
+    restartingActive,
     serviceAction,
-    shouldReloadForUpdateSchema,
+    startRestartTracker,
+    submitUpdateInstall,
     updateAction,
+    updateActionErrorMessage,
+    updateHttpStatus,
     updateLabel,
     updateRetryAction,
+    type RestartTracker,
     type UpdateView,
 } from './preferences';
 
 type PendingAction = 'check-updates' | 'download-update' | 'install-update' | 'dismiss-update';
 
 const SUCCESS_MARKER_PREFIX = 'cv.update.success.';
-export const UPDATE_STATUS_RETRY_LIMIT = 20;
+export const UPDATE_STATUS_RETRY_LIMIT = UPDATE_RESTART_RETRY_LIMIT;
 
 function hasSeenUpdateSuccess(version: string): boolean {
     try {
@@ -40,37 +51,9 @@ function rememberUpdateSuccess(version: string): void {
     }
 }
 
-function httpStatus(reason: unknown): number | null {
-    if (!(reason instanceof Error)) {
-        return null;
-    }
-    const status = (reason as Error & { status?: unknown }).status;
-    if (typeof status === 'number') {
-        return status;
-    }
-    const match = /\((\d{3})\)/.exec(reason.message);
-    return match ? Number(match[1]) : null;
-}
-
 function isAuthFailure(reason: unknown): boolean {
-    const status = httpStatus(reason);
+    const status = updateHttpStatus(reason);
     return status === 401 || status === 403;
-}
-
-function actionErrorMessage(reason: unknown): string {
-    const status = httpStatus(reason);
-    if (status === 503) {
-        return 'The update service is not available. Try again.';
-    }
-    if (status === 409) {
-        return 'The update status changed or another maintenance operation is running. Refresh and try again.';
-    }
-    if (status === 422 || status === 429) {
-        const message = reason instanceof Error ? reason.message.trim() : '';
-        return message || 'The update request was not accepted. Refresh and try again.';
-    }
-    const message = reason instanceof Error ? reason.message : '';
-    return message || 'The update action could not be started.';
 }
 
 function stalledMessage(action: PendingAction): string {
@@ -121,13 +104,12 @@ export default function UpdateControls({
     const requestIdRef = useRef(0);
     const abortRef = useRef<AbortController | null>(null);
     const inFlightRef = useRef(false);
-    const restartWaitRef = useRef(false);
-    const restartRetriesRef = useRef(0);
-    const restartUnchangedRef = useRef(0);
+    const restartTrackerRef = useRef<RestartTracker>(idleRestartTracker());
 
-    const setRestartWaiting = useCallback((value: boolean) => {
-        restartWaitRef.current = value;
-        setRestartWait(value);
+    const applyRestartTracker = useCallback((tracker: RestartTracker) => {
+        restartTrackerRef.current = tracker;
+        setRestartWait(tracker.waiting);
+        setRestartExhausted(tracker.exhausted);
     }, []);
 
     const clearPending = useCallback(() => {
@@ -146,8 +128,6 @@ export default function UpdateControls({
             viewRef.current = next;
             setView(next);
             setPollError(null);
-            restartRetriesRef.current = 0;
-            setRestartExhausted(false);
             if (previous && JSON.stringify(previous) !== nextKey) {
                 setActionError(null);
             }
@@ -157,28 +137,26 @@ export default function UpdateControls({
                 setSuccessVersion(next.installed_version);
             }
 
-            if (restartWaitRef.current) {
-                const versionChanged = Boolean(previous && next.installed_version !== previous.installed_version);
-                const confirmed = next.phase === 'installed' || next.phase === 'failed' || versionChanged;
-                if (confirmed) {
-                    setRestartWaiting(false);
+            if (restartTrackerRef.current.waiting) {
+                const observation = observeRestartView(restartTrackerRef.current, previous, next);
+                applyRestartTracker(observation.tracker);
+                if (observation.settled) {
                     setServerPassword('');
                     setPasswordError(null);
                     clearPending();
-                    restartUnchangedRef.current = 0;
                     return;
                 }
-                if (next.phase === 'installing') {
-                    restartUnchangedRef.current = 0;
-                    return;
-                }
-                restartUnchangedRef.current += 1;
-                if (restartUnchangedRef.current > UPDATE_STATUS_RETRY_LIMIT) {
-                    setRestartWaiting(false);
+                if (observation.exhausted) {
                     clearPending();
-                    setRestartExhausted(true);
-                    setActionError('CV has not confirmed startup yet. Check again after the update finishes.');
+                    setActionError(observation.message);
                     return;
+                }
+                return;
+            }
+            if (restartTrackerRef.current.exhausted) {
+                const versionChanged = Boolean(previous && next.installed_version !== previous.installed_version);
+                if (next.phase === 'installed' || next.phase === 'failed' || versionChanged) {
+                    applyRestartTracker(idleRestartTracker());
                 }
             }
 
@@ -192,26 +170,13 @@ export default function UpdateControls({
                 return;
             }
             if (nextKey !== pendingBaselineRef.current) {
-                if (waiting === 'install-update' && restartWaitRef.current) {
-                    return;
-                }
                 clearPending();
-            } else if (waiting === 'install-update' && restartWaitRef.current) {
-                // Bounded retry/wait logic above owns install restart settlement.
             } else if (Date.now() - pendingSinceRef.current >= 10_000) {
                 clearPending();
                 setActionError(stalledMessage(waiting));
             }
         },
-        [clearPending, setRestartWaiting],
-    );
-
-    const isRestarting = useCallback(
-        () =>
-            pendingRef.current === 'install-update' ||
-            restartWaitRef.current ||
-            viewRef.current?.phase === 'installing',
-        [],
+        [applyRestartTracker, clearPending],
     );
 
     const refresh = useCallback(
@@ -241,41 +206,41 @@ export default function UpdateControls({
                 }
                 if (reason instanceof UpdateSchemaError) {
                     clearPending();
-                    setRestartWaiting(false);
+                    applyRestartTracker(idleRestartTracker());
                     setServerPassword('');
-                    if (
-                        shouldReloadForUpdateSchema(viewRef.current?.installed_version, reason.installedVersion) &&
-                        typeof window !== 'undefined' &&
-                        typeof window.location?.reload === 'function'
-                    ) {
-                        window.location.reload();
+                    const reload = () => {
+                        if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
+                            window.location.reload();
+                        }
+                    };
+                    const schema = handleUpdateSchemaFailure(viewRef.current, reason, reload);
+                    if (schema.reloaded) {
                         return;
                     }
                     setSchemaUnknown(true);
                     stoppedRef.current = true;
                     setStopped(true);
-                    setActionError(
-                        'The server returned an unrecognized update status. Reload the page before continuing.',
-                    );
+                    setActionError(schema.error);
                     return;
                 }
-                const status = httpStatus(reason);
+                const status = updateHttpStatus(reason);
                 if (isAuthFailure(reason) || status === 404) {
                     clearPending();
-                    setRestartWaiting(false);
+                    applyRestartTracker(idleRestartTracker());
                     stoppedRef.current = true;
                     setStopped(true);
                     return;
                 }
-                if (isRestarting()) {
-                    if (isTransientUpdateStatus(status) || status === null) {
-                        restartRetriesRef.current += 1;
-                        if (restartRetriesRef.current > UPDATE_STATUS_RETRY_LIMIT) {
-                            clearPending();
-                            setRestartWaiting(false);
-                            setRestartExhausted(true);
-                            setActionError('CV has not confirmed startup yet. Check again after the update finishes.');
-                        }
+                if (restartingActive(pendingRef.current, restartTrackerRef.current, viewRef.current)) {
+                    const observation = observeRestartFailure(
+                        restartTrackerRef.current,
+                        status,
+                        updateActionErrorMessage(reason),
+                    );
+                    applyRestartTracker(observation.tracker);
+                    if (observation.exhausted) {
+                        clearPending();
+                        setActionError(observation.message);
                     }
                     return;
                 }
@@ -287,12 +252,12 @@ export default function UpdateControls({
                 }
             }
         },
-        [applyView, clearPending, isRestarting, setRestartWaiting],
+        [applyRestartTracker, applyView, clearPending],
     );
 
     const runAction = useCallback(
         async (action: PendingAction, installPassword?: string) => {
-            if (pendingRef.current || stoppedRef.current || !mountedRef.current) {
+            if (!mountedRef.current || !canStartPendingAction(pendingRef.current, stoppedRef.current)) {
                 return;
             }
             const current = viewRef.current;
@@ -308,6 +273,7 @@ export default function UpdateControls({
             if (action === 'install-update') {
                 setServerPassword('');
                 setPasswordError(null);
+                applyRestartTracker(idleRestartTracker());
             }
             const token = ++pendingTokenRef.current;
             pendingRef.current = action;
@@ -316,12 +282,11 @@ export default function UpdateControls({
             pendingBaselineRef.current = current ? JSON.stringify(current) : '';
             setPending(action);
             setActionError(null);
-            setRestartExhausted(false);
             try {
                 if (action === 'check-updates') {
                     await serviceAction(action);
-                } else if (action === 'install-update' && serverMode) {
-                    await serviceAction(action, installUpdateFields(version!, secret));
+                } else if (action === 'install-update') {
+                    await submitUpdateInstall(version!, serverMode ? secret : undefined, serverMode);
                 } else {
                     await serviceAction(action, { update_version: version! });
                 }
@@ -329,16 +294,12 @@ export default function UpdateControls({
                 if (!mountedRef.current || pendingTokenRef.current !== token) {
                     return;
                 }
-                if (
-                    action === 'install-update' &&
-                    (isTransientUpdateStatus(httpStatus(reason)) || httpStatus(reason) === null)
-                ) {
+                if (action === 'install-update' && installAcceptanceUnknown(reason)) {
                     // The connection broke after submission: acceptance is unknown,
                     // so keep waiting and verify through bounded GET polling only.
                     pendingAcceptedRef.current = true;
                     pendingSinceRef.current = Date.now();
-                    restartUnchangedRef.current = 0;
-                    setRestartWaiting(true);
+                    applyRestartTracker(startRestartTracker());
                     await refresh(true);
                     return;
                 }
@@ -350,9 +311,9 @@ export default function UpdateControls({
                 }
                 if (action === 'install-update') {
                     setServerPassword('');
-                    setRestartWaiting(false);
+                    applyRestartTracker(idleRestartTracker());
                 }
-                setActionError(actionErrorMessage(reason));
+                setActionError(updateActionErrorMessage(reason));
                 return;
             }
             if (!mountedRef.current || pendingTokenRef.current !== token) {
@@ -361,12 +322,11 @@ export default function UpdateControls({
             pendingAcceptedRef.current = true;
             pendingSinceRef.current = Date.now();
             if (action === 'install-update') {
-                restartUnchangedRef.current = 0;
-                setRestartWaiting(true);
+                applyRestartTracker(startRestartTracker());
             }
             await refresh(true);
         },
-        [clearPending, refresh, serverMode, setRestartWaiting],
+        [applyRestartTracker, clearPending, refresh, serverMode],
     );
 
     useEffect(() => {
@@ -390,11 +350,12 @@ export default function UpdateControls({
     }, [refresh]);
 
     const fastPolling =
-        pending !== null ||
-        restartWait ||
-        view?.phase === 'checking' ||
-        view?.phase === 'downloading' ||
-        view?.phase === 'installing';
+        !restartExhausted &&
+        (pending !== null ||
+            restartWait ||
+            view?.phase === 'checking' ||
+            view?.phase === 'downloading' ||
+            view?.phase === 'installing');
 
     useEffect(() => {
         if (stopped || !visible) {
@@ -433,8 +394,8 @@ export default function UpdateControls({
             : updateLabel(view);
     const notice = view.update;
     const failure = view.phase === 'failed' ? view.failure : null;
-    const outcome = view.outcome ?? null;
-    const showRecoveryGuidance = settings && view.phase === 'failed';
+    const outcome = serverMode ? (view.outcome ?? null) : null;
+    const showRecoveryGuidance = settings && serverMode && view.phase === 'failed';
     const primaryAction = updateAction(view);
     const retryAction = updateRetryAction(view);
     const canLater =
@@ -490,7 +451,13 @@ export default function UpdateControls({
                     className="flex flex-wrap items-end gap-2"
                     onSubmit={(event) => {
                         event.preventDefault();
-                        void runAction('install-update', serverPassword);
+                        const submission = consumeServerPassword(serverPassword);
+                        setServerPassword(submission.nextValue);
+                        setPasswordError(submission.error);
+                        if (submission.error) {
+                            return;
+                        }
+                        void runAction('install-update', submission.password);
                     }}
                 >
                     <div className="space-y-1">

@@ -189,6 +189,225 @@ export function installUpdateFields(version: string, currentPassword: string): R
     return { update_version: version, current_password: currentPassword };
 }
 
+export const UPDATE_RESTART_RETRY_LIMIT = 20;
+export const UPDATE_RESTART_EXHAUSTED_MESSAGE =
+    'CV has not confirmed startup yet. Check again after the update finishes.';
+export const UPDATE_SCHEMA_UNKNOWN_MESSAGE =
+    'The server returned an unrecognized update status. Reload the page before continuing.';
+
+export function updateHttpStatus(reason: unknown): number | null {
+    if (!(reason instanceof Error)) {
+        return null;
+    }
+    const status = (reason as Error & { status?: unknown }).status;
+    if (typeof status === 'number') {
+        return status;
+    }
+    const match = /\((\d{3})\)/.exec(reason.message);
+    return match ? Number(match[1]) : null;
+}
+
+export function updateActionErrorMessage(reason: unknown): string {
+    const status = updateHttpStatus(reason);
+    if (status === 503) {
+        return 'The update service is not available. Try again.';
+    }
+    if (status === 409) {
+        return 'The update status changed or another maintenance operation is running. Refresh and try again.';
+    }
+    if (status === 422 || status === 429) {
+        const message = reason instanceof Error ? reason.message.trim() : '';
+        return message || 'The update request was not accepted. Refresh and try again.';
+    }
+    const message = reason instanceof Error ? reason.message : '';
+    return message || 'The update action could not be started.';
+}
+
+export function canStartPendingAction(pending: string | null, stopped: boolean): boolean {
+    return pending === null && !stopped;
+}
+
+export function installAcceptanceUnknown(reason: unknown): boolean {
+    const status = updateHttpStatus(reason);
+    return isTransientUpdateStatus(status) || status === null;
+}
+
+export function consumeServerPassword(value: string): {
+    password: string;
+    nextValue: string;
+    error: string | null;
+} {
+    if (!value) {
+        return { password: '', nextValue: '', error: 'Enter your current server password.' };
+    }
+    return { password: value, nextValue: '', error: null };
+}
+
+export async function submitUpdateInstall(
+    version: string,
+    currentPassword: string | undefined,
+    serverMode: boolean,
+): Promise<ServiceActionResult> {
+    if (serverMode) {
+        if (!currentPassword) {
+            throw new Error('Enter your current server password.');
+        }
+        return serviceAction('install-update', installUpdateFields(version, currentPassword));
+    }
+    return serviceAction('install-update', { update_version: version });
+}
+
+export async function submitServiceRestart(currentPassword: string): Promise<ServiceActionResult> {
+    if (!currentPassword) {
+        throw new Error('Enter your current server password.');
+    }
+    return serviceAction('restart', { current_password: currentPassword });
+}
+
+export interface RestartTracker {
+    waiting: boolean;
+    retries: number;
+    unchanged: number;
+    exhausted: boolean;
+}
+
+export function idleRestartTracker(): RestartTracker {
+    return { waiting: false, retries: 0, unchanged: 0, exhausted: false };
+}
+
+export function startRestartTracker(): RestartTracker {
+    return { waiting: true, retries: 0, unchanged: 0, exhausted: false };
+}
+
+export function restartingActive(pending: string | null, tracker: RestartTracker, view: UpdateView | null): boolean {
+    return pending === 'install-update' || tracker.waiting || (view?.phase === 'installing' && !tracker.exhausted);
+}
+
+export interface RestartViewObservation {
+    tracker: RestartTracker;
+    settled: boolean;
+    confirmedVersion: string | null;
+    outcome: UpdateOutcomeView | null;
+    failure: UpdateFailure | null;
+    exhausted: boolean;
+    message: string | null;
+}
+
+export function observeRestartView(
+    tracker: RestartTracker,
+    previous: UpdateView | null,
+    next: UpdateView,
+): RestartViewObservation {
+    if (!tracker.waiting) {
+        return {
+            tracker,
+            settled: false,
+            confirmedVersion: null,
+            outcome: null,
+            failure: null,
+            exhausted: false,
+            message: null,
+        };
+    }
+    const versionChanged = Boolean(previous && next.installed_version !== previous.installed_version);
+    const confirmed = next.phase === 'installed' || next.phase === 'failed' || versionChanged;
+    if (confirmed) {
+        return {
+            tracker: idleRestartTracker(),
+            settled: true,
+            confirmedVersion: next.installed_version,
+            outcome: next.outcome ?? null,
+            failure: next.phase === 'failed' ? next.failure : null,
+            exhausted: false,
+            message: null,
+        };
+    }
+    if (next.phase === 'installing') {
+        return {
+            tracker: { ...tracker, retries: 0, unchanged: 0 },
+            settled: false,
+            confirmedVersion: null,
+            outcome: null,
+            failure: null,
+            exhausted: false,
+            message: null,
+        };
+    }
+    const unchanged = tracker.unchanged + 1;
+    if (unchanged > UPDATE_RESTART_RETRY_LIMIT) {
+        return {
+            tracker: { ...tracker, waiting: false, retries: 0, unchanged, exhausted: true },
+            settled: false,
+            confirmedVersion: null,
+            outcome: null,
+            failure: null,
+            exhausted: true,
+            message: UPDATE_RESTART_EXHAUSTED_MESSAGE,
+        };
+    }
+    return {
+        tracker: { ...tracker, retries: 0, unchanged },
+        settled: false,
+        confirmedVersion: null,
+        outcome: null,
+        failure: null,
+        exhausted: false,
+        message: null,
+    };
+}
+
+export interface RestartFailureObservation {
+    tracker: RestartTracker;
+    retry: boolean;
+    exhausted: boolean;
+    message: string | null;
+}
+
+export function observeRestartFailure(
+    tracker: RestartTracker,
+    status: number | null,
+    failureMessage: string,
+): RestartFailureObservation {
+    if (!tracker.waiting) {
+        return { tracker, retry: false, exhausted: false, message: null };
+    }
+    if (isTransientUpdateStatus(status) || status === null) {
+        const retries = tracker.retries + 1;
+        if (retries > UPDATE_RESTART_RETRY_LIMIT) {
+            return {
+                tracker: { ...tracker, waiting: false, retries, exhausted: true },
+                retry: false,
+                exhausted: true,
+                message: UPDATE_RESTART_EXHAUSTED_MESSAGE,
+            };
+        }
+        return {
+            tracker: { ...tracker, retries },
+            retry: true,
+            exhausted: false,
+            message: null,
+        };
+    }
+    return {
+        tracker: { ...tracker, waiting: false, exhausted: true },
+        retry: false,
+        exhausted: true,
+        message: failureMessage,
+    };
+}
+
+export function handleUpdateSchemaFailure(
+    current: UpdateView | null,
+    error: UpdateSchemaError,
+    reload: () => void,
+): { reloaded: boolean; error: string | null } {
+    if (shouldReloadForUpdateSchema(current?.installed_version, error.installedVersion)) {
+        reload();
+        return { reloaded: true, error: null };
+    }
+    return { reloaded: false, error: UPDATE_SCHEMA_UNKNOWN_MESSAGE };
+}
+
 const UPDATE_STATUSES = ['disabled', 'unavailable', 'update_available', 'up_to_date', 'not_checked'] as const;
 const UPDATE_PHASES = ['idle', 'checking', 'downloading', 'ready', 'installing', 'installed', 'failed'] as const;
 const UPDATE_FAILURES = ['check', 'network', 'integrity', 'package', 'location', 'backup', 'install'] as const;
