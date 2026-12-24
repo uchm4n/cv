@@ -434,9 +434,6 @@ fn remove_transfer_output(path: &Path) -> Result<(), ()> {
     }
 }
 
-/// Remove only known helper-created sibling temp files after the helper has
-/// fully exited (backup::export's private archive temp and preview's atomic
-/// write temp); unknown slot files stay untouched.
 /// Remove only supervisor/helper snapshot artifacts from the private backups
 /// root after the export helper has fully exited. `backup::export` creates
 /// `export-snapshot-*.sqlite` (plus SQLite sidecars) and `database::snapshot`
@@ -464,6 +461,9 @@ fn cleanup_export_snapshot_temps(backups: &Path) {
     }
 }
 
+/// Remove only known helper-created sibling temp files after the helper has
+/// fully exited (backup::export's private archive temp and preview's atomic
+/// write temp); unknown slot files stay untouched.
 fn cleanup_slot_helper_temps(paths: &super::transfer::SlotPaths) {
     let Ok(entries) = std::fs::read_dir(&paths.dir) else {
         return;
@@ -745,6 +745,7 @@ pub struct Supervisor {
     transfer_job: Option<PendingTransferJob>,
     transfer_stage: TransferJobStage,
     transfer_deadline: Option<Instant>,
+    transfer_temp_swept: bool,
     #[cfg(test)]
     test_update_app: Option<laravel::Application>,
 }
@@ -1206,6 +1207,7 @@ impl Supervisor {
             transfer_job: None,
             transfer_stage: TransferJobStage::Export,
             transfer_deadline: None,
+            transfer_temp_swept: false,
             #[cfg(test)]
             test_update_app: None,
             generation_liveness: att_handles,
@@ -1638,8 +1640,10 @@ impl Supervisor {
     }
 
     /// Non-blocking transfer helper monitor: spawn one tracked child when a
-    /// Preparing export or Inspecting import awaits work, poll `try_wait`
-    /// each tick, and never hold the supervisor while the helper runs.
+    /// Preparing export or Inspecting import awaits work (inspection and
+    /// pending preparation are sequential tracked phases under one slot),
+    /// poll `try_wait` each tick, and never hold the supervisor while the
+    /// helper runs.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn poll_transfer_jobs(&mut self) {
         if self.opts.server.is_none() || self.stopped || self.drain.is_some() || self.pending_restore {
@@ -1648,8 +1652,10 @@ impl Supervisor {
         let Some(store) = self.transfer_store() else {
             return;
         };
-        if self.transfer_job.is_none() {
+        if self.transfer_job.is_none() && !self.transfer_temp_swept {
             cleanup_export_snapshot_temps(&self.paths.backups);
+            super::restore::cleanup_pending_temps(&self.generation_dir);
+            self.transfer_temp_swept = true;
         }
         if let Some(id) = self.transfer_job.as_ref().map(|job| job.id.clone()) {
             if store.cancel_requested(&id).unwrap_or(false) {
@@ -1674,7 +1680,6 @@ impl Supervisor {
             if let Some(success) = exited {
                 let job = self.transfer_job.take().expect("job checked");
                 let stage = std::mem::replace(&mut self.transfer_stage, TransferJobStage::Export);
-                self.transfer_deadline = None;
                 cleanup_transfer_paths(&job.cleanup_paths);
                 self.finish_transfer_job(job, success, stage);
             }
@@ -1754,6 +1759,7 @@ impl Supervisor {
                     super::transfer::TransferKind::Import => TransferJobStage::Inspect,
                 };
                 self.transfer_deadline = Some(Instant::now() + TRANSFER_HELPER_TIMEOUT);
+                self.transfer_temp_swept = false;
                 self.transfer_job = Some(job);
             }
             Err(code) => {
@@ -1900,11 +1906,43 @@ impl Supervisor {
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn cleanup_import_pending_for_source(&self, source: &Path, digest: Option<&str>, preview: Option<&Path>) {
+        let owns_pending = super::restore::load_pending(&self.generation_dir)
+            .ok()
+            .flatten()
+            .is_some_and(|pending| pending.source == source && digest.is_none_or(|digest| pending.digest == digest));
+        if owns_pending {
+            let _ = super::restore::clear_pending(&self.generation_dir);
+        } else {
+            super::restore::cleanup_pending_temps(&self.generation_dir);
+        }
+        if let Some(preview) = preview {
+            let _ = remove_transfer_output(preview);
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn finish_transfer_job(&mut self, job: PendingTransferJob, success: bool, stage: TransferJobStage) {
         let Some(store) = self.transfer_store() else {
+            self.transfer_deadline = None;
+            if job.kind == super::transfer::TransferKind::Export {
+                cleanup_export_snapshot_temps(&self.paths.backups);
+            } else {
+                let source = self.paths.config.join("transfers").join(&job.id).join("upload.zip");
+                let preview = self.paths.config.join("transfers").join(&job.id).join("preview.json");
+                self.cleanup_import_pending_for_source(&source, None, Some(&preview));
+            }
             return;
         };
         let Ok(paths) = store.slot_paths(&job.id) else {
+            self.transfer_deadline = None;
+            if job.kind == super::transfer::TransferKind::Export {
+                cleanup_export_snapshot_temps(&self.paths.backups);
+            } else {
+                let source = self.paths.config.join("transfers").join(&job.id).join("upload.zip");
+                let preview = self.paths.config.join("transfers").join(&job.id).join("preview.json");
+                self.cleanup_import_pending_for_source(&source, None, Some(&preview));
+            }
             return;
         };
         cleanup_slot_helper_temps(&paths);
@@ -1913,6 +1951,7 @@ impl Supervisor {
         }
         match stage {
             TransferJobStage::Export => {
+                self.transfer_deadline = None;
                 if !success {
                     let _ = store.fail_job(&job.id, "export_failed");
                     let _ = remove_transfer_output(&paths.export_zip_tmp);
@@ -1949,6 +1988,7 @@ impl Supervisor {
             }
             TransferJobStage::Inspect => {
                 if !success {
+                    self.transfer_deadline = None;
                     let _ = store.fail_job(&job.id, "inspection_failed");
                     let _ = super::restore::clear_pending(&self.generation_dir);
                     let _ = remove_transfer_output(&paths.preview_json);
@@ -1962,6 +2002,7 @@ impl Supervisor {
                 digest,
                 archive_version,
             } => {
+                self.transfer_deadline = None;
                 if !success {
                     let _ = store.fail_job(&job.id, "inspection_failed");
                     let _ = super::restore::clear_pending(&self.generation_dir);
@@ -1985,12 +2026,14 @@ impl Supervisor {
             _ => return,
         };
         if slot.cancel_requested {
+            self.transfer_deadline = None;
             let _ = store.finish_cancel(id);
             let _ = super::restore::clear_pending(&self.generation_dir);
             let _ = remove_transfer_output(&paths.preview_json);
             return;
         }
         if let Err(code) = self.transfer_binding_valid(&slot) {
+            self.transfer_deadline = None;
             let _ = store.fail_job(id, code);
             let _ = super::restore::clear_pending(&self.generation_dir);
             let _ = remove_transfer_output(&paths.preview_json);
@@ -2000,6 +2043,7 @@ impl Supervisor {
             match super::restore::InspectionResult::load(&paths.preview_json, &paths.upload_zip, &paths.preview_json) {
                 Ok(result) => result,
                 Err(_) => {
+                    self.transfer_deadline = None;
                     let _ = store.fail_job(id, "preview_invalid");
                     let _ = super::restore::clear_pending(&self.generation_dir);
                     let _ = remove_transfer_output(&paths.preview_json);
@@ -2014,10 +2058,13 @@ impl Supervisor {
                     digest: result.digest,
                     archive_version: result.archive_version,
                 };
-                self.transfer_deadline = Some(Instant::now() + TRANSFER_HELPER_TIMEOUT);
+                if self.transfer_deadline.is_none() {
+                    self.transfer_deadline = Some(Instant::now() + TRANSFER_HELPER_TIMEOUT);
+                }
                 self.transfer_job = Some(job);
             }
             Err(code) => {
+                self.transfer_deadline = None;
                 let _ = store.fail_job(id, code);
                 let _ = super::restore::clear_pending(&self.generation_dir);
                 let _ = remove_transfer_output(&paths.preview_json);
@@ -2039,7 +2086,10 @@ impl Supervisor {
     ) {
         let slot = match store.pending_job() {
             Ok(Some(slot)) if slot.id == id => slot,
-            _ => return,
+            _ => {
+                self.cleanup_import_pending_for_source(&paths.upload_zip, Some(digest), Some(&paths.preview_json));
+                return;
+            }
         };
         if slot.cancel_requested {
             let _ = store.finish_cancel(id);
@@ -2079,7 +2129,10 @@ impl Supervisor {
         // helper/background work and preview validation are complete.
         let fresh = match store.pending_job() {
             Ok(Some(slot)) if slot.id == id => slot,
-            _ => return,
+            _ => {
+                self.cleanup_import_pending_for_source(&paths.upload_zip, Some(digest), Some(&paths.preview_json));
+                return;
+            }
         };
         if fresh.cancel_requested {
             let _ = store.finish_cancel(id);
@@ -6596,6 +6649,9 @@ done
 printf '%s\n' "$$" >> __LOG__
 if [ -e __FAIL__ ]; then exit 4; fi
 if [ -n "$gen" ]; then
+  if [ -e __PREPARE_TEMP__ ]; then
+    printf 'partial' > "$(dirname "$CV_STANDALONE_CONFIG_FILE")/.restore-preview.json.tmp-fixture"
+  fi
   while [ ! -e __PREPARE_GATE__ ]; do sleep 0.02; done
   printf '{"version":1,"preview_id":"22222222222222222222222222222222","source":"%s","digest":"__DIGEST__","archive_version":3,"summary":{"profiles":0,"pipelines":0,"documents":0,"bytes":__SIZE__},"warnings":[],"created_at":"2026-01-01 00:00:00","uncompressed_size":__UNCOMPRESSED__,"settings_revision":%s,"owner_id":%s,"approved":false}\n' "$src" "$rev" "$owner" > "$(dirname "$CV_STANDALONE_CONFIG_FILE")/restore-preview.json"
   exit 0
@@ -6926,6 +6982,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         let log = dir.path().join("inspect-run.log");
         let gate = dir.path().join("inspect.gate");
         let prepare_gate = dir.path().join("prepare.gate");
+        let prepare_temp = dir.path().join("inspect.prepare-temp");
         let fail = dir.path().join("inspect.fail");
         let malformed = dir.path().join("inspect.malformed");
         let wrong = dir.path().join("inspect.wrong");
@@ -6935,6 +6992,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             ("__FAIL__", shell_quote(&fail)),
             ("__GATE__", shell_quote(&gate)),
             ("__PREPARE_GATE__", shell_quote(&prepare_gate)),
+            ("__PREPARE_TEMP__", shell_quote(&prepare_temp)),
             ("__MALFORMED__", shell_quote(&malformed)),
             ("__WRONG__", shell_quote(&wrong)),
             ("__DIGEST__", preview.digest.clone()),
@@ -7201,6 +7259,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             let log = dir.path().join("inspect-run.log");
             let gate = dir.path().join("inspect.gate");
             let prepare_gate = dir.path().join("prepare.gate");
+            let prepare_temp = dir.path().join("inspect.prepare-temp");
             let fail = dir.path().join("inspect.fail");
             let malformed = dir.path().join("inspect.malformed");
             let wrong = dir.path().join("inspect.wrong");
@@ -7210,6 +7269,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
                 ("__FAIL__", shell_quote(&fail)),
                 ("__GATE__", shell_quote(&gate)),
                 ("__PREPARE_GATE__", shell_quote(&prepare_gate)),
+                ("__PREPARE_TEMP__", shell_quote(&prepare_temp)),
                 ("__MALFORMED__", shell_quote(&malformed)),
                 ("__WRONG__", shell_quote(&wrong)),
                 ("__DIGEST__", preview.digest.clone()),
@@ -7303,6 +7363,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         let log = dir.path().join("inspect-run.log");
         let gate = dir.path().join("inspect.gate");
         let prepare_gate = dir.path().join("prepare.gate");
+        let prepare_temp = dir.path().join("inspect.prepare-temp");
         let fail = dir.path().join("inspect.fail");
         let malformed = dir.path().join("inspect.malformed");
         let wrong = dir.path().join("inspect.wrong");
@@ -7312,6 +7373,118 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             ("__FAIL__", shell_quote(&fail)),
             ("__GATE__", shell_quote(&gate)),
             ("__PREPARE_GATE__", shell_quote(&prepare_gate)),
+            ("__PREPARE_TEMP__", shell_quote(&prepare_temp)),
+            ("__MALFORMED__", shell_quote(&malformed)),
+            ("__WRONG__", shell_quote(&wrong)),
+            ("__DIGEST__", preview.digest.clone()),
+            ("__SIZE__", archive.len().to_string()),
+            ("__UNCOMPRESSED__", preview.uncompressed_size.to_string()),
+        ];
+        write_transfer_script(&script, INSPECT_FIXTURE_SCRIPT, &replacements);
+        std::fs::write(&gate, b"go").expect("gate open");
+        let mut supervisor = boot_transfer_supervisor(&roots, &script);
+        let orphan_temp = supervisor.generation_dir.join(".restore-preview.json.tmp-orphan");
+        let unrelated = supervisor.generation_dir.join("unrelated.txt");
+        std::fs::write(&orphan_temp, b"partial").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+        supervisor.poll_transfer_jobs();
+        assert!(!orphan_temp.exists(), "boot sweep cleans known pending temp siblings");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+        std::fs::write(&prepare_temp, b"1").expect("prepare temp marker");
+        let revision = supervisor.loaded_settings().revision;
+        let store =
+            crate::standalone::transfer::TransferStore::new(&paths.config, &supervisor.generation).expect("store");
+        let view = store
+            .begin_import(1, &audience, 0, revision, archive.len() as u64)
+            .unwrap();
+        store.append(&view.id, 0, &archive).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while log_lines(&log) < 2 {
+            supervisor.poll_transfer_jobs();
+            assert!(Instant::now() < deadline, "prepare helper starts");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let generation_dir = supervisor.generation_dir.clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !std::fs::read_dir(&generation_dir)
+            .map(|entries| {
+                entries.filter_map(Result::ok).any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".restore-preview.json.tmp-")
+                })
+            })
+            .unwrap_or(false)
+        {
+            assert!(Instant::now() < deadline, "killed prepare leaves atomic temp sibling");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid: u32 = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .last()
+            .and_then(|line| line.trim().parse().ok())
+            .unwrap();
+        assert!(pid_alive(pid));
+        store.request_cancel(&view.id).expect("request cancel");
+        supervisor.poll_transfer_jobs();
+        let view = store.view(&view.id).expect("view");
+        assert_eq!(view.state, TransferState::Cancelled);
+        assert!(
+            crate::standalone::restore::load_pending(&generation_dir)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !std::fs::read_dir(&generation_dir)
+                .map(|entries| {
+                    entries.filter_map(Result::ok).any(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".restore-preview.json.tmp-")
+                    })
+                })
+                .unwrap_or(false),
+            "prepare cancel removes pending temp siblings"
+        );
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep", "unrelated files preserved");
+        let slot = store.slot_paths(&view.id).unwrap();
+        assert!(!slot.preview_json.exists());
+        assert!(slot.upload_zip.is_file());
+        assert!(poll_dead(&[pid]), "prepare helper killed and reaped");
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_transfer_prepare_uses_total_deadline() {
+        let _guard = unit_guard();
+        let (dir, roots) = temp_roots();
+        let _ = prepare_server_owner(&roots);
+        let paths = Paths::resolve(&roots, &Settings::default()).expect("paths");
+        std::fs::create_dir_all(&paths.backups).expect("backups dir");
+        let audience = "d".repeat(32);
+        seed_transfer_session(&paths, &audience);
+        let archive = minimal_transfer_archive();
+        let archive_path = dir.path().join("upload-source.zip");
+        std::fs::write(&archive_path, &archive).expect("archive");
+        let preview = crate::standalone::restore::inspect(&archive_path).expect("inspect fixture");
+        let log = dir.path().join("inspect-run.log");
+        let gate = dir.path().join("inspect.gate");
+        let prepare_gate = dir.path().join("prepare.gate");
+        let prepare_temp = dir.path().join("inspect.prepare-temp");
+        let fail = dir.path().join("inspect.fail");
+        let malformed = dir.path().join("inspect.malformed");
+        let wrong = dir.path().join("inspect.wrong");
+        let script = dir.path().join("inspect-fixture.sh");
+        let replacements = vec![
+            ("__LOG__", shell_quote(&log)),
+            ("__FAIL__", shell_quote(&fail)),
+            ("__GATE__", shell_quote(&gate)),
+            ("__PREPARE_GATE__", shell_quote(&prepare_gate)),
+            ("__PREPARE_TEMP__", shell_quote(&prepare_temp)),
             ("__MALFORMED__", shell_quote(&malformed)),
             ("__WRONG__", shell_quote(&wrong)),
             ("__DIGEST__", preview.digest.clone()),
@@ -7328,23 +7501,35 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             .begin_import(1, &audience, 0, revision, archive.len() as u64)
             .unwrap();
         store.append(&view.id, 0, &archive).unwrap();
+        supervisor.poll_transfer_jobs();
+        let total_deadline = Instant::now() + Duration::from_millis(300);
+        supervisor.transfer_deadline = Some(total_deadline);
         let deadline = Instant::now() + Duration::from_secs(5);
         while log_lines(&log) < 2 {
             supervisor.poll_transfer_jobs();
-            assert!(Instant::now() < deadline, "prepare helper starts");
-            std::thread::sleep(Duration::from_millis(10));
+            assert!(Instant::now() < deadline, "prepare phase starts");
+            std::thread::sleep(Duration::from_millis(5));
         }
-        let pid: u32 = std::fs::read_to_string(&log)
+        assert_eq!(
+            supervisor.transfer_deadline,
+            Some(total_deadline),
+            "inspect->prepare transition must not extend the total deadline"
+        );
+        assert_eq!(store.view(&view.id).unwrap().state, TransferState::Inspecting);
+        let prepare_pid: u32 = std::fs::read_to_string(&log)
             .unwrap()
             .lines()
             .last()
             .and_then(|line| line.trim().parse().ok())
             .unwrap();
-        assert!(pid_alive(pid));
-        store.request_cancel(&view.id).expect("request cancel");
+        while Instant::now() < total_deadline + Duration::from_millis(40) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         supervisor.poll_transfer_jobs();
-        let view = store.view(&view.id).expect("view");
-        assert_eq!(view.state, TransferState::Cancelled);
+        let failed = store.view(&view.id).expect("view");
+        assert_eq!(failed.state, TransferState::Failed);
+        assert_eq!(failed.error.as_deref(), Some("inspect_timeout"));
+        assert!(poll_dead(&[prepare_pid]), "prepare helper killed at total deadline");
         assert!(
             crate::standalone::restore::load_pending(&supervisor.generation_dir)
                 .unwrap()
@@ -7353,7 +7538,87 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         let slot = store.slot_paths(&view.id).unwrap();
         assert!(!slot.preview_json.exists());
         assert!(slot.upload_zip.is_file());
-        assert!(poll_dead(&[pid]), "prepare helper killed and reaped");
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_publish_prepared_import_cleans_pending_when_slot_missing() {
+        let _guard = unit_guard();
+        let (dir, roots) = temp_roots();
+        let _ = prepare_server_owner(&roots);
+        let paths = Paths::resolve(&roots, &Settings::default()).expect("paths");
+        std::fs::create_dir_all(&paths.backups).expect("backups dir");
+        let audience = "0".repeat(32);
+        seed_transfer_session(&paths, &audience);
+        let archive = minimal_transfer_archive();
+        let archive_path = dir.path().join("upload-source.zip");
+        std::fs::write(&archive_path, &archive).expect("archive");
+        let preview = crate::standalone::restore::inspect(&archive_path).expect("inspect fixture");
+        let log = dir.path().join("inspect-run.log");
+        let gate = dir.path().join("inspect.gate");
+        let prepare_gate = dir.path().join("prepare.gate");
+        let prepare_temp = dir.path().join("inspect.prepare-temp");
+        let fail = dir.path().join("inspect.fail");
+        let malformed = dir.path().join("inspect.malformed");
+        let wrong = dir.path().join("inspect.wrong");
+        let script = dir.path().join("inspect-fixture.sh");
+        let replacements = vec![
+            ("__LOG__", shell_quote(&log)),
+            ("__FAIL__", shell_quote(&fail)),
+            ("__GATE__", shell_quote(&gate)),
+            ("__PREPARE_GATE__", shell_quote(&prepare_gate)),
+            ("__PREPARE_TEMP__", shell_quote(&prepare_temp)),
+            ("__MALFORMED__", shell_quote(&malformed)),
+            ("__WRONG__", shell_quote(&wrong)),
+            ("__DIGEST__", preview.digest.clone()),
+            ("__SIZE__", archive.len().to_string()),
+            ("__UNCOMPRESSED__", preview.uncompressed_size.to_string()),
+        ];
+        write_transfer_script(&script, INSPECT_FIXTURE_SCRIPT, &replacements);
+        std::fs::write(&gate, b"go").expect("gate open");
+        let mut supervisor = boot_transfer_supervisor(&roots, &script);
+        let unrelated = supervisor.generation_dir.join("unrelated.txt");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let revision = supervisor.loaded_settings().revision;
+        let store =
+            crate::standalone::transfer::TransferStore::new(&paths.config, &supervisor.generation).expect("store");
+        let view = store
+            .begin_import(1, &audience, 0, revision, archive.len() as u64)
+            .unwrap();
+        store.append(&view.id, 0, &archive).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while log_lines(&log) < 2 {
+            supervisor.poll_transfer_jobs();
+            assert!(
+                Instant::now() < deadline,
+                "prepare phase starts; log={:?} view={:?}",
+                std::fs::read_to_string(&log),
+                store.view(&view.id)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let generation_dir = supervisor.generation_dir.clone();
+        let pending_path = generation_dir.join("restore-preview.json");
+        std::fs::write(&prepare_gate, b"go").expect("release prepare");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pending_path.is_file() {
+            assert!(Instant::now() < deadline, "prepare helper writes pending preview");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let slot = store.slot_paths(&view.id).unwrap();
+        let metadata = slot.dir.join("transfer.json");
+        std::fs::remove_file(&metadata).expect("remove transfer metadata");
+        supervisor.poll_transfer_jobs();
+        assert!(
+            !pending_path.exists(),
+            "pending preview cleaned when slot binding is gone"
+        );
+        assert!(
+            !slot.preview_json.exists(),
+            "advisory preview cleaned when slot binding is gone"
+        );
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
         supervisor.shutdown().expect("shutdown");
     }
 

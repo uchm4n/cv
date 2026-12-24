@@ -311,10 +311,35 @@ pub fn load_pending(dir: &Path) -> Result<Option<PendingPreview>, StandaloneErro
 }
 
 pub fn clear_pending(dir: &Path) -> Result<(), StandaloneError> {
-    match fs::remove_file(dir.join(PENDING_FILE)) {
+    let removed = match fs::remove_file(dir.join(PENDING_FILE)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(StandaloneError::Io(error)),
+    };
+    cleanup_pending_temps(dir);
+    removed
+}
+
+/// Remove only this module's private atomic-write temp siblings
+/// (`.restore-preview.json.tmp-*` regular non-symlink files) without
+/// touching the pending preview or unrelated entries.
+pub fn cleanup_pending_temps(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(".restore-preview.json.tmp-") {
+            continue;
+        }
+        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            continue;
+        }
+        let _ = fs::remove_file(entry.path());
     }
 }
 
