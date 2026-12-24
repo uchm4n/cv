@@ -245,7 +245,7 @@ impl BrowserSettings {
 
         if server {
             if prepare_profile {
-                Self::prepare_profile_dir(&profile_dir)?;
+                Self::prepare_profile_dir(&profile_dir).map_err(|_| server_browser_unavailable())?;
             }
             return Ok(Self::for_server(
                 profile_dir,
@@ -274,7 +274,7 @@ impl BrowserSettings {
         })
     }
 
-    fn prepare_profile_dir(profile_dir: &Path) -> Result<(), String> {
+    pub(crate) fn prepare_profile_dir(profile_dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(profile_dir).map_err(|error| {
             format!(
                 "could not create browser profile directory {}: {error}",
@@ -834,6 +834,22 @@ fn host_key(settings: &BrowserSettings) -> String {
     }
 }
 
+async fn cached_host_alive(browser: &Arc<Mutex<Browser>>, timeout: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, async {
+            let browser = browser.lock().await;
+            if browser.pages().await.is_err() {
+                return false;
+            }
+            // chromiumoxide's pages() reads the handler's cached targets and
+            // does not touch the connection, so issue a real bounded CDP call.
+            browser.execute(GetTargetsParams::default()).await.is_ok()
+        })
+        .await,
+        Ok(true)
+    )
+}
+
 static HOST: OnceLock<Mutex<Option<Host>>> = OnceLock::new();
 
 fn host() -> &'static Mutex<Option<Host>> {
@@ -848,57 +864,116 @@ pub struct BrowserHandle {
 
 impl BrowserHandle {
     pub async fn open(settings: &BrowserSettings) -> Result<Self, String> {
-        let mut host = host().lock().await;
         let key = host_key(settings);
-
-        if let Some(existing) = host.as_ref().filter(|existing| existing.key == key) {
-            let browser = existing.browser.lock().await;
-
-            if browser.pages().await.is_ok() {
-                return Ok(Self {
-                    browser: existing.browser.clone(),
+        loop {
+            let cached = {
+                let host_guard = host().lock().await;
+                host_guard
+                    .as_ref()
+                    .filter(|existing| existing.key == key)
+                    .map(|existing| existing.browser.clone())
+            };
+            if let Some(browser_arc) = cached {
+                if cached_host_alive(&browser_arc, settings.timeout).await {
+                    let host_guard = host().lock().await;
+                    if host_guard
+                        .as_ref()
+                        .is_some_and(|existing| existing.key == key && Arc::ptr_eq(&existing.browser, &browser_arc))
+                    {
+                        return Ok(Self { browser: browser_arc });
+                    }
+                    continue;
+                }
+                let mut host_guard = host().lock().await;
+                let same = host_guard
+                    .as_ref()
+                    .is_some_and(|existing| existing.key == key && Arc::ptr_eq(&existing.browser, &browser_arc));
+                if !same {
+                    drop(host_guard);
+                    continue;
+                }
+                if let Some(stale) = host_guard.take() {
+                    stale.handler.abort();
+                }
+                let (browser, handler) = open_browser(settings).await?;
+                let handler = tokio::spawn(async move {
+                    let mut handler = handler;
+                    while handler.next().await.is_some() {}
                 });
+                let browser = Arc::new(Mutex::new(browser));
+                *host_guard = Some(Host {
+                    browser: browser.clone(),
+                    handler,
+                    key,
+                });
+                return Ok(Self { browser });
             }
+
+            let mut host_guard = host().lock().await;
+            if host_guard.as_ref().is_some_and(|existing| existing.key == key) {
+                drop(host_guard);
+                continue;
+            }
+            if let Some(stale) = host_guard.take() {
+                stale.handler.abort();
+            }
+            let (browser, handler) = open_browser(settings).await?;
+            let handler = tokio::spawn(async move {
+                let mut handler = handler;
+                while handler.next().await.is_some() {}
+            });
+            let browser = Arc::new(Mutex::new(browser));
+            *host_guard = Some(Host {
+                browser: browser.clone(),
+                handler,
+                key,
+            });
+            return Ok(Self { browser });
         }
-
-        if let Some(stale) = host.take() {
-            stale.handler.abort();
-        }
-
-        let (browser, handler) = open_browser(settings).await?;
-        let handler = tokio::spawn(async move {
-            let mut handler = handler;
-            while handler.next().await.is_some() {}
-        });
-        let browser = Arc::new(Mutex::new(browser));
-
-        *host = Some(Host {
-            browser: browser.clone(),
-            handler,
-            key,
-        });
-
-        Ok(Self { browser })
     }
 
     /// Reuses an already-running browser without launching Chrome or touching
     /// a page. Returns `None` only when the browser is verified absent;
     /// connect/identity failures are errors (unavailable).
     pub async fn open_existing(settings: &BrowserSettings) -> Result<Option<Self>, String> {
-        {
-            let mut host_guard = host().lock().await;
-            let key = host_key(settings);
-            if let Some(existing) = host_guard.as_ref().filter(|existing| existing.key == key) {
-                let browser = existing.browser.lock().await;
-                if browser.pages().await.is_ok() {
+        let key = host_key(settings);
+        loop {
+            let cached = {
+                let host_guard = host().lock().await;
+                host_guard
+                    .as_ref()
+                    .filter(|existing| existing.key == key)
+                    .map(|existing| existing.browser.clone())
+            };
+            if let Some(browser_arc) = &cached
+                && cached_host_alive(browser_arc, settings.timeout).await
+            {
+                let host_guard = host().lock().await;
+                if host_guard
+                    .as_ref()
+                    .is_some_and(|existing| existing.key == key && Arc::ptr_eq(&existing.browser, browser_arc))
+                {
                     return Ok(Some(Self {
-                        browser: existing.browser.clone(),
+                        browser: browser_arc.clone(),
                     }));
                 }
+                continue;
+            }
+            let mut host_guard = host().lock().await;
+            let still_same = match (&cached, host_guard.as_ref()) {
+                (Some(browser), Some(existing)) => existing.key == key && Arc::ptr_eq(&existing.browser, browser),
+                (None, None) => true,
+                (None, Some(existing)) => existing.key != key,
+                (Some(_), None) => false,
+            };
+            if !still_same {
+                drop(host_guard);
+                continue;
             }
             if let Some(stale) = host_guard.take() {
                 stale.handler.abort();
             }
+            break;
         }
 
         let endpoint = if let Some(ws_url) = &settings.ws_url {
@@ -929,7 +1004,7 @@ impl BrowserHandle {
         *host().lock().await = Some(Host {
             browser: browser.clone(),
             handler,
-            key: host_key(settings),
+            key,
         });
 
         Ok(Some(Self { browser }))
@@ -1304,25 +1379,37 @@ fn chrome_command_for(executable: &Path, args: &[String], base: impl Fn(&str) ->
     command
 }
 
-#[cfg(all(unix, target_os = "linux"))]
-unsafe extern "C" {
-    fn close_range(first: u32, last: u32, flags: u32) -> i32;
-}
-
 #[cfg(unix)]
 unsafe extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn getdtablesize() -> i32;
 }
 
+#[cfg(all(target_os = "linux", not(target_arch = "mips"), not(target_arch = "mips64")))]
+unsafe extern "C" {
+    fn syscall(num: std::os::raw::c_long, ...) -> std::os::raw::c_long;
+}
+
 #[cfg(unix)]
 fn close_inherited_descriptors_on_exec() {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_arch = "mips"), not(target_arch = "mips64")))]
     {
         const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+        const SYS_CLOSE_RANGE: std::os::raw::c_long = 436;
+        // Use the raw syscall instead of the glibc close_range symbol so the
+        // binary still starts on older glibc; older kernels fail the syscall
+        // and fall through to fcntl below.
         // SAFETY: plain syscall wrapper on the numeric fd range; no memory
         // or Rust runtime state is touched in the forked child.
-        if unsafe { close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC) } == 0 {
+        let result = unsafe {
+            syscall(
+                SYS_CLOSE_RANGE,
+                3 as std::os::raw::c_long,
+                u32::MAX as std::os::raw::c_long,
+                CLOSE_RANGE_CLOEXEC as std::os::raw::c_long,
+            )
+        };
+        if result == 0 {
             return;
         }
     }

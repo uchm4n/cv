@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use app::config::services::{AiProvider, RuntimePaths};
+
 use app::models::{ApplyRun, ApplyRunStatus, Confidence, Cv, CvType, Decision, Pipeline, PipelineStatus, Scan, User};
 use app::standalone::Backend;
 use app::standalone::credentials::{CredentialOps, CredentialStore, FakeBackend};
@@ -2818,5 +2819,285 @@ async fn server_test_browser_resets_supervisor_browser_backoff(app: Application)
         "explicit Test browser resets supervisor browser backoff: {actions:?}"
     );
     assert!(actions.iter().all(|message| !message.contains("49739")));
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
+async fn desktop_credential_view_without_reference_skips_store_probe(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let backend = Arc::new(FakeBackend::new());
+    let server = start_credentials(backend.clone());
+    let page = app.get("/admin/settings").acting_as(&owner).await;
+    page.assert_ok()
+        .assert_inertia()
+        .component("admin/Settings")
+        .equals("credential.has_key", false)
+        .equals("credential.unavailable", false)
+        .equals("credential.storage", "none");
+    assert_eq!(
+        backend.get_calls(),
+        0,
+        "desktop without a saved reference must not probe a dummy store account"
+    );
+    server.stop();
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn server_file_credentials_root_failure_serves_with_recovery_and_keeps_reference(
+    app: Application,
+) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let dir = dir_of();
+    let endpoint = "https://provider-one.example/v1";
+    let mut prefs = Settings::load(&dir).expect("settings");
+    prefs.ai = Some(app::standalone::settings::AiPreferences {
+        provider: AiProvider::Custom,
+        model: "model-a".into(),
+        endpoint: Some(endpoint.into()),
+        effort: None,
+        session_id: None,
+        credential_ref: Some("kept-reference".into()),
+    });
+    prefs.write(&dir, prefs.revision).expect("settings write");
+    let before_settings = settings_text(&dir);
+    let credentials = dir.join("credentials");
+    std::fs::create_dir(&credentials).expect("credentials root");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o755)).expect("loose root");
+    }
+    let store = Arc::new(CredentialStore::open_server(&dir, Backend::File));
+    assert!(!store.is_server_ready());
+    assert!(
+        !store.server_startup_fatal(),
+        "selected file backend root failure must keep the server serving"
+    );
+    let credential_server = app::standalone::credentials::serve(store, "http-token".into(), fixture_locator(&dir))
+        .expect("credential channel");
+
+    // Public CV and admin routes keep serving while credentials are unavailable.
+    server_ingress(app.get("/")).await.assert_ok();
+    server_ingress(app.get("/admin/login")).await.assert_ok();
+    let page_response = server_ingress(app.get("/admin/settings")).acting_as(&owner).await;
+    let ok = page_response.assert_ok();
+    let inertia = ok.assert_inertia();
+    let page = inertia.component("admin/Settings");
+    page.equals("credential.unavailable", true)
+        .equals("credential.has_key", false)
+        .equals("credential.storage", "none");
+    let recovery = page.page().props["credential"]["recovery"]
+        .as_str()
+        .expect("recovery instruction")
+        .to_owned();
+    let lower = recovery.to_ascii_lowercase();
+    assert!(lower.contains("directory"), "{recovery}");
+    assert!(lower.contains("permissions"), "{recovery}");
+    assert!(!recovery.contains(&dir.to_string_lossy().into_owned()), "{recovery}");
+    assert!(!recovery.contains("kept-reference"), "{recovery}");
+
+    // A write fails cleanly without dropping the stored reference or writing plaintext.
+    let revision = settings().revision;
+    let failed = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": revision,
+            "provider": "custom",
+            "model": "model-a",
+            "endpoint": endpoint,
+            "api_key": "secret-write-canary",
+            "clear_key": false,
+            "allow_session": false,
+            "current_password": SERVER_PASSWORD
+        }))
+        .await;
+    failed.assert_status(503);
+    let body = failed.text();
+    assert!(!body.contains("secret-write-canary"), "{body}");
+    assert!(!body.contains(&dir.to_string_lossy().into_owned()), "{body}");
+    assert!(body.to_ascii_lowercase().contains("directory"), "{body}");
+    assert_eq!(settings_text(&dir), before_settings);
+    assert_eq!(
+        settings().ai.and_then(|ai| ai.credential_ref).as_deref(),
+        Some("kept-reference")
+    );
+    assert!(
+        std::fs::read_dir(&credentials)
+            .expect("credentials root")
+            .next()
+            .is_none(),
+        "failed write creates no credential file"
+    );
+    credential_server.stop();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[laravel::test(app = server_browser_app)]
+async fn server_profile_preparation_errors_are_generic_and_pathless(app: Application) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let dir = dir_of();
+    let profile = dir.join("browser-profile");
+    std::fs::write(&profile, b"blocked profile path").expect("block profile path");
+    let response = server_ingress(app.post("/admin/service-actions"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({ "action": "test-browser" }))
+        .await;
+    response.assert_ok().assert_json_path("status", "unavailable");
+    let body = response.text();
+    assert!(
+        body.contains("automation browser is unavailable"),
+        "generic browser failure expected: {body}"
+    );
+    assert!(!body.contains(&dir.to_string_lossy().into_owned()), "{body}");
+    assert!(!body.contains("browser-profile"), "{body}");
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[laravel::test(app = server_app)]
+async fn server_apply_conflict_messages_avoid_hidden_resume_instruction(app: Application) -> laravel::Result<()> {
+    use app::services::application::tabs::TabInfo;
+
+    let owner = server_owner().await?;
+    let pipeline = create!(Pipeline {
+        url: "https://example.com/jobs/1",
+        original_url: "https://example.com/jobs/1",
+        source_url: None::<String>,
+        status: PipelineStatus::Fetched,
+        payload: None,
+        error: None::<String>,
+        fetched_at: None,
+    })
+    .await?;
+    let run = create!(ApplyRun {
+        user_id: owner.id,
+        pipeline_id: pipeline.id,
+        status: ApplyRunStatus::NeedsHuman,
+        phase: 1,
+        target_id: Some("gone-tab".to_string()),
+        current_url: Some("https://example.com/jobs/1/apply".to_string()),
+        message: Some("Needs you.".to_string()),
+        steps: laravel::db::Json(Vec::<app::models::ApplyRunStep>::new()),
+    })
+    .await?;
+    let _tabs = app::testing::apply_tabs_override_for(
+        run.id,
+        vec![
+            TabInfo {
+                target_id: "child-1".into(),
+                opener_id: Some("gone-tab".into()),
+                url: Some("https://example.com/apply/1".into()),
+            },
+            TabInfo {
+                target_id: "child-2".into(),
+                opener_id: Some("gone-tab".into()),
+                url: Some("https://example.com/apply/2".into()),
+            },
+        ],
+    );
+
+    server_ingress(app.get(format!("/admin/pipelines/{}", pipeline.id)))
+        .acting_as(&owner)
+        .await
+        .assert_ok()
+        .assert_json_path("apply_run_tab", "ambiguous");
+    let response = server_ingress(app.post(format!("/admin/apply-runs/{}/resume", run.id)))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .await;
+    response
+        .assert_conflict()
+        .assert_json_path("tab_state", "ambiguous")
+        .assert_json_path("message", app::services::application::AMBIGUOUS_TABS_SERVER_MESSAGE);
+    assert!(
+        !response.text().to_ascii_lowercase().contains("click resume"),
+        "server conflict must not point at a hidden Resume button"
+    );
+    assert_eq!(
+        ApplyRun::find_or_fail(run.id).await?.message.as_deref(),
+        Some(app::services::application::AMBIGUOUS_TABS_SERVER_MESSAGE)
+    );
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn server_credential_cleanup_failure_is_reported_and_retried(app: Application) -> laravel::Result<()> {
+    let owner = server_owner().await?;
+    let dir = dir_of();
+    plant_server_generation(&dir);
+    let credential_server = start_server_file_credentials(&dir);
+    let endpoint = "https://provider-one.example/v1";
+    let saved = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": settings().revision,
+            "provider": "custom",
+            "model": "model-a",
+            "endpoint": endpoint,
+            "api_key": "secret-cleanup-canary",
+            "clear_key": false,
+            "allow_session": false,
+            "current_password": SERVER_PASSWORD
+        }))
+        .await;
+    saved.assert_status(303);
+    let current = settings();
+    assert!(current.ai.as_ref().and_then(|ai| ai.credential_ref.as_ref()).is_some());
+    let marker = dir.join("server-credentials.json");
+    assert!(marker.exists());
+    std::fs::remove_file(&marker).expect("remove marker file");
+    std::fs::create_dir(&marker).expect("block marker retirement");
+
+    let clear = server_ingress(app.patch("/admin/settings/ai"))
+        .header("origin", SERVER_ORIGIN)
+        .acting_as(&owner)
+        .json(json!({
+            "revision": current.revision,
+            "provider": "custom",
+            "model": "model-a",
+            "endpoint": endpoint,
+            "clear_key": true,
+            "allow_session": false,
+            "current_password": SERVER_PASSWORD
+        }))
+        .await;
+    clear
+        .assert_status(303)
+        .assert_redirect_to("/admin/settings")
+        .assert_session_has(
+            "status",
+            "AI settings saved. Restarting services to activate the new AI destination. Credential cleanup is pending and will be retried on next launch.",
+        );
+    let cleared = settings();
+    assert_eq!(cleared.ai.as_ref().and_then(|ai| ai.credential_ref.as_ref()), None);
+    assert!(marker.is_dir(), "failed marker retirement stays for retry");
+
+    // Retrying cleanup still fails visibly without claiming a clean empty state.
+    let failed_cleanup = server_ingress(app.get("/admin/settings")).acting_as(&owner).await;
+    failed_cleanup
+        .assert_ok()
+        .assert_inertia()
+        .component("admin/Settings")
+        .equals("credential.unavailable", true)
+        .equals("credential.has_key", false);
+
+    // Removing the obstacle lets the next state pass retire the marker.
+    std::fs::remove_dir(&marker).expect("unblock marker retirement");
+    let recovered = server_ingress(app.get("/admin/settings")).acting_as(&owner).await;
+    recovered
+        .assert_ok()
+        .assert_inertia()
+        .component("admin/Settings")
+        .equals("credential.unavailable", false)
+        .equals("credential.has_key", false)
+        .equals("credential.storage", "none");
+    assert!(!marker.exists(), "state retry retires the orphan marker");
+    credential_server.stop();
     Ok(())
 }

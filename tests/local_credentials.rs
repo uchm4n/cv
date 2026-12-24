@@ -1477,3 +1477,158 @@ async fn ai_test_endpoint_rejects_bad_destination_and_key(app: Application) -> l
 
     Ok(())
 }
+
+#[test]
+fn server_file_root_failure_is_serving_unavailable_with_recovery() {
+    let dir = private_config_dir();
+    let _ = init_settings(&dir);
+    let endpoint = "https://provider.example/v1";
+    let mut prefs = Settings::load(&dir).expect("settings");
+    prefs.ai = Some(app::standalone::settings::AiPreferences {
+        provider: AiProvider::Custom,
+        model: "model-a".into(),
+        endpoint: Some(endpoint.into()),
+        effort: None,
+        session_id: None,
+        credential_ref: Some("stored-ref".into()),
+    });
+    prefs.write(&dir, prefs.revision).expect("settings write");
+    let settings_before = settings_text(&dir);
+
+    let root = dir.join("credentials");
+    std::fs::create_dir(&root).expect("credentials root");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("loose root");
+    }
+
+    let store = CredentialStore::open_server(&dir, Backend::File);
+    assert!(!store.is_server_ready());
+    assert!(
+        !store.server_startup_fatal(),
+        "selected file root failure stays serving unavailable"
+    );
+    let account = app::standalone::credentials::account_for(INSTALLATION, AiProvider::Custom, endpoint, "stored-ref");
+    let state = store.state(&account).expect("unavailable state");
+    assert!(state.unavailable && !state.has_key);
+    let recovery = state.recovery.expect("recovery copy");
+    let lower = recovery.to_ascii_lowercase();
+    assert!(lower.contains("directory"), "{recovery}");
+    assert!(lower.contains("permissions"), "{recovery}");
+    for forbidden in [dir.to_string_lossy().as_ref(), "stored-ref", "secret"] {
+        assert!(!recovery.contains(forbidden), "recovery leaked {forbidden}: {recovery}");
+    }
+    assert!(matches!(store.get(&account), Err(CredentialError::Unavailable)));
+    assert!(matches!(
+        store.set(&account, "new-secret-canary", false),
+        Err(CredentialError::Unavailable)
+    ));
+    assert!(matches!(store.delete(&account), Err(CredentialError::Unavailable)));
+    assert!(!tree_contains_bytes(&dir, b"new-secret-canary"));
+    assert_eq!(settings_text(&dir), settings_before, "stored reference retained");
+    let settings = Settings::load(&dir).expect("settings");
+    let env = ai_child_env(&settings, &store, INSTALLATION, Role::Queue);
+    assert!(
+        env.iter().all(|(name, _)| name != "AI_API_KEY"),
+        "unavailable store disables AI without leaking: {env:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("private root");
+    }
+    let reopened = CredentialStore::open_server(&dir, Backend::File);
+    assert!(reopened.is_server_ready(), "restored private root becomes ready");
+}
+
+#[test]
+fn orphan_credential_marker_is_cleaned_and_cleanup_failures_retry() {
+    let dir = private_config_dir();
+    let _ = init_settings(&dir);
+    let marker = dir.join("server-credentials.json");
+    let marker_bytes = serde_json::to_vec_pretty(&json!({ "version": 1, "backend": "file" })).expect("marker json");
+    std::fs::write(&marker, marker_bytes).expect("orphan marker");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).expect("private marker");
+    }
+    let store = CredentialStore::open_server(&dir, Backend::File);
+    assert!(store.is_server_ready());
+    let state = store.state("cv-rust:store-status").expect("empty state");
+    assert!(!state.unavailable && !state.has_key);
+    assert!(!marker.exists(), "state probe removes an orphan marker");
+    let switched = CredentialStore::with_server_backend(&dir, Backend::Os, Arc::new(FakeBackend::new()));
+    assert!(
+        switched.is_server_ready(),
+        "orphan marker no longer blocks a backend switch"
+    );
+
+    // Cleanup failure is visible and retried; it never reports a false absence.
+    let dir2 = private_config_dir();
+    let _ = init_settings(&dir2);
+    let marker2 = dir2.join("server-credentials.json");
+    std::fs::write(
+        &marker2,
+        serde_json::to_vec_pretty(&json!({ "version": 1, "backend": "file" })).unwrap(),
+    )
+    .expect("orphan marker 2");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&marker2, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let store2 = CredentialStore::open_server(&dir2, Backend::File);
+    assert!(store2.is_server_ready());
+    std::fs::remove_file(&marker2).expect("remove marker file");
+    std::fs::create_dir(&marker2).expect("block marker removal with directory");
+    assert!(matches!(
+        store2.state("cv-rust:store-status"),
+        Err(CredentialError::Store)
+    ));
+    std::fs::remove_dir(&marker2).expect("unblock marker removal");
+    let recovered = store2.state("cv-rust:store-status").expect("retry state");
+    assert!(!recovered.unavailable);
+    assert!(!marker2.exists(), "later state retries marker cleanup");
+}
+
+#[test]
+fn superseded_credential_cleanup_failure_is_visible_and_retryable() {
+    let dir = private_config_dir();
+    let _ = init_settings(&dir);
+    let store = CredentialStore::open_server(&dir, Backend::File);
+    let endpoint = "https://provider.example/v1";
+    let revision = Settings::load(&dir).expect("settings").revision;
+    let mut first = submission(AiProvider::Custom, "model-a", revision);
+    first.endpoint = Some(endpoint.into());
+    first.api_key = Some("secret-cleanup-canary".into());
+    let saved = apply_submission(&dir, INSTALLATION, &store, first).expect("save file credential");
+    let account = app::standalone::credentials::account_for(
+        INSTALLATION,
+        AiProvider::Custom,
+        endpoint,
+        saved.preferences.credential_ref.as_deref().expect("reference"),
+    );
+    let marker = dir.join("server-credentials.json");
+    assert!(marker.exists());
+    std::fs::remove_file(&marker).expect("remove marker");
+    std::fs::create_dir(&marker).expect("block marker retirement");
+
+    let mut clear = submission(AiProvider::Custom, "model-b", saved.revision);
+    clear.endpoint = Some(endpoint.into());
+    clear.clear_key = true;
+    let cleared = apply_submission(&dir, INSTALLATION, &store, clear).expect("settings commit stands");
+    assert!(cleared.cleanup_pending, "delete failure is surfaced in outcome");
+    assert_eq!(cleared.preferences.credential_ref, None);
+    assert_eq!(store.get(&account).expect("secret removed"), None);
+    assert!(marker.is_dir(), "failed marker retirement remains for retry");
+
+    std::fs::remove_dir(&marker).expect("unblock marker retirement");
+    let state = store.state("cv-rust:store-status").expect("state cleanup retry");
+    assert!(!state.unavailable);
+    assert!(!marker.exists(), "state pass clears the retired marker");
+    let switched = CredentialStore::with_server_backend(&dir, Backend::Os, Arc::new(FakeBackend::new()));
+    assert!(switched.is_server_ready(), "retired marker no longer blocks switching");
+}

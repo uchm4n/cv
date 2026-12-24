@@ -3,7 +3,10 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import AiPanel from '@/components/admin/settings/AiPanel';
 import BackupPanel from '@/components/admin/settings/BackupPanel';
-import BrowserPanel from '@/components/admin/settings/BrowserPanel';
+import BrowserPanel, {
+    BROWSER_STATUS_POLL_MS,
+    browserStatusReloadOptions,
+} from '@/components/admin/settings/BrowserPanel';
 import SecurityPanel from '@/components/admin/settings/SecurityPanel';
 import StoragePanel from '@/components/admin/settings/StoragePanel';
 import type {
@@ -150,6 +153,15 @@ describe('server Settings surface', () => {
         expect(html).not.toContain('id="browser-window"');
         expect(html).not.toContain('Open dedicated profile');
         expect(html).not.toContain('Configured executable');
+    });
+
+    it('refreshes browser status from partial Inertia reloads', () => {
+        expect(browserStatusReloadOptions()).toEqual({
+            only: ['runtimeStatus', 'settings'],
+            preserveScroll: true,
+            preserveState: true,
+        });
+        expect(BROWSER_STATUS_POLL_MS).toBeGreaterThan(0);
     });
 
     it('shows live Running only when RuntimeStatus.browser is running and ready', () => {
@@ -411,6 +423,17 @@ describe('server onboarding browser step', () => {
         expect(html).toContain('No Chrome or Chromium was detected, and no server display is configured');
         expect(html).not.toContain('Chrome is installed on the server');
         expect(html).not.toContain('Chrome is configured for the server display');
+
+        const live = renderToStaticMarkup(
+            <BrowserStepIntro
+                browserDetected={false}
+                serverMode
+                remoteBrowserUrl={null}
+                browserHealth={{ running: false, state: 'missing', display: null }}
+            />,
+        );
+        expect(live).toContain('No Chrome or Chromium was detected, and no server display is configured');
+        expect(live).not.toContain('Chrome is installed on the server');
     });
 
     it('uses live browser health in onboarding copy', () => {

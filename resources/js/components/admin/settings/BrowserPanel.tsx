@@ -1,5 +1,5 @@
-import { useForm } from '@inertiajs/react';
-import { useState } from 'react';
+import { router, useForm } from '@inertiajs/react';
+import { useEffect, useState } from 'react';
 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -22,6 +22,12 @@ interface BrowserPanelProps {
     serverMode?: boolean;
     remoteBrowserUrl?: string | null;
     runtimeStatus?: RuntimeStatusView | null;
+}
+
+export const BROWSER_STATUS_POLL_MS = 5000;
+
+export function browserStatusReloadOptions() {
+    return { only: ['runtimeStatus', 'settings'], preserveScroll: true, preserveState: true };
 }
 
 export default function BrowserPanel({
@@ -50,6 +56,16 @@ export default function BrowserPanel({
     const [actionError, setActionError] = useState<string | null>(null);
     const [actionPending, setActionPending] = useState(false);
 
+    useEffect(() => {
+        if (!serverMode) {
+            return;
+        }
+        const timer = window.setInterval(() => {
+            router.reload(browserStatusReloadOptions());
+        }, BROWSER_STATUS_POLL_MS);
+        return () => window.clearInterval(timer);
+    }, [serverMode]);
+
     async function runBrowserAction(action: string) {
         setActionPending(true);
         setActionError(null);
@@ -60,6 +76,9 @@ export default function BrowserPanel({
             setActionResult(null);
         } finally {
             setActionPending(false);
+            if (serverMode) {
+                router.reload(browserStatusReloadOptions());
+            }
         }
     }
 

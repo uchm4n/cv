@@ -110,6 +110,18 @@ impl From<AiError> for ApplyError {
     }
 }
 
+pub const AMBIGUOUS_TABS_SERVER_MESSAGE: &str = "More than one page looks like your application. Close the extra tabs in Chrome, then reload this page to verify the application tab.";
+
+/// Ambiguous-tab guidance for the active surface: desktop keeps the Resume
+/// instruction, while server owners reload to re-verify the hidden Resume button.
+pub fn ambiguous_tabs_message() -> String {
+    if crate::config::services::server_mode() {
+        AMBIGUOUS_TABS_SERVER_MESSAGE.to_string()
+    } else {
+        ApplyError::AmbiguousTabs.to_string()
+    }
+}
+
 pub const MAX_APPLY_TIME: Duration = Duration::from_secs(8 * 60);
 
 const START_INSTRUCTION: &str = "Fill the application for this job. Start with a snapshot, open the application form from the posting, then prepare the documents. Stop before the final submit.";
@@ -222,7 +234,7 @@ pub async fn run_phase(
                 return Ok(needs_human(session, ApplyError::TabClosed.to_string()));
             }
             TabResolution::Ambiguous => {
-                return Ok(needs_human(session, ApplyError::AmbiguousTabs.to_string()));
+                return Ok(needs_human(session, ambiguous_tabs_message()));
             }
             TabResolution::Saved => saved_target.clone().unwrap_or_default(),
             TabResolution::Continuation(target) => target,

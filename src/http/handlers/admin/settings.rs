@@ -590,6 +590,11 @@ fn runtime_status_snapshot(settings: &Settings, runtime: &RuntimePaths) -> (Runt
 fn credential_view(settings: &Settings, config: &Path, runtime: &RuntimePaths) -> CredentialState {
     let preferences = settings.ai.as_ref();
     let reference = preferences.and_then(|preferences| preferences.credential_ref.as_deref());
+    // Desktop with no saved reference has no managed key; do not probe the
+    // keyring or credential IPC for a dummy store-status account.
+    if reference.is_none() && !crate::config::services::server_mode() {
+        return CredentialState::EMPTY;
+    }
     let (Some(locator), Some(token)) = (
         runtime.standalone_credential_locator.clone(),
         runtime.standalone_credential_token.clone(),
@@ -871,24 +876,24 @@ async fn update_ai(
         Err(CredentialError::Io(source)) => return Err(laravel::Error::new(500, source)),
     };
 
-    if outcome.restart_required {
+    let mut status = if outcome.restart_required {
         // Sequence the restart after submission so the new generation
         // re-derives the AI child env. Until it lands, pinned jobs fail
         // closed on the stale worker instead of calling either origin.
         let queued = sequence_restart(config);
-        Ok(Redirect::to("/admin/settings").status(303).with(
-            "status",
-            if queued {
-                "AI settings saved. Restarting services to activate the new AI destination."
-            } else {
-                "AI settings saved. Restart the app to apply the new AI destination."
-            },
-        ))
+        if queued {
+            "AI settings saved. Restarting services to activate the new AI destination.".to_string()
+        } else {
+            "AI settings saved. Restart the app to apply the new AI destination.".to_string()
+        }
     } else {
-        Ok(Redirect::to("/admin/settings")
-            .status(303)
-            .with("status", "AI settings saved."))
+        "AI settings saved.".to_string()
+    };
+    if outcome.cleanup_pending {
+        tracing::warn!("AI settings saved but superseded credential cleanup is pending");
+        status.push_str(" Credential cleanup is pending and will be retried on next launch.");
     }
+    Ok(Redirect::to("/admin/settings").status(303).with("status", status))
 }
 
 fn server_mutation_forbidden(section: &str, input: &UpdateSettings) -> bool {

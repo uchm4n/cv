@@ -13,7 +13,7 @@ import { cn, xsrfToken, truncateText } from '@/lib/utils';
 import { Highlighted, MARK_CLASS, tagPattern } from '@/components/admin/scheduled-scans/columns';
 import type { ApplyRunCard, ApplyRunFrame, PipelineDetail, SharedData } from '@/types';
 
-import ApplyRunSection from './ApplyRunSection';
+import ApplyRunSection, { withoutStaleResumeInstruction } from './ApplyRunSection';
 import { canTailor } from './helpers';
 import { shouldRefreshOnReconnect } from './scan-run-helpers';
 
@@ -111,11 +111,13 @@ export default function PipelineDetailSheet({
         setRun(null);
     }, [pipelineId]);
 
+    const displayedError = serverMode ? withoutStaleResumeInstruction(error) : error;
+
     useEffect(() => {
-        if (error) {
+        if (displayedError) {
             errorRef.current?.scrollIntoView({ block: 'nearest' });
         }
-    }, [error]);
+    }, [displayedError]);
 
     function loadDetail(targetPipelineId: number) {
         if (currentPipelineId.current !== targetPipelineId) {
@@ -492,13 +494,13 @@ export default function PipelineDetailSheet({
                         </div>
                     )}
 
-                    {error && (
+                    {displayedError && (
                         <p
                             ref={errorRef}
                             role="alert"
                             className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive"
                         >
-                            {error}
+                            {displayedError}
                         </p>
                     )}
 

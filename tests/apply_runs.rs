@@ -840,7 +840,7 @@ async fn resume_and_detail_classify_unresponsive_owned_browser_as_unavailable(ap
         .assert_json_path("tab_state", "unavailable")
         .assert_json_path(
             "message",
-            "The automation browser is unavailable; check the server display and retry.",
+            "The automation browser is unavailable; check the browser window and retry.",
         );
 
     let after = ApplyRun::find_or_fail(run_row.id).await?;
@@ -1097,7 +1097,7 @@ async fn resume_rejects_unavailable_browser_without_tab_lost_claim(app: Applicat
         .assert_json_path("tab_state", "unavailable")
         .assert_json_path(
             "message",
-            "The automation browser is unavailable; check the server display and retry.",
+            "The automation browser is unavailable; check the browser window and retry.",
         );
 
     let after = ApplyRun::find_or_fail(run_row.id).await?;

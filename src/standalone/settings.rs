@@ -382,6 +382,8 @@ pub(crate) fn automation_browser_settings_for(
     let settle = Duration::from_millis(settings.browser_settle_ms as u64);
 
     if server {
+        BrowserSettings::prepare_profile_dir(&profile_dir)
+            .map_err(|_| "the automation browser is unavailable; check the server display and retry".to_string())?;
         return Ok(BrowserSettings::for_server(
             profile_dir,
             executable,
@@ -808,7 +810,7 @@ pub(super) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }

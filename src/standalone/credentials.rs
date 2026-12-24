@@ -27,6 +27,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_CREDENTIALS_FILE: &str = "server-credentials.json";
 const RECOVERY_MISMATCH: &str = "Credential storage is unavailable because the selected backend differs from the saved backend. Restore the original backend selection, remove the old credential, and only then select the other backend.";
 const RECOVERY_MARKER: &str = "Credential storage is unavailable because the saved backend marker cannot be read. Restore the original backend selection, remove the old credential, and only then select the other backend.";
+const RECOVERY_FILE_ROOT: &str = "Credential storage is unavailable because the server credential directory is not private or cannot be used. Restore owner-only directory permissions or remove the invalid entry, then retry.";
 
 /// Where a stored AI key actually lives. Serializes as `os`, `session`,
 /// `file` or `none` — the only storage facts the UI ever sees, never the key.
@@ -617,12 +618,12 @@ pub struct CredentialStore {
     server: Option<ServerStore>,
 }
 
-fn build_server_backend(config: &Path, selected: Backend) -> Option<Arc<dyn CredentialBackend>> {
+fn build_server_backend(config: &Path, selected: Backend) -> Result<Arc<dyn CredentialBackend>, CredentialError> {
     match selected {
-        Backend::Os => OsBackend::connect(),
-        Backend::File => FileBackend::new(config.join("credentials"))
-            .ok()
-            .map(|backend| Arc::new(backend) as Arc<dyn CredentialBackend>),
+        Backend::Os => OsBackend::connect().ok_or(CredentialError::Unavailable),
+        Backend::File => {
+            FileBackend::new(config.join("credentials")).map(|backend| Arc::new(backend) as Arc<dyn CredentialBackend>)
+        }
     }
 }
 
@@ -699,8 +700,13 @@ impl CredentialStore {
             Ok(marker) => {
                 let marker_present = marker.is_some();
                 match build_server_backend(config, selected) {
-                    Some(backend) => Self::server_ready_store(config, selected, backend, marker_present),
-                    None => Self::server_unavailable_store(config, selected, false, None),
+                    Ok(backend) => Self::server_ready_store(config, selected, backend, marker_present),
+                    Err(_) if selected == Backend::File => {
+                        // A private-root validation/create failure is serving-unavailable:
+                        // keep the CV online and the stored reference intact.
+                        Self::server_unavailable_store(config, selected, false, Some(RECOVERY_FILE_ROOT))
+                    }
+                    Err(_) => Self::server_unavailable_store(config, selected, false, None),
                 }
             }
         }
@@ -733,8 +739,62 @@ impl CredentialStore {
         })
     }
 
+    /// Whether server boot must abort because the explicitly selected OS
+    /// backend is unavailable. Marker mismatches and selected file-backend
+    /// root failures stay serving with credentials unavailable instead.
+    pub fn server_startup_fatal(&self) -> bool {
+        self.server.as_ref().is_some_and(|server| {
+            server.selected == Backend::Os
+                && server
+                    .unavailable
+                    .as_ref()
+                    .is_some_and(|unavailable| !unavailable.mismatch)
+        })
+    }
+
+    /// Remove a marker left behind without a retired credential reference
+    /// (for example a crash between marker write and secret write). Only a
+    /// ready selected backend that proves itself empty and settings with no
+    /// credential reference qualify; errors stay retryable and carry no path.
+    pub fn cleanup_orphan_marker(&self) -> Result<(), CredentialError> {
+        let Some(server) = &self.server else {
+            return Ok(());
+        };
+        if server.unavailable.is_some() {
+            return Ok(());
+        }
+        let Some(backend) = self.backend.as_ref() else {
+            return Ok(());
+        };
+        if !backend.available() {
+            return Ok(());
+        }
+        let mut marker_present = server.marker_present.lock().map_err(|_| CredentialError::Store)?;
+        if !*marker_present || backend.is_empty() != Some(true) {
+            return Ok(());
+        }
+        if settings_references_credential(&server.config) {
+            return Ok(());
+        }
+        remove_server_marker(&server.config)?;
+        *marker_present = false;
+        Ok(())
+    }
+
     fn os_available(&self) -> bool {
         self.backend.as_ref().is_some_and(|backend| backend.available())
+    }
+}
+
+fn settings_references_credential(config: &Path) -> bool {
+    match Settings::load(config) {
+        Ok(settings) => settings
+            .ai
+            .and_then(|ai| ai.credential_ref)
+            .is_some_and(|reference| !reference.is_empty()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        // Unreadable settings must never drop a possibly referenced marker.
+        Err(_) => true,
     }
 }
 
@@ -872,6 +932,10 @@ impl CredentialOps for CredentialStore {
                     unavailable: true,
                     recovery: unavailable.recovery.map(str::to_string),
                 });
+            }
+            if self.cleanup_orphan_marker().is_err() {
+                tracing::warn!("orphan credential marker cleanup failed; will retry");
+                return Err(CredentialError::Store);
             }
             let backend = self.backend.as_ref().ok_or(CredentialError::Unavailable)?;
             if !backend.available() {
@@ -1345,6 +1409,9 @@ pub struct AiChangeOutcome {
     pub ai_revision_changed: bool,
     pub revision: u64,
     pub restart_required: bool,
+    /// Superseded-key cleanup did not complete; the settings commit stands
+    /// and cleanup is retried on the next state/startup pass.
+    pub cleanup_pending: bool,
 }
 
 fn header_safe(value: &str, max_chars: usize) -> bool {
@@ -1518,11 +1585,13 @@ pub fn apply_submission(
             .ok_or(CredentialError::Validation("AI revision overflow".into()))?;
     }
 
+    let mut cleanup_pending = false;
     if let Err(error) = next.write(config, input.expected_revision) {
         if let Some(staged) = &staged_account
             && Some(staged) != old_account.as_ref()
+            && ops.delete(staged).is_err()
         {
-            let _ = ops.delete(staged);
+            tracing::warn!("staged credential rollback cleanup failed; will retry on next launch");
         }
         return Err(if error.kind() == io::ErrorKind::InvalidInput {
             CredentialError::RevisionConflict
@@ -1542,8 +1611,10 @@ pub fn apply_submission(
     });
     if let Some(old_account) = &old_account
         && new_account.as_ref() != Some(old_account)
+        && ops.delete(old_account).is_err()
     {
-        let _ = ops.delete(old_account);
+        cleanup_pending = true;
+        tracing::warn!("superseded credential cleanup failed; will retry on next launch");
     }
 
     let credential = match &credential_ref {
@@ -1565,6 +1636,7 @@ pub fn apply_submission(
         ai_revision_changed,
         revision: input.expected_revision + 1,
         restart_required,
+        cleanup_pending,
     })
 }
 
@@ -1686,5 +1758,25 @@ mod file_atomic_tests {
             .collect();
         assert_eq!(names, vec![super::account_filename("account")]);
         assert!(names.iter().all(|name| !name.starts_with(".credentials-tmp")));
+    }
+}
+
+#[cfg(test)]
+mod server_store_startup_tests {
+    use super::*;
+
+    #[test]
+    fn startup_fatal_only_for_unavailable_os_backend() {
+        let config = Path::new("/tmp/cv-credential-startup-test");
+        let os_unavailable = CredentialStore::server_unavailable_store(config, Backend::Os, false, None);
+        assert!(os_unavailable.server_startup_fatal());
+        let file_root_failure =
+            CredentialStore::server_unavailable_store(config, Backend::File, false, Some(RECOVERY_FILE_ROOT));
+        assert!(!file_root_failure.server_startup_fatal());
+        let mismatch = CredentialStore::server_unavailable_store(config, Backend::Os, true, Some(RECOVERY_MISMATCH));
+        assert!(!mismatch.server_startup_fatal());
+        let state = file_root_failure.state("test").expect("unavailable state");
+        assert!(state.unavailable);
+        assert!(state.recovery.as_deref().is_some_and(|copy| copy.contains("directory")));
     }
 }

@@ -84,10 +84,18 @@ describe('manual browser guidance', () => {
     });
 
     it('shows instructions instead of a dead anchor when remote browser config is missing', () => {
-        const html = renderToStaticMarkup(<ManualBrowserHelp situation="sign_in" serverMode remoteBrowserUrl={null} />);
+        const html = renderToStaticMarkup(
+            <ManualBrowserHelp
+                situation="sign_in"
+                serverMode
+                remoteBrowserUrl={null}
+                siteUrl="https://example.com/jobs/1"
+            />,
+        );
         const lower = html.toLowerCase();
 
         expect(html).not.toContain('<a');
+        expect(html).not.toContain('https://example.com/jobs/1');
         expect(lower).toContain('no remote browser url was configured');
         expect(lower).toContain('remote chrome');
         expect(lower).toContain('manually');
@@ -237,6 +245,11 @@ describe('manual browser guidance', () => {
         expect(withoutStaleResumeInstruction('The page asks for a login. Sign in manually, then click Resume.')).toBe(
             'The page asks for a login. Sign in manually.',
         );
+        expect(
+            withoutStaleResumeInstruction(
+                'More than one page looks like your application. Close the extra tabs in Chrome, then click Resume.',
+            ),
+        ).toBe('More than one page looks like your application. Close the extra tabs in Chrome.');
     });
 
     it('rewrites stale click Resume guidance for ambiguous and unavailable tabs', () => {

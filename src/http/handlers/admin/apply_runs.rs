@@ -3,7 +3,7 @@ use laravel::prelude::*;
 use laravel::workflow::{self, Resumed};
 
 use crate::models::{ApplyRun, ApplyRunStatus, User};
-use crate::services::application::ApplyError;
+use crate::services::application::{ApplyError, ambiguous_tabs_message};
 use crate::support::apply_runs::{self, ApplyTabState};
 use crate::workflows::{ApplyCommand, apply_resume_token};
 
@@ -29,12 +29,16 @@ pub async fn resume(Authenticated(user): Authenticated<User>, apply_run: ApplyRu
                 message
             }
             ApplyTabState::Ambiguous => {
-                let message = ApplyError::AmbiguousTabs.to_string();
+                let message = ambiguous_tabs_message();
                 apply_runs::set_status(apply_run.id, ApplyRunStatus::NeedsHuman, Some(&message), None).await?;
                 message
             }
             ApplyTabState::Unavailable => {
-                "The automation browser is unavailable; check the server display and retry.".to_string()
+                if crate::config::services::server_mode() {
+                    "The automation browser is unavailable; check the server display and retry.".to_string()
+                } else {
+                    "The automation browser is unavailable; check the browser window and retry.".to_string()
+                }
             }
             ApplyTabState::Live => unreachable!(),
         };

@@ -116,9 +116,6 @@ async fn run_browser_health_check(request: BrowserProbeRequest) -> BrowserCheck 
         state,
         display: display.clone(),
     };
-    if display.is_none() {
-        return outcome(BrowserState::Unavailable, false);
-    }
     let browser =
         match settings::automation_browser_settings_for(&request.settings, request.profile, request.port, true) {
             Ok(browser) => browser,
@@ -126,6 +123,9 @@ async fn run_browser_health_check(request: BrowserProbeRequest) -> BrowserCheck 
         };
     if !browser.executable.as_ref().is_some_and(|path| path.is_file()) {
         return outcome(BrowserState::Missing, false);
+    }
+    if display.is_none() {
+        return outcome(BrowserState::Unavailable, false);
     }
     match owned_browser(&browser).await {
         Ok(Some(_)) => outcome(BrowserState::Ready, true),
@@ -137,16 +137,37 @@ async fn run_browser_health_check(request: BrowserProbeRequest) -> BrowserCheck 
     }
 }
 
+fn browser_check_interval() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Ok(value) = std::env::var("CV_TEST_BROWSER_CHECK_INTERVAL_MS")
+        && let Ok(ms) = value.trim().parse::<u64>()
+        && ms > 0
+    {
+        return Duration::from_millis(ms);
+    }
+    BROWSER_CHECK_INTERVAL
+}
+
+fn browser_retry_max() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Ok(value) = std::env::var("CV_TEST_BROWSER_RETRY_MAX_MS")
+        && let Ok(ms) = value.trim().parse::<u64>()
+        && ms > 0
+    {
+        return Duration::from_millis(ms);
+    }
+    BROWSER_RETRY_MAX
+}
+
 fn browser_retry_delay(failures: u32) -> Duration {
+    let base = browser_check_interval();
+    let max = browser_retry_max();
     if failures == 0 {
-        return BROWSER_CHECK_INTERVAL;
+        return base;
     }
     let exponent = failures.saturating_sub(1).min(4);
-    let seconds = BROWSER_CHECK_INTERVAL
-        .as_secs()
-        .saturating_mul(1_u64 << exponent)
-        .min(BROWSER_RETRY_MAX.as_secs());
-    Duration::from_secs(seconds)
+    let delay = base.saturating_mul(1_u32 << exponent).min(max);
+    delay.max(Duration::from_millis(1))
 }
 
 fn browser_check_log_line(check: &BrowserCheck) -> &'static str {
@@ -154,6 +175,22 @@ fn browser_check_log_line(check: &BrowserCheck) -> &'static str {
         BrowserState::Ready if check.running => "automation browser ready",
         BrowserState::Missing => "automation browser missing",
         _ => "automation browser unavailable",
+    }
+}
+
+fn ensure_runtime_directories(paths: &Paths, server: bool) -> io::Result<()> {
+    for dir in [&paths.cache, &paths.documents, &paths.browser_profile, &paths.media] {
+        if server {
+            settings::ensure_private_dir(dir)?;
+        } else {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    let apply_dir = paths.data.join("apply");
+    if server {
+        settings::ensure_private_dir(&apply_dir)
+    } else {
+        std::fs::create_dir_all(&apply_dir)
     }
 }
 
@@ -770,15 +807,10 @@ impl Supervisor {
             }
             server::require_owner(&paths, &installed_id).map_err(fail)?;
         }
-        for dir in [&paths.cache, &paths.documents, &paths.browser_profile, &paths.media] {
-            std::fs::create_dir_all(dir)
-                .map_err(StandaloneError::Io)
-                .map_err(fail)?;
-        }
-        let apply_dir = paths.data.join("apply");
-        std::fs::create_dir_all(&apply_dir)
+        ensure_runtime_directories(&paths, opts.server.is_some())
             .map_err(StandaloneError::Io)
             .map_err(fail)?;
+        let apply_dir = paths.data.join("apply");
         let (gen_liveness, gen_handles) = match new_liveness(&generation_dir) {
             Ok(pair) => pair,
             Err(error) => {
@@ -838,9 +870,10 @@ impl Supervisor {
         let credentials = match &opts.server {
             Some(server_cfg) => {
                 let store = CredentialStore::open_server(&paths.config, server_cfg.credentials);
-                // A saved-backend mismatch stays serving with credentials
-                // unavailable; an unavailable selected backend stops startup.
-                if !store.is_server_ready() && !store.is_server_mismatch() {
+                // Marker mismatches and selected file-backend root failures
+                // stay serving with credentials unavailable; only an
+                // unavailable selected OS backend stops startup.
+                if store.server_startup_fatal() {
                     append_log(
                         &paths.logs,
                         &secret_values,
@@ -848,6 +881,13 @@ impl Supervisor {
                     );
                     clear_active_generation(&roots.config, &generation);
                     return Err(StandaloneError::BootFailed);
+                }
+                if store.cleanup_orphan_marker().is_err() {
+                    append_log(
+                        &paths.logs,
+                        &secret_values,
+                        "orphan credential marker cleanup failed; will retry",
+                    );
                 }
                 std::sync::Arc::new(store)
             }
@@ -2235,6 +2275,7 @@ impl Supervisor {
                 &self.secrets,
                 "automation browser health probe could not start",
             );
+            self.browser_retry_at = Some(Instant::now() + browser_check_interval());
             return;
         };
         self.browser_probe = Some(probe);
@@ -2244,6 +2285,11 @@ impl Supervisor {
 
     fn reset_browser_health(&mut self) {
         if self.browser_probe.is_none() {
+            if !self.browser_probe_enabled() || self.stopped || self.is_draining() || self.pending_restart {
+                return;
+            }
+            // Recreate a lost worker on explicit Test/Retry.
+            self.start_browser_health();
             return;
         }
         self.browser_failures = 0;
@@ -2268,11 +2314,11 @@ impl Supervisor {
         previous != self.browser_check
     }
 
-    fn stop_browser_probe_with_failure(&mut self) -> bool {
+    fn stop_browser_probe_with_failure(&mut self, now: Instant) -> bool {
         self.browser_probe = None;
         self.browser_check_running = false;
         self.browser_reset_pending = false;
-        self.browser_retry_at = None;
+        self.browser_retry_at = Some(now + browser_check_interval());
         let changed = self.mark_browser_unavailable();
         append_log(
             &self.paths.logs,
@@ -2284,7 +2330,29 @@ impl Supervisor {
 
     fn poll_browser_health_at(&mut self, now: Instant) {
         if self.browser_probe.is_none() {
-            return;
+            if self.stopped
+                || self.is_draining()
+                || self.pending_restart
+                || !self.browser_probe_enabled()
+                || !self.browser_retry_at.is_some_and(|retry| retry <= now)
+            {
+                return;
+            }
+            match BrowserProbe::spawn() {
+                Some(probe) => {
+                    self.browser_probe = Some(probe);
+                    self.browser_reset_pending = false;
+                }
+                None => {
+                    self.browser_retry_at = Some(now + browser_check_interval());
+                    append_log(
+                        &self.paths.logs,
+                        &self.secrets,
+                        "automation browser health probe could not restart",
+                    );
+                    return;
+                }
+            }
         }
         let mut received = Vec::new();
         let mut disconnected = false;
@@ -2312,7 +2380,7 @@ impl Supervisor {
                 self.browser_retry_at = Some(now);
             } else if ready {
                 self.browser_failures = 0;
-                self.browser_retry_at = Some(now + BROWSER_CHECK_INTERVAL);
+                self.browser_retry_at = Some(now + browser_check_interval());
             } else {
                 self.browser_failures = self.browser_failures.saturating_add(1);
                 self.browser_retry_at = Some(now + browser_retry_delay(self.browser_failures));
@@ -2328,7 +2396,7 @@ impl Supervisor {
             self.browser_result_seen = true;
         }
         if disconnected && self.browser_probe.is_some() {
-            status_changed |= self.stop_browser_probe_with_failure();
+            status_changed |= self.stop_browser_probe_with_failure(now);
         }
         if !self.stopped
             && !self.is_draining()
@@ -2349,7 +2417,7 @@ impl Supervisor {
                 self.browser_reset_pending = false;
                 self.browser_retry_at = None;
             } else {
-                status_changed |= self.stop_browser_probe_with_failure();
+                status_changed |= self.stop_browser_probe_with_failure(now);
             }
         }
         if status_changed {
@@ -2920,24 +2988,7 @@ impl Supervisor {
             }
         }
 
-        for dir in [
-            &fresh_paths.cache,
-            &fresh_paths.documents,
-            &fresh_paths.browser_profile,
-            &fresh_paths.media,
-        ] {
-            if let Err(error) = std::fs::create_dir_all(dir) {
-                return Err(restart_failed(
-                    &self.roots.config,
-                    &generation,
-                    &fresh_paths.logs,
-                    &secret_values,
-                    StandaloneError::Io(error),
-                ));
-            }
-        }
-        let apply_dir = fresh_paths.data.join("apply");
-        if let Err(error) = std::fs::create_dir_all(&apply_dir) {
+        if let Err(error) = ensure_runtime_directories(&fresh_paths, self.opts.server.is_some()) {
             return Err(restart_failed(
                 &self.roots.config,
                 &generation,
@@ -2946,6 +2997,7 @@ impl Supervisor {
                 StandaloneError::Io(error),
             ));
         }
+        let apply_dir = fresh_paths.data.join("apply");
         let runtime = match assets::prepare(&fresh_paths.data) {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -5663,6 +5715,7 @@ pub fn run() -> ExitCode {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::standalone::credentials::CredentialOps as _;
     use crate::standalone::updates;
     use std::process::Command as ProcCommand;
 
@@ -6965,6 +7018,135 @@ mod tests {
         }
     }
 
+    #[test]
+    fn server_boot_tolerates_unavailable_file_credentials_and_keeps_reference() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let installation_id = prepare_server_owner(&roots);
+        let endpoint = "https://provider.example/v1";
+        let mut prefs = Settings::load(&roots.config).unwrap_or_default();
+        prefs.ai = Some(settings::AiPreferences {
+            provider: crate::config::services::AiProvider::Custom,
+            model: "model-a".into(),
+            endpoint: Some(endpoint.into()),
+            effort: None,
+            session_id: None,
+            credential_ref: Some("existing-ref".into()),
+        });
+        prefs.write(&roots.config, prefs.revision).expect("settings");
+
+        let credentials_root = roots.config.join("credentials");
+        std::fs::create_dir(&credentials_root).expect("credentials root");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&credentials_root, std::fs::Permissions::from_mode(0o755))
+                .expect("loose credentials root");
+        }
+
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        opts.display = Some(None);
+        let mut supervisor =
+            start_fake_opts(roots, launcher, opts).expect("file credential root failure must not abort server boot");
+        let spawned = shared.lock().expect("fake lock").spawned.clone();
+        assert_eq!(spawned.len(), 4, "all serving roles start: {spawned:?}");
+        assert!(spawned.iter().any(|(role, ..)| *role == Role::Http));
+
+        let account = credentials::account_for(
+            &installation_id,
+            crate::config::services::AiProvider::Custom,
+            endpoint,
+            "existing-ref",
+        );
+        let state = supervisor.credentials.state(&account).expect("unavailable state");
+        assert!(state.unavailable && !state.has_key);
+        let recovery = state.recovery.expect("recovery copy");
+        assert!(
+            !recovery.contains(&supervisor.paths.config.to_string_lossy().into_owned()),
+            "recovery leaked config path: {recovery}"
+        );
+        assert!(matches!(
+            supervisor.credentials.set(&account, "new-secret-canary", false),
+            Err(crate::standalone::credentials::CredentialError::Unavailable)
+        ));
+        let saved = Settings::load(&supervisor.paths.config).expect("settings");
+        assert_eq!(
+            saved.ai.as_ref().and_then(|ai| ai.credential_ref.as_deref()),
+            Some("existing-ref"),
+            "stored reference survives unavailable startup"
+        );
+        let env = credentials::ai_child_env(&saved, &*supervisor.credentials, &installation_id, Role::Queue);
+        assert!(
+            env.iter().all(|(name, _)| name != "AI_API_KEY"),
+            "AI key is disabled while credentials are unavailable: {env:?}"
+        );
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn server_boot_ensures_private_browser_profile() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let _ = prepare_server_owner(&roots);
+        let paths = Paths::resolve(&roots, &Settings::default()).expect("paths");
+        std::fs::create_dir_all(&paths.browser_profile).expect("loose profile dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&paths.browser_profile, std::fs::Permissions::from_mode(0o755))
+                .expect("loose profile mode");
+        }
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        let mut supervisor = start_fake_opts(roots, FakeLauncher::new(), opts).expect("server start");
+        assert!(supervisor.paths.browser_profile.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for dir in [
+                &supervisor.paths.browser_profile,
+                &supervisor.paths.cache,
+                &supervisor.paths.documents,
+                &supervisor.paths.media,
+            ] {
+                let mode = std::fs::symlink_metadata(dir)
+                    .expect("runtime dir")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700, "{} must be private", dir.display());
+            }
+        }
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn browser_health_reports_missing_chrome_before_missing_display() {
+        let _guard = unit_guard();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefs = Settings {
+            browser_executable: Some(dir.path().join("missing-chrome")),
+            ..Settings::default()
+        };
+        let request = BrowserProbeRequest {
+            settings: prefs,
+            profile: dir.path().join("profile"),
+            port: 49_739,
+            display: None,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let check = runtime.block_on(run_browser_health_check(request));
+        assert_eq!(check.state, BrowserState::Missing);
+        assert!(!check.running);
+        assert_eq!(check.display, None);
+    }
+
     fn manual_browser_probe() -> (
         BrowserProbe,
         std::sync::mpsc::Receiver<BrowserProbeCommand>,
@@ -7090,6 +7272,11 @@ mod tests {
         let _guard = unit_guard();
         let (_dir, roots) = temp_roots();
         prepare_server_owner(&roots);
+        let chrome = roots.config.join("stub-chrome");
+        std::fs::write(&chrome, b"#!/bin/sh\n").expect("stub chrome");
+        let mut prefs = Settings::load(&roots.config).unwrap_or_default();
+        prefs.browser_executable = Some(chrome);
+        prefs.write(&roots.config, prefs.revision).expect("settings");
         let mut opts = fast_opts();
         opts.server = Some(server_config());
         opts.display = Some(None);
@@ -7177,6 +7364,53 @@ mod tests {
         assert!(text.contains("\"running\":false"), "{text}");
         drop(results_tx);
         drop(commands);
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn browser_probe_is_recreated_after_worker_loss_and_retry() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        prepare_server_owner(&roots);
+        let mut prefs = Settings::load(&roots.config).unwrap_or_default();
+        prefs.browser_executable = Some(roots.config.join("missing-chrome-helper"));
+        prefs.write(&roots.config, prefs.revision).expect("settings");
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        opts.display = Some(None);
+        opts.browser_probe = false;
+        let mut supervisor = start_fake_opts(roots, FakeLauncher::new(), opts).expect("server fake start");
+        supervisor.opts.browser_probe = true;
+
+        supervisor.dispatch(Action::Retry).expect("retry");
+        assert!(
+            supervisor.browser_probe.is_some(),
+            "explicit Retry recreates a lost worker"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (supervisor.browser_check_running || !supervisor.browser_result_seen) && Instant::now() < deadline {
+            supervisor.poll_browser_health();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(supervisor.status().browser.state, BrowserState::Missing);
+
+        let (probe, _commands, results) = manual_browser_probe();
+        supervisor.browser_probe = Some(probe);
+        supervisor.browser_check_running = false;
+        supervisor.browser_retry_at = Some(Instant::now());
+        supervisor.poll_browser_health_at(Instant::now());
+        assert!(supervisor.browser_check_running);
+        drop(results);
+        let dropped_at = Instant::now();
+        supervisor.poll_browser_health_at(dropped_at);
+        assert!(supervisor.browser_probe.is_none(), "disconnect drops the worker");
+        assert!(!supervisor.status().browser.running);
+        let retry_at = supervisor.browser_retry_at.expect("respawn is scheduled");
+        supervisor.poll_browser_health_at(retry_at);
+        assert!(
+            supervisor.browser_probe.is_some(),
+            "fatal disconnect respawns the worker on the retry schedule"
+        );
         supervisor.shutdown().expect("shutdown");
     }
 

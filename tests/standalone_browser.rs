@@ -156,7 +156,7 @@ async fn browser_missing_preserves_http_mode() {
 
 #[cfg(unix)]
 const STUB_CHROME: &str = r##"#!/usr/bin/env python3
-import base64, hashlib, json, os, socketserver, struct, sys
+import base64, hashlib, json, os, socketserver, struct, sys, time
 
 COUNT_FILE = __COUNT_FILE__
 LOG_FILE = __LOG_FILE__
@@ -183,6 +183,9 @@ def result_for(method):
         return {"browserContextId": "FAKE_CONTEXT"}
     if method == "Target.createTarget":
         return {"targetId": "FAKE_TARGET"}
+    if method == "Target.getTargets" and os.path.exists(COUNT_FILE + ".hang-pages"):
+        time.sleep(30)
+        return {"targetInfos": []}
     return {}
 
 class Conn:
@@ -449,6 +452,47 @@ async fn chrome_version_with_a_persistent_connection_is_recognized() {
     BrowserHandle::shutdown().await.unwrap();
     kill(initial.pid);
     assert_eq!(running.unwrap(), Some(initial));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cached_host_pages_checks_are_bounded() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings(dir.path().join("profile"), Some(stub_chrome(dir.path())), free_port());
+    BrowserHandle::open(&settings).await.unwrap();
+    let identity = owned_browser(&settings).await.unwrap().unwrap();
+    std::fs::write(dir.path().join("launches.hang-pages"), "").unwrap();
+    let bounded = BrowserSettings {
+        timeout: Duration::from_millis(800),
+        ..settings.clone()
+    };
+
+    let started = std::time::Instant::now();
+    let handle = BrowserHandle::open(&bounded)
+        .await
+        .expect("bounded cached verification replaces a hanging host");
+    let open_elapsed = started.elapsed();
+    assert!(
+        open_elapsed < Duration::from_secs(5),
+        "cached pages() verification must be bounded, took {open_elapsed:?}"
+    );
+    drop(handle);
+
+    let started = std::time::Instant::now();
+    let existing = BrowserHandle::open_existing(&bounded)
+        .await
+        .expect("bounded existing verification")
+        .expect("owned browser present");
+    let existing_elapsed = started.elapsed();
+    assert!(
+        existing_elapsed < Duration::from_secs(5),
+        "open_existing cached pages() verification must be bounded, took {existing_elapsed:?}"
+    );
+    drop(existing);
+    assert_eq!(launched_browsers(&dir.path().join("launches")), 1);
+    BrowserHandle::shutdown().await.ok();
+    kill(identity.pid);
 }
 
 #[cfg(unix)]
@@ -764,6 +808,38 @@ async fn server_browser_settings_force_visible_exact_port() {
         assert_eq!(portable, before, "server rendering must not mutate portable settings");
     })
     .await;
+}
+
+#[cfg(all(unix, feature = "standalone"))]
+#[tokio::test]
+async fn server_profile_preparation_errors_are_generic_and_pathless() {
+    use app::config::services::Scan as ScanConfig;
+    use app::standalone::settings::{Settings, automation_browser_settings};
+
+    let app = server_browser_app();
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("blocked-profile");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    let expected = "the automation browser is unavailable; check the server display and retry";
+    let (from_config, automation) = app
+        .scope(async || {
+            let mut config = laravel::config().section::<ScanConfig>().clone();
+            config.profile_dir = blocked.to_string_lossy().into_owned();
+            let from_config = match BrowserSettings::from_config(&config, dir.path()) {
+                Err(error) => error,
+                Ok(_) => panic!("blocked profile must fail"),
+            };
+            let automation = match automation_browser_settings(&Settings::default(), blocked.clone(), 51_234) {
+                Err(error) => error,
+                Ok(_) => panic!("blocked profile must fail"),
+            };
+            (from_config, automation)
+        })
+        .await;
+    for error in [from_config, automation] {
+        assert_eq!(error, expected);
+        assert!(!error.contains(&blocked.to_string_lossy().into_owned()));
+    }
 }
 
 #[cfg(all(unix, feature = "standalone"))]
@@ -1158,11 +1234,16 @@ mod server_browser_health {
         }
 
         fn launch(&self, display: Option<&str>) -> Running {
-            let envs = [
+            self.launch_with(display, &[])
+        }
+
+        fn launch_with(&self, display: Option<&str>, extra: &[(&str, &str)]) -> Running {
+            let mut envs = vec![
                 ("CV_SERVER_URL", "https://cv.example.com"),
                 ("CV_SERVER_CREDENTIALS", "file"),
                 ("DISPLAY", display.unwrap_or("")),
             ];
+            envs.extend_from_slice(extra);
             launch_server(Path::new(env!("CARGO_BIN_EXE_cv-rust")), &self.roots, &self.home, &envs)
         }
 
@@ -1296,6 +1377,32 @@ mod server_browser_health {
         matches!(stream.read(&mut buffer), Ok(read) if read > 0 && buffer.starts_with(b"HTTP/1.1"))
     }
 
+    fn http_get(path: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", 49737)).expect("connect HTTP child");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: cv.example.com\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 203.0.113.7\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).expect("write request");
+        let mut response = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    response.extend_from_slice(&chunk[..read]);
+                    if response.len() >= 512 * 1024 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
     fn assert_status_safe(fixture: &ServerFixture, status: &Value) {
         let browser = status["browser"].as_object().expect("browser status object");
         let mut keys: Vec<&str> = browser.keys().map(String::as_str).collect();
@@ -1348,6 +1455,16 @@ mod server_browser_health {
         assert_eq!(status["locked"], true, "no owner session is signed in");
         assert_eq!(status["browser"]["display"], ":1");
         assert_eq!(fixture.launches(), 1, "the fake Chrome launched once");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::symlink_metadata(&fixture.paths.browser_profile)
+                .expect("browser profile")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "server browser profile must be private");
+        }
         let pid = fixture.browser_pids().first().copied().expect("browser pid");
         assert!(pid_alive(pid));
         assert_status_safe(&fixture, &status);
@@ -1499,6 +1616,121 @@ mod server_browser_health {
         assert_eq!(fixture.launches(), 0, "missing executable never launches Chrome");
         assert_status_safe(&fixture, &status);
         assert_services_serving(&fixture);
+        stop_server(&mut running, &fixture);
+    }
+
+    #[tokio::test]
+    async fn missing_chrome_without_display_reports_missing() {
+        let _serial = SERIAL.lock().await;
+        let fixture = ServerFixture::without_executable();
+        let mut running = fixture.launch(None);
+        wait_server_ready(&fixture);
+        let status = fixture.wait_status("browser missing without display", |status| {
+            status["browser"]["state"].as_str() == Some("missing")
+                && status["browser"]["running"].as_bool() == Some(false)
+        });
+        assert_eq!(status["browser"]["display"], Value::Null);
+        assert_eq!(fixture.launches(), 0, "missing executable never launches Chrome");
+        assert_status_safe(&fixture, &status);
+        assert_services_serving(&fixture);
+        stop_server(&mut running, &fixture);
+    }
+
+    #[tokio::test]
+    async fn browser_relaunches_automatically_after_kill_without_retry() {
+        let _serial = SERIAL.lock().await;
+        let fixture = ServerFixture::new();
+        let mut running = fixture.launch_with(
+            Some(":1"),
+            &[
+                ("CV_TEST_BROWSER_CHECK_INTERVAL_MS", "150"),
+                ("CV_TEST_BROWSER_RETRY_MAX_MS", "150"),
+            ],
+        );
+        wait_server_ready(&fixture);
+        fixture.wait_status("browser ready", |status| {
+            status["browser"]["state"].as_str() == Some("ready") && status["browser"]["running"].as_bool() == Some(true)
+        });
+        assert_eq!(fixture.launches(), 1);
+        let first_pid = fixture.browser_pids()[0];
+        kill(first_pid);
+        wait_pid_dead(first_pid);
+        fixture.wait_status("periodic browser relaunch", |status| {
+            status["browser"]["state"].as_str() == Some("ready")
+                && status["browser"]["running"].as_bool() == Some(true)
+                && fixture.browser_pids().len() == 2
+        });
+        assert_eq!(fixture.launches(), 2, "periodic check relaunches once without Retry");
+        let second_pid = fixture.browser_pids()[1];
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(fixture.launches(), 2, "no duplicate relaunch occurs");
+        assert_status_safe(&fixture, &fixture.status().expect("status"));
+        assert_services_serving(&fixture);
+        stop_server(&mut running, &fixture);
+        kill(second_pid);
+        wait_pid_dead(second_pid);
+    }
+
+    #[tokio::test]
+    async fn server_serves_public_and_admin_when_file_credentials_unavailable() {
+        let _serial = SERIAL.lock().await;
+        let fixture = ServerFixture::new();
+        let endpoint = "https://provider.example/v1";
+        let mut prefs = app::standalone::settings::Settings::load(&fixture.roots.config).expect("settings");
+        prefs.ai = Some(app::standalone::settings::AiPreferences {
+            provider: app::config::services::AiProvider::Custom,
+            model: "model-a".into(),
+            endpoint: Some(endpoint.into()),
+            effort: None,
+            session_id: None,
+            credential_ref: Some("kept-reference".into()),
+        });
+        prefs.write(&fixture.roots.config, prefs.revision).expect("settings");
+        let settings_path = fixture.roots.config.join("settings.json");
+        let settings_before = std::fs::read(&settings_path).expect("settings bytes");
+        let credentials = fixture.roots.config.join("credentials");
+        std::fs::create_dir(&credentials).expect("credentials root");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o755))
+                .expect("loose credentials root");
+        }
+
+        let mut running = fixture.launch(None);
+        wait_server_ready(&fixture);
+        wait_log(&fixture, "serving generation ready");
+        assert!(
+            !fixture
+                .log()
+                .contains("credential backend unavailable; startup aborted"),
+            "unavailable file root must not abort server boot:\n{}",
+            fixture.log()
+        );
+        let login = http_get("/admin/login");
+        assert!(
+            login.starts_with("HTTP/1.1 200"),
+            "admin login page served: {}",
+            login.lines().next().unwrap_or("")
+        );
+        let public = http_get("/");
+        assert!(
+            public.starts_with("HTTP/1.1 503") || public.starts_with("HTTP/1.1 200"),
+            "public route served from application: {}",
+            public.lines().next().unwrap_or("")
+        );
+        assert_eq!(
+            std::fs::read(&settings_path).expect("settings bytes"),
+            settings_before,
+            "stored AI reference stays intact"
+        );
+        assert!(
+            std::fs::read_dir(&credentials)
+                .expect("credentials root")
+                .next()
+                .is_none(),
+            "credential root stays empty"
+        );
         stop_server(&mut running, &fixture);
     }
 }

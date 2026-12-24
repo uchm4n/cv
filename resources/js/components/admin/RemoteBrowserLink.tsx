@@ -155,6 +155,7 @@ export function ManualBrowserHelp({
     }
 
     const link = safeSiteUrl(siteUrl);
+    const remoteOrigin = remoteBrowserOrigin(remoteBrowserUrl);
 
     return (
         <div
@@ -165,7 +166,7 @@ export function ManualBrowserHelp({
             )}
         >
             <p>{manualBrowserGuidance(situation, message)}</p>
-            {situation === 'sign_in' && link && (
+            {situation === 'sign_in' && link && remoteOrigin && (
                 <p>
                     <a
                         href={link}

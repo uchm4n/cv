@@ -74,22 +74,22 @@ async fn server_browser_action(
             browser_running: Some(running),
         })
     };
-    if crate::config::services::server_display().is_none() {
-        return Ok(accepted(
-            "unavailable",
-            Some(
-                "No server display is configured. Start the display service, then retry; HTTP scanning and the editor still work."
-                    .to_string(),
-            ),
-            false,
-        ));
-    }
     let executable_ready = browser.executable.as_ref().is_some_and(|path| path.is_file());
     if !executable_ready {
         return Ok(accepted(
             "missing",
             Some(
                 "No Chrome/Chromium was detected. Install Chrome or Chromium, then try again; HTTP scanning and the CV editor still work."
+                    .to_string(),
+            ),
+            false,
+        ));
+    }
+    if crate::config::services::server_display().is_none() {
+        return Ok(accepted(
+            "unavailable",
+            Some(
+                "No server display is configured. Start the display service, then retry; HTTP scanning and the editor still work."
                     .to_string(),
             ),
             false,
@@ -133,7 +133,24 @@ async fn server_browser_action(
 
 async fn browser_action(action: &str, settings: &Settings) -> laravel::Result<Json<ServiceActionAccepted>> {
     let id = operation_id()?;
-    let browser = browser_settings(settings)?;
+    let browser = match browser_settings(settings) {
+        Ok(browser) => browser,
+        Err(_) if crate::config::services::server_mode() => {
+            return Ok(Json(ServiceActionAccepted {
+                id,
+                action: action.to_string(),
+                status: "unavailable".to_string(),
+                message: Some(
+                    "The automation browser is unavailable. Check the server display and retry; HTTP scanning and the editor still work."
+                        .to_string(),
+                ),
+                executable: None,
+                detected_executable: None,
+                browser_running: Some(false),
+            }));
+        }
+        Err(error) => return Err(error),
+    };
     if crate::config::services::server_mode() {
         return server_browser_action(action, id, &browser).await;
     }
