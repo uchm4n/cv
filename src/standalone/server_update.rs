@@ -2296,6 +2296,13 @@ fn check_data_step_staging(
     Ok(())
 }
 
+fn require_recovery_space(base: &Path, needed: u64) -> Result<(), StandaloneError> {
+    if restore::free_bytes(base)? < needed {
+        return Err(StandaloneError::BootFailed);
+    }
+    Ok(())
+}
+
 fn stage_new_recovery(
     state: &RecoveryState,
     restore_data: bool,
@@ -2373,9 +2380,7 @@ fn stage_new_recovery(
         }
         None
     };
-    if restore::free_bytes(&free_base)? < needed {
-        return Err(StandaloneError::BootFailed);
-    }
+    require_recovery_space(&free_base, needed)?;
     let created = create_evidence_dir(&state.paths, install, &evidence_id);
     let evidence = match created {
         Ok(_) => evidence,
@@ -2883,9 +2888,7 @@ fn preflight_staging(state: &RecoveryState, data_path: bool, preserved_candidate
     )? {
         return Err(StandaloneError::BootFailed);
     }
-    if restore::free_bytes(&free_base)? < needed {
-        return Err(StandaloneError::BootFailed);
-    }
+    require_recovery_space(&free_base, needed)?;
     Ok(())
 }
 
@@ -3121,6 +3124,16 @@ mod tests {
         assert!(!private_metadata_ok(0o604, 1000, 1, 1000));
         assert!(!private_metadata_ok(0o600, 1001, 1, 1000));
         assert!(!private_metadata_ok(0o600, 1000, 2, 1000));
+    }
+
+    #[test]
+    fn recovery_space_refusal_leaves_evidence_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let evidence = dir.path().join("recovery-marker");
+        fs::write(&evidence, b"untouched").expect("marker");
+        assert!(require_recovery_space(dir.path(), u64::MAX).is_err());
+        assert_eq!(fs::read(&evidence).expect("marker bytes"), b"untouched");
+        assert!(require_recovery_space(dir.path(), 1).is_ok());
     }
 
     fn replaced_fixture(

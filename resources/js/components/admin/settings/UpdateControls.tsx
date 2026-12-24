@@ -17,12 +17,14 @@ import {
     installAcceptanceUnknown,
     observeRestartFailure,
     observeRestartView,
+    restartTrackerForView,
     restartingActive,
     serviceAction,
     startRestartTracker,
     submitUpdateInstall,
     updateAction,
     updateActionErrorMessage,
+    updateFastPolling,
     updateHttpStatus,
     updateLabel,
     updateRetryAction,
@@ -88,7 +90,8 @@ export default function UpdateControls({
     const [successVersion, setSuccessVersion] = useState<string | null>(null);
     const [serverPassword, setServerPassword] = useState('');
     const [passwordError, setPasswordError] = useState<string | null>(null);
-    const [restartWait, setRestartWait] = useState(false);
+    const initialRestart = initial !== undefined && initial.phase === 'installing';
+    const [restartWait, setRestartWait] = useState(initialRestart);
     const [restartExhausted, setRestartExhausted] = useState(false);
     const [schemaUnknown, setSchemaUnknown] = useState(false);
     const labelId = useId();
@@ -104,7 +107,7 @@ export default function UpdateControls({
     const requestIdRef = useRef(0);
     const abortRef = useRef<AbortController | null>(null);
     const inFlightRef = useRef(false);
-    const restartTrackerRef = useRef<RestartTracker>(idleRestartTracker());
+    const restartTrackerRef = useRef<RestartTracker>(restartTrackerForView(initial ?? null));
 
     const applyRestartTracker = useCallback((tracker: RestartTracker) => {
         restartTrackerRef.current = tracker;
@@ -137,6 +140,13 @@ export default function UpdateControls({
                 setSuccessVersion(next.installed_version);
             }
 
+            if (
+                !restartTrackerRef.current.waiting &&
+                !restartTrackerRef.current.exhausted &&
+                next.phase === 'installing'
+            ) {
+                applyRestartTracker(startRestartTracker());
+            }
             if (restartTrackerRef.current.waiting) {
                 const observation = observeRestartView(restartTrackerRef.current, previous, next);
                 applyRestartTracker(observation.tracker);
@@ -236,6 +246,7 @@ export default function UpdateControls({
                         restartTrackerRef.current,
                         status,
                         updateActionErrorMessage(reason),
+                        viewRef.current?.phase === 'installing',
                     );
                     applyRestartTracker(observation.tracker);
                     if (observation.exhausted) {
@@ -349,13 +360,7 @@ export default function UpdateControls({
         };
     }, [refresh]);
 
-    const fastPolling =
-        !restartExhausted &&
-        (pending !== null ||
-            restartWait ||
-            view?.phase === 'checking' ||
-            view?.phase === 'downloading' ||
-            view?.phase === 'installing');
+    const fastPolling = updateFastPolling(view, pending, restartWait, restartExhausted);
 
     useEffect(() => {
         if (stopped || !visible) {

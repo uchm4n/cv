@@ -279,6 +279,26 @@ export function startRestartTracker(): RestartTracker {
     return { waiting: true, retries: 0, unchanged: 0, exhausted: false };
 }
 
+export function restartTrackerForView(view: UpdateView | null): RestartTracker {
+    return view?.phase === 'installing' ? startRestartTracker() : idleRestartTracker();
+}
+
+export function updateFastPolling(
+    view: UpdateView | null,
+    pending: string | null,
+    restartWait: boolean,
+    restartExhausted: boolean,
+): boolean {
+    return (
+        !restartExhausted &&
+        (pending !== null ||
+            restartWait ||
+            view?.phase === 'checking' ||
+            view?.phase === 'downloading' ||
+            view?.phase === 'installing')
+    );
+}
+
 export function restartingActive(pending: string | null, tracker: RestartTracker, view: UpdateView | null): boolean {
     return pending === 'install-update' || tracker.waiting || (view?.phase === 'installing' && !tracker.exhausted);
 }
@@ -367,29 +387,34 @@ export function observeRestartFailure(
     tracker: RestartTracker,
     status: number | null,
     failureMessage: string,
+    installing = false,
 ): RestartFailureObservation {
-    if (!tracker.waiting) {
-        return { tracker, retry: false, exhausted: false, message: null };
+    let active = tracker;
+    if (!active.waiting) {
+        if (!installing || active.exhausted) {
+            return { tracker: active, retry: false, exhausted: active.exhausted, message: null };
+        }
+        active = startRestartTracker();
     }
     if (isTransientUpdateStatus(status) || status === null) {
-        const retries = tracker.retries + 1;
+        const retries = active.retries + 1;
         if (retries > UPDATE_RESTART_RETRY_LIMIT) {
             return {
-                tracker: { ...tracker, waiting: false, retries, exhausted: true },
+                tracker: { ...active, waiting: false, retries, exhausted: true },
                 retry: false,
                 exhausted: true,
                 message: UPDATE_RESTART_EXHAUSTED_MESSAGE,
             };
         }
         return {
-            tracker: { ...tracker, retries },
+            tracker: { ...active, retries },
             retry: true,
             exhausted: false,
             message: null,
         };
     }
     return {
-        tracker: { ...tracker, waiting: false, exhausted: true },
+        tracker: { ...active, waiting: false, exhausted: true },
         retry: false,
         exhausted: true,
         message: failureMessage,

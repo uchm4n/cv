@@ -19,11 +19,13 @@ import {
     observeRestartFailure,
     observeRestartView,
     parseUpdateView,
+    restartTrackerForView,
     shouldReloadForUpdateSchema,
     startRestartTracker,
     submitServiceRestart,
     submitUpdateInstall,
     updateActionErrorMessage,
+    updateFastPolling,
     updateHttpStatus,
     updateLabel,
     type UpdateView,
@@ -318,6 +320,79 @@ describe('bounded restart status polling and reconnect outcome', () => {
         }
     });
 
+    it('bounds a page initially loaded in installing phase and stops fast polling on exhaustion', async () => {
+        vi.useFakeTimers();
+        const originalFetch = globalThis.fetch;
+        const installingView: UpdateView = { ...base, phase: 'installing' };
+        let attempts = 0;
+        globalThis.fetch = (async () => {
+            attempts += 1;
+            return jsonResponse({ message: 'busy' }, attempts % 2 === 0 ? 503 : 502);
+        }) as typeof fetch;
+        try {
+            const initialTracker = restartTrackerForView(installingView);
+            expect(initialTracker.waiting).toBe(true);
+            expect(restartTrackerForView(base).waiting).toBe(false);
+            expect(updateFastPolling(installingView, null, false, false)).toBe(true);
+            expect(updateFastPolling(installingView, null, true, false)).toBe(true);
+            expect(updateFastPolling(installingView, null, true, true)).toBe(false);
+
+            const polling = (async () => {
+                let tracker = initialTracker;
+                while (tracker.waiting) {
+                    await new Promise((resolve) => setTimeout(resolve, 1000));
+                    try {
+                        await fetchUpdate(new AbortController().signal);
+                    } catch (reason) {
+                        tracker = observeRestartFailure(
+                            tracker,
+                            updateHttpStatus(reason),
+                            updateActionErrorMessage(reason),
+                            true,
+                        ).tracker;
+                    }
+                }
+                return tracker;
+            })();
+            await vi.advanceTimersByTimeAsync(1000 * (UPDATE_STATUS_RETRY_LIMIT + 1));
+            const tracker = await polling;
+            expect(attempts).toBe(UPDATE_STATUS_RETRY_LIMIT + 1);
+            expect(tracker.exhausted).toBe(true);
+            expect(tracker.waiting).toBe(false);
+            expect(updateFastPolling(installingView, null, false, tracker.exhausted)).toBe(false);
+            expect(UPDATE_RESTART_EXHAUSTED_MESSAGE).toContain('has not confirmed startup');
+
+            // An idle tracker also arms safely when the loaded view is installing.
+            const armed = observeRestartFailure(idleRestartTracker(), 503, 'busy', true);
+            expect(armed.retry).toBe(true);
+            expect(armed.tracker.waiting).toBe(true);
+            expect(armed.tracker.retries).toBe(1);
+        } finally {
+            globalThis.fetch = originalFetch;
+        }
+    });
+
+    it('does not silently swallow non-transient errors on an initially installing page', () => {
+        const installingView: UpdateView = { ...base, phase: 'installing' };
+        for (const status of [500, 409, 429]) {
+            const reason = new HttpError(status, `Update status failed (${status}).`);
+            const observation = observeRestartFailure(
+                restartTrackerForView(installingView),
+                status,
+                updateActionErrorMessage(reason),
+                true,
+            );
+            expect(observation.retry).toBe(false);
+            expect(observation.exhausted).toBe(true);
+            expect(observation.message).toBeTruthy();
+            expect(observation.tracker.waiting).toBe(false);
+            expect(updateFastPolling(installingView, null, false, observation.exhausted)).toBe(false);
+        }
+        const idleObservation = observeRestartFailure(idleRestartTracker(), 500, 'Update status failed (500).', true);
+        expect(idleObservation.exhausted).toBe(true);
+        expect(idleObservation.message).toBe('Update status failed (500).');
+    });
+
     it('stops immediately and shows an error for non-transient restart status errors', () => {
         for (const status of [500, 409, 429]) {
             const reason = new HttpError(status, `Update status failed (${status}).`);
@@ -354,6 +429,14 @@ describe('bounded restart status polling and reconnect outcome', () => {
             expect(observeRestartView(startRestartTracker(), base, { ...base, phase: 'installing' }).settled).toBe(
                 false,
             );
+            const fromInstalling = observeRestartView(
+                restartTrackerForView({ ...base, phase: 'installing' }),
+                { ...base, phase: 'installing' },
+                next,
+            );
+            expect(fromInstalling.settled).toBe(true);
+            expect(fromInstalling.confirmedVersion).toBe('1.10.0');
+            expect(fromInstalling.outcome).toEqual(installed.outcome);
         } finally {
             globalThis.fetch = originalFetch;
         }
