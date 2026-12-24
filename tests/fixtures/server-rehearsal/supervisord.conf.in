@@ -1,0 +1,32 @@
+[unix_http_server]
+file=@ROOT@/supervisor.sock
+chmod=0700
+
+[supervisord]
+nodaemon=true
+logfile=@ROOT@/logs/supervisord.log
+pidfile=@ROOT@/supervisord.pid
+childlogdir=@ROOT@/logs
+directory=@HOME@
+
+[rpcinterface:supervisor]
+supervisor.rpcinterface_factory = supervisor.rpcinterface:make_main_rpcinterface
+
+[supervisorctl]
+serverurl=unix://@ROOT@/supervisor.sock
+
+[program:cv-server]
+command=@BINARY@ --server
+directory=@HOME@
+environment=HOME="@HOME@",XDG_CONFIG_HOME="@XDG_CONFIG_HOME@",XDG_DATA_HOME="@XDG_DATA_HOME@",XDG_CACHE_HOME="@XDG_CACHE_HOME@",XDG_STATE_HOME="@XDG_STATE_HOME@",PATH="@PATH@",CV_SERVER_URL="https://cv.test",CV_REMOTE_BROWSER_URL="https://browser.test",CV_SERVER_CREDENTIALS="file",TMPDIR="@ROOT@/tmp"
+autostart=true
+autorestart=true
+startsecs=2
+startretries=3
+stopsignal=TERM
+stopwaitsecs=40
+stopasgroup=false
+killasgroup=false
+stdout_logfile=@ROOT@/logs/cv-server.out.log
+stderr_logfile=@ROOT@/logs/cv-server.err.log
+redirect_stderr=false
