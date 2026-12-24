@@ -61,23 +61,40 @@ fn apply_tabs_overrides()
     APPLY_TABS_OVERRIDE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// Test-only verified tabs for one Apply run (debug builds only).
 #[cfg(debug_assertions)]
-pub fn set_apply_tabs_override(run_id: i64, tabs: Vec<crate::services::application::tabs::TabInfo>) {
-    if let Ok(mut overrides) = apply_tabs_overrides().lock() {
-        overrides.insert(run_id, tabs);
-    }
+pub struct ApplyTabsOverrideGuard {
+    run_id: i64,
 }
 
 #[cfg(debug_assertions)]
-pub fn clear_apply_tabs_override(run_id: i64) {
+impl Drop for ApplyTabsOverrideGuard {
+    fn drop(&mut self) {
+        clear_apply_tabs_override(self.run_id);
+    }
+}
+
+/// Test-only verified tabs for one Apply run (debug builds only), cleaned up
+/// on drop even when an assertion panics.
+#[cfg(debug_assertions)]
+pub fn apply_tabs_override_for(
+    run_id: i64,
+    tabs: Vec<crate::services::application::tabs::TabInfo>,
+) -> ApplyTabsOverrideGuard {
+    if let Ok(mut overrides) = apply_tabs_overrides().lock() {
+        overrides.insert(run_id, tabs);
+    }
+    ApplyTabsOverrideGuard { run_id }
+}
+
+#[cfg(debug_assertions)]
+fn clear_apply_tabs_override(run_id: i64) {
     if let Ok(mut overrides) = apply_tabs_overrides().lock() {
         overrides.remove(&run_id);
     }
 }
 
 #[cfg(debug_assertions)]
-pub fn apply_tabs_override(run_id: i64) -> Option<Vec<crate::services::application::tabs::TabInfo>> {
+pub(crate) fn apply_tabs_override(run_id: i64) -> Option<Vec<crate::services::application::tabs::TabInfo>> {
     apply_tabs_overrides().lock().ok()?.get(&run_id).cloned()
 }
 

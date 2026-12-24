@@ -208,8 +208,12 @@ pub async fn scan_url<S: JobSource>(
 
     match extraction.page_type {
         PageType::NotJob => {
-            let reason = auth_wall_reason(&page.text)
-                .unwrap_or_else(|| extraction.reason.unwrap_or_else(|| "no job content".into()));
+            let auth_reason = if page.used_browser {
+                auth_wall_reason(&page.text)
+            } else {
+                None
+            };
+            let reason = auth_reason.unwrap_or_else(|| extraction.reason.unwrap_or_else(|| "no job content".into()));
             save_skipped(&normalized, raw_url, None, &page.text, PageType::NotJob, &reason).await?;
             outcomes.push(Outcome::Skipped {
                 url: normalized,
@@ -424,8 +428,13 @@ async fn process_listing<S: JobSource>(
                 );
             }
             PageType::NotJob => {
-                let reason = auth_wall_reason(&page.text)
-                    .unwrap_or_else(|| extraction.reason.unwrap_or_else(|| "no job content".into()));
+                let auth_reason = if page.used_browser {
+                    auth_wall_reason(&page.text)
+                } else {
+                    None
+                };
+                let reason =
+                    auth_reason.unwrap_or_else(|| extraction.reason.unwrap_or_else(|| "no job content".into()));
                 save_skipped(
                     &normalized,
                     &child_original_url,

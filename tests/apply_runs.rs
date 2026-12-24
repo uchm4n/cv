@@ -6,6 +6,7 @@ use app::services::application::{ApplyOutcome, ApplyPhase, ApplySession, ApplySt
 use app::support::apply_runs::{ApplyRunCard, recover_stale, set_application_started, set_status};
 use app::workflows::{ApplyCommand, ApplyToPipeline, apply_resume_token};
 use laravel::model::{create, update};
+#[cfg(debug_assertions)]
 use laravel::queue;
 use laravel::testing::prelude::*;
 use laravel::time::{Timestamp, ToSpan};
@@ -710,7 +711,17 @@ async fn apply_tools_never_solve_captchas_or_click_final_submit(_app: Applicatio
     ));
 }
 
-#[laravel::test]
+fn missing_browser_app() -> Application {
+    let profile = std::env::temp_dir().join(format!("cv-apply-runs-missing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&profile);
+    app::testing::configure()
+        .with_env("BROWSER_WINDOW", "visible")
+        .with_env("BROWSER_WS_URL", "")
+        .with_env("BROWSER_PROFILE_DIR", profile.to_string_lossy().into_owned())
+        .create()
+}
+
+#[laravel::test(app = missing_browser_app)]
 async fn resume_requires_verified_live_tab_and_persists_tab_lost_evidence(app: Application) -> laravel::Result<()> {
     let (user, pipeline, run_row) = run_with_status(ApplyRunStatus::Queued).await?;
     let token = apply_resume_token(run_row.id);
@@ -895,6 +906,181 @@ async fn another_user_cannot_resume_or_cancel(app: Application) -> laravel::Resu
     Ok(())
 }
 
+fn unreachable_browser_app() -> Application {
+    app::testing::configure()
+        .with_env("BROWSER_WINDOW", "visible")
+        .with_env("BROWSER_WS_URL", "ws://127.0.0.1:1")
+        .create()
+}
+
+#[laravel::test(app = unreachable_browser_app)]
+async fn resume_rejects_unavailable_browser_without_tab_lost_claim(app: Application) -> laravel::Result<()> {
+    let (user, pipeline, run_row) = run_with_status(ApplyRunStatus::Queued).await?;
+    let token = apply_resume_token(run_row.id);
+    let run = app
+        .workflow(ApplyToPipeline {
+            apply_run_id: run_row.id,
+            ai_revision: None,
+        })
+        .with_step("prepare", Some(session()))
+        .with_step("agent phase 1", phase(ApplyStatus::NeedsHuman, "Needs you."))
+        .await;
+
+    run.assert_waiting_for(&token);
+    let mut row = ApplyRun::find_or_fail(run_row.id).await?;
+    update!(row {
+        target_id: Some("live-tab".to_string()),
+        current_url: Some("https://example.com/jobs/1/apply".to_string()),
+    })
+    .await?;
+    let before = ApplyRun::find_or_fail(run_row.id).await?;
+
+    app.get(format!("/admin/pipelines/{}", pipeline.id))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_json_path("apply_run_tab", "unavailable");
+
+    app.post(format!("/admin/apply-runs/{}/resume", run_row.id))
+        .acting_as(&user)
+        .await
+        .assert_conflict()
+        .assert_json_path("tab_state", "unavailable")
+        .assert_json_path(
+            "message",
+            "The automation browser is unavailable; check the server display and retry.",
+        );
+
+    let after = ApplyRun::find_or_fail(run_row.id).await?;
+    assert_eq!(after.status, ApplyRunStatus::NeedsHuman);
+    assert_eq!(after.message.as_deref(), Some("Needs you."));
+    assert_eq!(after.message, before.message);
+    run.advance().await.assert_waiting_for(&token);
+    assert_eq!(
+        ApplyRun::find_or_fail(run_row.id).await?.steps.0.len(),
+        before.steps.0.len()
+    );
+
+    app.post(format!("/admin/apply-runs/{}/cancel", run_row.id))
+        .acting_as(&user)
+        .await
+        .assert_accepted();
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[laravel::test]
+async fn resume_rejects_ambiguous_tabs_and_persists_evidence(app: Application) -> laravel::Result<()> {
+    use app::services::application::tabs::TabInfo;
+
+    let (user, pipeline, run_row) = run_with_status(ApplyRunStatus::Queued).await?;
+    let token = apply_resume_token(run_row.id);
+    let run = app
+        .workflow(ApplyToPipeline {
+            apply_run_id: run_row.id,
+            ai_revision: None,
+        })
+        .with_step("prepare", Some(session()))
+        .with_step("agent phase 1", phase(ApplyStatus::NeedsHuman, "Needs you."))
+        .await;
+
+    run.assert_waiting_for(&token);
+    let mut row = ApplyRun::find_or_fail(run_row.id).await?;
+    update!(row {
+        target_id: Some("gone-tab".to_string()),
+        current_url: Some("https://example.com/jobs/1/apply".to_string()),
+    })
+    .await?;
+    let _tabs = app::testing::apply_tabs_override_for(
+        run_row.id,
+        vec![
+            TabInfo {
+                target_id: "child-1".into(),
+                opener_id: Some("gone-tab".into()),
+                url: Some("https://example.com/apply/1".into()),
+            },
+            TabInfo {
+                target_id: "child-2".into(),
+                opener_id: Some("gone-tab".into()),
+                url: Some("https://example.com/apply/2".into()),
+            },
+        ],
+    );
+
+    app.get(format!("/admin/pipelines/{}", pipeline.id))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_json_path("apply_run_tab", "ambiguous");
+
+    app.post(format!("/admin/apply-runs/{}/resume", run_row.id))
+        .acting_as(&user)
+        .await
+        .assert_conflict()
+        .assert_json_path("tab_state", "ambiguous");
+
+    let after = ApplyRun::find_or_fail(run_row.id).await?;
+    assert_eq!(after.status, ApplyRunStatus::NeedsHuman);
+    assert_eq!(
+        after.message.as_deref(),
+        Some("More than one page looks like your application. Close the extra tabs in Chrome, then click Resume.")
+    );
+    run.advance().await.assert_waiting_for(&token);
+
+    app.post(format!("/admin/apply-runs/{}/cancel", run_row.id))
+        .acting_as(&user)
+        .await
+        .assert_accepted();
+    assert_eq!(
+        ApplyRun::find_or_fail(run_row.id).await?.status,
+        ApplyRunStatus::Cancelled
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn readonly_live_tab_check_is_bounded(_app: Application) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let _hold = stream;
+            let _ = stop_rx.recv_timeout(std::time::Duration::from_secs(5));
+        }
+    });
+    let settings = app::services::browser::BrowserSettings {
+        window: app::services::browser::BrowserWindow::Visible,
+        profile_dir: std::path::PathBuf::from("/tmp/cv-readonly-tab-test"),
+        executable: None,
+        ws_url: Some(format!("ws://127.0.0.1:{port}")),
+        debug_port: 7002,
+        timeout: std::time::Duration::from_secs(30),
+        settle: std::time::Duration::from_millis(10),
+        no_sandbox: false,
+        user_agent: None,
+    };
+
+    let started = std::time::Instant::now();
+    let result = app::services::application::verify_live_tab_readonly(
+        &settings,
+        Some("tab"),
+        Some("https://example.com/jobs/1/apply"),
+        "https://example.com/jobs/1",
+    )
+    .await;
+
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "read-only tab check exceeded its bound: {:?}",
+        started.elapsed()
+    );
+    let _ = stop_tx.send(());
+    server.join().ok();
+}
+
+#[cfg(debug_assertions)]
 #[laravel::test]
 async fn a_waiting_run_resumes_to_accepted_and_completes(app: Application) -> laravel::Result<()> {
     use app::services::application::tabs::TabInfo;
@@ -921,7 +1107,7 @@ async fn a_waiting_run_resumes_to_accepted_and_completes(app: Application) -> la
         current_url: Some("https://example.com/jobs/1/apply".to_string()),
     })
     .await?;
-    app::testing::set_apply_tabs_override(
+    let tabs = app::testing::apply_tabs_override_for(
         run_row.id,
         vec![TabInfo {
             target_id: "live-tab".into(),
@@ -944,7 +1130,7 @@ async fn a_waiting_run_resumes_to_accepted_and_completes(app: Application) -> la
     run.advance().await.assert_completed();
     let ready = ApplyRun::find_or_fail(run_row.id).await?;
     assert_eq!(ready.status, ApplyRunStatus::Ready);
-    app::testing::clear_apply_tabs_override(run_row.id);
+    drop(tabs);
     app.get(format!("/admin/pipelines/{}", pipeline.id))
         .acting_as(&user)
         .await

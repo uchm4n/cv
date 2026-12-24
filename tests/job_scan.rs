@@ -2063,6 +2063,36 @@ async fn http_only_short_login_pages_are_extracted_normally(_app: Application) -
 }
 
 #[laravel::test]
+async fn http_only_not_job_login_words_keep_extraction_reason(_app: Application) -> laravel::Result<()> {
+    let cv = cv().await;
+    let url = "https://example.com/jobs/http-not-job-login";
+    let source = FakeSource::new(vec![(url, not_job_page())]).page_text(
+        url,
+        "Sign in to continue. This account page asks for a login before viewing.",
+    );
+
+    let report = scan_url(
+        &source,
+        &cv,
+        url,
+        &ScanOptions {
+            force: false,
+            max_jobs: 20,
+        },
+    )
+    .await?;
+
+    assert!(matches!(
+        &report.outcomes[0],
+        Outcome::Skipped { reason, .. } if reason == "Company about page"
+    ));
+    let pipeline = Pipeline::first_where(Pipeline::url.eq(url)).await?.expect("pipeline");
+    assert_eq!(pipeline.status, PipelineStatus::Skipped);
+    assert_eq!(pipeline.error.as_deref(), Some("Company about page"));
+    Ok(())
+}
+
+#[laravel::test]
 async fn http_fetch_status_errors_are_not_rewritten_as_sign_in_walls(_app: Application) -> laravel::Result<()> {
     let cv = cv().await;
     let url = "https://example.com/jobs/http-forbidden";

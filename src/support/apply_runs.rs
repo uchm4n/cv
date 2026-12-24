@@ -4,7 +4,7 @@ use serde::Serialize;
 
 use crate::config::services::Scan as ScanConfig;
 use crate::models::{ApplyRun, ApplyRunStatus, ApplyRunStep, Pipeline};
-use crate::services::application::tabs::{self, TabResolution};
+use crate::services::application::tabs::TabResolution;
 use crate::services::browser::BrowserSettings;
 use crate::services::realtime::broadcast_apply_run;
 
@@ -33,6 +33,15 @@ impl ApplyTabState {
 /// navigating or creating files. Any failure to prove a live tab is reported
 /// as unavailable/missing rather than treated as live.
 pub async fn live_tab_state(run: &ApplyRun) -> ApplyTabState {
+    live_tab_state_with(run, false).await
+}
+
+/// Bounded, non-mutating tab state for GET detail rendering.
+pub async fn live_tab_state_readonly(run: &ApplyRun) -> ApplyTabState {
+    live_tab_state_with(run, true).await
+}
+
+async fn live_tab_state_with(run: &ApplyRun, readonly: bool) -> ApplyTabState {
     if run.status != ApplyRunStatus::NeedsHuman {
         return ApplyTabState::Unavailable;
     }
@@ -42,7 +51,7 @@ pub async fn live_tab_state(run: &ApplyRun) -> ApplyTabState {
 
     #[cfg(debug_assertions)]
     if let Some(tabs) = crate::testing::apply_tabs_override(run.id) {
-        return ApplyTabState::from_resolution(tabs::resolve(
+        return ApplyTabState::from_resolution(crate::services::application::tabs::resolve(
             run.target_id.as_deref(),
             run.current_url.as_deref(),
             &pipeline.url,
@@ -55,14 +64,24 @@ pub async fn live_tab_state(run: &ApplyRun) -> ApplyTabState {
     else {
         return ApplyTabState::Unavailable;
     };
-    match crate::services::application::verify_live_tab(
-        &settings,
-        run.target_id.as_deref(),
-        run.current_url.as_deref(),
-        &pipeline.url,
-    )
-    .await
-    {
+    let resolution = if readonly {
+        crate::services::application::verify_live_tab_readonly(
+            &settings,
+            run.target_id.as_deref(),
+            run.current_url.as_deref(),
+            &pipeline.url,
+        )
+        .await
+    } else {
+        crate::services::application::verify_live_tab(
+            &settings,
+            run.target_id.as_deref(),
+            run.current_url.as_deref(),
+            &pipeline.url,
+        )
+        .await
+    };
+    match resolution {
         Ok(resolution) => ApplyTabState::from_resolution(resolution),
         Err(_) => ApplyTabState::Unavailable,
     }

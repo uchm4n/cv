@@ -168,8 +168,13 @@ async fn execute_attempt<S: JobSource>(attempt: EvaluationAttempt, row: Pipeline
 
         match extraction.page_type {
             PageType::NotJob => {
-                let reason = auth_wall_reason(&page.text)
-                    .unwrap_or_else(|| extraction.reason.unwrap_or_else(|| "no job content".into()));
+                let auth_reason = if page.used_browser {
+                    auth_wall_reason(&page.text)
+                } else {
+                    None
+                };
+                let reason =
+                    auth_reason.unwrap_or_else(|| extraction.reason.unwrap_or_else(|| "no job content".into()));
                 return mark_skipped(&attempt, &reason).await;
             }
             PageType::Listing => return mark_skipped(&attempt, "nested listing not followed").await,

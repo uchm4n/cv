@@ -141,6 +141,20 @@ pub async fn verify_live_tab(
     Ok(tabs::resolve(saved_target, last_url, posting_url, &tabs))
 }
 
+/// Bounded, non-mutating variant for GET/detail rendering. It never replaces
+/// the process-global browser host and caps waiting at one second.
+pub async fn verify_live_tab_readonly(
+    settings: &BrowserSettings,
+    saved_target: Option<&str>,
+    last_url: Option<&str>,
+    posting_url: &str,
+) -> Result<TabResolution, String> {
+    let Some(tabs) = BrowserHandle::read_existing_tabs(settings, Duration::from_secs(1)).await? else {
+        return Ok(TabResolution::Missing);
+    };
+    Ok(tabs::resolve(saved_target, last_url, posting_url, &tabs))
+}
+
 pub async fn run_phase(
     ai: &AiClient,
     settings: &BrowserSettings,

@@ -75,7 +75,16 @@ export function ScanRunStripView({
                         {new Date(run.created_at).toLocaleTimeString()}
                     </span>
                     {run.error && (
-                        <p className="w-full rounded bg-destructive/10 px-2 py-1 text-destructive">{run.error}</p>
+                        <p
+                            className={cn(
+                                'w-full rounded px-2 py-1',
+                                run.status === 'completed' && hasManualAuthMarker(run.error)
+                                    ? 'bg-amber-50 text-amber-950 dark:bg-amber-950/30 dark:text-amber-100'
+                                    : 'bg-destructive/10 text-destructive',
+                            )}
+                        >
+                            {run.error}
+                        </p>
                     )}
                     {serverMode && run.error && hasManualAuthMarker(run.error) && (
                         <ManualBrowserHelp

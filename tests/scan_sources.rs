@@ -1893,6 +1893,34 @@ async fn evaluation_pre_extraction_auth_walls_are_browser_only(_app: Application
 }
 
 #[laravel::test]
+async fn evaluation_http_only_not_job_login_words_keep_extraction_reason(_app: Application) -> laravel::Result<()> {
+    let staged = staged_payload(Some("short snippet".into()));
+    let pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/http-not-job-login-words",
+        PipelineStatus::Fetched,
+        Some(staged.clone()),
+        Some(laravel::now().timestamp()),
+        None,
+    )
+    .await?;
+    let source = FakeEvalSource::new(PageExtraction {
+        page_type: PageType::NotJob,
+        reason: Some("Company about page".into()),
+        jobs: vec![],
+    })
+    .text_and_browser("Sign in to continue. This account needs a login.", false);
+
+    execute_evaluate_pipeline(&pipeline, &source).await?;
+
+    let reloaded = Pipeline::find_or_fail(pipeline.id).await?;
+    assert_eq!(reloaded.status, PipelineStatus::Skipped);
+    assert_eq!(reloaded.error.as_deref(), Some("Company about page"));
+    assert_eq!(source.extract_calls(), 1);
+    assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_none());
+    Ok(())
+}
+
+#[laravel::test]
 async fn not_job_extraction_marks_skipped_and_preserves_payload(_app: Application) -> laravel::Result<()> {
     let staged = staged_payload(Some("short snippet".into()));
     let pipeline = insert_fetched_pipeline(

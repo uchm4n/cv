@@ -29,6 +29,21 @@ function statusClass(status: string): string {
     }
 }
 
+export function withoutStaleResumeInstruction(message: string | null): string | null {
+    if (!message) {
+        return null;
+    }
+
+    const cleaned = message
+        .replace(/\s*(?:,|;)?\s*then\s+click\s+Resume\b\.?/gi, '.')
+        .replace(/\s*\bclick\s+Resume\b\.?/gi, '')
+        .replace(/\s+([.!?])/g, '$1')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+
+    return cleaned.length > 0 ? cleaned : null;
+}
+
 export interface ApplyRunSectionProps {
     run: ApplyRunCard;
     connection: string;
@@ -57,6 +72,7 @@ export default function ApplyRunSection({
     const tabLost = needsHuman && (tabState === 'missing' || rawTabLost);
     const tabUnverified = needsHuman && !tabLost && tabState !== 'live';
     const resumeAvailable = needsHuman && !tabLost && !tabUnverified;
+    const displayedMessage = resumeAvailable ? run.message : withoutStaleResumeInstruction(run.message);
     const showManualHelp =
         serverMode && (needsHuman || ready || hasManualAuthMarker(run.error) || hasManualAuthMarker(run.message));
     const manualSituation = ready
@@ -109,7 +125,7 @@ export default function ApplyRunSection({
             {needsHuman && (
                 <section className="rounded-md border border-amber-300/60 bg-amber-50 px-3 py-2 text-sm text-amber-950 dark:border-amber-700/50 dark:bg-amber-950/30 dark:text-amber-100">
                     <h3 className="mb-1 font-semibold">Needs you:</h3>
-                    {run.message && <p>{run.message}</p>}
+                    {displayedMessage && <p>{displayedMessage}</p>}
                     {tabLost && (
                         <p className="mt-1">
                             The application tab is no longer available. Cancel this run and start Apply again for a

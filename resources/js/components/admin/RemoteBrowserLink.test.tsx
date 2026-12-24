@@ -203,6 +203,55 @@ describe('manual browser guidance', () => {
         );
     });
 
+    it('rewrites a stale click Resume blocker when the tab is missing', () => {
+        const html = renderToStaticMarkup(
+            <ApplyRunSection
+                run={applyRun({
+                    status: 'needs_human',
+                    message: 'The page has a CAPTCHA. Solve it manually, then click Resume.',
+                })}
+                connection="connected"
+                serverMode
+                remoteBrowserUrl="https://browser.example.com"
+                tabState="missing"
+            />,
+        );
+        const lower = html.toLowerCase();
+
+        expect(html).not.toContain('>Resume<');
+        expect(html).toContain('>Cancel<');
+        expect(html).toContain('CAPTCHA');
+        expect(html).toContain('Solve it manually.');
+        expect(lower).not.toContain('click resume');
+        expect(lower).toContain('application tab is no longer available');
+        expect(lower).toContain('cancel this run and start apply again');
+        expect(lower).not.toContain('finish this step manually');
+    });
+
+    it('rewrites stale click Resume guidance for ambiguous and unavailable tabs', () => {
+        for (const state of ['ambiguous', 'unavailable'] as const) {
+            const html = renderToStaticMarkup(
+                <ApplyRunSection
+                    run={applyRun({
+                        status: 'needs_human',
+                        message: 'The page asks for a login. Sign in manually, then click Resume.',
+                    })}
+                    connection="connected"
+                    serverMode
+                    remoteBrowserUrl="https://browser.example.com"
+                    tabState={state}
+                />,
+            );
+            const lower = html.toLowerCase();
+
+            expect(html).not.toContain('>Resume<');
+            expect(html).toContain('>Cancel<');
+            expect(html).toContain('login');
+            expect(html).toContain('Sign in manually.');
+            expect(lower).not.toContain('click resume');
+        }
+    });
+
     it('surfaces verified live tab state truthfully and withholds resume when unverified', () => {
         const live = renderToStaticMarkup(
             <ApplyRunSection
@@ -294,6 +343,8 @@ describe('manual browser guidance', () => {
         expect(html).toContain('authentication required; open the site manually, sign in, then retry');
         expect(html).toContain('Open remote browser');
         expect(html).toContain('remote Chrome');
+        expect(html).toContain('bg-amber-50');
+        expect(html).not.toContain('bg-destructive/10');
 
         const unrelated = renderToStaticMarkup(
             <ScanRunStripView
@@ -304,6 +355,7 @@ describe('manual browser guidance', () => {
             />,
         );
         expect(unrelated).toContain('page returned HTTP 403');
+        expect(unrelated).toContain('bg-destructive/10');
         expect(unrelated).not.toContain('Open remote browser');
     });
 });

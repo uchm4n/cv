@@ -798,6 +798,22 @@ struct Host {
     key: String,
 }
 
+fn existing_connect_error(settings: &BrowserSettings, error: String) -> String {
+    if is_server_browser(settings) {
+        server_browser_unavailable()
+    } else {
+        error
+    }
+}
+
+fn existing_connect_timeout(settings: &BrowserSettings) -> String {
+    if is_server_browser(settings) {
+        server_browser_unavailable()
+    } else {
+        "browser connection timed out".to_string()
+    }
+}
+
 fn host_key(settings: &BrowserSettings) -> String {
     match &settings.ws_url {
         Some(ws_url) => format!("ws:{ws_url}"),
@@ -853,7 +869,8 @@ impl BrowserHandle {
     }
 
     /// Reuses an already-running browser without launching Chrome or touching
-    /// a page. Returns `None` when no verified browser is available.
+    /// a page. Returns `None` only when the browser is verified absent;
+    /// connect/identity failures are errors (unavailable).
     pub async fn open_existing(settings: &BrowserSettings) -> Result<Option<Self>, String> {
         {
             let mut host_guard = host().lock().await;
@@ -873,7 +890,10 @@ impl BrowserHandle {
 
         let endpoint = if let Some(ws_url) = &settings.ws_url {
             if !ws_url.starts_with("ws://") && !ws_url.starts_with("wss://") {
-                return Ok(None);
+                return Err(existing_connect_error(
+                    settings,
+                    "browser endpoint is not a WebSocket URL".to_string(),
+                ));
             }
             ws_url.clone()
         } else {
@@ -885,7 +905,8 @@ impl BrowserHandle {
 
         let (browser, handler) = match tokio::time::timeout(settings.timeout, connect(settings, endpoint)).await {
             Ok(Ok(parts)) => parts,
-            Ok(Err(_)) | Err(_) => return Ok(None),
+            Ok(Err(error)) => return Err(existing_connect_error(settings, error)),
+            Err(_) => return Err(existing_connect_timeout(settings)),
         };
         let handler = tokio::spawn(async move {
             let mut handler = handler;
@@ -899,6 +920,66 @@ impl BrowserHandle {
         });
 
         Ok(Some(Self { browser }))
+    }
+
+    /// Bounded, read-only tab snapshot for GET detail checks. Reuses an
+    /// existing process connection without replacing/aborting it, and never
+    /// launches Chrome or mutates the process-global host cache. Returns
+    /// `None` only when no owned browser is verified present.
+    pub async fn read_existing_tabs(
+        settings: &BrowserSettings,
+        timeout: Duration,
+    ) -> Result<Option<Vec<crate::services::application::tabs::TabInfo>>, String> {
+        let timeout = timeout.min(settings.timeout);
+        let existing = {
+            let host_guard = host().lock().await;
+            host_guard
+                .as_ref()
+                .filter(|existing| existing.key == host_key(settings))
+                .map(|existing| existing.browser.clone())
+        };
+        if let Some(browser) = existing {
+            let handle = Self { browser };
+            if let Ok(Ok(tabs)) = tokio::time::timeout(timeout, handle.tabs()).await {
+                return Ok(Some(tabs));
+            }
+        }
+
+        let endpoint = if let Some(ws_url) = &settings.ws_url {
+            if !ws_url.starts_with("ws://") && !ws_url.starts_with("wss://") {
+                return Err(existing_connect_error(
+                    settings,
+                    "browser endpoint is not a WebSocket URL".to_string(),
+                ));
+            }
+            ws_url.clone()
+        } else {
+            let Some(identity) = owned_browser(settings).await? else {
+                return Ok(None);
+            };
+            ws_endpoint(identity.port, &identity.browser_id)
+        };
+
+        let (browser, handler) = match tokio::time::timeout(timeout, connect(settings, endpoint)).await {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(error)) => return Err(existing_connect_error(settings, error)),
+            Err(_) => return Err(existing_connect_timeout(settings)),
+        };
+        let handler_task = tokio::spawn(async move {
+            let mut handler = handler;
+            while handler.next().await.is_some() {}
+        });
+        let handle = Self {
+            browser: Arc::new(Mutex::new(browser)),
+        };
+        let result = match tokio::time::timeout(timeout, handle.tabs()).await {
+            Ok(result) => result,
+            Err(_) => Err(existing_connect_timeout(settings)),
+        };
+        drop(handle);
+        handler_task.abort();
+
+        result.map(Some)
     }
 
     pub async fn new_page(&self, url: &str) -> Result<Page, String> {

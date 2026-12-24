@@ -36,7 +36,7 @@ pub async fn show(pipeline: Pipeline) -> laravel::Result<Json<PipelineDetail>> {
     });
     let apply_run_row = apply_runs::latest_for_pipeline(pipeline.id).await?;
     let apply_run_tab = match apply_run_row.as_ref() {
-        Some(run) if run.status == ApplyRunStatus::NeedsHuman => Some(apply_runs::live_tab_state(run).await),
+        Some(run) if run.status == ApplyRunStatus::NeedsHuman => Some(apply_runs::live_tab_state_readonly(run).await),
         _ => None,
     };
     let apply_run = apply_run_row.as_ref().map(ApplyRunCard::from);
