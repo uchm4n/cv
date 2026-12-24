@@ -612,19 +612,19 @@ mod process {
     struct ChildGuard(Option<Child>);
     impl Drop for ChildGuard {
         fn drop(&mut self) {
-            if let Some(mut child) = self.0.take() {
+            if let Some(mut child) = self.0.take()
+                && child.try_wait().ok().flatten().is_none()
+            {
+                unsafe {
+                    libc::kill(child.id() as i32, libc::SIGTERM);
+                }
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 if child.try_wait().ok().flatten().is_none() {
-                    unsafe {
-                        libc::kill(child.id() as i32, libc::SIGTERM);
-                    }
-                    let deadline = Instant::now() + Duration::from_secs(30);
-                    while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    if child.try_wait().ok().flatten().is_none() {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
                 }
             }
         }
@@ -1281,7 +1281,7 @@ mod process {
         let (status, stderr) = fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(30));
         assert!(!status.success());
         assert_eq!(
-            fs::read(&fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal"),
+            fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal"),
             corrupt
         );
         assert_eq!(fs::read(&fixture.paths.database).expect("db"), db_before);
@@ -2371,7 +2371,7 @@ mod process {
                 String::new()
             };
             let stamp = format!("{}:{}:{}", meta.ino(), meta.mtime(), meta.mtime_nsec());
-            map.insert(rel, (kind, mode(path) as u32, meta.len(), stamp, digest));
+            map.insert(rel, (kind, mode(path), meta.len(), stamp, digest));
             if meta.is_dir() {
                 let mut entries: Vec<_> = fs::read_dir(path)
                     .expect("read dir")
@@ -2545,11 +2545,11 @@ mod process {
             if meta.is_file() && path.file_name().and_then(|value| value.to_str()) == Some(name) {
                 found.push(path.to_path_buf());
             }
-            if meta.is_dir() {
-                if let Ok(entries) = fs::read_dir(path) {
-                    for entry in entries.filter_map(Result::ok) {
-                        walk(&entry.path(), name, found);
-                    }
+            if meta.is_dir()
+                && let Ok(entries) = fs::read_dir(path)
+            {
+                for entry in entries.filter_map(Result::ok) {
+                    walk(&entry.path(), name, found);
                 }
             }
         }
@@ -2566,11 +2566,11 @@ mod process {
             if meta.is_file() && meta.len() > 0 && file_digest(path) == digest {
                 found.push(path.to_path_buf());
             }
-            if meta.is_dir() {
-                if let Ok(entries) = fs::read_dir(path) {
-                    for entry in entries.filter_map(Result::ok) {
-                        walk(&entry.path(), digest, found);
-                    }
+            if meta.is_dir()
+                && let Ok(entries) = fs::read_dir(path)
+            {
+                for entry in entries.filter_map(Result::ok) {
+                    walk(&entry.path(), digest, found);
                 }
             }
         }
