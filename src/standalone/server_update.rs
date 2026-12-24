@@ -21,6 +21,9 @@ use super::{Paths, Roots, StandaloneError};
 
 pub const SERVER_UPDATE_FILE: &str = "server-update.json";
 const RESUME_FILE: &str = "server-update-resume.json";
+const FAILED_MARKER_FILE: &str = "server-update-failed.json";
+const RECOVERY_FAILED_MARKER: &str = ".server-update-failed";
+const STAGE_FAILED_MARKER: &str = ".cv-update-failed";
 const JOURNAL_VERSION: u32 = 1;
 const MAX_JOURNAL_BYTES: u64 = 64 * 1024;
 const MAX_RESUME_BYTES: u64 = 4096;
@@ -118,6 +121,32 @@ fn valid_path(path: &Path) -> bool {
         && !path
             .components()
             .any(|component| matches!(component, Component::ParentDir))
+}
+
+fn step_name(step: ServerUpdateStep) -> &'static str {
+    match step {
+        ServerUpdateStep::Prepared => "prepared",
+        ServerUpdateStep::Replaced => "replaced",
+        ServerUpdateStep::Migrating => "migrating",
+        ServerUpdateStep::Starting => "starting",
+        ServerUpdateStep::Admitting => "admitting",
+        ServerUpdateStep::Installed => "installed",
+        ServerUpdateStep::Failed => "failed",
+    }
+}
+
+/// Debug-only test boundary pause. Compiled out of release builds; lets
+/// external process tests observe and SIGKILL the real production commit
+/// path after a journal boundary is durable.
+fn debug_boundary_pause(step: ServerUpdateStep) {
+    #[cfg(debug_assertions)]
+    if std::env::var("CV_DEBUG_SERVER_UPDATE_BOUNDARY").ok().as_deref() == Some(step_name(step)) {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = step;
 }
 
 fn sha256_hex(path: &Path) -> Result<String, StandaloneError> {
@@ -391,6 +420,94 @@ fn clear_resume(config: &Path) {
     let path = config.join(RESUME_FILE);
     if fs::remove_file(&path).is_ok() {
         sync_dir(config);
+    }
+}
+
+fn fail_marker_path(config: &Path) -> PathBuf {
+    config.join(FAILED_MARKER_FILE)
+}
+
+fn recovery_failed_marker_path(install: &Install) -> PathBuf {
+    install
+        .backups
+        .join("update")
+        .join(&install.stage.id)
+        .join(RECOVERY_FAILED_MARKER)
+}
+
+fn stage_failed_marker_path(install: &Install) -> Option<PathBuf> {
+    install.executable.parent().map(|parent| {
+        parent
+            .join(format!(".cv-update-{}", install.stage.id))
+            .join(STAGE_FAILED_MARKER)
+    })
+}
+
+fn private_marker_present(path: &Path) -> Result<bool, StandaloneError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(StandaloneError::InvalidServerConfig);
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(StandaloneError::Io(error)),
+    }
+}
+
+fn fail_marker_present(config: &Path) -> Result<bool, StandaloneError> {
+    let path = fail_marker_path(config);
+    match read_bounded_private(&path, MAX_RESUME_BYTES)? {
+        Some(bytes) => {
+            let state: ResumeState =
+                serde_json::from_slice(&bytes).map_err(|_| StandaloneError::InvalidServerConfig)?;
+            if state.version != JOURNAL_VERSION || !valid_id(&state.attempt) {
+                return Err(StandaloneError::InvalidServerConfig);
+            }
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+fn write_fail_marker(config: &Path, attempt: &str) -> Result<(), StandaloneError> {
+    let state = ResumeState {
+        version: JOURNAL_VERSION,
+        attempt: attempt.to_owned(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&state).map_err(|_| StandaloneError::InvalidServerConfig)?;
+    bytes.push(b'\n');
+    settings::write_private_atomic(&fail_marker_path(config), &bytes).map_err(StandaloneError::Io)
+}
+
+fn write_failure_markers(config: &Path, install: &Install, attempt: &str) {
+    let _ = write_fail_marker(config, attempt);
+    let _ = settings::write_private_atomic(&recovery_failed_marker_path(install), b"failed\n");
+    if let Some(stage) = stage_failed_marker_path(install) {
+        let _ = settings::write_private_atomic(&stage, b"failed\n");
+    }
+}
+
+fn failure_marker_present(config: &Path, install: &Install) -> Result<bool, StandaloneError> {
+    if fail_marker_present(config)? || private_marker_present(&recovery_failed_marker_path(install))? {
+        return Ok(true);
+    }
+    if let Some(stage) = stage_failed_marker_path(install)
+        && private_marker_present(&stage)?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn clear_failure_markers(config: &Path, install: Option<&Install>) {
+    let _ = fs::remove_file(fail_marker_path(config));
+    if let Some(install) = install {
+        let _ = fs::remove_file(recovery_failed_marker_path(install));
+        if let Some(stage) = stage_failed_marker_path(install) {
+            let _ = fs::remove_file(stage);
+        }
     }
 }
 
@@ -705,6 +822,10 @@ fn install_command(executable: &Path, attempt: Option<&str>) -> Command {
     } else {
         command.env_remove(ATTEMPT_ENV);
     }
+    #[cfg(debug_assertions)]
+    if let Some(value) = std::env::var_os("CV_DEBUG_SERVER_UPDATE_BOUNDARY") {
+        command.env("CV_DEBUG_SERVER_UPDATE_BOUNDARY", value);
+    }
     command.arg("--server");
     command.current_dir(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
     command
@@ -838,19 +959,33 @@ fn commit_replaced(
 ) -> Result<(), StandaloneError> {
     journal.step = ServerUpdateStep::Replaced;
     match save(journal) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            debug_boundary_pause(ServerUpdateStep::Replaced);
+            Ok(())
+        }
         Err(error) => match restore_previous(paths, install, previous_digest) {
             Ok(()) => {
                 if sha256_hex(&install.executable).ok().as_deref() != Some(previous_digest) {
                     return Err(StandaloneError::BootFailed);
                 }
-                let _ = remove_journal(&paths.config);
+                if remove_journal(&paths.config).is_err() {
+                    // Cannot leave cleanup orphaned from a still-present
+                    // Prepared journal; fail closed and preserve evidence.
+                    return Err(StandaloneError::BootFailed);
+                }
                 cleanup_attempt(paths, install);
                 Err(error)
             }
             Err(_) => {
-                // Restore failed: preserve journal, previous copy and recovery
-                // files for offline CLI recovery; never clean them here.
+                // Restore failed while the candidate may remain installed.
+                // Persist Failed or fallback fail markers so the next boot
+                // cannot auto-resume the failed candidate; preserve journal,
+                // previous copy and recovery for CLI recovery.
+                journal.step = ServerUpdateStep::Failed;
+                let saved = journal.save(&paths.config).is_ok();
+                if !saved {
+                    write_failure_markers(&paths.config, install, &journal.attempt);
+                }
                 Err(StandaloneError::BootFailed)
             }
         },
@@ -868,7 +1003,7 @@ pub fn install(
     if target.is_mac() {
         return Err(StandaloneError::BootFailed);
     }
-    if ServerUpdateJournal::load_strict(&paths.config)?.is_some() {
+    if ServerUpdateJournal::load_strict(&paths.config)?.is_some() || fail_marker_present(&paths.config)? {
         return Err(StandaloneError::BootFailed);
     }
     if restore::journal_present(&paths.config) {
@@ -939,6 +1074,7 @@ pub fn install(
         return Err(error);
     }
     clear_resume(&paths.config);
+    debug_boundary_pause(ServerUpdateStep::Prepared);
     // Recheck the installed file immediately before the atomic rename.
     let rechecked = match sha256_hex(&install.executable) {
         Ok(digest) => digest,
@@ -1100,7 +1236,38 @@ fn ensure_clean_generation_state(config: &Path) -> Result<(), StandaloneError> {
         Err(error) => return Err(StandaloneError::Io(error)),
     }
     supervisor::verify_previous_generation_exited(config, "", std::time::Duration::from_millis(0))
-        .map_err(|_| StandaloneError::BootFailed)
+        .map_err(|_| StandaloneError::BootFailed)?;
+    cleanup_stale_active_attempt_markers(config)
+}
+
+fn cleanup_stale_active_attempt_markers(config: &Path) -> Result<(), StandaloneError> {
+    let generations = config.join(super::control::GENERATIONS_DIR);
+    let entries = match fs::read_dir(&generations) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(StandaloneError::Io(error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(StandaloneError::Io)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !super::control::valid_generation_id(&name) {
+            continue;
+        }
+        let gen_dir = entry.path();
+        let marker = gen_dir.join(super::control::ACTIVE_ATTEMPT_FILE);
+        match fs::symlink_metadata(&marker) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(StandaloneError::BootFailed);
+                }
+                fs::remove_file(&marker).map_err(StandaloneError::Io)?;
+                sync_dir(&gen_dir);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(StandaloneError::Io(error)),
+        }
+    }
+    Ok(())
 }
 
 fn active_attempt_marker_present(config: &Path) -> Result<bool, StandaloneError> {
@@ -1135,10 +1302,12 @@ fn prepare_candidate_step(
     if migration {
         journal.step = ServerUpdateStep::Migrating;
         journal.save(config)?;
+        debug_boundary_pause(ServerUpdateStep::Migrating);
     } else {
         journal.step = ServerUpdateStep::Starting;
         journal.save(config)?;
         clear_resume(config);
+        debug_boundary_pause(ServerUpdateStep::Starting);
     }
     Ok(())
 }
@@ -1155,12 +1324,12 @@ fn boot_guard(
         let (paths, current_digest) = verify_boot_basics(config, &journal)?;
         let installed_is_candidate = current_digest == journal.candidate_digest;
         let installed_is_previous = current_digest == journal.previous_digest;
+        if failure_marker_present(config, &journal.install)? {
+            return Err(StandaloneError::BootFailed);
+        }
         if matches!(
             journal.step,
-            ServerUpdateStep::Prepared
-                | ServerUpdateStep::Replaced
-                | ServerUpdateStep::Starting
-                | ServerUpdateStep::Failed
+            ServerUpdateStep::Prepared | ServerUpdateStep::Replaced | ServerUpdateStep::Starting
         ) && active_attempt_marker_present(config)?
         {
             // An active-attempt marker means admission may have happened;
@@ -1206,11 +1375,13 @@ fn boot_guard(
                     if migration {
                         journal.step = ServerUpdateStep::Migrating;
                         journal.save(config)?;
+                        debug_boundary_pause(ServerUpdateStep::Migrating);
                         Ok(BootDecision::RunNormal)
                     } else {
                         journal.step = ServerUpdateStep::Starting;
                         journal.save(config)?;
                         clear_resume(config);
+                        debug_boundary_pause(ServerUpdateStep::Starting);
                         Ok(BootDecision::ExecInstalled)
                     }
                 }
@@ -1231,11 +1402,13 @@ fn boot_guard(
                     if migration {
                         journal.step = ServerUpdateStep::Migrating;
                         journal.save(config)?;
+                        debug_boundary_pause(ServerUpdateStep::Migrating);
                         Ok(BootDecision::RunNormal)
                     } else {
                         journal.step = ServerUpdateStep::Starting;
                         journal.save(config)?;
                         clear_resume(config);
+                        debug_boundary_pause(ServerUpdateStep::Starting);
                         Ok(BootDecision::ExecInstalled)
                     }
                 }
@@ -1380,6 +1553,7 @@ pub(crate) fn record_admitting(config: &Path) -> Result<(), StandaloneError> {
         | ServerUpdateStep::Migrating => {
             journal.step = ServerUpdateStep::Admitting;
             journal.save(config)?;
+            debug_boundary_pause(ServerUpdateStep::Admitting);
         }
         ServerUpdateStep::Admitting | ServerUpdateStep::Installed | ServerUpdateStep::Failed => {}
     }
@@ -1447,6 +1621,7 @@ pub(crate) fn complete(paths: &Paths) -> Result<(), StandaloneError> {
             )?;
             remove_journal(&paths.config)?;
             clear_resume(&paths.config);
+            clear_failure_markers(&paths.config, Some(&journal.install));
             MaintenanceLock::clear_marker_if(&paths.config, MaintenanceOperation::Update);
             Ok(())
         }
@@ -1460,6 +1635,7 @@ pub(crate) fn complete(paths: &Paths) -> Result<(), StandaloneError> {
             restore::store_maintenance_outcome(&paths.config, &update_failed_outcome())?;
             remove_journal(&paths.config)?;
             clear_resume(&paths.config);
+            clear_failure_markers(&paths.config, Some(&journal.install));
             MaintenanceLock::clear_marker_if(&paths.config, MaintenanceOperation::Update);
             Ok(())
         }
@@ -1630,7 +1806,14 @@ mod tests {
 
     #[test]
     fn replaced_journal_save_failure_restores_old_and_cleans_when_restore_succeeds() {
-        let (_dir, paths, install, mut journal, previous_digest) = replaced_fixture(false, true);
+        let (_dir, paths, install, mut journal, previous_digest) = replaced_fixture(true, true);
+        assert_eq!(
+            ServerUpdateJournal::load_strict(&paths.config)
+                .expect("journal readable")
+                .expect("journal present")
+                .step,
+            ServerUpdateStep::Prepared
+        );
         let mut save = |_: &ServerUpdateJournal| Err(StandaloneError::Io(io::Error::other("journal save failed")));
         let result = commit_replaced(&paths, &install, &mut journal, &previous_digest, &mut save);
         assert!(result.is_err());
@@ -1654,7 +1837,6 @@ mod tests {
     #[test]
     fn replaced_journal_save_failure_preserves_recovery_when_restore_fails() {
         let (_dir, paths, install, mut journal, previous_digest) = replaced_fixture(true, false);
-        let before = fs::read(journal_path(&paths.config)).expect("journal before");
         let mut save = |_: &ServerUpdateJournal| Err(StandaloneError::Io(io::Error::other("journal save failed")));
         let result = commit_replaced(&paths, &install, &mut journal, &previous_digest, &mut save);
         assert!(result.is_err());
@@ -1663,16 +1845,12 @@ mod tests {
             b"candidate-installed-bytes"
         );
         assert_eq!(
-            fs::read(journal_path(&paths.config)).expect("journal preserved"),
-            before,
-            "journal remains for CLI recovery"
-        );
-        assert_eq!(
             ServerUpdateJournal::load_strict(&paths.config)
                 .expect("journal readable")
                 .expect("journal present")
                 .step,
-            ServerUpdateStep::Prepared
+            ServerUpdateStep::Failed,
+            "restore failure persists Failed so next boot cannot auto-resume candidate"
         );
         let stage_dir = paths.data.join(format!(".cv-update-{}", install.stage.id));
         assert!(stage_dir.join("previous").is_file(), "previous preserved");
@@ -1681,24 +1859,83 @@ mod tests {
     }
 
     #[test]
+    fn removed_journal_failure_preserves_stage_and_recovery() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_dir, paths, install, mut journal, previous_digest) = replaced_fixture(true, true);
+        fs::set_permissions(&paths.config, fs::Permissions::from_mode(0o500)).expect("lock config dir");
+        let mut save = |_: &ServerUpdateJournal| Err(StandaloneError::Io(io::Error::other("journal save failed")));
+        let result = commit_replaced(&paths, &install, &mut journal, &previous_digest, &mut save);
+        fs::set_permissions(&paths.config, fs::Permissions::from_mode(0o700)).expect("unlock config dir");
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read(&install.executable).expect("installed"),
+            b"previous-verified-bytes"
+        );
+        assert_eq!(
+            ServerUpdateJournal::load_strict(&paths.config)
+                .expect("journal readable")
+                .expect("journal present")
+                .step,
+            ServerUpdateStep::Prepared,
+            "journal remains when removal fails"
+        );
+        let stage_dir = paths.data.join(format!(".cv-update-{}", install.stage.id));
+        assert!(
+            stage_dir.join("previous").is_file(),
+            "stage preserved on journal removal failure"
+        );
+        let recovery = paths.backups.join("update").join(&install.stage.id);
+        assert!(
+            recovery.join("database.sqlite").is_file(),
+            "recovery preserved on journal removal failure"
+        );
+    }
+
+    #[test]
+    fn restore_failure_marker_fallback_blocks_candidate_resume() {
+        let (_dir, paths, install, journal, _digest) = replaced_fixture(true, false);
+        write_failure_markers(&paths.config, &install, &journal.attempt);
+        assert!(
+            recovery_failed_marker_path(&install).is_file(),
+            "fallback failure marker persisted in recovery dir"
+        );
+        assert!(fail_marker_path(&paths.config).is_file());
+        assert!(failure_marker_present(&paths.config, &install).expect("marker check"));
+        assert_eq!(
+            ServerUpdateJournal::load_strict(&paths.config)
+                .expect("journal readable")
+                .expect("journal present")
+                .step,
+            ServerUpdateStep::Prepared,
+            "journal stayed Prepared while fallback marker blocks auto-resume"
+        );
+    }
+
+    #[test]
     fn apply_boot_decision_requires_account_lock_before_mutation() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = dir.path().join("config");
-        fs::create_dir_all(&config).expect("config");
-        let journal_path = config.join(SERVER_UPDATE_FILE);
-        let bytes = b"{}";
-        settings::write_private_atomic(&journal_path, bytes).expect("journal fixture");
+        let (_dir, paths, _install, journal, _digest) = replaced_fixture(true, true);
+        let journal_path = journal_path(&paths.config);
+        let before = fs::read(&journal_path).expect("journal before");
+        assert_eq!(
+            ServerUpdateJournal::load_strict(&paths.config)
+                .expect("journal valid")
+                .expect("journal present"),
+            journal
+        );
         let lock_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(config.join("supervisor.lock"))
+            .open(paths.config.join("supervisor.lock"))
             .expect("lock file");
         lock_file.lock().expect("hold account lock");
-        let result = apply_boot_decision(&config, BootDecision::RollBackAndExecPrevious);
+        let result = apply_boot_decision(&paths.config, BootDecision::RollBackAndExecPrevious);
         assert!(result.is_err(), "held account lock refuses decision application");
-        assert_eq!(fs::read(&journal_path).expect("journal untouched"), bytes);
+        assert_eq!(fs::read(&journal_path).expect("journal untouched"), before);
+        drop(lock_file);
+        apply_boot_decision(&paths.config, BootDecision::RunNormal)
+            .expect("valid decision succeeds once account lock is available");
     }
     #[test]
     fn settle_failed_install_halts_resolved_steps_without_cleanup() {

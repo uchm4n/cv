@@ -1082,6 +1082,7 @@ impl Supervisor {
                 Some(snapshot)
             }
             Some(_) if opts.server.is_some() => None,
+            None if opts.server.is_some() => None,
             _ => update_boot_handoff(&paths, &executable).map_err(fail)?,
         };
         if server_update_journal.is_none() && super::updates::recover_on_boot(&paths.config, &executable).is_err() {

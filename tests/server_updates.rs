@@ -191,54 +191,72 @@ fn journal_corruption_and_unknown_attempt_halt() {
     );
 }
 
-/// Ignored child helper: persist a journal boundary with fsync then die from
-/// SIGKILL so the next server process sees a real crash at that step.
+#[cfg(target_os = "linux")]
 #[test]
-#[ignore]
-fn server_update_sigkill_boundary_helper() {
-    let Ok(config) = std::env::var("CV_TEST_SIGKILL_CONFIG") else {
+fn journal_wrong_owner_refused_as_root() {
+    if unsafe { libc::geteuid() } != 0 {
         return;
+    }
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = dir.path().join("config");
+    fs::create_dir_all(&config).expect("config");
+    let target = Target::current().expect("target");
+    let stage = Stage {
+        id: ID_A.to_owned(),
+        version: "9.9.9".to_owned(),
+        asset: target.asset_name().to_owned(),
+        sha256: Sha256::digest(b"candidate").into(),
     };
-    let step = std::env::var("CV_TEST_SIGKILL_STEP").expect("step env");
-    let path = Path::new(&config).join(SERVER_UPDATE_FILE);
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&fs::read(&path).expect("journal input")).expect("journal json");
-    value["step"] = serde_json::Value::String(step);
-    private_write(&path, &serde_json::to_vec_pretty(&value).expect("journal output"));
-    if let Ok(dir) = fs::File::open(&config) {
-        let _ = dir.sync_all();
-    }
-    // SAFETY: raises SIGKILL against this helper process only.
-    unsafe {
-        libc::raise(libc::SIGKILL);
-    }
+    let journal = ServerUpdateJournal {
+        version: 1,
+        install: Install {
+            stage,
+            executable: dir.path().join("cv"),
+            installation_id: "installation-id".to_owned(),
+            database: dir.path().join("database.sqlite"),
+            backups: dir.path().join("backups"),
+            owner_pid: 1234,
+            owner_started: 5678,
+        },
+        previous_digest: sha256_hex(b"previous"),
+        candidate_digest: sha256_hex(b"candidate"),
+        step: ServerUpdateStep::Prepared,
+        attempt: ID_B.to_owned(),
+    };
+    let path = config.join(SERVER_UPDATE_FILE);
+    private_write(&path, &serde_json::to_vec_pretty(&journal).expect("json"));
+    assert!(ServerUpdateJournal::load_strict(&config).expect("valid").is_some());
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
+    let rc = unsafe { libc::chown(c_path.as_ptr(), 65534, 65534) };
+    assert_eq!(rc, 0, "chown journal to foreign owner as root");
+    assert!(
+        ServerUpdateJournal::load_strict(&config).is_err(),
+        "wrong-owner journal must be refused"
+    );
 }
 
-/// Ignored child helper: acts as the external Supervisor usher, spawning the
-/// installed executable and exhausting the real RestartBudget before exiting.
+/// Ignored fallback helper used only when `supervisord` is unavailable:
+/// implements external Supervisor startretries=3 semantics directly
+/// (initial attempt plus three retries; no CV-internal restart budget).
 #[test]
 #[ignore]
-fn server_update_supervisor_retry_helper() {
-    let Ok(executable) = std::env::var("CV_TEST_SUPERVISOR_EXE") else {
+fn server_update_external_usher_helper() {
+    let Ok(executable) = std::env::var("CV_TEST_USHER_EXE") else {
         return;
     };
-    let count_path = std::env::var("CV_TEST_SUPERVISOR_COUNT").expect("count env");
-    let mut budget = app::standalone::supervisor::RestartBudget::default();
+    let count_path = std::env::var("CV_TEST_USHER_COUNT").expect("count env");
     let mut spawns = 0usize;
-    loop {
+    for _ in 0..4 {
         let status = Command::new(&executable)
             .arg("--server")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .expect("spawn supervised candidate");
+            .expect("spawn externally ushered candidate");
         assert!(!status.success(), "candidate exits before guard");
         spawns += 1;
-        match budget.next_delay(Instant::now()) {
-            Some(delay) => std::thread::sleep(delay),
-            None => break,
-        }
     }
     fs::write(count_path, spawns.to_string()).expect("write spawn count");
 }
@@ -1432,52 +1450,130 @@ mod process {
     }
 
     #[test]
-    fn server_update_candidate_killed_before_guard_leaves_journal_untouched() {
+    fn server_update_external_supervisor_exhausts_bounded_retries_and_keeps_journal() {
         let _guard = serial();
         let fixture = ServerFixture::new(false);
         let target = TARGET();
-        let script = b"#!/bin/sh\nexit 1\n".to_vec();
-        let stage = fixture.write_stage(ID_A, &script, "9.9.9");
+        let count_path = fixture.dir.path().join("usher-spawn-count");
+        let wrapper = fixture.dir.path().join("candidate-wrapper");
+        let script = format!("#!/bin/sh\nprintf 'x\\n' >> {}\nexit 1\n", shell_quote(&count_path)).into_bytes();
+        fs::write(&wrapper, &script).expect("wrapper");
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("wrapper mode");
+        let stage = Stage {
+            id: ID_A.to_owned(),
+            version: "9.9.9".to_owned(),
+            asset: target.asset_name().to_owned(),
+            sha256: Sha256::digest(&script).into(),
+        };
         fixture.write_recovery(&stage.id);
-        // Simulate the monitor ushering a candidate that exits before any
-        // guard runs (bounded retries) without touching the journal.
-        let journal = fixture.journal_for(&stage, ServerUpdateStep::Replaced, sha256_hex(b"old"), ID_B);
+        fixture.write_previous(&stage.id, b"previous");
+        let journal = fixture.journal_for(&stage, ServerUpdateStep::Replaced, sha256_hex(b"previous"), ID_B);
         fixture.write_journal(&journal);
         let journal_path = fixture.roots.config.join(SERVER_UPDATE_FILE);
         let before = fs::read(&journal_path).expect("journal");
-        // Put the candidate bytes at the installed path after journal creation.
-        let stage_dir = update_download::stage_dir(&fixture.installed, target, ID_A).expect("stage");
-        fs::copy(stage_dir.join("asset"), &fixture.installed).expect("copy candidate");
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&fixture.installed, fs::Permissions::from_mode(0o700)).expect("mode");
-        let count_path = fixture.dir.path().join("supervisor-spawn-count");
-        let mut supervisor = Command::new(std::env::current_exe().expect("test exe"))
-            .args([
-                "--ignored",
-                "--exact",
-                "server_update_supervisor_retry_helper",
-                "--nocapture",
-            ])
-            .env("CV_TEST_SUPERVISOR_EXE", &fixture.installed)
-            .env("CV_TEST_SUPERVISOR_COUNT", &count_path)
+
+        let supervisord_available = Command::new("supervisord")
+            .arg("--version")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn supervisor usher helper");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let status = loop {
-            if let Some(status) = supervisor.try_wait().expect("try wait supervisor") {
-                break status;
+            .status()
+            .is_ok_and(|status| status.success());
+        if supervisord_available {
+            let log = fixture.dir.path().join("supervisord.log");
+            let pid = fixture.dir.path().join("supervisord.pid");
+            let config = fixture.dir.path().join("supervisord.conf");
+            let config_text = format!(
+                "[supervisord]\nnodaemon=true\nlogfile={}\npidfile={}\nchildlogdir={}\n\n[program:cvupdate]\ncommand={} --server\nautostart=true\nautorestart=true\nstartsecs=1\nstartretries=3\nstopsignal=TERM\nstopasgroup=true\n",
+                log.display(),
+                pid.display(),
+                fixture.dir.path().display(),
+                wrapper.display()
+            );
+            fs::write(&config, config_text).expect("supervisord config");
+            let mut supervisor = Command::new("supervisord")
+                .arg("-n")
+                .arg("-c")
+                .arg(&config)
+                .current_dir(fixture.dir.path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn supervisord");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let lines = fs::read_to_string(&count_path)
+                    .map(|text| text.lines().filter(|line| !line.is_empty()).count())
+                    .unwrap_or(0);
+                let log_text = fs::read_to_string(&log).unwrap_or_default();
+                if lines == 4 && (log_text.contains("FATAL") || log_text.contains("gave up")) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "supervisord bounded retries; log:\n{log_text}"
+                );
+                if let Some(status) = supervisor.try_wait().expect("try wait supervisord") {
+                    panic!("supervisord exited early: {status}; log:\n{log_text}");
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
-            assert!(Instant::now() < deadline, "supervisor helper exhausted retries");
-            std::thread::sleep(Duration::from_millis(25));
-        };
-        assert!(status.success(), "supervisor helper completed bounded retries");
+            // Confirm no further spawn occurs after FATAL.
+            std::thread::sleep(Duration::from_millis(500));
+            let log_text = fs::read_to_string(&log).expect("supervisord log");
+            assert!(
+                log_text.contains("FATAL") || log_text.contains("gave up"),
+                "startretries exhausted to FATAL: {log_text}"
+            );
+            unsafe {
+                libc::kill(supervisor.id() as i32, libc::SIGTERM);
+            }
+            let stop_deadline = Instant::now() + Duration::from_secs(10);
+            while supervisor.try_wait().expect("try wait supervisord").is_none() && Instant::now() < stop_deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if supervisor.try_wait().expect("try wait supervisord").is_none() {
+                let _ = supervisor.kill();
+                let _ = supervisor.wait();
+            }
+        } else {
+            // Fallback independent external usher (no CV RestartBudget).
+            let usher_count = fixture.dir.path().join("usher-helper-count");
+            let mut usher = Command::new(std::env::current_exe().expect("test exe"))
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "server_update_external_usher_helper",
+                    "--nocapture",
+                ])
+                .env("CV_TEST_USHER_EXE", &wrapper)
+                .env("CV_TEST_USHER_COUNT", &usher_count)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn external usher helper");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let status = loop {
+                if let Some(status) = usher.try_wait().expect("try wait usher") {
+                    break status;
+                }
+                assert!(Instant::now() < deadline, "usher did not exhaust retries");
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            assert!(status.success(), "fallback usher completed");
+            assert_eq!(fs::read_to_string(&usher_count).expect("count"), "4");
+        }
         assert_eq!(
-            fs::read_to_string(&count_path).expect("spawn count"),
-            "4",
-            "initial attempt plus three bounded restart ushers"
+            fs::read_to_string(&count_path)
+                .expect("spawn count")
+                .lines()
+                .filter(|line| !line.is_empty())
+                .count(),
+            4,
+            "initial attempt plus three Supervisor startretries"
         );
         assert_eq!(
             fs::read(&journal_path).expect("journal"),
@@ -1647,6 +1743,50 @@ mod process {
         );
         assert!(!fixture.roots.config.join("active-generation").exists());
         drop(lock);
+
+        // Fallback failure marker blocks candidate auto-resume.
+        let (fixture, _stage, journal) = make_base();
+        fixture.write_journal(&journal);
+        let fail_marker = fixture.roots.config.join("server-update-failed.json");
+        private_write(
+            &fail_marker,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "attempt": journal.attempt,
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        let before = fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal");
+        let installed_before = fs::read(&fixture.installed).expect("binary");
+        let db_before = fs::read(&fixture.paths.database).expect("db");
+        let (status, _) = fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(30));
+        assert!(!status.success(), "failure marker refuses auto-resume");
+        assert_eq!(
+            fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal"),
+            before
+        );
+        assert_eq!(fs::read(&fixture.installed).expect("binary"), installed_before);
+        assert_eq!(fs::read(&fixture.paths.database).expect("db"), db_before);
+        assert!(!fixture.roots.config.join("active-generation").exists());
+
+        // Pre-admission active-attempt marker is ambiguous possible writes:
+        // fail closed without touching journal or database.
+        let (fixture, _stage, journal) = make_base();
+        fixture.write_journal(&journal);
+        let ambiguous_gen = fixture.roots.config.join("generations").join("c".repeat(32));
+        fs::create_dir_all(&ambiguous_gen).expect("ambiguous gen");
+        fs::set_permissions(&ambiguous_gen, fs::Permissions::from_mode(0o700)).expect("gen mode");
+        fs::write(ambiguous_gen.join("active-attempt"), b"1").expect("active attempt marker");
+        let before = fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal");
+        let db_before = fs::read(&fixture.paths.database).expect("db");
+        let (status, _) = fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(30));
+        assert!(!status.success(), "ambiguous active-attempt marker refuses rollback");
+        assert_eq!(
+            fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal"),
+            before
+        );
+        assert_eq!(fs::read(&fixture.paths.database).expect("db"), db_before);
     }
 
     #[test]
@@ -1838,70 +1978,18 @@ mod process {
         fixture.stop(&mut child);
     }
 
-    fn run_sigkill_boundary(fixture: &ServerFixture, step: &str) {
-        let config_arg = fixture.roots.config.to_string_lossy().into_owned();
-        let mut helper = Command::new(std::env::current_exe().expect("test exe"))
-            .args([
-                "--ignored",
-                "--exact",
-                "server_update_sigkill_boundary_helper",
-                "--nocapture",
-            ])
-            .env("CV_TEST_SIGKILL_CONFIG", &fixture.roots.config)
-            .env("CV_TEST_SIGKILL_STEP", step)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn sigkill helper");
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let status = loop {
-            if let Some(status) = helper.try_wait().expect("try wait helper") {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "sigkill helper {step} did not exit");
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        use std::os::unix::process::ExitStatusExt as _;
-        assert_eq!(
-            status.signal(),
-            Some(libc::SIGKILL),
-            "helper died by SIGKILL at {step} (config {config_arg})"
-        );
-        assert_eq!(
-            ServerUpdateJournal::load_strict(&fixture.roots.config)
-                .expect("journal after SIGKILL")
-                .expect("journal present")
-                .step,
-            match step {
-                "prepared" => ServerUpdateStep::Prepared,
-                "replaced" => ServerUpdateStep::Replaced,
-                "starting" => ServerUpdateStep::Starting,
-                "migrating" => ServerUpdateStep::Migrating,
-                "admitting" => ServerUpdateStep::Admitting,
-                other => panic!("unknown boundary {other}"),
-            }
-        );
-    }
-
     #[test]
-    fn server_update_sigkill_boundaries_distinguish_recovery() {
+    fn server_update_failed_crash_cleanup_with_stale_active_marker_boots() {
         let _guard = serial();
-        let target = TARGET();
-
-        // Prepared: old installed bytes, old digest, recovery + previous copy.
         let fixture = ServerFixture::new(false);
-        let old_digest = file_digest(&fixture.installed);
-        let mut candidate_sha = [0u8; 32];
-        candidate_sha.copy_from_slice(&hex_decode(&sha256_hex(b"future-candidate")));
+        let target = TARGET();
+        let installed_digest = file_digest(&fixture.installed);
         let stage = Stage {
             id: ID_A.to_owned(),
-            version: "9.9.9".to_owned(),
+            version: current_version(),
             asset: target.asset_name().to_owned(),
-            sha256: Sha256::digest(b"future-candidate").into(),
+            sha256: Sha256::digest(b"failed-candidate").into(),
         };
-        fixture.write_recovery(&stage.id);
-        fixture.write_previous(&stage.id, &fs::read(&fixture.installed).expect("old binary"));
         let journal = ServerUpdateJournal {
             version: 1,
             install: Install {
@@ -1913,104 +2001,252 @@ mod process {
                 owner_pid: 4_000_000_000,
                 owner_started: 1,
             },
-            previous_digest: old_digest.clone(),
+            previous_digest: installed_digest.clone(),
             candidate_digest: stage.sha256.iter().map(|byte| format!("{byte:02x}")).collect(),
-            step: ServerUpdateStep::Prepared,
+            step: ServerUpdateStep::Failed,
             attempt: ID_B.to_owned(),
         };
         fixture.write_journal(&journal);
-        run_sigkill_boundary(&fixture, "prepared");
         fixture.write_ready_update(&stage);
+        let stale = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        write_generation(&fixture, stale, 4_000_000_000, 1);
+        let stale_gen = fixture.roots.config.join("generations").join(stale);
+        fs::write(stale_gen.join("active-attempt"), b"1").expect("stale active attempt");
+        assert!(!fixture.paths.backups.join("update").join(&stage.id).exists());
         let mut child = fixture.launch();
         fixture.wait_ready(&mut child);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while fixture.roots.config.join(SERVER_UPDATE_FILE).exists() {
-            assert!(Instant::now() < deadline, "Prepared SIGKILL journal not cleared");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert_eq!(file_digest(&fixture.installed), old_digest);
+        wait_journal_cleared(&fixture);
         assert_eq!(fixture.outcome().expect("outcome").key, "update_failed");
         assert_eq!(
             updates::load_state(&fixture.roots.config).phase,
             Phase::Failed(updates::Failure::Install)
         );
+        assert_eq!(file_digest(&fixture.installed), installed_digest);
+        assert!(
+            !stale_gen.join("active-attempt").exists(),
+            "stale active-attempt marker dropped with dead generation"
+        );
         fixture.stop(&mut child);
+    }
 
-        // Replaced and Starting(no migration): candidate copy of this build.
-        for step in ["replaced", "starting"] {
-            let fixture = ServerFixture::new(false);
-            let candidate_digest = file_digest(&fixture.installed);
-            let mut sha = [0u8; 32];
-            sha.copy_from_slice(&hex_decode(&candidate_digest));
-            let stage = Stage {
-                id: ID_A.to_owned(),
-                version: current_version(),
-                asset: target.asset_name().to_owned(),
-                sha256: sha,
-            };
-            fixture.write_recovery(&stage.id);
-            fixture.write_previous(&stage.id, b"previous");
-            let journal = fixture.journal_for(
-                &stage,
-                if step == "replaced" {
-                    ServerUpdateStep::Replaced
-                } else {
-                    ServerUpdateStep::Starting
-                },
-                sha256_hex(b"previous"),
-                ID_B,
-            );
-            fixture.write_journal(&journal);
-            run_sigkill_boundary(&fixture, step);
-            let mut child = fixture.launch();
-            fixture.wait_ready(&mut child);
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while fixture.roots.config.join(SERVER_UPDATE_FILE).exists() {
-                assert!(Instant::now() < deadline, "{step} SIGKILL journal not cleared");
-                std::thread::sleep(Duration::from_millis(50));
+    fn patched_candidate_bytes() -> Vec<u8> {
+        const OLD: &[u8] = b"0.1.17";
+        const NEW: &[u8] = b"99.9.9";
+        let mut bytes = fs::read(env!("CARGO_BIN_EXE_cv-rust")).expect("read production binary");
+        let mut replaced = 0usize;
+        let mut index = 0usize;
+        while index + OLD.len() <= bytes.len() {
+            if &bytes[index..index + OLD.len()] == OLD {
+                bytes[index..index + NEW.len()].copy_from_slice(NEW);
+                replaced += 1;
+                index += OLD.len();
+            } else {
+                index += 1;
             }
-            assert_eq!(fixture.outcome().expect("outcome").key, "update_installed");
-            fixture.stop(&mut child);
         }
+        assert!(replaced > 0, "candidate version string found in production binary");
+        bytes
+    }
 
-        // Migrating and Admitting: halt without rollback/replacement.
-        for step in ["migrating", "admitting"] {
-            let fixture = ServerFixture::new(false);
-            let candidate_digest = file_digest(&fixture.installed);
-            let mut sha = [0u8; 32];
-            sha.copy_from_slice(&hex_decode(&candidate_digest));
-            let stage = Stage {
-                id: ID_A.to_owned(),
-                version: current_version(),
-                asset: target.asset_name().to_owned(),
-                sha256: sha,
-            };
-            fixture.write_recovery(&stage.id);
-            fixture.write_previous(&stage.id, b"previous");
-            let journal = fixture.journal_for(
-                &stage,
-                if step == "migrating" {
-                    ServerUpdateStep::Migrating
-                } else {
-                    ServerUpdateStep::Admitting
-                },
-                sha256_hex(b"previous"),
-                ID_B,
+    fn wait_journal_step(
+        fixture: &ServerFixture,
+        wanted: ServerUpdateStep,
+        child: &mut Child,
+        timeout: Duration,
+    ) -> ServerUpdateJournal {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match ServerUpdateJournal::load_strict(&fixture.roots.config) {
+                Ok(Some(journal)) if journal.step == wanted => return journal,
+                _ => {}
+            }
+            if let Some(status) = child.try_wait().expect("try wait server") {
+                panic!(
+                    "server exited before boundary {wanted:?}: {status}; log:\n{}",
+                    fs::read_to_string(fixture.paths.logs.join("supervisor.log")).unwrap_or_default()
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "boundary {wanted:?} not reached; journal {:?}; log:\n{}",
+                ServerUpdateJournal::load_strict(&fixture.roots.config),
+                fs::read_to_string(fixture.paths.logs.join("supervisor.log")).unwrap_or_default()
             );
-            fixture.write_journal(&journal);
-            let db_before = fs::read(&fixture.paths.database).expect("db");
-            let installed_before = fs::read(&fixture.installed).expect("binary");
-            run_sigkill_boundary(&fixture, step);
-            let journal_before = fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal");
-            let (status, _) = fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(30));
-            assert!(!status.success(), "{step} SIGKILL recovery halts");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn wait_journal_cleared(fixture: &ServerFixture) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while fixture.roots.config.join(SERVER_UPDATE_FILE).exists() {
+            assert!(Instant::now() < deadline, "journal not cleared");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn server_update_sigkill_at_production_boundaries_decides_recovery() {
+        let _guard = serial();
+        let target = TARGET();
+        let candidate = patched_candidate_bytes();
+        let candidate_digest = sha256_hex(&candidate);
+        let patch_version = "99.9.9";
+
+        for boundary in ["prepared", "replaced", "starting", "migrating", "admitting"] {
+            let fixture = ServerFixture::new(true);
+            let stage = fixture.write_stage(ID_A, &candidate, patch_version);
             assert_eq!(
-                fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal"),
-                journal_before
+                stage.sha256.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                candidate_digest
             );
-            assert_eq!(fs::read(&fixture.paths.database).expect("db"), db_before);
-            assert_eq!(fs::read(&fixture.installed).expect("binary"), installed_before);
-            assert!(!fixture.roots.config.join("active-generation").exists());
+            fixture.write_ready_update(&stage);
+            let old_digest = file_digest(&fixture.installed);
+
+            let mut command = fixture.env_command(&fixture.installed, &["--server"]);
+            command.env("CV_DEBUG_SERVER_UPDATE_BOUNDARY", boundary);
+            let mut server = ChildGuard(Some(command.spawn().expect("spawn server")));
+            fixture.wait_ready(server.0.as_mut().expect("server child"));
+
+            if boundary == "migrating" {
+                let last = app::standalone::database::embedded_migrations()
+                    .last()
+                    .expect("last migration");
+                let conn = rusqlite::Connection::open(&fixture.paths.database).expect("db");
+                conn.execute("DELETE FROM migrations WHERE migration = ?1", [*last])
+                    .expect("pending migration fixture");
+                assert_eq!(conn.changes(), 1);
+            }
+
+            app::standalone::Control::new(fixture.roots.config.clone())
+                .send(app::standalone::Action::InstallUpdate(
+                    updates::release_key(patch_version).expect("release key"),
+                ))
+                .expect("queue install");
+            let expected_step = match boundary {
+                "prepared" => ServerUpdateStep::Prepared,
+                "replaced" => ServerUpdateStep::Replaced,
+                "starting" => ServerUpdateStep::Starting,
+                "migrating" => ServerUpdateStep::Migrating,
+                "admitting" => ServerUpdateStep::Admitting,
+                other => panic!("unknown boundary {other}"),
+            };
+            let journal = wait_journal_step(
+                &fixture,
+                expected_step,
+                server.0.as_mut().expect("server child"),
+                Duration::from_secs(60),
+            );
+            assert_eq!(journal.step, expected_step);
+
+            // Inspect real production state committed at the boundary.
+            let installed_digest = file_digest(&fixture.installed);
+            if boundary == "prepared" {
+                assert_eq!(installed_digest, old_digest, "Prepared paused before rename");
+            } else {
+                assert_eq!(
+                    installed_digest, candidate_digest,
+                    "{boundary} installed candidate bytes"
+                );
+            }
+            let stage_dir = update_download::stage_dir(&fixture.installed, target, ID_A).expect("stage dir");
+            assert_eq!(
+                file_digest(&stage_dir.join("previous")),
+                old_digest,
+                "previous preserved"
+            );
+            let snapshot = fixture.paths.backups.join("update").join(ID_A).join("database.sqlite");
+            assert!(snapshot.is_file(), "snapshot committed before boundary");
+            if boundary == "admitting" {
+                let generation = fs::read_to_string(fixture.roots.config.join("active-generation"))
+                    .expect("candidate generation active");
+                assert!(
+                    !fixture
+                        .roots
+                        .config
+                        .join("generations")
+                        .join(generation.trim())
+                        .join("active-attempt")
+                        .exists(),
+                    "Admitting boundary is before active-attempt admission"
+                );
+            }
+
+            // SIGKILL the real production process externally at the boundary.
+            let mut killed = server.0.take().expect("server child");
+            let pid = killed.id();
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+            let status = killed.wait().expect("wait externally killed process");
+            use std::os::unix::process::ExitStatusExt as _;
+            assert_eq!(status.signal(), Some(libc::SIGKILL), "{boundary}: external SIGKILL");
+
+            match boundary {
+                "prepared" => {
+                    let mut recovered = ChildGuard(Some(
+                        fixture
+                            .env_command(&fixture.installed, &["--server"])
+                            .spawn()
+                            .expect("spawn old recovery"),
+                    ));
+                    fixture.wait_ready(recovered.0.as_mut().expect("recovery child"));
+                    wait_journal_cleared(&fixture);
+                    assert_eq!(fixture.outcome().expect("outcome").key, "update_failed");
+                    assert_eq!(file_digest(&fixture.installed), old_digest);
+                    assert_eq!(
+                        updates::load_state(&fixture.roots.config).phase,
+                        Phase::Failed(updates::Failure::Install)
+                    );
+                    fixture.stop(recovered.0.as_mut().expect("recovery child"));
+                }
+                "replaced" | "starting" => {
+                    let mut recovered = ChildGuard(Some(
+                        fixture
+                            .env_command(&fixture.installed, &["--server"])
+                            .spawn()
+                            .expect("spawn candidate recovery"),
+                    ));
+                    fixture.wait_ready(recovered.0.as_mut().expect("recovery child"));
+                    wait_journal_cleared(&fixture);
+                    assert_eq!(fixture.outcome().expect("outcome").key, "update_installed");
+                    assert_eq!(file_digest(&fixture.installed), candidate_digest);
+                    assert_eq!(
+                        updates::load_state(&fixture.roots.config).phase,
+                        Phase::Installed {
+                            id: ID_A.to_owned(),
+                            version: patch_version.to_owned()
+                        }
+                    );
+                    fixture.stop(recovered.0.as_mut().expect("recovery child"));
+                }
+                "migrating" => {
+                    let db_before = fs::read(&fixture.paths.database).expect("db");
+                    let journal_before = fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal");
+                    let (status, _) =
+                        fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(30));
+                    assert!(!status.success(), "Migrating SIGKILL recovery halts");
+                    assert_eq!(
+                        fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal"),
+                        journal_before
+                    );
+                    assert_eq!(fs::read(&fixture.paths.database).expect("db"), db_before);
+                    assert_eq!(file_digest(&fixture.installed), candidate_digest);
+                    assert!(!fixture.roots.config.join("active-generation").exists());
+                }
+                "admitting" => {
+                    let journal_before = fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal");
+                    let (status, _) =
+                        fixture.run_and_wait(&fixture.installed, &["--server"], &[], Duration::from_secs(30));
+                    assert!(!status.success(), "Admitting SIGKILL recovery halts");
+                    assert_eq!(
+                        fs::read(fixture.roots.config.join(SERVER_UPDATE_FILE)).expect("journal"),
+                        journal_before
+                    );
+                    assert_eq!(file_digest(&fixture.installed), candidate_digest);
+                    assert_eq!(fixture.outcome().expect("outcome").key, "update_failed");
+                }
+                _ => unreachable!("boundary matched"),
+            }
         }
     }
 
