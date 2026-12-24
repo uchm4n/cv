@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 
 import type { ServerMaintenanceView } from './preferences';
-import { refreshServerMaintenanceNotice } from './workspaceTransfer';
+import { pendingMaintenanceLabel, pendingMaintenanceNotice, refreshServerMaintenanceNotice } from './workspaceTransfer';
 
 export default function ServerMaintenanceNotice({ initial = null }: { initial?: ServerMaintenanceView | null }) {
     const [view, setView] = useState<ServerMaintenanceView | null>(initial);
@@ -48,14 +48,9 @@ export default function ServerMaintenanceNotice({ initial = null }: { initial?: 
     return (
         <div role="status" aria-live="polite" className="mb-6 space-y-1 rounded-md border p-4 text-sm">
             <p className="font-medium">
-                {view.pending ? `Workspace ${view.pending} in progress` : 'Last maintenance result'}
+                {view.pending ? pendingMaintenanceLabel(view.pending) : 'Last maintenance result'}
             </p>
-            {view.pending && (
-                <p className="text-muted-foreground">
-                    A workspace {view.pending} operation is still in progress. Reconnect after it finishes to see the
-                    result.
-                </p>
-            )}
+            {view.pending && <p className="text-muted-foreground">{pendingMaintenanceNotice(view.pending)}</p>}
             {view.last_result && <p className="text-muted-foreground">{view.last_result.message}</p>}
         </div>
     );

@@ -36,6 +36,7 @@ import {
     isAbortError,
     isBlockingTransfer,
     loadMountedTransferPanelState,
+    pendingMaintenanceNotice,
     refreshTransferPanelUiState,
     restoreSubmitAccepted,
     restoreSubmitRejected,
@@ -206,6 +207,7 @@ export default function WorkspaceTransferPanel({
     const [returnToLogin, setReturnToLogin] = useState(false);
     const mountedRef = useRef(true);
     const operationRef = useRef<AbortController | null>(null);
+    const statusAbortRef = useRef<AbortController | null>(null);
     const restorePasswordRef = useRef<HTMLInputElement>(null);
     const exportPasswordRef = useRef<HTMLInputElement>(null);
     const zipInputId = useId();
@@ -289,6 +291,7 @@ export default function WorkspaceTransferPanel({
             if (!mountedRef.current || controller.signal.aborted || isAbortError(reason)) {
                 return;
             }
+            setNotice('');
             setError(transferErrorMessage(reason, 'Could not refresh the workspace transfer status.'));
         } finally {
             if (mountedRef.current && operationRef.current === controller) {
@@ -344,6 +347,7 @@ export default function WorkspaceTransferPanel({
         return () => {
             mountedRef.current = false;
             controller.abort();
+            statusAbortRef.current?.abort();
         };
         // Mount-only discovery: a reload shows the active slot and never resumes bytes.
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -529,20 +533,26 @@ export default function WorkspaceTransferPanel({
     async function checkStatus() {
         setBusy('status');
         const base = currentUi();
+        statusAbortRef.current?.abort();
+        const controller = new AbortController();
+        statusAbortRef.current = controller;
         try {
-            const next = await refreshTransferPanelUiState(base);
-            if (!mountedRef.current) {
+            const next = await refreshTransferPanelUiState(base, undefined, controller.signal);
+            if (!mountedRef.current || controller.signal.aborted) {
                 return;
             }
             applyUi(next);
         } catch (reason) {
-            if (!mountedRef.current || isAbortError(reason)) {
+            if (!mountedRef.current || controller.signal.aborted || isAbortError(reason)) {
                 return;
             }
             applyUi(applyTransferPanelStatusFailure(base, reason));
         } finally {
-            if (mountedRef.current) {
-                setBusy(null);
+            if (statusAbortRef.current === controller) {
+                statusAbortRef.current = null;
+                if (mountedRef.current) {
+                    setBusy(null);
+                }
             }
         }
     }
@@ -569,6 +579,8 @@ export default function WorkspaceTransferPanel({
         transfer !== null &&
         transfer.kind === 'import' &&
         (transfer.state === 'ready' || transfer.state === 'restoring');
+    const pendingNotice = maintenance?.pending ? pendingMaintenanceNotice(maintenance.pending) : null;
+    const showNotice = notice.length > 0 && !(pendingNotice && notice === pendingNotice);
 
     return (
         <div className="space-y-6">
@@ -588,19 +600,13 @@ export default function WorkspaceTransferPanel({
                             Checking for an existing workspace transfer…
                         </p>
                     )}
-                    {maintenance?.pending && (
-                        <p role="status" className="rounded-md bg-muted px-3 py-2 text-sm">
-                            A workspace {maintenance.pending} operation is still in progress. Check the status after it
-                            finishes or after reconnecting.
-                        </p>
-                    )}
                     {reconnecting && (
                         <p role="status" className="text-sm text-muted-foreground">
                             Restoring or reconnecting… sign in again with the same password to see the result. The
                             password is not sent again automatically.
                         </p>
                     )}
-                    {notice && (
+                    {showNotice && (
                         <p role="status" className="text-sm text-muted-foreground">
                             {notice}
                         </p>

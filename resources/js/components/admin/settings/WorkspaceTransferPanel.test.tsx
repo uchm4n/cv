@@ -721,9 +721,123 @@ describe('server workspace transfers', () => {
         expect(authFailure.error).toBeNull();
     });
 
+    it('pending restore or update overrides stale last_result and reloaded restoring stays checkable', () => {
+        const restoring = transfer({ id: '9'.repeat(32), state: 'restoring' });
+        const staleCommitted = {
+            last_result: { key: 'restore_committed', message: 'Older restore completed.' },
+            pending: 'restore',
+        };
+        const onPendingRestore = applyTransferPanelStatus(initialTransferPanelUiState(), {
+            transfer: restoring,
+            preview,
+            maintenance: staleCommitted,
+        });
+        expect(onPendingRestore.transfer).toEqual(restoring);
+        expect(onPendingRestore.preview).toEqual(preview);
+        expect(onPendingRestore.confirmOpen).toBe(false);
+        expect(onPendingRestore.restorePassword).toEqual({ password: '', locked: false });
+        expect(onPendingRestore.reconnecting).toBe(true);
+        expect(onPendingRestore.returnToLogin).toBe(false);
+        expect(onPendingRestore.error).toBeNull();
+        expect(onPendingRestore.notice).toContain('workspace restore is still in progress');
+
+        const onPendingFailed = applyTransferPanelStatus(initialTransferPanelUiState(), {
+            transfer: restoring,
+            preview: null,
+            maintenance: {
+                last_result: { key: 'restore_failed', message: 'Older restore failed.' },
+                pending: 'restore',
+            },
+        });
+        expect(onPendingFailed.transfer).toEqual(restoring);
+        expect(onPendingFailed.reconnecting).toBe(true);
+        expect(onPendingFailed.error).toBeNull();
+        expect(onPendingFailed.returnToLogin).toBe(false);
+        expect(onPendingFailed.notice).toContain('workspace restore is still in progress');
+
+        const readyExport = transfer({ id: '8'.repeat(32), kind: 'export', state: 'ready', size: 10 });
+        const onPendingUpdate = applyTransferPanelStatus(initialTransferPanelUiState(), {
+            transfer: readyExport,
+            preview: null,
+            maintenance: {
+                last_result: { key: 'restore_committed', message: 'Older restore completed.' },
+                pending: 'update',
+            },
+        });
+        expect(onPendingUpdate.transfer).toEqual(readyExport);
+        expect(onPendingUpdate.reconnecting).toBe(true);
+        expect(onPendingUpdate.returnToLogin).toBe(false);
+        expect(onPendingUpdate.error).toBeNull();
+        expect(onPendingUpdate.notice).toContain('server update is still in progress');
+
+        const reloadedRestoring = applyTransferPanelStatus(initialTransferPanelUiState(), {
+            transfer: restoring,
+            preview: null,
+            maintenance: { last_result: null, pending: null },
+        });
+        expect(reloadedRestoring.transfer).toEqual(restoring);
+        expect(reloadedRestoring.reconnecting).toBe(true);
+        expect(reloadedRestoring.returnToLogin).toBe(false);
+        expect(reloadedRestoring.error).toBeNull();
+        expect(canStartImport(reloadedRestoring.transfer)).toBe(false);
+
+        const reloadedPendingStaleFailed = applyTransferPanelStatus(initialTransferPanelUiState(), {
+            transfer: restoring,
+            preview: null,
+            maintenance: {
+                last_result: { key: 'restore_failed', message: 'Older restore failed.' },
+                pending: 'restore',
+            },
+        });
+        expect(reloadedPendingStaleFailed.transfer).toEqual(restoring);
+        expect(reloadedPendingStaleFailed.reconnecting).toBe(true);
+        expect(reloadedPendingStaleFailed.error).toBeNull();
+
+        const updateNotice = renderToStaticMarkup(
+            <ServerMaintenanceNotice initial={{ last_result: null, pending: 'update' }} />,
+        );
+        expect(updateNotice).toContain('Server update in progress');
+        expect(updateNotice).toContain('server update is still in progress');
+    });
+
+    it('reloading a restoring current slot with stale outcome stays restoring and checkable', async () => {
+        const restoreDocument = installXsrfDocument();
+        const originalFetch = globalThis.fetch;
+        const restoring = transfer({ id: 'a'.repeat(32), state: 'restoring', offset: 0, size: 100 });
+        globalThis.fetch = (async (input: RequestInfo | URL) => {
+            const url = requestUrl(input);
+            if (url === '/admin/workspace-transfers/current') {
+                return jsonResponse(restoring);
+            }
+            if (url === '/admin/server-maintenance') {
+                return jsonResponse({
+                    last_result: { key: 'restore_committed', message: 'Older restore completed.' },
+                    pending: 'restore',
+                });
+            }
+            throw new Error(`unexpected fetch ${url}`);
+        }) as typeof fetch;
+        try {
+            const { ui, shouldPoll } = await loadMountedTransferPanelState();
+            expect(shouldPoll).toBe(false);
+            expect(ui.transfer).toEqual(restoring);
+            expect(ui.reconnecting).toBe(true);
+            expect(ui.returnToLogin).toBe(false);
+            expect(ui.error).toBeNull();
+            expect(ui.confirmOpen).toBe(false);
+            expect(ui.restorePassword.locked).toBe(false);
+            expect(ui.notice).toContain('workspace restore is still in progress');
+            expect(canStartImport(ui.transfer)).toBe(false);
+        } finally {
+            globalThis.fetch = originalFetch;
+            restoreDocument();
+        }
+    });
+
     it('check restore status fetches current and maintenance and settles failed outcomes', async () => {
         const restoreDocument = installXsrfDocument();
         const originalFetch = globalThis.fetch;
+        const controller = new AbortController();
         let outcome: unknown = {
             last_result: {
                 key: 'restore_failed',
@@ -731,8 +845,9 @@ describe('server workspace transfers', () => {
             },
             pending: null,
         };
-        globalThis.fetch = (async (input: RequestInfo | URL) => {
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
             const url = requestUrl(input);
+            expect(init?.signal).toBe(controller.signal);
             if (url === '/admin/workspace-transfers/current') {
                 return new Response(null, { status: 404 });
             }
@@ -749,7 +864,7 @@ describe('server workspace transfers', () => {
                     confirmOpen: true,
                 }),
             );
-            const failed = await refreshTransferPanelUiState(accepted);
+            const failed = await refreshTransferPanelUiState(accepted, undefined, controller.signal);
             expect(failed.transfer).toBeNull();
             expect(failed.confirmOpen).toBe(false);
             expect(failed.reconnecting).toBe(false);
@@ -761,14 +876,14 @@ describe('server workspace transfers', () => {
                 last_result: { key: 'restore_committed', message: 'Workspace restored.' },
                 pending: null,
             };
-            const committed = await refreshTransferPanelUiState(accepted);
+            const committed = await refreshTransferPanelUiState(accepted, undefined, controller.signal);
             expect(committed.returnToLogin).toBe(true);
             expect(committed.notice).toContain('Return to the sign-in page');
             expect(committed.transfer).toBeNull();
             expect(committed.reconnecting).toBe(false);
 
             outcome = { last_result: null, pending: null };
-            const cleared = await refreshTransferPanelUiState(accepted);
+            const cleared = await refreshTransferPanelUiState(accepted, undefined, controller.signal);
             expect(cleared.transfer).toBeNull();
             expect(cleared.confirmOpen).toBe(false);
             expect(cleared.reconnecting).toBe(false);

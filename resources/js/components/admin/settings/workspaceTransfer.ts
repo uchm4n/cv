@@ -551,6 +551,26 @@ export const RESTORE_ACCEPTED_NOTICE =
 export const RESTORE_COMMITTED_GUIDANCE =
     'Return to the sign-in page and sign in again with the same password to see the restored workspace.';
 
+export function pendingMaintenanceLabel(pending: string): string {
+    if (pending === 'restore') {
+        return 'Workspace restore in progress';
+    }
+    if (pending === 'update') {
+        return 'Server update in progress';
+    }
+    return `Maintenance ${pending} in progress`;
+}
+
+export function pendingMaintenanceNotice(pending: string): string {
+    if (pending === 'restore') {
+        return 'A workspace restore is still in progress. Check the status again shortly or after reconnecting.';
+    }
+    if (pending === 'update') {
+        return 'A server update is still in progress. Check the status again after it finishes or after reconnecting.';
+    }
+    return `A ${pending} maintenance operation is still in progress. Check the status again shortly or after reconnecting.`;
+}
+
 export interface TransferPanelUiState {
     transfer: TransferView | null;
     preview: RestorePreviewView | null;
@@ -619,8 +639,33 @@ export function applyTransferPanelStatus(
     const result = maintenance?.last_result ?? null;
     const pending = maintenance?.pending ?? null;
     const nextTransfer = status.transfer;
+    const activeRestoring = nextTransfer?.state === 'restoring';
     const restoreFlow =
-        state.reconnecting || state.confirmOpen || state.confirming || state.transfer?.state === 'restoring';
+        state.reconnecting ||
+        state.confirmOpen ||
+        state.confirming ||
+        state.transfer?.state === 'restoring' ||
+        activeRestoring;
+    // Pending work takes precedence over a prior outcome: last_result survives
+    // until the new restore/update resolves, so applying it first would falsely
+    // settle the new operation.
+    if (pending) {
+        const pendingNotice = pendingMaintenanceNotice(pending);
+        return {
+            ...state,
+            transfer: nextTransfer,
+            preview: nextTransfer ? status.preview : null,
+            maintenance,
+            error: null,
+            notice: pending === 'restore' && nextTransfer && state.notice ? state.notice : pendingNotice,
+            confirmOpen: false,
+            restorePassword: initialPasswordSubmit(),
+            restoreError: null,
+            confirming: false,
+            reconnecting: true,
+            returnToLogin: false,
+        };
+    }
     if (
         result &&
         (result.key === 'restore_committed' || result.key === 'restore_failed') &&
@@ -642,25 +687,7 @@ export function applyTransferPanelStatus(
             returnToLogin: committed && restoreFlow,
         };
     }
-    if (pending) {
-        return {
-            ...state,
-            transfer: nextTransfer,
-            preview: nextTransfer ? status.preview : null,
-            maintenance,
-            error: null,
-            notice: nextTransfer
-                ? state.notice
-                : 'The workspace restore is still in progress. Check the status again shortly or after reconnecting.',
-            confirmOpen: false,
-            restorePassword: initialPasswordSubmit(),
-            restoreError: null,
-            confirming: false,
-            reconnecting: true,
-            returnToLogin: false,
-        };
-    }
-    const stillRestoring = nextTransfer?.state === 'restoring';
+    const stillRestoring = activeRestoring;
     return {
         ...state,
         transfer: nextTransfer,
