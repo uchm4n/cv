@@ -281,6 +281,12 @@ class Rehearsal:
                 "2",
                 "-subj",
                 "/CN=CV Server Rehearsal Test CA",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
+                "-addext",
+                "subjectKeyIdentifier=hash",
                 "-keyout",
                 str(self.root / "certs/ca.key"),
                 "-out",
@@ -310,6 +316,8 @@ class Rehearsal:
             "basicConstraints=CA:FALSE\n"
             "keyUsage=digitalSignature,keyEncipherment\n"
             "extendedKeyUsage=serverAuth\n"
+            "authorityKeyIdentifier=keyid,issuer\n"
+            "subjectKeyIdentifier=hash\n"
         )
         run(
             [
