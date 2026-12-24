@@ -3310,6 +3310,70 @@ fn restore_retires_old_credential_only_after_admission() -> Result<(), Box<dyn s
 }
 
 #[test]
+fn legacy_restore_maintenance_decodes_rolls_back_and_retries_retirement() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = dest_fixture();
+    let installation_id = mark_server_root(&fixture.paths)?;
+    let old_account = destination_credential_account(&installation_id);
+    let old_ai = app::standalone::settings::AiPreferences {
+        provider: app::config::services::AiProvider::Anthropic,
+        model: "dest-model".to_string(),
+        endpoint: Some("https://dest-endpoint.example/v1".to_string()),
+        effort: Some("high".to_string()),
+        session_id: Some("dest-session-id".to_string()),
+        credential_ref: Some("dest-credential-ref".to_string()),
+    };
+    let write_legacy = || -> Result<(), Box<dyn std::error::Error>> {
+        let mut bytes = serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "old_credential_account": old_account,
+            "old_ai": old_ai,
+            "old_ai_revision": 3,
+        }))?;
+        bytes.push(b'\n');
+        std::fs::write(fixture.paths.config.join(restore::RESTORE_MAINTENANCE_FILE), bytes)?;
+        Ok(())
+    };
+
+    // Legacy schema decodes and its old_ai snapshot is still applied on rollback.
+    write_legacy()?;
+    assert_eq!(
+        restore::pending_credential_cleanup(&fixture.paths.config)?,
+        Some(old_account.clone())
+    );
+    assert_eq!(restore::committed_restore_candidate(&fixture.paths.config)?, None);
+    let mut settings = Settings::load(&fixture.paths.config)?;
+    settings.pending_storage = Some(settings.paths.clone());
+    settings.ai.as_mut().expect("ai").credential_ref = None;
+    settings.ai_revision = 9;
+    settings.write(&fixture.paths.config, settings.revision)?;
+    assert!(restore::rollback_pending(&fixture.paths.config)?);
+    let rolled_back = Settings::load(&fixture.paths.config)?;
+    assert_eq!(rolled_back.ai.as_ref(), Some(&old_ai));
+    assert_eq!(rolled_back.ai_revision, 3);
+    assert!(rolled_back.pending_storage.is_none());
+    assert_eq!(restore::pending_credential_cleanup(&fixture.paths.config)?, None);
+
+    // Legacy retirement retry still works against the configured backend.
+    write_legacy()?;
+    let backend = Arc::new(FakeBackend::new());
+    let store = server_credential_store(&fixture.paths.config, &backend);
+    store.set(&old_account, "legacy-secret-canary", false)?;
+    let mut settings = Settings::load(&fixture.paths.config)?;
+    settings.ai.as_mut().expect("ai").credential_ref = None;
+    settings.ai.as_mut().expect("ai").session_id = None;
+    settings.write(&fixture.paths.config, settings.revision)?;
+    assert_eq!(
+        restore::pending_credential_cleanup(&fixture.paths.config)?,
+        Some(old_account.clone())
+    );
+    assert!(restore::retire_old_credential(&fixture.paths.config, &store)?);
+    assert_eq!(store.get(&old_account)?, None);
+    assert_eq!(restore::pending_credential_cleanup(&fixture.paths.config)?, None);
+    assert!(!fixture.paths.config.join(restore::RESTORE_MAINTENANCE_FILE).exists());
+    Ok(())
+}
+
+#[test]
 fn restore_failure_restores_original_generation() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = dest_fixture();
     let installation_id = mark_server_root(&fixture.paths)?;

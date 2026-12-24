@@ -1137,6 +1137,26 @@ impl TransferStore {
         self.finish_restore(id, TransferState::Failed, Some(code))
     }
 
+    /// Recovery-only finalization when the store lock/scan is unreadable:
+    /// operates directly on the validated slot metadata without the shared
+    /// store lock. Used by the single supervisor to avoid a wedged Restoring
+    /// slot when the scan/lock path is damaged.
+    pub(crate) fn fail_restoring_unlocked(&self, id: &str, code: &'static str) -> Result<TransferView, TransferError> {
+        if !valid_id(id) {
+            return Err(TransferError::InvalidId);
+        }
+        let mut record = self.load_record(id)?;
+        if record.kind != TransferKind::Import || record.state != TransferState::Restoring || !record.restore_confirmed
+        {
+            return Err(TransferError::Conflict);
+        }
+        record.state = TransferState::Failed;
+        record.error = Some(code.to_owned());
+        record.updated_at = unix_now();
+        self.save_record(&record)?;
+        Ok(record.view())
+    }
+
     fn finish_restore(
         &self,
         id: &str,

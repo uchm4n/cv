@@ -1211,6 +1211,12 @@ struct RestoreMaintenanceFile {
     old_settings: Option<settings::Settings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     committed_candidate: Option<settings::PathOverrides>,
+    // Legacy version-1 fields from earlier commits: decode old files
+    // safely instead of blocking retirement/imports forever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old_ai: Option<settings::AiPreferences>,
+    #[serde(default)]
+    old_ai_revision: u64,
 }
 
 fn valid_outcome(outcome: &MaintenanceOutcome) -> bool {
@@ -1308,6 +1314,8 @@ fn load_restore_maintenance(config: &Path) -> Result<RestoreMaintenanceFile, Sta
         old_credential_account: None,
         old_settings: None,
         committed_candidate: None,
+        old_ai: None,
+        old_ai_revision: 0,
     }))
 }
 
@@ -1347,6 +1355,8 @@ fn store_restore_maintenance(config: &Path, settings: &settings::Settings) -> Re
         old_credential_account: account,
         old_settings: Some(settings.clone()),
         committed_candidate: None,
+        old_ai: None,
+        old_ai_revision: 0,
     };
     write_restore_maintenance(config, &file)
 }
@@ -1373,6 +1383,8 @@ pub fn clear_committed_candidate(config: &Path) -> Result<(), StandaloneError> {
     };
     file.committed_candidate = None;
     file.old_settings = None;
+    file.old_ai = None;
+    file.old_ai_revision = 0;
     if file.old_credential_account.is_none() {
         clear_old_credential_record(config)?;
     } else {
@@ -1631,9 +1643,18 @@ pub fn rollback_pending(config: &Path) -> Result<bool, StandaloneError> {
     let Some(previous) = current.pending_storage.clone() else {
         return Ok(false);
     };
-    let mut restored = read_restore_maintenance(config)?
-        .and_then(|record| record.old_settings)
-        .unwrap_or_else(|| current.clone());
+    let record = read_restore_maintenance(config)?;
+    let mut restored = record
+        .as_ref()
+        .and_then(|record| record.old_settings.clone())
+        .unwrap_or_else(|| {
+            let mut fallback = current.clone();
+            if let Some(record) = record.as_ref() {
+                fallback.ai = record.old_ai.clone();
+                fallback.ai_revision = record.old_ai_revision;
+            }
+            fallback
+        });
     restored.paths = previous;
     restored.pending_storage = None;
     restored.write(config, current.revision).map_err(StandaloneError::Io)?;

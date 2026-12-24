@@ -288,6 +288,83 @@ fn transfer_http_error(error: TransferError) -> laravel::Error {
     laravel::Error::new(status, std::io::Error::other(error.code()))
 }
 
+#[derive(Debug)]
+enum ClaimConfirmFailure {
+    Transfer(TransferError),
+    Conflict,
+    DigestMismatch,
+}
+
+struct RestoreClaimGuard<'a> {
+    store: &'a TransferStore,
+    id: String,
+    active: bool,
+}
+
+impl Drop for RestoreClaimGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.store.release_restore_claim(&self.id);
+        }
+    }
+}
+
+/// Synchronous post-validation unit run on a blocking task: claim Ready,
+/// verify the source digest, deliver ConfirmRestore, and leave the slot
+/// terminal/released on every failure. Because it has no async awaits and
+/// owns the claim guard, dropping the HTTP request future cannot strand a
+/// Restoring slot.
+#[allow(clippy::too_many_arguments)]
+fn claim_and_send_restore(
+    config: std::path::PathBuf,
+    generation: String,
+    pending_dir: std::path::PathBuf,
+    source: std::path::PathBuf,
+    expected_digest: String,
+    transfer_id: String,
+    owner_id: u64,
+    audience: String,
+    epoch: i64,
+    revision: u64,
+) -> Result<(), ClaimConfirmFailure> {
+    let store = TransferStore::new(&config, &generation).map_err(ClaimConfirmFailure::Transfer)?;
+    let slot = store.slot_paths(&transfer_id).map_err(ClaimConfirmFailure::Transfer)?;
+    if slot.upload_zip != source {
+        return Err(ClaimConfirmFailure::Conflict);
+    }
+    store
+        .claim_ready_import_for(&transfer_id, owner_id, &audience, epoch, revision, &source)
+        .map_err(ClaimConfirmFailure::Transfer)?;
+    let mut guard = RestoreClaimGuard {
+        store: &store,
+        id: transfer_id.clone(),
+        active: true,
+    };
+    let digest_ok = restore::file_digest(&source)
+        .map(|digest| digest == expected_digest)
+        .unwrap_or(false);
+    if !digest_ok {
+        if store.fail_restore(&transfer_id, "restore_failed").is_ok() {
+            guard.active = false;
+            let _ = restore::clear_pending(&pending_dir);
+            let _ = restore::store_maintenance_outcome(&config, &restore::restore_failed_outcome());
+        } else if store.release_restore_claim(&transfer_id).is_ok() {
+            guard.active = false;
+        }
+        return Err(ClaimConfirmFailure::DigestMismatch);
+    }
+    if Control::new(config.clone()).send(Action::ConfirmRestore).is_err() {
+        if store.release_restore_claim(&transfer_id).is_ok() {
+            guard.active = false;
+        }
+        return Err(ClaimConfirmFailure::Transfer(TransferError::Storage(
+            std::io::Error::other("restore confirmation unavailable"),
+        )));
+    }
+    guard.active = false;
+    Ok(())
+}
+
 pub async fn restore_preview(
     Authenticated(user): Authenticated<User>,
     request: Request,
@@ -440,41 +517,35 @@ async fn confirm_restore(
         let Some(audience) = LocalSession::current(request) else {
             laravel::abort!(404);
         };
-        let store = TransferStore::new(&config, &generation).map_err(transfer_http_error)?;
-        let slot = store.slot_paths(transfer_id).map_err(transfer_http_error)?;
-        if slot.upload_zip != pending.source {
-            laravel::abort!(409);
-        }
-        // Atomic once-only claim binds the exact login, epoch, revision and
-        // preview source before the supervisor is signalled.
-        store
-            .claim_ready_import_for(
-                transfer_id,
-                workspace.user_id,
-                &audience,
-                workspace.session_epoch,
-                settings.revision,
-                &pending.source,
-            )
-            .map_err(transfer_http_error)?;
+        let config_for_task = config.clone();
+        let pending_dir = dir.clone();
         let source = pending.source.clone();
         let expected_digest = pending.digest.clone();
-        let digest_ok = tokio::task::spawn_blocking(move || {
-            restore::file_digest(&source)
-                .map(|digest| digest == expected_digest)
-                .unwrap_or(false)
+        let transfer_id = transfer_id.to_owned();
+        let owner_id = workspace.user_id;
+        let epoch = workspace.session_epoch;
+        let revision = settings.revision;
+        let outcome = tokio::task::spawn_blocking(move || {
+            claim_and_send_restore(
+                config_for_task,
+                generation,
+                pending_dir,
+                source,
+                expected_digest,
+                transfer_id,
+                owner_id,
+                audience,
+                epoch,
+                revision,
+            )
         })
-        .await
-        .unwrap_or(false);
-        if !digest_ok {
-            let _ = store.fail_restore(transfer_id, "restore_failed");
-            let _ = restore::clear_pending(&dir);
-            let _ = restore::store_maintenance_outcome(&config, &restore::restore_failed_outcome());
-            laravel::abort!(409);
-        }
-        if Control::new(config).send(Action::ConfirmRestore).is_err() {
-            let _ = store.release_restore_claim(transfer_id);
-            laravel::abort!(503);
+        .await;
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(ClaimConfirmFailure::Transfer(error))) => return Err(transfer_http_error(error)),
+            Ok(Err(ClaimConfirmFailure::Conflict)) => laravel::abort!(409),
+            Ok(Err(ClaimConfirmFailure::DigestMismatch)) => laravel::abort!(409),
+            Err(_) => laravel::abort!(503),
         }
         return Ok(Json(ServiceActionAccepted {
             id: operation_id()?,
@@ -664,4 +735,193 @@ pub async fn store(
         detected_executable: None,
         browser_running: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::standalone::transfer::{TransferState, TransferStore};
+    use std::time::{Duration, Instant};
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        config: std::path::PathBuf,
+        generation: String,
+        id: String,
+        audience: String,
+        source: std::path::PathBuf,
+        digest: String,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("config");
+        let generation = "restore-claim-generation-0001".to_string();
+        let generation_dir = config.join("generations").join(&generation);
+        std::fs::create_dir_all(generation_dir.join("inbox")).expect("generation dir");
+        let system = sysinfo::System::new_with_specifics(
+            sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+        )
+        .expect("sysinfo");
+        let started = system
+            .process(sysinfo::Pid::from(std::process::id() as usize))
+            .expect("own process")
+            .start_time();
+        std::fs::write(
+            generation_dir.join("generation.json"),
+            serde_json::json!({
+                "version": 1,
+                "generation": generation,
+                "owner_pid": std::process::id(),
+                "owner_started": started,
+            })
+            .to_string(),
+        )
+        .expect("generation marker");
+        std::fs::write(config.join("active-generation"), format!("{generation}\n")).expect("active generation");
+        let audience = "a".repeat(32);
+        let bytes = b"restore-archive-bytes".to_vec();
+        let store = TransferStore::new(&config, &generation).expect("store");
+        let view = store
+            .begin_import(1, &audience, 0, 0, bytes.len() as u64)
+            .expect("begin import");
+        let view = store.append(&view.id, 0, &bytes).expect("append");
+        let source = store.slot_paths(&view.id).expect("slot").upload_zip;
+        let digest = restore::file_digest(&source).expect("digest");
+        store.complete_import(&view.id).expect("ready");
+        Fixture {
+            _dir: dir,
+            config,
+            generation,
+            id: view.id,
+            audience,
+            source,
+            digest,
+        }
+    }
+
+    fn inbox_count(config: &std::path::Path, generation: &str) -> usize {
+        std::fs::read_dir(config.join("generations").join(generation).join("inbox"))
+            .map(|entries| entries.filter_map(Result::ok).count())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn claim_and_send_finalizes_digest_mismatch_and_delivery_failure() {
+        let success = fixture();
+        claim_and_send_restore(
+            success.config.clone(),
+            success.generation.clone(),
+            success.config.join("generations").join(&success.generation),
+            success.source.clone(),
+            success.digest.clone(),
+            success.id.clone(),
+            1,
+            success.audience.clone(),
+            0,
+            0,
+        )
+        .expect("claim and send");
+        let store = TransferStore::new(&success.config, &success.generation).expect("store");
+        assert_eq!(store.view(&success.id).expect("view").state, TransferState::Restoring);
+        assert_eq!(inbox_count(&success.config, &success.generation), 1);
+
+        let mismatch = fixture();
+        let result = claim_and_send_restore(
+            mismatch.config.clone(),
+            mismatch.generation.clone(),
+            mismatch.config.join("generations").join(&mismatch.generation),
+            mismatch.source.clone(),
+            "0".repeat(64),
+            mismatch.id.clone(),
+            1,
+            mismatch.audience.clone(),
+            0,
+            0,
+        );
+        assert!(matches!(result, Err(ClaimConfirmFailure::DigestMismatch)));
+        let store = TransferStore::new(&mismatch.config, &mismatch.generation).expect("store");
+        let view = store.view(&mismatch.id).expect("view");
+        assert_eq!(view.state, TransferState::Failed);
+        assert_eq!(view.error.as_deref(), Some("restore_failed"));
+        assert_eq!(
+            restore::load_maintenance_outcome(&mismatch.config)
+                .expect("outcome")
+                .expect("stored")
+                .key,
+            "restore_failed"
+        );
+        assert_eq!(inbox_count(&mismatch.config, &mismatch.generation), 0);
+
+        let unavailable = fixture();
+        std::fs::write(unavailable.config.join("active-generation"), "bad-generation").expect("break control");
+        let result = claim_and_send_restore(
+            unavailable.config.clone(),
+            unavailable.generation.clone(),
+            unavailable.config.join("generations").join(&unavailable.generation),
+            unavailable.source.clone(),
+            unavailable.digest.clone(),
+            unavailable.id.clone(),
+            1,
+            unavailable.audience.clone(),
+            0,
+            0,
+        );
+        assert!(matches!(result, Err(ClaimConfirmFailure::Transfer(_))));
+        let store = TransferStore::new(&unavailable.config, &unavailable.generation).expect("store");
+        assert_eq!(
+            store.view(&unavailable.id).expect("view").state,
+            TransferState::Ready,
+            "Control delivery failure releases the claim back to Ready"
+        );
+        assert_eq!(inbox_count(&unavailable.config, &unavailable.generation), 0);
+    }
+
+    #[test]
+    fn dropped_blocking_handle_still_completes_claim_digest_and_delivery() {
+        let fixture = fixture();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let config = fixture.config.clone();
+            let generation = fixture.generation.clone();
+            let generation_dir = config.join("generations").join(&generation);
+            let source = fixture.source.clone();
+            let digest = fixture.digest.clone();
+            let id = fixture.id.clone();
+            let audience = fixture.audience.clone();
+            let handle = tokio::task::spawn_blocking(move || {
+                claim_and_send_restore(
+                    config,
+                    generation,
+                    generation_dir,
+                    source,
+                    digest,
+                    id,
+                    1,
+                    audience,
+                    0,
+                    0,
+                )
+            });
+            drop(handle);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if inbox_count(&fixture.config, &fixture.generation) == 1 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "dropped blocking task still delivers restore"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let store = TransferStore::new(&fixture.config, &fixture.generation).expect("store");
+        assert_eq!(store.view(&fixture.id).expect("view").state, TransferState::Restoring);
+        assert_eq!(inbox_count(&fixture.config, &fixture.generation), 1);
+    }
 }

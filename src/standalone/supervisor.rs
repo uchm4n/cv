@@ -2994,11 +2994,7 @@ impl Supervisor {
                 return;
             }
             Err(_) => {
-                append_log(
-                    &self.paths.logs,
-                    &self.secrets,
-                    "workspace restore confirmation rejected: transfer unreadable",
-                );
+                self.reject_claimed_restore("transfer unreadable");
                 return;
             }
         };
@@ -3078,6 +3074,9 @@ impl Supervisor {
                 return false;
             }
             Err(_) => {
+                if let Some(id) = self.pending_restore_transfer_id() {
+                    return self.fail_restoring_slot_by_id(&store, &id, reason);
+                }
                 append_log(
                     &self.paths.logs,
                     &self.secrets,
@@ -3097,13 +3096,55 @@ impl Supervisor {
         self.fail_restoring_slot(&store, &slot, reason)
     }
 
+    fn pending_restore_transfer_id(&self) -> Option<String> {
+        let pending = super::restore::load_pending(&self.generation_dir).ok().flatten()?;
+        if pending.source.file_name()?.to_str()? != "upload.zip" {
+            return None;
+        }
+        let slot_dir = pending.source.parent()?;
+        if slot_dir.parent()? != self.paths.config.join("transfers") {
+            return None;
+        }
+        let id = slot_dir.file_name()?.to_str()?;
+        valid_transfer_id(id).then(|| id.to_owned())
+    }
+
+    fn clear_owned_restore_pending(&self, id: &str, store: Option<&super::transfer::TransferStore>) {
+        if !valid_transfer_id(id) {
+            return;
+        }
+        let expected_upload = store
+            .and_then(|store| store.slot_paths(id).ok())
+            .map(|paths| paths.upload_zip)
+            .unwrap_or_else(|| self.paths.config.join("transfers").join(id).join("upload.zip"));
+        let owns_pending = match super::restore::load_pending(&self.generation_dir) {
+            Ok(Some(pending)) => pending.source == expected_upload,
+            Err(_) => true,
+            Ok(None) => false,
+        };
+        if owns_pending {
+            let _ = super::restore::clear_pending(&self.generation_dir);
+        }
+        if let Some(store) = store
+            && let Ok(paths) = store.slot_paths(id)
+        {
+            let _ = remove_transfer_output(&paths.preview_json);
+        }
+    }
+
     fn fail_restoring_slot(
         &mut self,
         store: &super::transfer::TransferStore,
         slot: &super::transfer::SupervisorSlot,
         reason: &str,
     ) -> bool {
-        if store.fail_restore(&slot.id, "restore_failed").is_err() {
+        self.fail_restoring_slot_by_id(store, &slot.id, reason)
+    }
+
+    fn fail_restoring_slot_by_id(&mut self, store: &super::transfer::TransferStore, id: &str, reason: &str) -> bool {
+        if store.fail_restore(id, "restore_failed").is_err()
+            && store.fail_restoring_unlocked(id, "restore_failed").is_err()
+        {
             append_log(
                 &self.paths.logs,
                 &self.secrets,
@@ -3111,19 +3152,7 @@ impl Supervisor {
             );
             return false;
         }
-        let paths = store.slot_paths(&slot.id).ok();
-        let owns_pending = paths.as_ref().is_some_and(|paths| {
-            super::restore::load_pending(&self.generation_dir)
-                .ok()
-                .flatten()
-                .is_some_and(|pending| pending.source == paths.upload_zip)
-        });
-        if owns_pending {
-            let _ = super::restore::clear_pending(&self.generation_dir);
-        }
-        if let Some(paths) = paths {
-            let _ = remove_transfer_output(&paths.preview_json);
-        }
+        self.clear_owned_restore_pending(id, Some(store));
         if super::restore::store_maintenance_outcome(&self.roots.config, &super::restore::restore_failed_outcome())
             .is_err()
         {
@@ -3156,8 +3185,12 @@ impl Supervisor {
                         store.fail_restore(&id, "restore_failed")
                     };
                     if result.is_ok() {
-                        if let Ok(paths) = store.slot_paths(&id) {
-                            let _ = remove_transfer_output(&paths.preview_json);
+                        if committed {
+                            if let Ok(paths) = store.slot_paths(&id) {
+                                let _ = remove_transfer_output(&paths.preview_json);
+                            }
+                        } else {
+                            self.clear_owned_restore_pending(&id, Some(&store));
                         }
                     } else {
                         finalized = false;
@@ -6631,6 +6664,10 @@ fn clear_active_generation(config: &Path, generation: &str) {
 /// Log a failed restart generation, revoke its active marker, and
 /// hand the error back so `run` exits nonzero — a failed restart is
 /// never a silent exit 0.
+fn valid_transfer_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn restart_failed(
     config: &Path,
     generation: &str,
@@ -8851,6 +8888,11 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         StoreUnavailable,
         ApprovalFailure,
         PendingCredentialCleanup,
+        StaleSession,
+        StaleBinding,
+        MissingPreview,
+        UnreadablePreview,
+        UnreadableTransferScan,
     }
 
     #[cfg(unix)]
@@ -8914,6 +8956,11 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             RejectRestoreCase::StoreUnavailable,
             RejectRestoreCase::ApprovalFailure,
             RejectRestoreCase::PendingCredentialCleanup,
+            RejectRestoreCase::StaleSession,
+            RejectRestoreCase::StaleBinding,
+            RejectRestoreCase::MissingPreview,
+            RejectRestoreCase::UnreadablePreview,
+            RejectRestoreCase::UnreadableTransferScan,
         ] {
             let (_dir, _roots, paths, generation, view_id, revision, mut supervisor, upload) =
                 claimed_restore_fixture();
@@ -8949,10 +8996,43 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
                     )
                     .expect("cleanup record");
                 }
+                RejectRestoreCase::StaleSession => {
+                    let db = rusqlite::Connection::open(&paths.database).expect("db");
+                    db.execute(
+                        "UPDATE sessions SET payload = ?1",
+                        [serde_json::json!({
+                            "local_session_epoch": 0,
+                            "local_realtime_audience": "d".repeat(32),
+                        })
+                        .to_string()],
+                    )
+                    .expect("rotate audience");
+                }
+                RejectRestoreCase::StaleBinding => {
+                    let settings = Settings::load(&paths.config).expect("settings");
+                    settings.write(&paths.config, settings.revision).expect("bump revision");
+                }
+                RejectRestoreCase::MissingPreview => {
+                    let generation_dir = paths.config.join("generations").join(&generation);
+                    std::fs::remove_file(generation_dir.join("restore-preview.json")).expect("remove preview");
+                }
+                RejectRestoreCase::UnreadablePreview => {
+                    let generation_dir = paths.config.join("generations").join(&generation);
+                    std::fs::write(generation_dir.join("restore-preview.json"), b"not-json").expect("corrupt preview");
+                }
+                RejectRestoreCase::UnreadableTransferScan => {
+                    let lock = paths.config.join("transfers/.lock");
+                    std::fs::remove_file(&lock).expect("remove lock");
+                    std::fs::create_dir(&lock).expect("make lock unreadable as file");
+                }
             }
             supervisor
                 .dispatch(Action::ConfirmRestore)
                 .unwrap_or_else(|error| panic!("{case:?}: dispatch: {error}"));
+            if matches!(case, RejectRestoreCase::UnreadableTransferScan) {
+                let lock = paths.config.join("transfers/.lock");
+                std::fs::remove_dir(&lock).expect("restore lock path");
+            }
             let store = crate::standalone::transfer::TransferStore::new(&paths.config, &generation).expect("store");
             let view = store.view(&view_id).expect("view");
             assert_eq!(view.state, TransferState::Failed, "{case:?}: {view:?}");
@@ -8982,6 +9062,77 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
                 assert_eq!(next.state, TransferState::Uploading, "{case:?}");
             }
             supervisor.force_quit();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_restore_locked_at_drain_and_finish_stop_finalize_pending() {
+        let _guard = unit_guard();
+        // Locked at drain time: the accepted restore must be failed and its
+        // pending preview removed, then the original generation respawns.
+        {
+            let (_dir, _roots, paths, generation, view_id, revision, mut supervisor, _upload) =
+                claimed_restore_fixture();
+            supervisor.dispatch(Action::ConfirmRestore).expect("confirm");
+            assert!(supervisor.pending_restore && supervisor.is_draining());
+            let db = rusqlite::Connection::open(&paths.database).expect("db");
+            db.execute("DELETE FROM sessions", []).expect("revoke sessions");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let _ = supervisor.poll_drain().expect("drain");
+                if !supervisor.is_draining() && !supervisor.pending_restart {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "locked-at-drain settles");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let store = crate::standalone::transfer::TransferStore::new(&paths.config, &generation).expect("store");
+            let view = store.view(&view_id).expect("view");
+            assert_eq!(view.state, TransferState::Failed);
+            assert_eq!(view.error.as_deref(), Some("restore_failed"));
+            let outcome = crate::standalone::restore::load_maintenance_outcome(&paths.config)
+                .expect("maintenance")
+                .expect("outcome");
+            assert_eq!(outcome.key, "restore_failed");
+            let generation_dir = paths.config.join("generations").join(&generation);
+            assert!(
+                crate::standalone::restore::load_pending(&generation_dir)
+                    .expect("pending")
+                    .is_none(),
+                "drain-time locked rejection clears the pending preview file"
+            );
+            assert!(!crate::standalone::restore::journal_present(&paths.config));
+            let next = store
+                .begin_import(1, &"c".repeat(32), 0, revision, 32)
+                .expect("new transfer possible after locked-at-drain rejection");
+            assert_eq!(next.state, TransferState::Uploading);
+            supervisor.shutdown().expect("shutdown");
+        }
+        // Shutdown/finish_stop before processing the accepted restore.
+        {
+            let (_dir, _roots, paths, generation, view_id, revision, mut supervisor, _upload) =
+                claimed_restore_fixture();
+            supervisor.shutdown().expect("shutdown");
+            let store = crate::standalone::transfer::TransferStore::new(&paths.config, &generation).expect("store");
+            let view = store.view(&view_id).expect("view");
+            assert_eq!(view.state, TransferState::Failed);
+            assert_eq!(view.error.as_deref(), Some("restore_failed"));
+            let outcome = crate::standalone::restore::load_maintenance_outcome(&paths.config)
+                .expect("maintenance")
+                .expect("outcome");
+            assert_eq!(outcome.key, "restore_failed");
+            let generation_dir = paths.config.join("generations").join(&generation);
+            assert!(
+                crate::standalone::restore::load_pending(&generation_dir)
+                    .expect("pending")
+                    .is_none(),
+                "finish_stop clears the pending preview file"
+            );
+            let next = store
+                .begin_import(1, &"c".repeat(32), 0, revision, 32)
+                .expect("new transfer possible after stopped rejection");
+            assert_eq!(next.state, TransferState::Uploading);
         }
     }
 

@@ -1906,6 +1906,15 @@ async fn failed_credential_cleanup_blocks_new_import_and_confirm(app: Applicatio
     let mut record = serde_json::to_vec_pretty(&json!({
         "version": 1,
         "old_credential_account": old_account,
+        "old_ai": {
+            "provider": "anthropic",
+            "model": "legacy-model",
+            "endpoint": "https://example.invalid/v1",
+            "effort": null,
+            "session_id": "legacy-session",
+            "credential_ref": "retry-ref",
+        },
+        "old_ai_revision": 3,
     }))?;
     record.push(b'\n');
     fs::write(config.join(restore::RESTORE_MAINTENANCE_FILE), record)?;
@@ -1937,6 +1946,17 @@ async fn failed_credential_cleanup_blocks_new_import_and_confirm(app: Applicatio
         Some(old_account.to_string()),
         "blocked requests never overwrite the cleanup retry record"
     );
+
+    // Exports remain allowed while only import/restore confirmation is gated.
+    let export = authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "export", "current_password": PASSWORD }))
+        .await;
+    export.assert_status(202);
+    assert_private(&export);
+    let export_id = json_body(&export)["id"].as_str().expect("export id").to_owned();
+    let store = TransferStore::new(&config, GENERATION)?;
+    store.fail_job(&export_id, "export_failed")?;
+    store.remove_ready(&export_id)?;
 
     restore::clear_old_credential_record(&config)?;
     authed(&app, "POST", "/admin/workspace-transfers", &session)
