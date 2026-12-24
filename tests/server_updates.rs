@@ -785,6 +785,10 @@ mod process {
         assert!(marker_text.contains("CV_SERVER_URL=https://cv.example.com"));
         assert!(marker_text.contains("HOME="));
         assert!(marker_text.contains("PATH="));
+        assert!(
+            marker_text.contains(&format!("TMPDIR={}", fixture.home.display())),
+            "temp root preserved across exec: {marker_text}"
+        );
 
         // Installed candidate, preserved previous, snapshot and recovery are
         // owner-only regular files on the same filesystem with verified hashes.

@@ -532,6 +532,7 @@ fn platform_env() -> Vec<(String, OsString)> {
 pub(crate) const SERVER_LAUNCHER_ENV: &[&str] = &[
     "HOME",
     "PATH",
+    "TMPDIR",
     "DISPLAY",
     "XAUTHORITY",
     "XDG_CONFIG_HOME",

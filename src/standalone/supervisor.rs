@@ -400,6 +400,23 @@ impl Launcher for RealLauncher {
         child::run_with_liveness_registered(command, &args, config, liveness, register)
     }
 
+    fn terminate(&mut self, role: Role, child: &mut Child) -> bool {
+        // The framework scheduler runs its minute pass in a child process.
+        // Snapshot its descendants before signalling the parent, then signal
+        // both so schedule:work does not wait out its grace period and the
+        // descendants cannot be reparented out of reach.
+        let descendants = if role == Role::Scheduler {
+            descendant_pids(child.id())
+        } else {
+            Vec::new()
+        };
+        let delivered = sigterm(child.id());
+        for pid in descendants {
+            let _ = sigterm(pid);
+        }
+        delivered
+    }
+
     fn recover(
         &mut self,
         config: &ChildConfig,
@@ -1378,6 +1395,9 @@ impl Supervisor {
             );
             return Ok(());
         }
+        // The lock state is persisted by the web child on login/logout, so
+        // refresh it before evaluating whether this control action is allowed.
+        self.poll_lock_state();
         // Privileged actions are refused while locked even if a stale
         // menu or inbox message asks for them; tray gating uses the
         // same predicate (`Action::allowed_when_locked`).
@@ -6746,6 +6766,31 @@ fn sigterm(pid: u32) -> bool {
     process.kill_with(sysinfo::Signal::Term).unwrap_or(false)
 }
 
+#[cfg(unix)]
+fn descendant_pids(root_pid: u32) -> Vec<u32> {
+    let Ok(system) = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything().without_tasks()),
+    ) else {
+        return Vec::new();
+    };
+    let mut found = std::collections::BTreeSet::new();
+    let mut frontier = vec![root_pid];
+    while let Some(parent) = frontier.pop() {
+        for (pid, process) in system.processes() {
+            let child = pid.as_u32();
+            if process.parent().map(sysinfo::Pid::as_u32) == Some(parent) && child != root_pid && found.insert(child) {
+                frontier.push(child);
+            }
+        }
+    }
+    found.into_iter().rev().collect()
+}
+
+#[cfg(not(unix))]
+fn descendant_pids(_root_pid: u32) -> Vec<u32> {
+    Vec::new()
+}
+
 #[cfg(windows)]
 fn sigterm(_pid: u32) -> bool {
     // Never broadcast console events: `GenerateConsoleCtrlEvent` to a
@@ -9325,7 +9370,10 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
                 RejectRestoreCase::Stopped => supervisor.stopped = true,
                 RejectRestoreCase::Draining => supervisor.begin_drain(),
                 RejectRestoreCase::PendingRestore => supervisor.pending_restore = true,
-                RejectRestoreCase::Locked => supervisor.locked = true,
+                RejectRestoreCase::Locked => {
+                    let db = rusqlite::Connection::open(&paths.database).expect("db");
+                    db.execute("DELETE FROM sessions", []).expect("lock owner sessions");
+                }
                 RejectRestoreCase::PendingUpdate => {
                     supervisor.pending_update = Some(updates::Stage {
                         id: "update".to_string(),
@@ -9970,14 +10018,15 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         enabled.update_checks_enabled = true;
         enabled.write(&config, disabled.revision)?;
 
-        supervisor.locked = true;
+        set_workspace_password_enabled(&supervisor, true);
         supervisor
             .dispatch(Action::DownloadUpdate(key))
             .expect("locked dispatch ignored");
         supervisor
             .dispatch(Action::DismissUpdate(key))
             .expect("locked dismiss ignored");
-        supervisor.locked = false;
+        set_workspace_password_enabled(&supervisor, false);
+        supervisor.poll_lock_state();
         let locked_state = updates::load_state(&config);
         assert_eq!(locked_state.phase, Phase::Idle);
         assert_eq!(locked_state.dismissed_version.as_deref(), Some("1.10.0"));
@@ -10014,14 +10063,14 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             .send(Action::DownloadUpdate(key))
             .expect("tab two");
         supervisor.process_pending().expect("duplicate tabs ignored");
-        supervisor.locked = true;
+        set_workspace_password_enabled(&supervisor, true);
         supervisor
             .dispatch(Action::DownloadUpdate(key))
             .expect("locked download ignored");
         supervisor
             .dispatch(Action::DismissUpdate(key))
             .expect("locked dismiss ignored");
-        supervisor.locked = false;
+        set_workspace_password_enabled(&supervisor, false);
         supervisor
             .dispatch(Action::DismissUpdate(stale_key))
             .expect("stale dismiss ignored");
@@ -10035,14 +10084,14 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         assert_eq!(std::fs::read(&exe)?, original);
         assert!(!supervisor.start_update_check(false), "checks do not start over Ready");
 
-        supervisor.locked = true;
+        set_workspace_password_enabled(&supervisor, true);
         supervisor
             .dispatch(Action::DownloadUpdate(key))
             .expect("locked ready ignored");
         supervisor
             .dispatch(Action::DismissUpdate(key))
             .expect("locked ready dismiss ignored");
-        supervisor.locked = false;
+        set_workspace_password_enabled(&supervisor, false);
         assert_eq!(updates::load_state(&config).phase, ready);
         assert_eq!(updates::load_state(&config).dismissed_version, None);
 
@@ -10244,12 +10293,12 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             .expect("stale key ignored");
         assert!(!supervisor.is_draining() && supervisor.pending_update.is_none());
 
-        supervisor.locked = true;
+        set_workspace_password_enabled(&supervisor, true);
         supervisor
             .dispatch(Action::InstallUpdate(key))
             .expect("locked install ignored");
         assert!(!supervisor.is_draining() && supervisor.pending_update.is_none() && !supervisor.pending_restart);
-        supervisor.locked = false;
+        set_workspace_password_enabled(&supervisor, false);
 
         supervisor.pending_storage = Some(StorageOperation::Clear);
         supervisor
@@ -11431,6 +11480,15 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         );
     }
 
+    fn set_workspace_password_enabled(supervisor: &Supervisor, enabled: bool) {
+        let db = rusqlite::Connection::open(&supervisor.paths.database).expect("db");
+        db.execute(
+            "UPDATE local_workspaces SET password_enabled = ?1 WHERE id = 1",
+            [if enabled { 1 } else { 0 }],
+        )
+        .expect("password state");
+    }
+
     /// Create an unlocked workspace database (password off, no
     /// sessions) at the paths a fake boot resolves, so lock-state
     /// polling starts from a readable unlocked baseline.
@@ -11836,6 +11894,58 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             "session older than the canonical 120 minutes is expired"
         );
         assert!(!supervisor.workspace_unlocked(&supervisor.paths.database));
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn server_dispatch_refreshes_login_lock_state_before_privileged_action() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        prepare_server_owner(&roots);
+        let mut settings = Settings::load(&roots.config).expect("settings");
+        settings.update_checks_enabled = true;
+        let revision = settings.revision;
+        settings.write(&roots.config, revision).expect("settings");
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        let mut supervisor = start_fake_opts(roots, FakeLauncher::new(), opts).expect("server fake start");
+        assert!(supervisor.locked, "password-protected server starts locked");
+        let config = supervisor.paths.config.clone();
+        let asset = crate::standalone::updates::Target::current()
+            .expect("target")
+            .asset_name();
+        crate::standalone::updates::save_state(
+            &config,
+            &crate::standalone::updates::UpdateState {
+                notice: Some(update_notice(asset)),
+                ..Default::default()
+            },
+        )
+        .expect("update state");
+
+        // The web child persists the owner login; the supervisor must refresh
+        // its cached lock state before evaluating this server control action.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64;
+        let db = rusqlite::Connection::open(&supervisor.paths.database).expect("db");
+        db.execute(
+            "INSERT INTO sessions (id, user_id, last_activity, payload) \
+             VALUES ('login', 1, ?1, '{\"local_session_epoch\":0}')",
+            [now],
+        )
+        .expect("owner session");
+        let key = crate::standalone::updates::release_key("1.10.0").expect("key");
+        supervisor
+            .dispatch(Action::DismissUpdate(key))
+            .expect("dismiss after login");
+        assert_eq!(
+            crate::standalone::updates::load_state(&config)
+                .dismissed_version
+                .as_deref(),
+            Some("1.10.0")
+        );
         supervisor.shutdown().expect("shutdown");
     }
 
@@ -13110,6 +13220,34 @@ grep -q "\"role\":\"queue:restart\",\"pid\":$$," pids.json
     fn descendant_sleeper_helper() {
         if std::env::var_os("CV_TEST_DESCENDANT_SLEEPER").is_some() {
             std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheduler_role_termination_signals_the_scheduler_descendant() {
+        use std::io::BufRead as _;
+        let mut child = ProcCommand::new("/bin/sh")
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn shell");
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read child pid");
+        let descendant: u32 = line.trim().parse().expect("descendant pid");
+        let mut launcher = RealLauncher;
+        assert!(launcher.terminate(Role::Scheduler, &mut child), "termination delivered");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pid_alive(descendant) || !matches!(child.try_wait(), Ok(Some(_))) {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = sigterm(descendant);
+                panic!("scheduler descendant {descendant} survived role termination");
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 

@@ -30,6 +30,7 @@ const JOURNAL_VERSION: u32 = 1;
 const RECOVERY_JOURNAL_VERSION: u32 = 1;
 const MAX_JOURNAL_BYTES: u64 = 64 * 1024;
 const MAX_RESUME_BYTES: u64 = 4096;
+#[cfg(debug_assertions)]
 const RECOVERY_DEBUG_ENV: &str = "CV_DEBUG_SERVER_RECOVERY_BOUNDARY";
 const WAL_SUFFIX: &str = "-wal";
 const SHM_SUFFIX: &str = "-shm";
@@ -101,6 +102,7 @@ enum ServerRecoveryStep {
 }
 
 impl ServerRecoveryStep {
+    #[cfg(debug_assertions)]
     fn name(self) -> &'static str {
         match self {
             Self::Prepared => "prepared",
