@@ -10,8 +10,10 @@ use app::services::knowledge::{Field, fingerprint, key};
 use app::standalone::backup::{self, Manifest, Records};
 use app::standalone::credentials::CredentialBackend;
 use app::standalone::knowledge::KnowledgeCounts;
+use app::standalone::restore::{self, InspectionResult};
 use app::standalone::settings::{AiPreferences, InstallationSecrets, Settings};
-use app::standalone::{Paths, Roots, update_install};
+use app::standalone::transfer::{TransferState, TransferStore};
+use app::standalone::{ChildConfig, Paths, Roots, database, update_install};
 use laravel::testing::prelude::*;
 use sha2::{Digest as _, Sha256};
 
@@ -758,6 +760,226 @@ fn workspace_export_child_writes_archive() {
     let (_entries, _all, manifest, exported) = read_archive(&fixture.destination);
     assert_eq!(manifest.format, "cv.workspace");
     assert_eq!(exported.profiles.len(), 2);
+}
+
+fn server_child_config(paths: &Paths, runtime: PathBuf, config_file: PathBuf, database: &Path) -> ChildConfig {
+    let secrets = InstallationSecrets::load(&paths.config).expect("secrets");
+    let pair = |key: &str, value: &Path| (key.to_string(), value.to_string_lossy().into_owned());
+    ChildConfig {
+        executable: PathBuf::from(env!("CARGO_BIN_EXE_cv-rust")),
+        runtime,
+        config_file,
+        overrides: vec![
+            ("APP_KEY".to_string(), secrets.app_key.clone()),
+            (
+                "DATABASE_URL".to_string(),
+                if database.as_os_str() == "memory" {
+                    "sqlite::memory:".to_string()
+                } else {
+                    database::read_only_url(database).expect("read only url")
+                },
+            ),
+            pair("STANDALONE_CONFIG_DIR", &paths.config),
+            pair("STANDALONE_DATA_DIR", &paths.data),
+            pair("STANDALONE_CACHE_DIR", &paths.cache),
+            pair("STANDALONE_LOGS_DIR", &paths.logs),
+            pair("STANDALONE_DATABASE_PATH", database),
+            pair("STANDALONE_BACKUPS_DIR", &paths.backups),
+            pair("STANDALONE_DOCUMENTS_DIR", &paths.documents),
+            pair("BROWSER_PROFILE_DIR", &paths.browser_profile),
+            pair("CV_MEDIA_PATH", &paths.media),
+        ],
+    }
+}
+
+#[test]
+fn server_export_is_a_valid_v3_archive_and_survives_update_retry() {
+    let fixture = fixture();
+    let generation = "server-export-generation-0001";
+    let generation_dir = fixture.paths.config.join("generations").join(generation);
+    std::fs::create_dir_all(&generation_dir).expect("generation dir");
+    let revision = Settings::load(&fixture.paths.config).expect("settings").revision;
+    let audience = "a".repeat(32);
+    let store = TransferStore::new(&fixture.paths.config, generation).expect("transfer store");
+    let view = store
+        .begin_export(1, &audience, 3, revision, true)
+        .expect("begin export");
+    let slot = store.slot_paths(&view.id).expect("slot paths");
+
+    // Mirror the supervisor: private database snapshot + read-only child.
+    let snapshot = fixture.paths.backups.join("export-source-server-test.sqlite");
+    database::snapshot(&fixture.paths.database, &snapshot).expect("snapshot");
+    let runtime = app::standalone::assets::prepare(&fixture.paths.data).expect("prepare runtime");
+    let config = server_child_config(
+        &fixture.paths,
+        runtime.clone(),
+        fixture.paths.data.join("server-export-child.json"),
+        &snapshot,
+    );
+    let destination = slot.export_zip_tmp.to_string_lossy().into_owned();
+    let mut child = app::standalone::child::run("workspace:export", &["--destination", &destination], &config)
+        .expect("spawn export child");
+    assert!(
+        child.wait().expect("export child exits").success(),
+        "real export child writes the slot temp archive"
+    );
+
+    let ready = store.complete_export(&view.id).expect("publish export");
+    assert_eq!(ready.state, TransferState::Ready);
+    assert!(ready.size > 0);
+    assert_eq!(ready.size, std::fs::metadata(&slot.export_zip).unwrap().len());
+
+    // Existing validator reads the exact bytes: v3, same counts, no secrets.
+    let inspected = restore::inspect(&slot.export_zip).expect("server export validates");
+    assert_eq!(inspected.version, 3);
+    assert_eq!(inspected.summary.profiles, 2);
+    assert_eq!(inspected.summary.pipelines, 2);
+    assert_eq!(inspected.summary.documents, 2);
+    assert_eq!(inspected.summary.bytes, ready.size);
+    let (entries, all_bytes, manifest, exported) = read_archive(&slot.export_zip);
+    assert_eq!(manifest.format, "cv.workspace");
+    assert_eq!(manifest.version, 3);
+    assert_eq!(manifest.counts.profiles, 2);
+    assert_eq!(manifest.counts.pipelines, 2);
+    assert_eq!(exported.profiles.len() as u64, manifest.counts.profiles);
+    for canary in &fixture.canaries {
+        assert!(
+            !all_bytes
+                .windows(canary.len())
+                .any(|window| window == canary.as_bytes()),
+            "secret canary leaked into server export: {canary}"
+        );
+        assert!(
+            !entries.iter().any(|name| name.contains(canary)),
+            "secret canary leaked into entry name: {canary}"
+        );
+    }
+    assert!(!entries.iter().any(|name| name.contains("password")));
+
+    // Repeated downloads stay available from the same session binding.
+    for _ in 0..2 {
+        let (mut file, size) = store
+            .open_ready_export_for_download(&view.id, 1, &audience, 3, revision)
+            .expect("ready export downloads");
+        assert_eq!(size, ready.size);
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes).expect("read download");
+        assert_eq!(
+            sha256_hex(&bytes),
+            sha256_hex(&std::fs::read(&slot.export_zip).unwrap())
+        );
+    }
+    store.remove_ready(&view.id).expect("remove ready export");
+
+    // A partial/failed helper output never becomes Ready; retrying the
+    // export in a fresh slot succeeds and produces the same valid archive.
+    let retry = store
+        .begin_export(1, &audience, 3, revision, true)
+        .expect("begin retry export");
+    let retry_slot = store.slot_paths(&retry.id).expect("retry slot");
+    std::fs::write(&retry_slot.export_zip_tmp, b"partial").expect("partial output");
+    assert!(store.complete_export(&retry.id).is_err(), "partial output rejected");
+    let failed = store.fail_job(&retry.id, "export_failed").expect("mark failed");
+    assert_eq!(failed.state, TransferState::Failed);
+    assert_eq!(failed.error.as_deref(), Some("export_failed"));
+    store.remove_ready(&retry.id).expect("clean failed slot");
+    let retried = store
+        .begin_export(1, &audience, 3, revision, true)
+        .expect("begin third export");
+    let retried_slot = store.slot_paths(&retried.id).expect("retried slot");
+    let destination = retried_slot.export_zip_tmp.to_string_lossy().into_owned();
+    let mut child = app::standalone::child::run("workspace:export", &["--destination", &destination], &config)
+        .expect("spawn retry export child");
+    assert!(child.wait().expect("retry child exits").success());
+    let retried_ready = store.complete_export(&retried.id).expect("retry completes");
+    assert_eq!(retried_ready.state, TransferState::Ready);
+    assert!(restore::inspect(&retried_slot.export_zip).is_ok());
+    assert!(retried_slot.export_zip.is_file());
+    assert!(!retry_slot.export_zip_tmp.exists());
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(PathBuf::from(format!("{}{suffix}", snapshot.display())));
+    }
+}
+
+#[test]
+fn server_inspect_helper_and_native_prepare_pending_share_preview() {
+    let fixture = fixture();
+    backup::export(&fixture.paths, &fixture.destination).expect("export fixture");
+    let generation = "server-inspect-generation-0001";
+    let generation_dir = fixture.paths.config.join("generations").join(generation);
+    std::fs::create_dir_all(&generation_dir).expect("generation dir");
+    let slot = fixture.paths.config.join("transfers").join("b".repeat(32));
+    std::fs::create_dir_all(&slot).expect("slot dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o700)).expect("slot mode");
+    }
+    let source = slot.join("upload.zip");
+    let result_path = slot.join("preview.json");
+    std::fs::copy(&fixture.destination, &source).expect("copy upload");
+
+    let runtime = app::standalone::assets::prepare(&fixture.paths.data).expect("prepare runtime");
+    let mut config = server_child_config(
+        &fixture.paths,
+        runtime,
+        fixture.paths.data.join("server-inspect-child.json"),
+        Path::new("memory"),
+    );
+    config.overrides.retain(|(key, _)| key != "STANDALONE_DATABASE_PATH");
+    let source_arg = source.to_string_lossy().into_owned();
+    let result_arg = result_path.to_string_lossy().into_owned();
+    let mut child = app::standalone::child::run(
+        "workspace:inspect",
+        &["--source", &source_arg, "--result", &result_arg],
+        &config,
+    )
+    .expect("spawn inspect child");
+    assert!(
+        child.wait().expect("inspect child exits").success(),
+        "real inspect child writes the advisory result"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&result_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let result = InspectionResult::load(&result_path, &source, &result_path).expect("bounded result schema");
+    let preview = restore::inspect(&source).expect("existing validator");
+    assert_eq!(result.digest, preview.digest);
+    assert_eq!(result.archive_version, preview.version);
+    assert_eq!(result.summary, preview.summary);
+    assert_eq!(result.created_at, preview.created_at);
+    assert_eq!(result.uncompressed_size, preview.uncompressed_size);
+
+    // Shared preparation produces the same preview for native inspection
+    // and the server's supervisor path; no archive contents/secrets leak.
+    let pending = restore::prepare_pending(&generation_dir, &source, 1, 9).expect("prepare pending");
+    assert_eq!(pending.digest, preview.digest);
+    assert_eq!(pending.digest, result.digest);
+    assert_eq!(pending.archive_version, preview.version);
+    assert_eq!(pending.summary, preview.summary);
+    assert_eq!(pending.warnings, preview.warnings);
+    assert_eq!(pending.uncompressed_size, preview.uncompressed_size);
+    assert_eq!(pending.owner_id, 1);
+    assert_eq!(pending.settings_revision, 9);
+    assert_eq!(pending.preview_id.len(), 32);
+    assert_eq!(
+        restore::load_pending(&generation_dir).expect("load"),
+        Some(pending.clone())
+    );
+    let result_json = std::fs::read_to_string(&result_path).expect("result json");
+    let pending_json = std::fs::read_to_string(generation_dir.join("restore-preview.json")).expect("pending json");
+    for canary in fixture.canaries.iter().filter(|canary| !canary.starts_with('/')) {
+        assert!(!result_json.contains(canary), "preview result leaked canary: {canary}");
+        assert!(
+            !pending_json.contains(canary),
+            "pending preview leaked canary: {canary}"
+        );
+    }
 }
 
 #[test]

@@ -8,6 +8,8 @@ mod standalone_init;
 mod workspace_export;
 #[cfg(feature = "standalone")]
 mod workspace_import;
+#[cfg(feature = "standalone")]
+mod workspace_inspect;
 
 use laravel::schedule::{self, Schedule};
 

@@ -109,6 +109,7 @@ const DIRECT_COMMANDS: &[&str] = &[
     "standalone:recover",
     "workspace:export",
     "workspace:import",
+    "workspace:inspect",
     "serve",
     "queue:work",
     "queue:restart",
@@ -127,6 +128,7 @@ const ONE_SHOT_COMMANDS: &[&str] = &[
     "standalone:recover",
     "workspace:export",
     "workspace:import",
+    "workspace:inspect",
     "queue:restart",
 ];
 /// Commands the framework self-spawns with null stdin; these inherit the

@@ -62,6 +62,163 @@ pub struct RestorePreview {
     pub uncompressed_size: u64,
 }
 
+/// Advisory result written by the private `workspace:inspect` helper.
+/// The supervisor validates this bounded schema and the fixed slot path,
+/// then re-runs `prepare_pending` (which re-inspects the archive) before
+/// storing a pending preview; confirmation/apply re-inspect again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectionResult {
+    pub schema: u32,
+    pub source: PathBuf,
+    pub output: PathBuf,
+    pub digest: String,
+    pub archive_version: u16,
+    pub summary: BackupSummary,
+    pub warnings: Vec<String>,
+    pub created_at: String,
+    pub uncompressed_size: u64,
+}
+
+pub const INSPECTION_RESULT_SCHEMA: u32 = 1;
+pub const MAX_INSPECTION_RESULT_BYTES: u64 = 1024 * 1024;
+const MAX_RESULT_WARNINGS: usize = 16;
+const MAX_RESULT_WARNING_BYTES: usize = 4096;
+
+impl InspectionResult {
+    pub fn from_preview(source: PathBuf, output: PathBuf, preview: RestorePreview) -> Self {
+        Self {
+            schema: INSPECTION_RESULT_SCHEMA,
+            source,
+            output,
+            digest: preview.digest,
+            archive_version: preview.version,
+            summary: preview.summary,
+            warnings: preview.warnings,
+            created_at: preview.created_at,
+            uncompressed_size: preview.uncompressed_size,
+        }
+    }
+
+    pub fn write(&self, path: &Path) -> Result<(), StandaloneError> {
+        let mut bytes = serde_json::to_vec_pretty(self).map_err(|_| StandaloneError::InvalidArchive)?;
+        bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_INSPECTION_RESULT_BYTES {
+            return Err(StandaloneError::InvalidArchive);
+        }
+        settings::write_private_atomic(path, &bytes).map_err(StandaloneError::Io)
+    }
+
+    pub fn load(path: &Path, expected_source: &Path, expected_output: &Path) -> Result<Self, StandaloneError> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return bad(),
+            Err(error) => return Err(StandaloneError::Io(error)),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return bad();
+        }
+        if metadata.len() > MAX_INSPECTION_RESULT_BYTES {
+            return bad();
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .map_err(StandaloneError::Io)?
+            .take(MAX_INSPECTION_RESULT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(StandaloneError::Io)?;
+        if bytes.len() as u64 > MAX_INSPECTION_RESULT_BYTES {
+            return bad();
+        }
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| StandaloneError::InvalidArchive)?;
+        let object = value.as_object().ok_or(StandaloneError::InvalidArchive)?;
+        let expected_keys = [
+            "schema",
+            "source",
+            "output",
+            "digest",
+            "archive_version",
+            "summary",
+            "warnings",
+            "created_at",
+            "uncompressed_size",
+        ];
+        if object.len() != expected_keys.len() || expected_keys.iter().any(|key| !object.contains_key(*key)) {
+            return bad();
+        }
+        let summary = object
+            .get("summary")
+            .and_then(serde_json::Value::as_object)
+            .ok_or(StandaloneError::InvalidArchive)?;
+        let summary_keys = ["profiles", "pipelines", "documents", "bytes"];
+        if summary.len() != summary_keys.len() || summary_keys.iter().any(|key| !summary.contains_key(*key)) {
+            return bad();
+        }
+        let result: Self = serde_json::from_value(value).map_err(|_| StandaloneError::InvalidArchive)?;
+        result.validate(expected_source, expected_output)?;
+        Ok(result)
+    }
+
+    fn validate(&self, expected_source: &Path, expected_output: &Path) -> Result<(), StandaloneError> {
+        if self.schema != INSPECTION_RESULT_SCHEMA || self.source != expected_source || self.output != expected_output {
+            return bad();
+        }
+        if !valid_digest(&self.digest) || !matches!(self.archive_version, 1..=3) {
+            return bad();
+        }
+        if self.created_at.is_empty() || self.created_at.len() > 32 || self.created_at.chars().any(char::is_control) {
+            return bad();
+        }
+        if self.uncompressed_size > MAX_TOTAL_BYTES || self.summary.bytes > super::transfer::MAX_TRANSFER_BYTES {
+            return bad();
+        }
+        if self.summary.profiles > MAX_MEMBERS
+            || self.summary.pipelines > MAX_MEMBERS
+            || self.summary.documents > MAX_MEMBERS
+        {
+            return bad();
+        }
+        if self.warnings.len() > MAX_RESULT_WARNINGS
+            || self
+                .warnings
+                .iter()
+                .any(|warning| warning.len() > MAX_RESULT_WARNING_BYTES)
+        {
+            return bad();
+        }
+        Ok(())
+    }
+}
+
+/// Shared native/server preview preparation: inspect only the supplied
+/// private archive path, convert the validated preview into the existing
+/// digest/preview-id record, and persist it in the active generation.
+/// Callers re-check owner/revision binding and staging space around it.
+pub fn prepare_pending(
+    dir: &Path,
+    source: &Path,
+    owner_id: u64,
+    settings_revision: u64,
+) -> Result<PendingPreview, StandaloneError> {
+    if !source.is_absolute() {
+        return bad();
+    }
+    let preview = inspect_with_limits(source, &Limits::default())?;
+    let pending = PendingPreview::new(
+        source.to_path_buf(),
+        preview.digest,
+        preview.version,
+        preview.summary,
+        preview.created_at,
+        preview.warnings,
+        settings_revision,
+        owner_id,
+        preview.uncompressed_size,
+    )?;
+    store_pending(dir, &pending)?;
+    Ok(pending)
+}
+
 /// The supervisor-side record of one previewed archive: the chosen
 /// source path (native dialog only, never caller-supplied), the exact
 /// archive digest, the settings revision it was previewed under, and

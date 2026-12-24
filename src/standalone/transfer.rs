@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use super::StandaloneError;
-use super::backup::MAX_TOTAL_BYTES;
+use super::backup::{FORMAT, MAX_MANIFEST_BYTES, MAX_TOTAL_BYTES, Manifest, VERSION};
 use super::control::valid_generation_id;
 use super::restore;
 
@@ -154,6 +154,21 @@ pub struct SlotPaths {
     pub export_zip_tmp: PathBuf,
     pub export_zip: PathBuf,
     pub preview_json: PathBuf,
+}
+
+/// Supervisor-only view of one helper-claimed slot. Carries the private
+/// binding needed to revalidate owner/session/revision; never serialized.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SupervisorSlot {
+    pub id: String,
+    pub kind: TransferKind,
+    pub state: TransferState,
+    pub owner_id: u64,
+    pub audience: String,
+    pub epoch: i64,
+    pub revision: u64,
+    pub size: u64,
+    pub cancel_requested: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -901,6 +916,231 @@ impl TransferStore {
         })
     }
 
+    /// Supervisor-only: the active helper-claimed slot, if any.
+    pub fn pending_job(&self) -> Result<Option<SupervisorSlot>, TransferError> {
+        if !self.root_exists()? {
+            return Ok(None);
+        }
+        let Some(_lock) = self.lock_existing()? else {
+            return Ok(None);
+        };
+        let root = self.root();
+        let mut found: Option<Record> = None;
+        for entry in fs::read_dir(&root).map_err(TransferError::Storage)? {
+            let entry = entry.map_err(TransferError::Storage)?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !valid_id(&name) {
+                continue;
+            }
+            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                continue;
+            }
+            let Ok(record) = self.load_record(&name) else {
+                continue;
+            };
+            if matches!(record.state, TransferState::Preparing | TransferState::Inspecting)
+                && found.as_ref().is_none_or(|best| record.updated_at > best.updated_at)
+            {
+                found = Some(record);
+            }
+        }
+        Ok(found.map(|record| SupervisorSlot {
+            id: record.id,
+            kind: record.kind,
+            state: record.state,
+            owner_id: record.owner_id,
+            audience: record.audience,
+            epoch: record.epoch,
+            revision: record.revision,
+            size: record.size,
+            cancel_requested: record.cancel_requested,
+        }))
+    }
+
+    pub fn cancel_requested(&self, id: &str) -> Result<bool, TransferError> {
+        if !valid_id(id) {
+            return Err(TransferError::InvalidId);
+        }
+        let Some(_lock) = self.lock_existing()? else {
+            return Ok(false);
+        };
+        Ok(self.load_record(id)?.cancel_requested)
+    }
+
+    /// Supervisor-only: helper finished cancellation; the slot becomes a
+    /// retained terminal record for matching DELETE cleanup.
+    pub fn finish_cancel(&self, id: &str) -> Result<TransferView, TransferError> {
+        if !valid_id(id) {
+            return Err(TransferError::InvalidId);
+        }
+        let Some(_lock) = self.lock_existing()? else {
+            return Err(TransferError::NotFound);
+        };
+        let mut record = self.load_record(id)?;
+        if !matches!(record.state, TransferState::Preparing | TransferState::Inspecting) {
+            return Err(TransferError::Conflict);
+        }
+        record.state = TransferState::Cancelled;
+        record.error = None;
+        record.cancel_requested = false;
+        record.updated_at = unix_now();
+        self.save_record(&record)?;
+        Ok(record.view())
+    }
+
+    /// Supervisor-only: record a static helper/binding failure key.
+    pub fn fail_job(&self, id: &str, code: &'static str) -> Result<TransferView, TransferError> {
+        if !valid_id(id) {
+            return Err(TransferError::InvalidId);
+        }
+        let Some(_lock) = self.lock_existing()? else {
+            return Err(TransferError::NotFound);
+        };
+        let mut record = self.load_record(id)?;
+        if !matches!(record.state, TransferState::Preparing | TransferState::Inspecting) {
+            return Err(TransferError::Conflict);
+        }
+        record.state = TransferState::Failed;
+        record.error = Some(code.to_owned());
+        record.updated_at = unix_now();
+        self.save_record(&record)?;
+        Ok(record.view())
+    }
+
+    /// Supervisor-only: verify and atomically publish a completed export.
+    pub fn complete_export(&self, id: &str) -> Result<TransferView, TransferError> {
+        if !valid_id(id) {
+            return Err(TransferError::InvalidId);
+        }
+        let Some(_lock) = self.lock_existing()? else {
+            return Err(TransferError::NotFound);
+        };
+        let mut record = self.load_record(id)?;
+        if record.kind != TransferKind::Export || record.state != TransferState::Preparing {
+            return Err(TransferError::Conflict);
+        }
+        if record.cancel_requested {
+            record.state = TransferState::Cancelled;
+            record.cancel_requested = false;
+            record.error = None;
+            record.updated_at = unix_now();
+            self.save_record(&record)?;
+            return Ok(record.view());
+        }
+        let slot = self.slot_dir_for_read(id)?;
+        let tmp = slot.join(EXPORT_TMP);
+        let metadata = fs::symlink_metadata(&tmp).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => TransferError::Corrupt,
+            _ => TransferError::Storage(error),
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(TransferError::Unsafe);
+        }
+        let len = metadata.len();
+        if len == 0 || len > MAX_TRANSFER_BYTES {
+            return Err(TransferError::Corrupt);
+        }
+        verify_export_archive(&tmp)?;
+        let zip = slot.join(EXPORT_ZIP);
+        match fs::symlink_metadata(&zip) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                return Err(TransferError::Unsafe);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(TransferError::Storage(error)),
+        }
+        fs::rename(&tmp, &zip).map_err(TransferError::Storage)?;
+        sync_dir(&slot).map_err(TransferError::Storage)?;
+        record.state = TransferState::Ready;
+        record.size = len;
+        record.offset = 0;
+        record.error = None;
+        record.updated_at = unix_now();
+        if let Err(error) = self.save_record(&record) {
+            let _ = fs::rename(&zip, &tmp);
+            return Err(error);
+        }
+        Ok(record.view())
+    }
+
+    /// Supervisor-only: publish a successfully inspected import preview.
+    pub fn complete_import(&self, id: &str) -> Result<TransferView, TransferError> {
+        if !valid_id(id) {
+            return Err(TransferError::InvalidId);
+        }
+        let Some(_lock) = self.lock_existing()? else {
+            return Err(TransferError::NotFound);
+        };
+        let mut record = self.load_record(id)?;
+        if record.kind != TransferKind::Import || record.state != TransferState::Inspecting {
+            return Err(TransferError::Conflict);
+        }
+        if record.cancel_requested {
+            record.state = TransferState::Cancelled;
+            record.cancel_requested = false;
+            record.error = None;
+            record.updated_at = unix_now();
+            self.save_record(&record)?;
+            return Ok(record.view());
+        }
+        record.state = TransferState::Ready;
+        record.error = None;
+        record.updated_at = unix_now();
+        self.save_record(&record)?;
+        Ok(record.view())
+    }
+
+    /// Open the Ready export archive while the binding and TTL are valid.
+    /// The returned open handle keeps serving even if expiry/sweep removes
+    /// the directory immediately afterwards.
+    pub fn open_ready_export_for_download(
+        &self,
+        id: &str,
+        owner_id: u64,
+        audience: &str,
+        epoch: i64,
+        revision: u64,
+    ) -> Result<(File, u64), TransferError> {
+        if !valid_id(id) {
+            return Err(TransferError::InvalidId);
+        }
+        let Some(_lock) = self.lock_existing()? else {
+            return Err(TransferError::NotFound);
+        };
+        let record = self.load_record(id)?;
+        if is_expired(&record, unix_now()) {
+            return Err(TransferError::Expired);
+        }
+        check_binding(&record, owner_id, audience, epoch, revision)?;
+        if record.kind != TransferKind::Export || record.state != TransferState::Ready {
+            return Err(TransferError::NotFound);
+        }
+        let path = self.slot_dir_for_read(id)?.join(EXPORT_ZIP);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(TransferError::NotFound),
+            Err(error) => return Err(TransferError::Storage(error)),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(TransferError::Unsafe);
+        }
+        if metadata.len() != record.size {
+            return Err(TransferError::Corrupt);
+        }
+        let file = open_regular_read(&path)?;
+        let opened = file.metadata().map_err(TransferError::Storage)?;
+        if opened.len() != record.size {
+            return Err(TransferError::Corrupt);
+        }
+        Ok((file, record.size))
+    }
+
     fn ensure_generation(&self) -> Result<(), TransferError> {
         if is_real_dir(&self.config.join(super::control::GENERATIONS_DIR).join(&self.generation))? {
             Ok(())
@@ -1229,6 +1469,29 @@ impl TransferStore {
             self.mark_failed_locked(record, "storage");
         }
     }
+}
+
+fn verify_export_archive(path: &Path) -> Result<(), TransferError> {
+    let file = open_regular_read(path).map_err(|_| TransferError::Corrupt)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|_| TransferError::Corrupt)?;
+    if archive.is_empty() {
+        return Err(TransferError::Corrupt);
+    }
+    let mut entry = archive.by_name("manifest.json").map_err(|_| TransferError::Corrupt)?;
+    let mut bytes = Vec::new();
+    entry
+        .by_ref()
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| TransferError::Corrupt)?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(TransferError::Corrupt);
+    }
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| TransferError::Corrupt)?;
+    if manifest.format != FORMAT || manifest.version != VERSION {
+        return Err(TransferError::Corrupt);
+    }
+    Ok(())
 }
 
 fn rollback_file_to(file: &File, prior_offset: u64) -> bool {

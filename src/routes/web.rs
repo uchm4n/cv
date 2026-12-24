@@ -293,6 +293,11 @@ pub fn routes(route: &mut Router, server: bool) {
                     (crate::standalone::transfer::MAX_CHUNK_BYTES + 1024 * 1024) as usize,
                 ));
             #[cfg(feature = "standalone")]
+            route.get(
+                "/workspace-transfers/{id}/download",
+                admin::workspace_transfers::download,
+            );
+            #[cfg(feature = "standalone")]
             route.get("/workspace-transfers/{id}", admin::workspace_transfers::show);
             #[cfg(feature = "standalone")]
             route.delete("/workspace-transfers/{id}", admin::workspace_transfers::destroy);

@@ -290,6 +290,16 @@ pub async fn restore_preview(Authenticated(user): Authenticated<User>) -> larave
     if pending.settings_revision != current_settings(&config)?.revision {
         laravel::abort!(409);
     }
+    if crate::config::services::server_mode() {
+        let metadata = std::fs::symlink_metadata(&pending.source)
+            .map_err(|_| laravel::Error::new(409, std::io::Error::other("restore preview is no longer valid")))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(laravel::Error::new(
+                409,
+                std::io::Error::other("restore preview is no longer valid"),
+            ));
+        }
+    }
     Ok(Json(RestorePreviewView {
         id: pending.preview_id,
         digest: pending.digest,

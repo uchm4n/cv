@@ -1,18 +1,20 @@
 #![cfg(feature = "standalone")]
 
 use std::fs;
-use std::io::Write as _;
-use std::path::PathBuf;
+use std::io::{Cursor, Write as _};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use app::config::services::RuntimePaths;
 use app::models::User;
 use app::standalone::backup::MAX_TOTAL_BYTES;
-use app::standalone::settings::Settings;
+use app::standalone::restore::{self, InspectionResult};
+use app::standalone::settings::{InstallationSecrets, Settings};
 use app::standalone::transfer::{
     MAX_CHUNK_BYTES, MAX_RETAINED_TERMINAL_SLOTS, MAX_TRANSFER_BYTES, TRANSFER_TTL, TransferError, TransferKind,
     TransferState, TransferStore, TransferView,
 };
+use app::standalone::{ChildConfig, assets};
 use laravel::db;
 use laravel::hash;
 use laravel::http::client::Attachment;
@@ -683,6 +685,448 @@ async fn transfer_http_cancel_after_partial_upload_keeps_then_removes_slot(app: 
     Ok(())
 }
 
+fn minimal_archive_with(
+    version: u32,
+    mutate_manifest: impl FnOnce(&mut Value),
+    docs: &[(&str, &[u8])],
+    extra_member: Option<(&str, &[u8])>,
+) -> Vec<u8> {
+    let records = serde_json::to_vec(&json!({
+        "contact": { "name": null, "email": null, "phone": null, "onboarding_step": "complete" },
+        "preferences": null,
+        "profiles": [],
+        "cover_letters": [],
+        "pipelines": [],
+        "scans": [],
+        "scan_runs": [],
+        "sources": [],
+        "source_settings": [],
+        "assistant_messages": [],
+        "apply_runs": [],
+        "knowledge": {
+            "topics": [],
+            "aliases": [],
+            "relations": [],
+            "extractions": [],
+            "links": [],
+            "chapters": [],
+            "categories": [{ "id": 7, "name": "Other", "source_label": null }],
+            "fallback_category_id": 7
+        }
+    }))
+    .expect("records json");
+    let mut manifest_members = Vec::new();
+    let mut entries: Vec<(String, Vec<u8>)> = vec![("records.json".to_string(), records.clone())];
+    manifest_members.push(json!({
+        "name": "records.json",
+        "sha256": digest(&records),
+        "bytes": records.len(),
+    }));
+    let mut uncompressed = records.len() as u64;
+    for (name, bytes) in docs {
+        let member = format!("files/documents/{name}");
+        uncompressed += bytes.len() as u64;
+        manifest_members.push(json!({
+            "name": member,
+            "sha256": digest(bytes),
+            "bytes": bytes.len(),
+        }));
+        entries.push((member, bytes.to_vec()));
+    }
+    let mut manifest = json!({
+        "format": "cv.workspace",
+        "version": version,
+        "app_version": "0.1.17",
+        "created_at": "2026-01-01 00:00:00",
+        "counts": {
+            "profiles": 0,
+            "cover_letters": 0,
+            "pipelines": 0,
+            "scans": 0,
+            "scan_runs": 0,
+            "sources": 0,
+            "source_settings": 0,
+            "assistant_messages": 0,
+            "apply_runs": 0,
+            "documents": docs.len(),
+            "knowledge": {
+                "topics": 0, "aliases": 0, "relations": 0, "extractions": 0,
+                "links": 0, "chapters": 0, "categories": 1
+            },
+        },
+        "uncompressed_size": uncompressed,
+        "members": manifest_members,
+    });
+    mutate_manifest(&mut manifest);
+    let manifest_bytes = serde_json::to_vec(&manifest).expect("manifest json");
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("manifest.json", options).expect("manifest entry");
+        zip.write_all(&manifest_bytes).expect("manifest bytes");
+        for (name, bytes) in &entries {
+            zip.start_file(name.as_str(), options).expect("entry");
+            zip.write_all(bytes).expect("entry bytes");
+        }
+        if let Some((name, bytes)) = extra_member {
+            zip.start_file(name, options).expect("extra entry");
+            zip.write_all(bytes).expect("extra bytes");
+        }
+        zip.finish().expect("finish zip");
+    }
+    cursor.into_inner()
+}
+
+fn minimal_archive() -> Vec<u8> {
+    minimal_archive_with(3, |_| {}, &[], None)
+}
+
+fn inspect_child(fixture: &StoreFixture, source: &Path, result: &Path) -> bool {
+    let runtime = assets::prepare(&fixture._dir.path().join("runtime-data")).expect("runtime");
+    let secrets = InstallationSecrets::generate().expect("secrets");
+    let config = ChildConfig {
+        executable: PathBuf::from(env!("CARGO_BIN_EXE_cv-rust")),
+        runtime,
+        config_file: fixture._dir.path().join("inspect-child.json"),
+        overrides: vec![
+            ("APP_KEY".to_string(), secrets.app_key),
+            ("DATABASE_URL".to_string(), "sqlite::memory:".to_string()),
+            (
+                "STANDALONE_CONFIG_DIR".to_string(),
+                fixture.config.to_string_lossy().into_owned(),
+            ),
+        ],
+    };
+    let source = source.to_string_lossy().into_owned();
+    let result = result.to_string_lossy().into_owned();
+    let mut child = app::standalone::child::run(
+        "workspace:inspect",
+        &["--source", &source, "--result", &result],
+        &config,
+    )
+    .expect("spawn inspect child");
+    child.wait().expect("inspect child exits").success()
+}
+
+fn upload_archive(store: &TransferStore, bytes: &[u8]) -> TransferView {
+    let view = store
+        .begin_import(7, AUDIENCE_A, 3, 5, bytes.len() as u64)
+        .expect("begin import");
+    store.append(&view.id, 0, bytes).expect("upload archive")
+}
+
+#[test]
+fn inspect_rejects_tampered_archive_before_preview_ready() {
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("corrupt zip", b"not a zip archive".to_vec()),
+        (
+            "oversized member",
+            minimal_archive_with(
+                3,
+                |manifest| {
+                    manifest["uncompressed_size"] = json!(MAX_TOTAL_BYTES + 1);
+                    manifest["members"][0]["bytes"] = json!(MAX_TOTAL_BYTES + 1);
+                },
+                &[],
+                None,
+            ),
+        ),
+        (
+            "traversal",
+            minimal_archive_with(3, |_| {}, &[], Some(("../escape.txt", b"escape"))),
+        ),
+        (
+            "wrong checksum",
+            minimal_archive_with(
+                3,
+                |manifest| {
+                    manifest["members"][0]["sha256"] = json!("0".repeat(64));
+                },
+                &[],
+                None,
+            ),
+        ),
+        ("wrong format version", minimal_archive_with(4, |_| {}, &[], None)),
+    ];
+    for (label, bytes) in cases {
+        let fixture = store_fixture();
+        let view = upload_archive(&fixture.store, &bytes);
+        assert_eq!(view.state, TransferState::Inspecting, "{label}");
+        let slot = fixture.config.join("transfers").join(&view.id);
+        let source = slot.join("upload.zip");
+        let result = slot.join("preview.json");
+        assert!(!inspect_child(&fixture, &source, &result), "{label}: helper rejects");
+        assert!(!result.exists(), "{label}: no advisory preview written");
+        assert_eq!(
+            fixture.store.view(&view.id).expect("view").state,
+            TransferState::Inspecting,
+            "{label}: preview never becomes ready"
+        );
+        let generation_dir = fixture.config.join("generations").join(&fixture.generation);
+        assert!(
+            restore::load_pending(&generation_dir).expect("load pending").is_none(),
+            "{label}: no pending preview stored"
+        );
+        assert!(
+            restore::prepare_pending(&generation_dir, &source, 7, 5).is_err(),
+            "{label}"
+        );
+        assert!(
+            restore::load_pending(&generation_dir)
+                .expect("load pending after failure")
+                .is_none(),
+            "{label}: failed preparation stores nothing"
+        );
+    }
+
+    // Missing transfer settings revision/binding is refused by the store and
+    // never produces pending preview state.
+    let fixture = store_fixture();
+    let bytes = minimal_archive();
+    let view = upload_archive(&fixture.store, &bytes);
+    let slot = fixture.config.join("transfers").join(&view.id);
+    let metadata_path = slot.join("transfer.json");
+    let mut metadata: Value = serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
+    metadata.as_object_mut().unwrap().remove("revision");
+    fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    assert!(fixture.store.view(&view.id).is_err(), "missing config revision corrupt");
+    assert!(fixture.store.pending_job().expect("pending scan").is_none());
+
+    // Bounded result schema/fixed paths/digest: malformed output is refused
+    // even when the slot is private.
+    let fixture = store_fixture();
+    let slot = fixture.config.join("transfers").join("c".repeat(32));
+    fs::create_dir_all(&slot).unwrap();
+    let source = slot.join("upload.zip");
+    let result_path = slot.join("preview.json");
+    fs::write(&source, &bytes).unwrap();
+    for bad in [
+        "not json",
+        &serde_json::to_string(&json!({
+            "schema": 1, "source": source, "output": result_path, "digest": "not-a-digest",
+            "archive_version": 3, "summary": {"profiles":0,"pipelines":0,"documents":0,"bytes":1},
+            "warnings": [], "created_at": "2026-01-01 00:00:00", "uncompressed_size": 0,
+        }))
+        .unwrap(),
+        &serde_json::to_string(&json!({
+            "schema": 1, "source": source, "output": result_path, "digest": digest(&bytes),
+            "archive_version": 3, "summary": {"profiles":0,"pipelines":0,"documents":0,"bytes":1},
+            "warnings": [], "created_at": "2026-01-01 00:00:00", "uncompressed_size": 0,
+            "extra": true,
+        }))
+        .unwrap(),
+    ] {
+        fs::write(&result_path, bad).unwrap();
+        assert!(InspectionResult::load(&result_path, &source, &result_path).is_err());
+    }
+    // Wrong fixed path is rejected even with a well-formed schema.
+    let preview = restore::inspect(&source).expect("valid minimal archive");
+    let wrong = InspectionResult::from_preview(
+        PathBuf::from("/foreign/upload.zip"),
+        result_path.clone(),
+        preview.clone(),
+    );
+    wrong.write(&result_path).unwrap();
+    assert!(InspectionResult::load(&result_path, &source, &result_path).is_err());
+    // Secret content in the archive never leaks into advisory/pending JSON.
+    let canary = "archive-secret-canary-7f3a";
+    let archive = minimal_archive_with(3, |_| {}, &[("note.txt", canary.as_bytes())], None);
+    let fixture = store_fixture();
+    let view = upload_archive(&fixture.store, &archive);
+    let slot = fixture.config.join("transfers").join(&view.id);
+    let source = slot.join("upload.zip");
+    let result_path = slot.join("preview.json");
+    assert!(inspect_child(&fixture, &source, &result_path));
+    let result_text = fs::read_to_string(&result_path).unwrap();
+    assert!(!result_text.contains(canary));
+    let generation_dir = fixture.config.join("generations").join(&fixture.generation);
+    let pending = restore::prepare_pending(&generation_dir, &source, 7, 5).expect("prepare preview");
+    assert_eq!(pending.digest, restore::inspect(&source).unwrap().digest);
+    let pending_text = fs::read_to_string(generation_dir.join("restore-preview.json")).unwrap();
+    assert!(!pending_text.contains(canary));
+}
+
+#[test]
+fn ready_export_download_handle_survives_expiry_race() {
+    let fixture = store_fixture();
+    let archive = minimal_archive();
+    let view = fixture
+        .store
+        .begin_export(7, AUDIENCE_A, 3, 5, true)
+        .expect("begin export");
+    let slot = fixture.config.join("transfers").join(&view.id);
+    fs::write(slot.join("export.zip.tmp"), &archive).unwrap();
+    let ready = fixture.store.complete_export(&view.id).expect("complete export");
+    assert_eq!(ready.state, TransferState::Ready);
+    assert_eq!(ready.size, archive.len() as u64);
+    let (mut handle, size) = fixture
+        .store
+        .open_ready_export_for_download(&view.id, 7, AUDIENCE_A, 3, 5)
+        .expect("open ready export");
+    assert_eq!(size, archive.len() as u64);
+    let later = SystemTime::now() + TRANSFER_TTL + Duration::from_secs(5);
+    fixture.store.sweep_expired(later).expect("expire slot");
+    assert!(!slot.exists(), "slot expired and swept");
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut handle, &mut bytes).expect("open handle still reads");
+    assert_eq!(bytes, archive);
+}
+
+#[laravel::test(app = server_app)]
+async fn download_serves_ready_export_and_delete_removes_slot(app: Application) -> laravel::Result<()> {
+    let _owner = owner().await?;
+    let session = login(&app).await;
+    let second_login = login(&app).await;
+    let config = dir_of();
+    let created = authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "export", "current_password": PASSWORD }))
+        .await;
+    created.assert_status(202);
+    let id = json_body(&created)["id"].as_str().unwrap().to_owned();
+    let archive = minimal_archive();
+    let slot = config.join("transfers").join(&id);
+    fs::write(slot.join("export.zip.tmp"), &archive)?;
+    let store = TransferStore::new(&config, GENERATION).expect("store");
+    assert_eq!(
+        store.complete_export(&id).expect("complete export").state,
+        TransferState::Ready
+    );
+
+    // Foreign sessions cannot see or download the slot.
+    authed(
+        &app,
+        "GET",
+        &format!("/admin/workspace-transfers/{id}/download"),
+        &second_login,
+    )
+    .await
+    .assert_status(404);
+
+    let download = authed(
+        &app,
+        "GET",
+        &format!("/admin/workspace-transfers/{id}/download"),
+        &session,
+    )
+    .header("accept-encoding", "identity")
+    .await;
+    download.assert_ok();
+    assert_private(&download);
+    let disposition = download
+        .headers()
+        .get("content-disposition")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let expected_len = "cv-workspace-YYYY-MM-DD.zip".len() + "filename=\"\"".len();
+    assert!(
+        disposition.contains("attachment")
+            && disposition.contains("cv-workspace-")
+            && disposition.ends_with(".zip\"")
+            && disposition.len() == "attachment; ".len() + expected_len,
+        "unexpected disposition {disposition:?}"
+    );
+    assert_eq!(
+        download.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/zip")
+    );
+    assert_eq!(download.bytes(), archive.as_slice());
+    assert!(!download.text().contains(&config.to_string_lossy().into_owned()));
+
+    // Ready retry works and does not clear the slot; DELETE removes it.
+    let again = authed(
+        &app,
+        "GET",
+        &format!("/admin/workspace-transfers/{id}/download"),
+        &session,
+    )
+    .await;
+    again.assert_ok();
+    assert_eq!(again.bytes(), archive.as_slice());
+    assert!(slot.join("export.zip").is_file());
+    authed(&app, "DELETE", &format!("/admin/workspace-transfers/{id}"), &session)
+        .await
+        .assert_no_content();
+    authed(
+        &app,
+        "GET",
+        &format!("/admin/workspace-transfers/{id}/download"),
+        &session,
+    )
+    .await
+    .assert_status(404);
+    assert!(!slot.exists());
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn helper_failure_is_visible_without_paths(app: Application) -> laravel::Result<()> {
+    let _owner = owner().await?;
+    let session = login(&app).await;
+    let config = dir_of();
+    let archive = minimal_archive();
+    let created = authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "import", "size": archive.len() }))
+        .await;
+    created.assert_status(202);
+    let id = json_body(&created)["id"].as_str().unwrap().to_owned();
+    let chunk_path = format!("/admin/workspace-transfers/{id}/chunks");
+    authed(&app, "POST", &chunk_path, &session)
+        .form([("offset", "0")])
+        .attach("chunk", Attachment::from_data(archive.clone(), "workspace.zip"))
+        .await
+        .assert_status(202);
+    let store = TransferStore::new(&config, GENERATION).expect("store");
+    let failed = store.fail_job(&id, "inspection_failed").expect("helper failure");
+    assert_eq!(failed.state, TransferState::Failed);
+    assert_eq!(failed.error.as_deref(), Some("inspection_failed"));
+    let shown = authed(&app, "GET", &format!("/admin/workspace-transfers/{id}"), &session).await;
+    shown.assert_ok();
+    assert_private(&shown);
+    let body = json_body(&shown);
+    assert_eq!(body["state"], "failed");
+    assert_eq!(body["error"], "inspection_failed");
+    let text = shown.text();
+    for forbidden in [
+        config.to_string_lossy().as_ref(),
+        "transfers",
+        "upload.zip",
+        "upload.part",
+        "preview.json",
+        "restore-preview.json",
+        PASSWORD,
+    ] {
+        assert!(!text.contains(forbidden), "failure response leaked {forbidden}: {text}");
+    }
+    authed(&app, "DELETE", &format!("/admin/workspace-transfers/{id}"), &session)
+        .await
+        .assert_no_content();
+    assert!(!config.join("transfers").join(&id).exists());
+
+    // Export helper failures use the same static, path-free error channel.
+    let export = authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "export", "current_password": PASSWORD }))
+        .await;
+    export.assert_status(202);
+    let export_id = json_body(&export)["id"].as_str().unwrap().to_owned();
+    store.fail_job(&export_id, "export_failed").expect("export failure");
+    let shown = authed(
+        &app,
+        "GET",
+        &format!("/admin/workspace-transfers/{export_id}"),
+        &session,
+    )
+    .await;
+    shown.assert_ok();
+    assert_private(&shown);
+    let body = json_body(&shown);
+    assert_eq!(body["state"], "failed");
+    assert_eq!(body["error"], "export_failed");
+    assert!(!shown.text().contains(&config.to_string_lossy().into_owned()));
+    Ok(())
+}
+
 #[test]
 fn transfer_crash_after_final_rename_fails_without_resurrection() {
     for (label, size, pre_chunks) in [
@@ -853,8 +1297,11 @@ fn transfer_sweep_bounds_orphans_and_terminal_slots() {
         "terminal slots capped, got {retained_current}"
     );
     assert!(old_slot.exists(), "other generation binding retained");
-    assert!(!fixture.config.join("transfers").join(ids.first().unwrap()).exists());
-    assert!(fixture.config.join("transfers").join(ids.last().unwrap()).exists());
+    let remaining = ids
+        .iter()
+        .filter(|id| fixture.config.join("transfers").join(*id).exists())
+        .count();
+    assert_eq!(remaining, MAX_RETAINED_TERMINAL_SLOTS);
     assert_eq!(ids.len(), MAX_RETAINED_TERMINAL_SLOTS + 5);
 }
 

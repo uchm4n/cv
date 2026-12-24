@@ -194,6 +194,40 @@ pub async fn store_chunk(
     Ok(private_json(view, status))
 }
 
+pub async fn download(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let caller = caller(&user, &request).await?;
+    let store = caller.store().map_err(transfer_error)?;
+    let (file, size) = store
+        .open_ready_export_for_download(&id, caller.owner_id, &caller.audience, caller.epoch, caller.revision)
+        .map_err(transfer_error)?;
+    let name = format!("cv-workspace-{}.zip", crate::standalone::backup::today_stamp());
+    use laravel::stream::stream;
+    let chunks = stream! {
+        let mut file = tokio::fs::File::from_std(file);
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            match tokio::io::AsyncReadExt::read(&mut file, &mut buffer).await {
+                Ok(0) => break,
+                Ok(read) => yield Ok::<Vec<u8>, std::io::Error>(buffer[..read].to_vec()),
+                Err(error) => {
+                    yield Err(error);
+                    break;
+                }
+            }
+        }
+    };
+    Ok(laravel::http::Download::try_stream(name, chunks)
+        .content_type("application/zip")
+        .with_header("cache-control", "private, no-store")
+        .with_header("content-length", size.to_string())
+        .with_header("x-content-type-options", "nosniff")
+        .into_response())
+}
+
 pub async fn destroy(
     Params(id): Params<String>,
     Authenticated(user): Authenticated<User>,
