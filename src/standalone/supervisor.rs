@@ -1425,6 +1425,29 @@ impl Supervisor {
         }
     }
 
+    /// Sweep expired config-level transfer slots. Task 1 deliberately
+    /// sweeps only; helper job cleanup arrives with the transfer
+    /// monitors in later tasks.
+    #[cfg(target_os = "linux")]
+    fn poll_transfer_sweep(&self) {
+        if self.opts.server.is_none() {
+            return;
+        }
+        let Ok(generation) = control::active_generation(&self.paths.config) else {
+            return;
+        };
+        let Ok(store) = super::transfer::TransferStore::new(&self.paths.config, &generation) else {
+            return;
+        };
+        if let Err(error) = store.sweep_expired(std::time::SystemTime::now()) {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                &format!("transfer sweep skipped: {}", error.code()),
+            );
+        }
+    }
+
     /// Poll the background update gate (file reads only, no network).
     /// A due check is handed to [`Self::start_update_check`] on a side
     /// thread so supervision and startup are never blocked by it.
@@ -5492,6 +5515,9 @@ fn supervise_server(mut supervisor: Supervisor, signal: std::sync::Arc<std::sync
                 }
                 Err(_) => {}
             }
+        }
+        if tick.is_multiple_of(300) {
+            supervisor.poll_transfer_sweep();
         }
         tick = tick.wrapping_add(1);
         if tick.is_multiple_of(5) {

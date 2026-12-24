@@ -1,0 +1,224 @@
+use std::path::{Path, PathBuf};
+
+use laravel::http::NoContent;
+use laravel::prelude::*;
+use laravel::validation::{InvalidInput, ValidRequest};
+
+use crate::config::services::{local_config_dir, local_generation};
+use crate::http::handlers::admin::requests::workspace_transfers::{BeginWorkspaceTransfer, UploadWorkspaceChunk};
+use crate::models::{LocalSession, LocalWorkspace, User};
+use crate::standalone::settings::Settings;
+use crate::standalone::transfer::{MAX_CHUNK_BYTES, TransferError, TransferState, TransferStore, TransferView};
+
+struct Caller {
+    owner_id: u64,
+    audience: String,
+    epoch: i64,
+    revision: u64,
+    config: PathBuf,
+    generation: String,
+}
+
+impl Caller {
+    fn store(&self) -> Result<TransferStore, TransferError> {
+        TransferStore::new(&self.config, &self.generation)
+    }
+}
+
+fn settings_revision(config: &Path) -> laravel::Result<u64> {
+    match Settings::load(config) {
+        Ok(settings) => Ok(settings.revision),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(laravel::Error::new(500, error)),
+    }
+}
+
+async fn caller(user: &User, request: &Request) -> laravel::Result<Caller> {
+    if !crate::config::services::server_mode() {
+        laravel::abort!(404);
+    }
+    let workspace = LocalWorkspace::owner().await?;
+    if workspace.user_id != user.id {
+        laravel::abort!(403);
+    }
+    let Some(audience) = LocalSession::current(request) else {
+        laravel::abort!(404);
+    };
+    let Some(config) = local_config_dir() else {
+        laravel::abort!(404);
+    };
+    let Some(generation) = local_generation() else {
+        laravel::abort!(404);
+    };
+    let revision = settings_revision(&config)?;
+    Ok(Caller {
+        owner_id: user.id,
+        audience,
+        epoch: workspace.session_epoch,
+        revision,
+        config,
+        generation,
+    })
+}
+
+fn invalid_field(field: &str, message: &str) -> laravel::Error {
+    let mut errors = InvalidInput::new();
+    errors.add(field, message);
+    errors.into()
+}
+
+fn transfer_error(error: TransferError) -> laravel::Error {
+    let status = match &error {
+        TransferError::NotFound
+        | TransferError::InvalidId
+        | TransferError::InvalidGeneration
+        | TransferError::GenerationMissing
+        | TransferError::Expired => StatusCode::NOT_FOUND,
+        TransferError::PasswordRequired | TransferError::InvalidInput => StatusCode::UNPROCESSABLE_ENTITY,
+        TransferError::Active | TransferError::Conflict | TransferError::RevisionConflict => StatusCode::CONFLICT,
+        TransferError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        TransferError::InsufficientSpace => StatusCode::INSUFFICIENT_STORAGE,
+        TransferError::Corrupt | TransferError::Unsafe | TransferError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    laravel::Error::new(status, std::io::Error::other(error.code()))
+}
+
+fn private_json(view: TransferView, status: StatusCode) -> Response {
+    Json(view)
+        .into_response()
+        .with_status(status)
+        .with_header("cache-control", "private, no-store")
+}
+
+pub async fn store(
+    Authenticated(user): Authenticated<User>,
+    input: ValidRequest<BeginWorkspaceTransfer>,
+) -> laravel::Result<Response> {
+    let caller = caller(&user, input.request()).await?;
+    match input.kind.trim() {
+        "export" => {
+            let Some(password) = input.current_password.as_ref() else {
+                return Err(invalid_field(
+                    "current_password",
+                    "Enter your current password to export the workspace.",
+                ));
+            };
+            crate::http::middleware::confirm_owner_password(&user, password).await?;
+            let store = caller.store().map_err(transfer_error)?;
+            let view = store
+                .begin_export(caller.owner_id, &caller.audience, caller.epoch, caller.revision, true)
+                .map_err(transfer_error)?;
+            Ok(private_json(view, StatusCode::ACCEPTED))
+        }
+        "import" => {
+            let Some(size) = input.size else {
+                return Err(invalid_field("size", "The size field is required."));
+            };
+            if size == 0 {
+                return Err(invalid_field("size", "The archive size must be positive."));
+            }
+            let store = caller.store().map_err(transfer_error)?;
+            let view = store
+                .begin_import(caller.owner_id, &caller.audience, caller.epoch, caller.revision, size)
+                .map_err(transfer_error)?;
+            Ok(private_json(view, StatusCode::ACCEPTED))
+        }
+        _ => Err(invalid_field("kind", "The kind field must be export or import.")),
+    }
+}
+
+pub async fn current(Authenticated(user): Authenticated<User>, request: Request) -> laravel::Result<Response> {
+    let caller = caller(&user, &request).await?;
+    let store = caller.store().map_err(transfer_error)?;
+    let Some(active) = store
+        .current(caller.owner_id, &caller.audience)
+        .map_err(transfer_error)?
+    else {
+        laravel::abort!(404);
+    };
+    let view = store
+        .view_for(
+            &active.id,
+            caller.owner_id,
+            &caller.audience,
+            caller.epoch,
+            caller.revision,
+        )
+        .map_err(transfer_error)?;
+    Ok(private_json(view, StatusCode::OK))
+}
+
+pub async fn show(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let caller = caller(&user, &request).await?;
+    let store = caller.store().map_err(transfer_error)?;
+    let view = store
+        .view_for(&id, caller.owner_id, &caller.audience, caller.epoch, caller.revision)
+        .map_err(transfer_error)?;
+    Ok(private_json(view, StatusCode::OK))
+}
+
+pub async fn store_chunk(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    input: ValidRequest<UploadWorkspaceChunk>,
+) -> laravel::Result<Response> {
+    let caller = caller(&user, input.request()).await?;
+    if input.chunk.size() > MAX_CHUNK_BYTES {
+        return Err(transfer_error(TransferError::TooLarge));
+    }
+    let store = caller.store().map_err(transfer_error)?;
+    let view = store
+        .append_for(
+            &id,
+            input.offset,
+            input.chunk.path(),
+            caller.owner_id,
+            &caller.audience,
+            caller.epoch,
+            caller.revision,
+        )
+        .map_err(transfer_error)?;
+    let status = if view.state == TransferState::Inspecting {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok(private_json(view, status))
+}
+
+pub async fn destroy(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let caller = caller(&user, &request).await?;
+    let store = caller.store().map_err(transfer_error)?;
+    let view = store
+        .view_for(&id, caller.owner_id, &caller.audience, caller.epoch, caller.revision)
+        .map_err(transfer_error)?;
+    match view.state {
+        TransferState::Restoring => {
+            return Err(laravel::Error::new(
+                StatusCode::CONFLICT,
+                std::io::Error::other("workspace restore is in progress"),
+            ));
+        }
+        TransferState::Uploading | TransferState::Preparing | TransferState::Inspecting => {
+            store
+                .request_cancel_for(&id, caller.owner_id, &caller.audience, caller.epoch, caller.revision)
+                .map_err(transfer_error)?;
+        }
+        TransferState::Ready | TransferState::Failed | TransferState::Cancelled | TransferState::Committed => {
+            store
+                .remove_ready_for(&id, caller.owner_id, &caller.audience, caller.epoch, caller.revision)
+                .map_err(transfer_error)?;
+        }
+    }
+    Ok(NoContent
+        .into_response()
+        .with_header("cache-control", "private, no-store"))
+}

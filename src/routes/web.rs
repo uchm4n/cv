@@ -280,6 +280,23 @@ pub fn routes(route: &mut Router, server: bool) {
                 admin::service_actions::restore_preview,
             );
             #[cfg(feature = "standalone")]
+            route.post("/workspace-transfers", admin::workspace_transfers::store);
+            #[cfg(feature = "standalone")]
+            route.get("/workspace-transfers/current", admin::workspace_transfers::current);
+            #[cfg(feature = "standalone")]
+            route
+                .post(
+                    "/workspace-transfers/{id}/chunks",
+                    admin::workspace_transfers::store_chunk,
+                )
+                .middleware(LimitUploads::bytes(
+                    (crate::standalone::transfer::MAX_CHUNK_BYTES + 1024 * 1024) as usize,
+                ));
+            #[cfg(feature = "standalone")]
+            route.get("/workspace-transfers/{id}", admin::workspace_transfers::show);
+            #[cfg(feature = "standalone")]
+            route.delete("/workspace-transfers/{id}", admin::workspace_transfers::destroy);
+            #[cfg(feature = "standalone")]
             route.get("/onboarding", admin::onboarding::show);
             #[cfg(feature = "standalone")]
             route.patch("/onboarding", admin::onboarding::update);

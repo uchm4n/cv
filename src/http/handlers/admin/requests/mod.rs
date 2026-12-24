@@ -14,3 +14,5 @@ pub mod scan_sources;
 pub mod scans;
 #[cfg(feature = "standalone")]
 pub mod settings;
+#[cfg(feature = "standalone")]
+pub mod workspace_transfers;

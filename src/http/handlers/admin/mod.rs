@@ -43,6 +43,8 @@ pub mod service_actions;
 pub mod settings;
 #[cfg(feature = "standalone")]
 pub mod updates;
+#[cfg(feature = "standalone")]
+pub mod workspace_transfers;
 
 /// Whether an AI destination is usable right now, shared by the
 /// hosted and standalone handlers that gate entry points on it.

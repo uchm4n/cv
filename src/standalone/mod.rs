@@ -14,6 +14,7 @@ pub mod settings;
 pub mod startup;
 pub mod storage;
 pub mod supervisor;
+pub mod transfer;
 pub mod tray;
 pub mod update_download;
 pub mod update_install;
@@ -36,6 +37,10 @@ pub use settings::{
 };
 pub use storage::StorageKind;
 pub use supervisor::{Supervisor, run};
+pub use transfer::{
+    MAX_CHUNK_BYTES, MAX_TRANSFER_BYTES, TRANSFER_TTL, TransferError, TransferKind, TransferState, TransferStore,
+    TransferView,
+};
 pub use updates::{Target, UpdateNotice};
 
 /// Standalone bootstrap failures. Display text is deliberately generic: it

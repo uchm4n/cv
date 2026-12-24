@@ -1,0 +1,924 @@
+#![cfg(feature = "standalone")]
+
+use std::fs;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+use app::config::services::RuntimePaths;
+use app::models::User;
+use app::standalone::backup::MAX_TOTAL_BYTES;
+use app::standalone::settings::Settings;
+use app::standalone::transfer::{
+    MAX_CHUNK_BYTES, MAX_TRANSFER_BYTES, TRANSFER_TTL, TransferKind, TransferState, TransferStore, TransferView,
+};
+use laravel::db;
+use laravel::hash;
+use laravel::http::client::Attachment;
+use laravel::model::update;
+use laravel::testing::prelude::*;
+use laravel::testing::{TestRequest, TestResponse};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+
+const HOST: &str = "cv.example.com";
+const ORIGIN: &str = "https://cv.example.com";
+const CLIENT_IP: &str = "203.0.113.7";
+const GENERATION: &str = "server-transfer-generation-0001";
+const PASSWORD: &str = "correct horse battery staple";
+const AUDIENCE_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const AUDIENCE_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn config_dir() -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "cv-workspace-transfers-{}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default()
+    ));
+    fs::create_dir_all(&dir).expect("fixture config dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("private config dir");
+    }
+    dir
+}
+
+fn server_app() -> Application {
+    let dir = config_dir();
+    Settings::default().write(&dir, 0).expect("initial settings");
+    app::standalone::settings::ensure_installation(&dir).expect("installation marker fixture");
+    let generation = dir.join("generations").join(GENERATION);
+    fs::create_dir_all(generation.join("inbox")).expect("generation inbox");
+    fs::write(dir.join("active-generation"), GENERATION).expect("active generation");
+    fs::write(generation.join("active-attempt"), "1").expect("active attempt");
+    let apply_dir = dir.join("apply-fixture");
+    fs::create_dir_all(&apply_dir).expect("apply fixture");
+    app::testing::configure()
+        .with_env("APP_URL", ORIGIN)
+        .with_env("STANDALONE_SERVER", "true")
+        .with_env("STANDALONE_SERVER_ORIGIN", ORIGIN)
+        .with_env("STANDALONE_CONFIG_DIR", dir.to_string_lossy().into_owned())
+        .with_env("STANDALONE_GENERATION", GENERATION)
+        .with_env("STANDALONE_ATTEMPT", "1")
+        .with_env("CV_DISABLE_STARTUP_REGISTRATION", "1")
+        .with_env("STANDALONE_APPLY_DIR", apply_dir.to_string_lossy().into_owned())
+        .with_env("SESSION_COOKIE", "__Host-cv_testfixture")
+        .with_env("SESSION_SECURE_COOKIE", "true")
+        .with_env("SESSION_HTTP_ONLY", "true")
+        .with_env("SESSION_PATH", "/")
+        .with_env("SESSION_SAME_SITE", "strict")
+        .with_env("SESSION_EXPIRE_ON_CLOSE", "true")
+        .with_env("SESSION_DRIVER", "database")
+        .create()
+}
+
+fn dir_of() -> PathBuf {
+    laravel::config()
+        .section::<RuntimePaths>()
+        .standalone_config_dir
+        .clone()
+        .map(PathBuf::from)
+        .expect("config dir env")
+}
+
+fn ingress(request: TestRequest) -> TestRequest {
+    request
+        .header("host", HOST)
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-for", CLIENT_IP)
+}
+
+async fn owner() -> laravel::Result<User> {
+    let mut owner = User::factory().admin().create().await?;
+    let password_hash = hash::make(PASSWORD).await?;
+    update!(owner {
+        password: password_hash
+    })
+    .await?;
+    let user_id = owner.id;
+    let now = laravel::now();
+    db::query!(
+        "INSERT INTO local_workspaces (id, user_id, password_enabled, session_epoch, onboarding_step, created_at, updated_at) VALUES (1, {user_id}, true, 0, 'complete', {now}, {now})"
+    )
+    .insert()
+    .await?;
+    Ok(owner)
+}
+
+async fn login(app: &Application) -> TestResponse {
+    let response = ingress(app.post("/admin/login"))
+        .header("origin", ORIGIN)
+        .from("/admin/login")
+        .form([("password", PASSWORD)])
+        .await;
+    response.assert_redirect_to("/admin");
+    response
+}
+
+fn authed(app: &Application, method: &str, path: &str, session: &TestResponse) -> TestRequest {
+    let request = match method {
+        "GET" => app.get(path),
+        "POST" => app.post(path),
+        "DELETE" => app.delete(path),
+        _ => panic!("unsupported test method"),
+    };
+    ingress(request)
+        .header("origin", ORIGIN)
+        .header("accept", "application/json")
+        .with_cookies_from(session)
+}
+
+fn json_body(response: &TestResponse) -> Value {
+    serde_json::from_str(&response.text()).expect("JSON response")
+}
+
+fn assert_private(response: &TestResponse) {
+    let cache = response
+        .headers()
+        .get("cache-control")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        cache.contains("private") && cache.contains("no-store"),
+        "expected private no-store, got {cache:?}"
+    );
+}
+
+fn chunk(len: usize, seed: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut state = seed as u32;
+    for _ in 0..len {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        out.push((state >> 24) as u8);
+    }
+    out
+}
+
+fn digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+struct StoreFixture {
+    _dir: tempfile::TempDir,
+    config: PathBuf,
+    generation: String,
+    store: TransferStore,
+}
+
+fn store_fixture() -> StoreFixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = dir.path().join("config");
+    let generation = "gen-transfer-0001".to_string();
+    fs::create_dir_all(config.join("generations").join(&generation)).expect("generation dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).expect("private config");
+    }
+    let store = TransferStore::new(&config, &generation).expect("transfer store");
+    StoreFixture {
+        _dir: dir,
+        config,
+        generation,
+        store,
+    }
+}
+
+fn begin_import(store: &TransferStore, size: u64) -> TransferView {
+    store.begin_import(7, AUDIENCE_A, 3, 5, size).expect("begin import")
+}
+
+fn upload_temp_file(fixture: &StoreFixture, bytes: &[u8]) -> PathBuf {
+    let path = fixture._dir.path().join(format!("upload-{}.part", bytes.len()));
+    fs::write(&path, bytes).expect("upload temp fixture");
+    path
+}
+
+#[test]
+fn limit_export_and_import_store_preconditions_write_nothing() {
+    assert_eq!(MAX_CHUNK_BYTES, 8 * 1024 * 1024);
+    assert_eq!(MAX_TRANSFER_BYTES, MAX_TOTAL_BYTES + 16 * 1024 * 1024);
+    assert_eq!(TRANSFER_TTL, Duration::from_secs(30 * 60));
+
+    let fixture = store_fixture();
+    let root = fixture.config.join("transfers");
+
+    assert!(
+        fixture.store.begin_export(7, AUDIENCE_A, 3, 5, false).is_err(),
+        "export requires a checked owner password"
+    );
+    assert!(!root.exists(), "unconfirmed export writes nothing");
+
+    assert!(fixture.store.begin_import(7, AUDIENCE_A, 3, 5, 0).is_err());
+    assert!(
+        fixture
+            .store
+            .begin_import(7, AUDIENCE_A, 3, 5, MAX_TRANSFER_BYTES + 1)
+            .is_err()
+    );
+    assert!(!root.exists(), "invalid sizes write nothing");
+
+    let view = fixture
+        .store
+        .begin_import(7, AUDIENCE_A, 3, 5, 1024)
+        .expect("valid import");
+    assert_eq!(view.kind, TransferKind::Import);
+    assert_eq!(view.state, TransferState::Uploading);
+    assert_eq!(view.offset, 0);
+    assert_eq!(view.size, 1024);
+    assert_eq!(view.revision, 5);
+    assert_eq!(view.error, None);
+
+    let slot = root.join(&view.id);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&slot).unwrap().permissions().mode() & 0o777, 0o700);
+        for name in ["transfer.json", "upload.part"] {
+            assert_eq!(
+                fs::metadata(slot.join(name)).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{name} is private"
+            );
+        }
+    }
+    let metadata = fs::read_to_string(slot.join("transfer.json")).expect("metadata");
+    assert!(!metadata.contains("password"), "no password material in metadata");
+    assert!(!metadata.contains(PASSWORD));
+
+    assert!(
+        fixture.store.begin_import(7, AUDIENCE_B, 3, 5, 1).is_err(),
+        "only one active slot per installation"
+    );
+    assert!(
+        fixture.store.begin_export(7, AUDIENCE_A, 3, 5, true).is_err(),
+        "ready/preparing slot blocks another begin"
+    );
+
+    // Cancellation during upload keeps the bytes until cleanup owns them.
+    let cancelled = fixture.store.request_cancel(&view.id).expect("cancel upload");
+    assert_eq!(cancelled.state, TransferState::Cancelled);
+    assert!(slot.join("upload.part").is_file());
+    assert!(slot.join("transfer.json").is_file());
+
+    // Helper-claimed states are deferred, never destructive.
+    let export = fixture
+        .store
+        .begin_export(7, AUDIENCE_A, 3, 5, true)
+        .expect("export begins preparing");
+    assert_eq!(export.kind, TransferKind::Export);
+    assert_eq!(export.state, TransferState::Preparing);
+    let export_slot = root.join(&export.id);
+    let deferred = fixture.store.request_cancel(&export.id).expect("defer export cancel");
+    assert_eq!(deferred.state, TransferState::Preparing);
+    assert!(export_slot.join("transfer.json").is_file());
+    assert!(
+        fixture.store.remove_ready(&export.id).is_err(),
+        "helper-claimed export cannot be deleted"
+    );
+    assert!(export_slot.join("transfer.json").is_file());
+    let export_metadata = fs::read_to_string(export_slot.join("transfer.json")).expect("export metadata");
+    assert!(!export_metadata.contains("password"));
+    assert!(!export_metadata.contains(PASSWORD));
+}
+
+#[test]
+fn transfer_recovery_never_resurrects_bytes() {
+    let fixture = store_fixture();
+    let size = 20 * 1024 * 1024u64;
+    let view = begin_import(&fixture.store, size);
+    let slot = fixture.config.join("transfers").join(&view.id);
+
+    let first = chunk(8 * 1024 * 1024, 1);
+    let second = chunk(8 * 1024 * 1024, 2);
+    let final_chunk = chunk(4 * 1024 * 1024, 3);
+
+    let after_first = fixture.store.append(&view.id, 0, &first).expect("first chunk");
+    assert_eq!(after_first.offset, 8 * 1024 * 1024);
+    assert_eq!(after_first.state, TransferState::Uploading);
+
+    let second_path = upload_temp_file(&fixture, &second);
+    // Simulated request restart: a fresh store instance sees the same slot.
+    let store = TransferStore::new(&fixture.config, &fixture.generation).expect("restarted store");
+    let after_second = store
+        .append(&view.id, 8 * 1024 * 1024, &second_path)
+        .expect("second chunk from uploaded temp path");
+    assert_eq!(after_second.offset, 16 * 1024 * 1024);
+    assert_eq!(after_second.state, TransferState::Uploading);
+
+    // Simulate an uncommitted tail beyond the durable offset.
+    {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(slot.join("upload.part"))
+            .expect("open upload.part");
+        file.write_all(&[0xEE; 4096]).expect("uncommitted tail");
+        file.sync_all().expect("sync tail");
+    }
+    assert_eq!(
+        fs::metadata(slot.join("upload.part")).unwrap().len(),
+        16 * 1024 * 1024 + 4096
+    );
+
+    // Duplicate, out-of-order, oversized final and short final chunks never move state.
+    assert!(store.append(&view.id, 0, &first).is_err(), "duplicate offset");
+    assert!(
+        store.append(&view.id, 8 * 1024 * 1024, &final_chunk).is_err(),
+        "out of order"
+    );
+    assert!(
+        store
+            .append(&view.id, 16 * 1024 * 1024, chunk(5 * 1024 * 1024, 4))
+            .is_err(),
+        "oversized final chunk"
+    );
+    assert!(
+        store
+            .append(&view.id, 16 * 1024 * 1024, chunk(4 * 1024 * 1024 - 1, 4))
+            .is_err(),
+        "final chunk must match remainder"
+    );
+    let unchanged = store.view(&view.id).expect("view unchanged");
+    assert_eq!(unchanged.offset, 16 * 1024 * 1024);
+    assert_eq!(unchanged.state, TransferState::Uploading);
+    assert_eq!(
+        fs::metadata(slot.join("upload.part")).unwrap().len(),
+        16 * 1024 * 1024 + 4096,
+        "failed appends do not rewrite upload.part"
+    );
+
+    let recovered = store.recover_tail(&view.id).expect("recover tail");
+    assert_eq!(recovered.offset, 16 * 1024 * 1024);
+    assert_eq!(
+        fs::metadata(slot.join("upload.part")).unwrap().len(),
+        16 * 1024 * 1024,
+        "uncommitted tail truncated to persisted offset"
+    );
+
+    let completed = store
+        .append(&view.id, 16 * 1024 * 1024, &final_chunk)
+        .expect("final chunk");
+    assert_eq!(completed.state, TransferState::Inspecting);
+    assert_eq!(completed.offset, size);
+    assert_eq!(completed.size, size);
+    assert!(!slot.join("upload.part").exists());
+    assert!(slot.join("upload.zip").is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            fs::metadata(slot.join("upload.zip")).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let mut expected = Vec::with_capacity(size as usize);
+    expected.extend_from_slice(&first);
+    expected.extend_from_slice(&second);
+    expected.extend_from_slice(&final_chunk);
+    let written = fs::read(slot.join("upload.zip")).expect("completed upload");
+    assert_eq!(written.len(), size as usize);
+    assert_eq!(digest(&written), digest(&expected), "exact archive digest");
+
+    // Shorter-than-persisted upload.part is rejected on recovery and failed cleanly.
+    let fixture = store_fixture();
+    let view = begin_import(&fixture.store, 12 * 1024 * 1024);
+    let slot = fixture.config.join("transfers").join(&view.id);
+    fixture
+        .store
+        .append(&view.id, 0, chunk(8 * 1024 * 1024, 5))
+        .expect("first chunk");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(slot.join("upload.part"))
+        .expect("open upload.part")
+        .set_len(8 * 1024 * 1024 - 1)
+        .expect("truncate below persisted offset");
+    assert!(fixture.store.recover_tail(&view.id).is_err());
+    assert_eq!(
+        fs::metadata(slot.join("upload.part")).unwrap().len(),
+        8 * 1024 * 1024 - 1
+    );
+    let failed = fixture.store.view(&view.id).expect("failed view retained");
+    assert_eq!(failed.state, TransferState::Failed);
+    assert!(failed.error.is_some());
+
+    // Failed slots are swept before a new begin reserves the active slot.
+    let next = begin_import(&fixture.store, 1);
+    assert_ne!(next.id, view.id);
+    assert!(!slot.exists());
+
+    // Disk write failure leaves the prior durable offset and truncates the file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fixture = store_fixture();
+        let view = begin_import(&fixture.store, 12 * 1024 * 1024);
+        let slot = fixture.config.join("transfers").join(&view.id);
+        fs::set_permissions(&slot, fs::Permissions::from_mode(0o500)).expect("read-only slot");
+        let result = fixture.store.append(&view.id, 0, chunk(8 * 1024 * 1024, 6));
+        fs::set_permissions(&slot, fs::Permissions::from_mode(0o700)).expect("restore slot perms");
+        assert!(result.is_err(), "metadata commit failure is reported");
+        let view_after = fixture.store.view(&view.id).expect("view after failure");
+        assert_eq!(view_after.offset, 0);
+        assert_eq!(view_after.state, TransferState::Uploading);
+        assert_eq!(fs::metadata(slot.join("upload.part")).unwrap().len(), 0);
+    }
+}
+
+#[test]
+fn transfer_store_bindings_generation_expiry_and_permissions() {
+    let fixture = store_fixture();
+    let view = fixture.store.begin_import(7, AUDIENCE_A, 3, 5, 1024).expect("begin");
+    let id = view.id.clone();
+
+    assert_eq!(id.len(), 32);
+    assert!(id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+
+    // Current only reveals the owner/audience slot.
+    assert_eq!(
+        fixture.store.current(7, AUDIENCE_A).unwrap().map(|view| view.id),
+        Some(id.clone())
+    );
+    assert!(fixture.store.current(8, AUDIENCE_A).unwrap().is_none(), "foreign owner");
+    assert!(
+        fixture.store.current(7, AUDIENCE_B).unwrap().is_none(),
+        "wrong audience"
+    );
+
+    // Full caller binding checks.
+    assert!(fixture.store.view_for(&id, 7, AUDIENCE_A, 3, 5).is_ok());
+    assert!(
+        fixture.store.view_for(&id, 8, AUDIENCE_A, 3, 5).is_err(),
+        "foreign owner"
+    );
+    assert!(
+        fixture.store.view_for(&id, 7, AUDIENCE_B, 3, 5).is_err(),
+        "wrong audience"
+    );
+    assert!(fixture.store.view_for(&id, 7, AUDIENCE_A, 4, 5).is_err(), "wrong epoch");
+    assert!(
+        fixture.store.view_for(&id, 7, AUDIENCE_A, 3, 6).is_err(),
+        "old revision"
+    );
+    assert!(fixture.store.append_for(&id, 0, [1u8; 1], 8, AUDIENCE_A, 3, 5).is_err());
+    assert_eq!(fixture.store.view(&id).unwrap().offset, 0);
+
+    // Missing and malformed slot IDs never traverse the filesystem.
+    let root = fixture.config.join("transfers");
+    let missing = "f".repeat(32);
+    assert!(fixture.store.view(&missing).is_err());
+    assert!(fixture.store.request_cancel(&missing).is_err());
+    assert!(fixture.store.remove_ready(&missing).is_err());
+    for bad in [
+        "",
+        "abc",
+        "../escape",
+        &id.to_uppercase(),
+        &format!("{id}0"),
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+    ] {
+        assert!(fixture.store.view(bad).is_err(), "invalid id {bad:?}");
+    }
+    assert!(!fixture.config.join("escape").exists());
+
+    // Deleting the bound generation stops new work in that generation.
+    fs::remove_dir_all(fixture.config.join("generations").join(&fixture.generation)).unwrap();
+    assert!(TransferStore::new(&fixture.config, &fixture.generation).is_err());
+    assert!(
+        fixture.store.begin_import(7, AUDIENCE_A, 3, 5, 1).is_err(),
+        "deleted generation cannot begin work"
+    );
+    // Existing config-level slot remains addressable across generation replacement.
+    assert!(fixture.store.view(&id).is_ok());
+    fs::create_dir_all(fixture.config.join("generations").join("gen-next-0002")).unwrap();
+    let next_store = TransferStore::new(&fixture.config, "gen-next-0002").expect("next generation store");
+    assert!(next_store.view(&id).is_ok());
+    assert!(next_store.current(7, AUDIENCE_A).unwrap().is_some());
+
+    // Crossing 30 minutes expires the inactive upload and frees the active slot.
+    let later = SystemTime::now() + TRANSFER_TTL + Duration::from_secs(2);
+    next_store.sweep_expired(later).expect("sweep expired");
+    assert!(next_store.view(&id).is_err());
+    assert!(!root.join(&id).exists());
+    assert!(next_store.begin_import(7, AUDIENCE_A, 3, 5, 1).is_ok());
+
+    // Symlinks and non-regular entries are refused and never followed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let fixture = store_fixture();
+        let outside = fixture._dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let sentinel = outside.join("keep.txt");
+        fs::write(&sentinel, b"keep").unwrap();
+
+        // Root symlink.
+        fs::create_dir_all(fixture.config.join("transfers")).unwrap();
+        symlink(&outside, fixture.config.join("transfers").join("linked-root-target")).unwrap();
+        symlink(&outside, fixture.config.join("transfers-root-link")).unwrap();
+        fs::remove_dir_all(fixture.config.join("transfers")).unwrap();
+        symlink(&outside, fixture.config.join("transfers")).unwrap();
+        assert!(fixture.store.begin_import(7, AUDIENCE_A, 3, 5, 1).is_err());
+        assert!(!outside.join("transfer.json").exists());
+        fs::remove_file(fixture.config.join("transfers")).unwrap();
+
+        // Slot directory, metadata and upload.part symlinks.
+        let fixture = store_fixture();
+        let valid = "1".repeat(32);
+        fs::create_dir_all(fixture.config.join("transfers")).unwrap();
+        symlink(&outside, fixture.config.join("transfers").join(&valid)).unwrap();
+        assert!(fixture.store.view(&valid).is_err());
+        assert!(!outside.join("transfer.json").exists());
+        fs::remove_file(fixture.config.join("transfers").join(&valid)).unwrap();
+
+        let view = begin_import(&fixture.store, 1024);
+        let slot = fixture.config.join("transfers").join(&view.id);
+        fs::remove_file(slot.join("upload.part")).unwrap();
+        symlink(&sentinel, slot.join("upload.part")).unwrap();
+        assert!(fixture.store.append(&view.id, 0, [1u8; 1]).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+        fs::remove_file(slot.join("upload.part")).unwrap();
+
+        // Unknown files are ignored by sweep.
+        let unknown_root = fixture.config.join("transfers").join("unknown.txt");
+        fs::write(&unknown_root, b"unknown").unwrap();
+        let later = SystemTime::now() + TRANSFER_TTL + Duration::from_secs(2);
+        fixture.store.sweep_expired(later).expect("sweep");
+        assert_eq!(fs::read(&unknown_root).unwrap(), b"unknown");
+        assert!(!slot.exists());
+
+        // Unknown file inside an expired slot is preserved, never deleted.
+        let fixture = store_fixture();
+        let view = begin_import(&fixture.store, 1);
+        let slot = fixture.config.join("transfers").join(&view.id);
+        fs::write(slot.join("keep-me.txt"), b"user data").unwrap();
+        let later = SystemTime::now() + TRANSFER_TTL + Duration::from_secs(2);
+        fixture.store.sweep_expired(later).expect("sweep");
+        assert_eq!(fs::read(slot.join("keep-me.txt")).unwrap(), b"user data");
+        assert!(slot.exists());
+    }
+}
+
+#[test]
+fn cleanup_refuses_missing_or_foreign_binding() {
+    let fixture = store_fixture();
+    let missing = "a".repeat(32);
+    assert!(fixture.store.remove_ready(&missing).is_err());
+    assert!(fixture.store.view_for(&missing, 7, AUDIENCE_A, 3, 5).is_err());
+
+    let view = begin_import(&fixture.store, 4 * 1024 * 1024);
+    let slot = fixture.config.join("transfers").join(&view.id);
+
+    // A helper/unfinished slot cannot be removed, even with the right binding.
+    assert!(fixture.store.remove_ready(&view.id).is_err());
+    assert!(fixture.store.remove_ready_for(&view.id, 7, AUDIENCE_A, 3, 5).is_err());
+    assert!(slot.join("transfer.json").is_file());
+    assert!(slot.join("upload.part").is_file());
+
+    // Foreign owner/audience/epoch/revision cleanup never removes the slot.
+    assert!(fixture.store.remove_ready_for(&view.id, 8, AUDIENCE_A, 3, 5).is_err());
+    assert!(fixture.store.remove_ready_for(&view.id, 7, AUDIENCE_B, 3, 5).is_err());
+    assert!(fixture.store.remove_ready_for(&view.id, 7, AUDIENCE_A, 4, 5).is_err());
+    assert!(fixture.store.remove_ready_for(&view.id, 7, AUDIENCE_A, 3, 6).is_err());
+    assert!(slot.join("transfer.json").is_file());
+
+    // A cancelled terminal slot is removed only by matching cleanup ownership.
+    let cancelled = fixture.store.request_cancel(&view.id).expect("cancel");
+    assert_eq!(cancelled.state, TransferState::Cancelled);
+    assert!(slot.exists());
+    assert!(fixture.store.remove_ready_for(&view.id, 8, AUDIENCE_A, 3, 5).is_err());
+    assert!(slot.exists());
+    fixture
+        .store
+        .remove_ready_for(&view.id, 7, AUDIENCE_A, 3, 5)
+        .expect("matching cleanup removes cancelled slot");
+    assert!(!slot.exists());
+    assert!(fixture.store.remove_ready(&view.id).is_err());
+
+    // Inspecting is helper-claimed: cancel is deferred and cleanup refuses it.
+    let fixture = store_fixture();
+    let view = begin_import(&fixture.store, 1);
+    let slot = fixture.config.join("transfers").join(&view.id);
+    let final_view = fixture.store.append(&view.id, 0, [9u8]).expect("final chunk");
+    assert_eq!(final_view.state, TransferState::Inspecting);
+    let deferred = fixture.store.request_cancel(&view.id).expect("deferred cancel");
+    assert_eq!(deferred.state, TransferState::Inspecting);
+    assert!(slot.join("upload.zip").is_file());
+    assert!(fixture.store.remove_ready(&view.id).is_err());
+    assert!(slot.join("upload.zip").is_file());
+}
+
+#[laravel::test(app = server_app)]
+async fn transfer_chunks_require_current_session_and_exact_offset(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let first_login = login(&app).await;
+    let second_login = login(&app).await;
+    let other = User::factory().create().await?;
+    let config = dir_of();
+    let revision = Settings::load(&config)?.revision;
+    let size = 12 * 1024 * 1024u64;
+
+    let created = authed(&app, "POST", "/admin/workspace-transfers", &first_login)
+        .json(json!({ "kind": "import", "size": size }))
+        .await;
+    created.assert_status(202);
+    assert_private(&created);
+    let body = json_body(&created);
+    assert_eq!(body["kind"], "import");
+    assert_eq!(body["state"], "uploading");
+    assert_eq!(body["offset"], 0);
+    assert_eq!(body["size"], size);
+    assert_eq!(body["revision"], revision);
+    let id = body["id"].as_str().expect("transfer id").to_owned();
+    assert_eq!(id.len(), 32);
+    assert!(!created.text().contains(&config.to_string_lossy().into_owned()));
+    assert!(!created.text().contains("transfer.json"));
+    let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+    for required in ["id", "kind", "state", "offset", "size", "revision", "error"] {
+        assert!(keys.contains(&required), "missing field {required}: {keys:?}");
+    }
+    assert!(!body.to_string().contains("path"));
+    assert!(!body.to_string().contains("upload."));
+
+    // Current is registered before {id} and is login-bound, not just owner-bound.
+    let current = authed(&app, "GET", "/admin/workspace-transfers/current", &first_login).await;
+    current.assert_ok();
+    assert_eq!(json_body(&current)["id"], id);
+    let other_session_current = authed(&app, "GET", "/admin/workspace-transfers/current", &second_login).await;
+    other_session_current.assert_status(404);
+
+    let chunk_path = "/admin/workspace-transfers/{id}/chunks".replace("{id}", &id);
+    let first_bytes = chunk(8 * 1024 * 1024, 10);
+    let uploaded = authed(&app, "POST", &chunk_path, &first_login)
+        .form([("offset", "0")])
+        .attach("chunk", Attachment::from_data(first_bytes.clone(), "chunk.bin"))
+        .await;
+    uploaded.assert_status(200);
+    assert_private(&uploaded);
+    let uploaded_body = json_body(&uploaded);
+    assert_eq!(uploaded_body["state"], "uploading");
+    assert_eq!(uploaded_body["offset"], 8 * 1024 * 1024);
+
+    // Duplicate and out-of-order offsets conflict without moving progress.
+    for offset in ["0", "8388609"] {
+        authed(&app, "POST", &chunk_path, &first_login)
+            .form([("offset", offset)])
+            .attach("chunk", Attachment::from_data(chunk(4 * 1024 * 1024, 11), "chunk.bin"))
+            .await
+            .assert_status(409);
+    }
+    // A non-final remainder shorter than the exact 8 MiB chunk is invalid.
+    authed(&app, "POST", &chunk_path, &first_login)
+        .form([("offset", "8388608")])
+        .attach("chunk", Attachment::from_data(chunk(2 * 1024 * 1024, 11), "chunk.bin"))
+        .await
+        .assert_status(422);
+    // Oversized final bytes beyond the declared archive size are refused.
+    authed(&app, "POST", &chunk_path, &first_login)
+        .form([("offset", "8388608")])
+        .attach("chunk", Attachment::from_data(chunk(5 * 1024 * 1024, 11), "chunk.bin"))
+        .await
+        .assert_status(413);
+
+    // Exact multipart shape: extra fields, duplicate files and malformed offset are rejected.
+    let extra = authed(&app, "POST", &chunk_path, &first_login)
+        .form([("offset", "8388608"), ("path", "/attacker/evil.zip")])
+        .attach("chunk", Attachment::from_data(chunk(1024, 12), "chunk.bin"))
+        .await;
+    extra.assert_status(422);
+    assert!(!extra.text().contains("attacker"));
+
+    let duplicate_files = authed(&app, "POST", &chunk_path, &first_login)
+        .form([("offset", "8388608")])
+        .attach("chunk", Attachment::from_data(chunk(1024, 12), "one.bin"))
+        .attach("chunk", Attachment::from_data(chunk(1024, 13), "two.bin"))
+        .await;
+    duplicate_files.assert_status(422);
+
+    let bad_offset = authed(&app, "POST", &chunk_path, &first_login)
+        .form([("offset", "not-a-number")])
+        .attach("chunk", Attachment::from_data(chunk(1024, 12), "chunk.bin"))
+        .await;
+    bad_offset.assert_status(422);
+
+    // A chunk above 8 MiB is refused within the 9 MiB upload limit.
+    let too_big_chunk = authed(&app, "POST", &chunk_path, &first_login)
+        .form([("offset", "8388608")])
+        .attach(
+            "chunk",
+            Attachment::from_data(chunk(8 * 1024 * 1024 + 1, 14), "chunk.bin"),
+        )
+        .await;
+    too_big_chunk.assert_status(413);
+
+    // The route-level 9 MiB limit rejects larger bodies before the handler.
+    let too_big_request = authed(&app, "POST", &chunk_path, &first_login)
+        .form([("offset", "8388608")])
+        .attach("chunk", Attachment::fake("huge.bin", 10 * 1024))
+        .await;
+    too_big_request.assert_status(413);
+
+    let unchanged = authed(&app, "GET", &format!("/admin/workspace-transfers/{id}"), &first_login).await;
+    unchanged.assert_ok();
+    assert_eq!(json_body(&unchanged)["offset"], 8 * 1024 * 1024);
+
+    // A second login for the same owner cannot observe, append or delete the slot.
+    authed(&app, "GET", &format!("/admin/workspace-transfers/{id}"), &second_login)
+        .await
+        .assert_status(404);
+    authed(&app, "POST", &chunk_path, &second_login)
+        .form([("offset", "8388608")])
+        .attach("chunk", Attachment::from_data(chunk(4 * 1024 * 1024, 15), "chunk.bin"))
+        .await
+        .assert_status(404);
+    authed(
+        &app,
+        "DELETE",
+        &format!("/admin/workspace-transfers/{id}"),
+        &second_login,
+    )
+    .await
+    .assert_status(404);
+
+    // Cross-site/cross-origin and missing CSRF token are refused before mutation.
+    ingress(app.post(&chunk_path))
+        .header("origin", ORIGIN)
+        .header("sec-fetch-site", "cross-site")
+        .with_cookies_from(&first_login)
+        .form([("offset", "8388608")])
+        .attach("chunk", Attachment::from_data(chunk(4 * 1024 * 1024, 15), "chunk.bin"))
+        .await
+        .assert_status(403);
+    ingress(app.post(&chunk_path))
+        .header("origin", "https://evil.example")
+        .with_cookies_from(&first_login)
+        .form([("offset", "8388608")])
+        .attach("chunk", Attachment::from_data(chunk(4 * 1024 * 1024, 15), "chunk.bin"))
+        .await
+        .assert_status(403);
+
+    // Guest and foreign-owner access is refused.
+    ingress(app.get(format!("/admin/workspace-transfers/{id}")))
+        .await
+        .assert_redirect_to("/admin/login");
+    ingress(app.post("/admin/workspace-transfers"))
+        .header("origin", ORIGIN)
+        .json(json!({ "kind": "import", "size": 1 }))
+        .await
+        .assert_status(401);
+    ingress(app.get(format!("/admin/workspace-transfers/{id}")))
+        .acting_as(&other)
+        .await
+        .assert_status(403);
+
+    // Exact final remainder transitions to Inspecting and returns 202.
+    let final_bytes = chunk(4 * 1024 * 1024, 16);
+    let final_upload = authed(&app, "POST", &chunk_path, &first_login)
+        .form([("offset", "8388608")])
+        .attach("chunk", Attachment::from_data(final_bytes.clone(), "chunk.bin"))
+        .await;
+    final_upload.assert_status(202);
+    let final_body = json_body(&final_upload);
+    assert_eq!(final_body["state"], "inspecting");
+    assert_eq!(final_body["offset"], size);
+    assert_eq!(final_body["size"], size);
+    assert!(!final_upload.text().contains(&config.to_string_lossy().into_owned()));
+
+    let shown = authed(&app, "GET", &format!("/admin/workspace-transfers/{id}"), &first_login).await;
+    shown.assert_ok();
+    assert_private(&shown);
+    assert_eq!(json_body(&shown)["state"], "inspecting");
+
+    let slot = config.join("transfers").join(&id);
+    let mut expected = Vec::with_capacity(size as usize);
+    expected.extend_from_slice(&first_bytes);
+    expected.extend_from_slice(&final_bytes);
+    assert_eq!(
+        digest(&fs::read(slot.join("upload.zip")).expect("uploaded archive")),
+        digest(&expected)
+    );
+
+    // The upload never retains the owner password or a caller path.
+    let metadata = fs::read_to_string(slot.join("transfer.json")).expect("metadata");
+    assert!(!metadata.contains(PASSWORD));
+    assert!(!metadata.contains("password"));
+
+    let _ = owner;
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn limit_export_and_import_before_write(app: Application) -> laravel::Result<()> {
+    let _owner = owner().await?;
+    let session = login(&app).await;
+    let config = dir_of();
+    let root = config.join("transfers");
+
+    // Missing/wrong export password and malformed imports write no slot.
+    for body in [
+        json!({ "kind": "export" }),
+        json!({ "kind": "export", "current_password": "wrong horse battery staple" }),
+        json!({ "kind": "import" }),
+        json!({ "kind": "import", "size": 0 }),
+        json!({ "kind": "import", "size": -1 }),
+        json!({ "kind": "import", "size": "not-a-number" }),
+        json!({ "kind": "import", "size": 1, "path": "/attacker/evil.zip" }),
+        json!({ "kind": "other", "size": 1 }),
+    ] {
+        let response = authed(&app, "POST", "/admin/workspace-transfers", &session)
+            .json(body)
+            .await;
+        response.assert_status(422);
+        assert!(!response.text().contains("attacker"));
+        assert!(!root.exists(), "invalid begin must not create transfer files");
+    }
+    let too_large = authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "import", "size": MAX_TRANSFER_BYTES + 1 }))
+        .await;
+    too_large.assert_status(413);
+    assert!(!root.exists());
+
+    let started = authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "import", "size": 1024 }))
+        .await;
+    started.assert_status(202);
+    let id = json_body(&started)["id"].as_str().unwrap().to_owned();
+    let slot = root.join(&id);
+    assert!(slot.join("upload.part").is_file());
+
+    // A second begin (including a password-confirmed export) conflicts without creating another slot.
+    authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "import", "size": 1 }))
+        .await
+        .assert_status(409);
+    authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "export", "current_password": PASSWORD }))
+        .await
+        .assert_status(409);
+    let slot_count = fs::read_dir(&root)
+        .expect("transfers root")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .count();
+    assert_eq!(slot_count, 1);
+
+    // Cancel during upload keeps the slot until cleanup.
+    let cancelled = authed(&app, "DELETE", &format!("/admin/workspace-transfers/{id}"), &session).await;
+    cancelled.assert_no_content();
+    assert_private(&cancelled);
+    let kept = authed(&app, "GET", &format!("/admin/workspace-transfers/{id}"), &session).await;
+    kept.assert_ok();
+    assert_eq!(json_body(&kept)["state"], "cancelled");
+    assert!(slot.join("upload.part").is_file());
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn transfer_http_binds_epoch_current_password_and_private_errors(app: Application) -> laravel::Result<()> {
+    let _owner = owner().await?;
+    let session = login(&app).await;
+    let config = dir_of();
+
+    // Export confirmation is consumed through the shared limiter and never stored.
+    let export = authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "export", "current_password": PASSWORD }))
+        .await;
+    export.assert_status(202);
+    assert_private(&export);
+    let body = json_body(&export);
+    assert_eq!(body["kind"], "export");
+    assert_eq!(body["state"], "preparing");
+    assert_eq!(body["offset"], 0);
+    assert_eq!(body["size"], 0);
+    let id = body["id"].as_str().unwrap().to_owned();
+    assert!(!export.text().contains(PASSWORD));
+    assert!(!export.text().contains(&config.to_string_lossy().into_owned()));
+    let metadata = fs::read_to_string(config.join("transfers").join(&id).join("transfer.json"))?;
+    assert!(!metadata.contains(PASSWORD));
+    assert!(!metadata.contains("current_password"));
+
+    // Conflict errors stay typed and private, without filesystem paths.
+    let conflict = authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "import", "size": 1 }))
+        .await;
+    conflict.assert_status(409);
+    assert_private(&conflict);
+    assert!(!conflict.text().contains(&config.to_string_lossy().into_owned()));
+
+    // Session epoch rotation invalidates the old login handle.
+    db::query!("UPDATE local_workspaces SET session_epoch = session_epoch + 1 WHERE id = 1")
+        .update()
+        .await?;
+    let stale = authed(&app, "GET", &format!("/admin/workspace-transfers/{id}"), &session).await;
+    stale.assert_status(401);
+    assert!(!stale.text().contains(&config.to_string_lossy().into_owned()));
+    Ok(())
+}
