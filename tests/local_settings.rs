@@ -2421,7 +2421,6 @@ async fn server_rejects_desktop_mutations_even_when_submitted_directly(app: Appl
         "force-quit",
         "open-dashboard",
         "open-logs",
-        "confirm-restore",
     ] {
         let response = server_ingress(app.post("/admin/service-actions"))
             .header("origin", SERVER_ORIGIN)
@@ -2436,6 +2435,24 @@ async fn server_rejects_desktop_mutations_even_when_submitted_directly(app: Appl
         response.assert_status(403);
         assert!(!response.text().contains(SERVER_PASSWORD));
     }
+
+    // Restore confirmation is no longer blanket-denied in server mode, but
+    // without a bound preview/transfer it is refused before enqueueing.
+    server_ingress(app.post("/admin/service-actions"))
+        .header("origin", SERVER_ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .json(json!({
+            "action": "confirm-restore",
+            "destination": "/attacker",
+            "current_password": SERVER_PASSWORD
+        }))
+        .await
+        .assert_status(422);
+    assert!(
+        server_inbox_actions(&dir).is_empty(),
+        "unbound restore confirmation must not enqueue work"
+    );
 
     server_ingress(app.delete("/admin/settings/password"))
         .header("origin", SERVER_ORIGIN)

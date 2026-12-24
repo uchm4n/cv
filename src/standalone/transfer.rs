@@ -169,6 +169,7 @@ pub struct SupervisorSlot {
     pub revision: u64,
     pub size: u64,
     pub cancel_requested: bool,
+    pub restore_confirmed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -190,6 +191,8 @@ struct Record {
     updated_at: u64,
     #[serde(default)]
     cancel_requested: bool,
+    #[serde(default)]
+    restore_confirmed: bool,
 }
 
 impl Record {
@@ -224,6 +227,9 @@ impl Record {
             _ => {}
         }
         if self.state == TransferState::Uploading && self.kind != TransferKind::Import {
+            return Err(TransferError::Corrupt);
+        }
+        if self.restore_confirmed && self.kind != TransferKind::Import {
             return Err(TransferError::Corrupt);
         }
         if let Some(error) = &self.error
@@ -444,6 +450,7 @@ impl TransferStore {
             created_at: now,
             updated_at: now,
             cancel_requested: false,
+            restore_confirmed: false,
         };
         let record = self.create_slot_locked(record)?;
         drop(lock);
@@ -492,6 +499,7 @@ impl TransferStore {
             created_at: now,
             updated_at: now,
             cancel_requested: false,
+            restore_confirmed: false,
         };
         let record = self.create_slot_locked(record)?;
         drop(lock);
@@ -702,7 +710,7 @@ impl TransferStore {
         if is_expired(&record, unix_now()) {
             return Err(TransferError::Expired);
         }
-        check_binding(&record, owner_id, audience, epoch, revision)?;
+        check_view_binding(&record, owner_id, audience, epoch, revision)?;
         match self.repair_upload_state_locked(id, &mut record) {
             Ok(()) | Err(TransferError::Corrupt) => {}
             Err(error) => return Err(error),
@@ -843,7 +851,7 @@ impl TransferStore {
             return Err(TransferError::Expired);
         }
         if let Some((owner_id, audience, epoch, revision)) = binding {
-            check_binding(&record, owner_id, audience, epoch, revision)?;
+            check_view_binding(&record, owner_id, audience, epoch, revision)?;
         }
         if record.state == TransferState::Uploading {
             match self.repair_upload_state_locked(id, &mut record) {
@@ -949,17 +957,217 @@ impl TransferStore {
                 found = Some(record);
             }
         }
-        Ok(found.map(|record| SupervisorSlot {
-            id: record.id,
-            kind: record.kind,
-            state: record.state,
-            owner_id: record.owner_id,
-            audience: record.audience,
-            epoch: record.epoch,
-            revision: record.revision,
-            size: record.size,
-            cancel_requested: record.cancel_requested,
-        }))
+        Ok(found.map(slot_of))
+    }
+
+    /// HTTP confirmation claims a Ready import exactly once under the
+    /// store lock, binding the caller's session/epoch/revision and the
+    /// exact preview source archive.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_ready_import_for(
+        &self,
+        id: &str,
+        owner_id: u64,
+        audience: &str,
+        epoch: i64,
+        revision: u64,
+        source: &Path,
+    ) -> Result<TransferView, TransferError> {
+        if !valid_id(id) {
+            return Err(TransferError::InvalidId);
+        }
+        let Some(_lock) = self.lock_existing()? else {
+            return Err(TransferError::NotFound);
+        };
+        let mut record = self.load_record(id)?;
+        let now = unix_now();
+        if is_expired(&record, now) {
+            return Err(TransferError::Expired);
+        }
+        check_binding(&record, owner_id, audience, epoch, revision)?;
+        if record.kind != TransferKind::Import
+            || record.state != TransferState::Ready
+            || record.cancel_requested
+            || record.generation != self.generation
+        {
+            return Err(TransferError::Conflict);
+        }
+        let slot = self.slot_dir_for_read(id)?;
+        let upload = slot.join(UPLOAD_ZIP);
+        if upload != source {
+            return Err(TransferError::Conflict);
+        }
+        let metadata = match fs::symlink_metadata(&upload) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(TransferError::Conflict),
+            Err(error) => return Err(TransferError::Storage(error)),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(TransferError::Unsafe);
+        }
+        if metadata.len() != record.size {
+            return Err(TransferError::Conflict);
+        }
+        record.state = TransferState::Restoring;
+        record.restore_confirmed = true;
+        record.error = None;
+        record.updated_at = now;
+        self.save_record(&record)?;
+        Ok(record.view())
+    }
+
+    /// Undo a claim when the confirmation could not be delivered to the
+    /// supervisor inbox; no restore work was accepted.
+    pub fn release_restore_claim(&self, id: &str) -> Result<(), TransferError> {
+        if !valid_id(id) {
+            return Err(TransferError::InvalidId);
+        }
+        let Some(_lock) = self.lock_existing()? else {
+            return Err(TransferError::NotFound);
+        };
+        let mut record = self.load_record(id)?;
+        if record.state != TransferState::Restoring || !record.restore_confirmed {
+            return Err(TransferError::Conflict);
+        }
+        record.state = TransferState::Ready;
+        record.restore_confirmed = false;
+        record.error = None;
+        record.updated_at = unix_now();
+        self.save_record(&record)
+    }
+
+    /// Supervisor-only: the confirmed import awaiting journal resolution.
+    pub fn restoring_import(&self) -> Result<Option<SupervisorSlot>, TransferError> {
+        if !self.root_exists()? {
+            return Ok(None);
+        }
+        let Some(_lock) = self.lock_existing()? else {
+            return Ok(None);
+        };
+        self.scan_slots(|record| record.kind == TransferKind::Import && record.state == TransferState::Restoring)
+    }
+
+    /// HTTP preview binding: the caller's own Ready import must back the
+    /// server-issued pending preview source.
+    pub fn ready_import_for_source(
+        &self,
+        source: &Path,
+        owner_id: u64,
+        audience: &str,
+        epoch: i64,
+        revision: u64,
+    ) -> Result<Option<SupervisorSlot>, TransferError> {
+        if !self.root_exists()? {
+            return Ok(None);
+        }
+        let Some(_lock) = self.lock_existing()? else {
+            return Ok(None);
+        };
+        let root = self.root();
+        for entry in fs::read_dir(&root).map_err(TransferError::Storage)? {
+            let entry = entry.map_err(TransferError::Storage)?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !valid_id(&name) {
+                continue;
+            }
+            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                continue;
+            }
+            let Ok(record) = self.load_record(&name) else {
+                continue;
+            };
+            if record.kind != TransferKind::Import
+                || record.state != TransferState::Ready
+                || root.join(&name).join(UPLOAD_ZIP) != source
+            {
+                continue;
+            }
+            check_binding(&record, owner_id, audience, epoch, revision)?;
+            if is_expired(&record, unix_now()) {
+                return Err(TransferError::Expired);
+            }
+            return Ok(Some(slot_of(record)));
+        }
+        Ok(None)
+    }
+
+    /// Supervisor-only: the newest confirmed restore slot, including its
+    /// terminal outcome, for crash recovery and later cleanup.
+    pub fn last_restore_slot(&self) -> Result<Option<SupervisorSlot>, TransferError> {
+        if !self.root_exists()? {
+            return Ok(None);
+        }
+        let Some(_lock) = self.lock_existing()? else {
+            return Ok(None);
+        };
+        self.scan_slots(|record| record.restore_confirmed && record.kind == TransferKind::Import)
+    }
+
+    /// Supervisor-only: restored generation admitted; mark committed.
+    pub fn complete_restore(&self, id: &str) -> Result<TransferView, TransferError> {
+        self.finish_restore(id, TransferState::Committed, None)
+    }
+
+    /// Supervisor-only: restore failed/rolled back; mark failed with the
+    /// safe original outcome key.
+    pub fn fail_restore(&self, id: &str, code: &'static str) -> Result<TransferView, TransferError> {
+        self.finish_restore(id, TransferState::Failed, Some(code))
+    }
+
+    fn finish_restore(
+        &self,
+        id: &str,
+        state: TransferState,
+        error: Option<&'static str>,
+    ) -> Result<TransferView, TransferError> {
+        if !valid_id(id) {
+            return Err(TransferError::InvalidId);
+        }
+        let Some(_lock) = self.lock_existing()? else {
+            return Err(TransferError::NotFound);
+        };
+        let mut record = self.load_record(id)?;
+        if record.kind != TransferKind::Import || record.state != TransferState::Restoring || !record.restore_confirmed
+        {
+            return Err(TransferError::Conflict);
+        }
+        record.state = state;
+        record.error = error.map(str::to_owned);
+        record.updated_at = unix_now();
+        self.save_record(&record)?;
+        Ok(record.view())
+    }
+
+    fn scan_slots(&self, matches: impl Fn(&Record) -> bool) -> Result<Option<SupervisorSlot>, TransferError> {
+        let root = self.root();
+        let mut found: Option<Record> = None;
+        for entry in fs::read_dir(&root).map_err(TransferError::Storage)? {
+            let entry = entry.map_err(TransferError::Storage)?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !valid_id(&name) {
+                continue;
+            }
+            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                continue;
+            }
+            let Ok(record) = self.load_record(&name) else {
+                continue;
+            };
+            if matches(&record) && found.as_ref().is_none_or(|best| record.updated_at > best.updated_at) {
+                found = Some(record);
+            }
+        }
+        Ok(found.map(slot_of))
     }
 
     pub fn cancel_requested(&self, id: &str) -> Result<bool, TransferError> {
@@ -1551,6 +1759,21 @@ fn modified_secs(path: &Path) -> Option<u64> {
     )
 }
 
+fn slot_of(record: Record) -> SupervisorSlot {
+    SupervisorSlot {
+        id: record.id,
+        kind: record.kind,
+        state: record.state,
+        owner_id: record.owner_id,
+        audience: record.audience,
+        epoch: record.epoch,
+        revision: record.revision,
+        size: record.size,
+        cancel_requested: record.cancel_requested,
+        restore_confirmed: record.restore_confirmed,
+    }
+}
+
 fn check_binding(
     record: &Record,
     owner_id: u64,
@@ -1565,6 +1788,32 @@ fn check_binding(
         return Err(TransferError::RevisionConflict);
     }
     Ok(())
+}
+
+/// Terminal restore outcomes stay addressable by the current owner after
+/// the restore rotates the session epoch and invalidates the old login.
+fn check_view_binding(
+    record: &Record,
+    owner_id: u64,
+    audience: &str,
+    epoch: i64,
+    revision: u64,
+) -> Result<(), TransferError> {
+    if record.owner_id == owner_id && record.audience == audience && record.epoch == epoch {
+        return if record.revision == revision {
+            Ok(())
+        } else {
+            Err(TransferError::RevisionConflict)
+        };
+    }
+    if record.restore_confirmed
+        && record.kind == TransferKind::Import
+        && record.owner_id == owner_id
+        && matches!(record.state, TransferState::Committed | TransferState::Failed)
+    {
+        return Ok(());
+    }
+    Err(TransferError::NotFound)
 }
 
 fn unix_now() -> u64 {

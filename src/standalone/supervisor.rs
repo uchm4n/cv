@@ -722,6 +722,7 @@ pub struct Supervisor {
     pending_restart: bool,
     pending_storage: Option<StorageOperation>,
     pending_restore: bool,
+    restore_transfer: Option<String>,
     gen_started: u64,
     /// Settings revision this generation was spawned with. Status
     /// reports exactly this (never a later on-disk edit) until the
@@ -885,6 +886,7 @@ impl Supervisor {
         // Interrupted restore switches converge before any path is
         // read or migration starts; storage rollback owns only its
         // own journal afterwards.
+        let pre_recover_journal = super::restore::load_journal(&roots.config);
         super::restore::recover(&roots.config).map_err(fail)?;
         storage::rollback(&roots.config).map_err(fail)?;
         let loaded = load_settings(&roots.config).map_err(fail)?;
@@ -953,6 +955,17 @@ impl Supervisor {
             }
         };
         let mut settings = load_settings(&paths.config).unwrap_or(loaded);
+        let restored_boot = pre_recover_journal
+            .as_ref()
+            .ok()
+            .and_then(|journal| journal.as_ref())
+            .is_some_and(|journal| {
+                matches!(
+                    journal.stage,
+                    super::restore::RestoreStage::Healthy | super::restore::RestoreStage::Switched
+                ) && settings.pending_storage.is_none()
+                    && settings.paths == journal.candidate
+            });
         let paths = match Paths::resolve(&roots, &settings) {
             Ok(paths) => paths,
             Err(error) => {
@@ -1186,6 +1199,7 @@ impl Supervisor {
             pending_restart: false,
             pending_storage: None,
             pending_restore: false,
+            restore_transfer: None,
             gen_started: process_started(std::process::id()),
             loaded_revision: settings.revision,
             password_enabled: false,
@@ -1214,6 +1228,7 @@ impl Supervisor {
             generation_liveness_fd: Some(att_liveness),
         };
         let mut supervisor = supervisor;
+        supervisor.reconcile_boot_restore(restored_boot);
         supervisor.poll_lock_state();
         supervisor.poll_scan_activity();
         supervisor.write_pids().map_err(|_| StandaloneError::BootFailed)?;
@@ -1497,7 +1512,7 @@ impl Supervisor {
             // graceful drain (or respawns immediately when stopped).
             Action::Restart => {
                 if self.stopped && self.drain.is_none() {
-                    self.spawn_next_generation()
+                    self.spawn_next_generation().map(|_| ())
                 } else {
                     self.pending_restart = true;
                     self.begin_drain();
@@ -1540,6 +1555,22 @@ impl Supervisor {
         if self.opts.server.is_none() {
             return;
         }
+        // Preserve every restore input while its journal is unresolved.
+        if super::restore::journal_present(&self.paths.config) || self.loaded_settings().pending_storage.is_some() {
+            return;
+        }
+        if super::restore::pending_credential_cleanup(&self.paths.config)
+            .ok()
+            .flatten()
+            .is_some()
+            && super::restore::retire_old_credential(&self.roots.config, self.credentials.as_ref()).is_err()
+        {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "old workspace credential cleanup pending; will retry",
+            );
+        }
         if let Err(error) = sweep_transfers_at(&self.paths.config) {
             if !matches!(error, super::transfer::TransferError::NotFound) {
                 append_log(
@@ -1548,6 +1579,19 @@ impl Supervisor {
                     &format!("transfer sweep skipped: {}", error.code()),
                 );
             }
+        }
+        if let Some(store) = self.transfer_store()
+            && let Ok(Some(slot)) = store.last_restore_slot()
+            && matches!(
+                slot.state,
+                super::transfer::TransferState::Committed | super::transfer::TransferState::Failed
+            )
+            && let Ok(paths) = store.slot_paths(&slot.id)
+        {
+            cleanup_slot_helper_temps(&paths);
+            let _ = remove_transfer_output(&paths.preview_json);
+            let _ = remove_transfer_output(&paths.upload_zip);
+            let _ = remove_transfer_output(&paths.upload_part);
         }
     }
 
@@ -2825,6 +2869,10 @@ impl Supervisor {
             return;
         }
         self.poll_lock_state();
+        if self.opts.server.is_some() {
+            self.confirm_server_restore_preview();
+            return;
+        }
         if self.locked {
             append_log(
                 &self.paths.logs,
@@ -2861,6 +2909,276 @@ impl Supervisor {
                     &format!("workspace restore confirmation rejected: {error}"),
                 );
             }
+        }
+    }
+
+    fn confirm_server_restore_preview(&mut self) {
+        if self.locked {
+            self.reject_server_restore(None, None, "restore_rejected", "locked");
+            return;
+        }
+        let Some(owner_id) = self.owner_id() else {
+            self.reject_server_restore(None, None, "restore_rejected", "no owner");
+            return;
+        };
+        let Some(store) = self.transfer_store() else {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "workspace restore confirmation rejected: transfer store unavailable",
+            );
+            return;
+        };
+        let slot = match store.restoring_import() {
+            Ok(Some(slot)) => slot,
+            Ok(None) => {
+                // Never blindly clear a native pending preview when no
+                // confirmed transfer exists for this server generation.
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "workspace restore confirmation rejected: no confirmed transfer",
+                );
+                return;
+            }
+            Err(_) => {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "workspace restore confirmation rejected: transfer unreadable",
+                );
+                return;
+            }
+        };
+        let pending = match super::restore::load_pending(&self.generation_dir) {
+            Ok(Some(pending)) => pending,
+            _ => {
+                self.reject_server_restore(Some(&slot.id), Some(&store), "restore_failed", "missing preview");
+                return;
+            }
+        };
+        let paths = match store.slot_paths(&slot.id) {
+            Ok(paths) => paths,
+            Err(_) => {
+                self.reject_server_restore(
+                    Some(&slot.id),
+                    Some(&store),
+                    "restore_failed",
+                    "unreadable transfer slot",
+                );
+                return;
+            }
+        };
+        if pending.owner_id != owner_id
+            || pending.owner_id != slot.owner_id
+            || pending.settings_revision != slot.revision
+            || pending.source != paths.upload_zip
+        {
+            self.reject_server_restore(
+                Some(&slot.id),
+                Some(&store),
+                "restore_failed",
+                "preview/transfer binding mismatch",
+            );
+            return;
+        }
+        if let Err(code) = self.transfer_binding_valid(&slot) {
+            self.reject_server_restore(Some(&slot.id), Some(&store), code, "stale session or binding");
+            return;
+        }
+        match super::restore::approve_pending(&self.generation_dir, owner_id, self.loaded_settings().revision) {
+            Ok(_) => {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "workspace restore confirmed for the exact archive and settings revision; draining to stage the replacement",
+                );
+                self.restore_transfer = Some(slot.id);
+                self.pending_restore = true;
+                self.pending_restart = true;
+                self.begin_drain();
+            }
+            Err(error) => {
+                self.reject_server_restore(
+                    Some(&slot.id),
+                    Some(&store),
+                    "restore_failed",
+                    &format!("approval rejected: {error}"),
+                );
+            }
+        }
+    }
+
+    fn reject_server_restore(
+        &mut self,
+        id: Option<&str>,
+        store: Option<&super::transfer::TransferStore>,
+        error_code: &'static str,
+        reason: &str,
+    ) {
+        if let (Some(id), Some(store)) = (id, store) {
+            let _ = store.fail_restore(id, error_code);
+            let _ = super::restore::clear_pending(&self.generation_dir);
+            if let Ok(paths) = store.slot_paths(id) {
+                let _ = remove_transfer_output(&paths.preview_json);
+            }
+        }
+        let _ =
+            super::restore::store_maintenance_outcome(&self.roots.config, &super::restore::restore_failed_outcome());
+        append_log(
+            &self.paths.logs,
+            &self.secrets,
+            &format!("workspace restore confirmation rejected: {reason}"),
+        );
+    }
+
+    fn finish_restore_transfer_state(&mut self, id: Option<String>, committed: bool, clear_credential_record: bool) {
+        if self.opts.server.is_none() {
+            return;
+        }
+        let transfer_id = id.or_else(|| self.restore_transfer.take());
+        if let Some(id) = transfer_id
+            && let Some(store) = self.transfer_store()
+        {
+            let result = if committed {
+                store.complete_restore(&id)
+            } else {
+                store.fail_restore(&id, "restore_failed")
+            };
+            if result.is_ok()
+                && let Ok(paths) = store.slot_paths(&id)
+            {
+                let _ = remove_transfer_output(&paths.preview_json);
+            }
+        }
+        let outcome = if committed {
+            super::restore::restore_committed_outcome()
+        } else {
+            super::restore::restore_failed_outcome()
+        };
+        if super::restore::store_maintenance_outcome(&self.roots.config, &outcome).is_err() {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "workspace restore outcome could not be recorded",
+            );
+        }
+        if committed {
+            match super::restore::retire_old_credential(&self.roots.config, self.credentials.as_ref()) {
+                Ok(true) => append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "workspace restore retired the old destination credential",
+                ),
+                Ok(false) => {}
+                Err(_) => append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "old workspace credential cleanup pending; will retry",
+                ),
+            }
+        } else if clear_credential_record && super::restore::clear_old_credential_record(&self.roots.config).is_err() {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "workspace restore credential rollback record could not be cleared",
+            );
+        }
+    }
+
+    fn reconcile_boot_restore(&mut self, restored_boot: bool) {
+        if self.opts.server.is_none() {
+            return;
+        }
+        let Some(store) = self.transfer_store() else {
+            return;
+        };
+        let restoring = store.restoring_import().ok().flatten();
+        let last = store.last_restore_slot().ok().flatten();
+        if restored_boot {
+            if let Some(slot) = &restoring {
+                let _ = store.complete_restore(&slot.id);
+                let _ = super::restore::store_maintenance_outcome(
+                    &self.roots.config,
+                    &super::restore::restore_committed_outcome(),
+                );
+                if let Ok(paths) = store.slot_paths(&slot.id) {
+                    let _ = remove_transfer_output(&paths.preview_json);
+                }
+            } else if let Some(slot) = &last
+                && slot.state == super::transfer::TransferState::Committed
+            {
+                let _ = super::restore::store_maintenance_outcome(
+                    &self.roots.config,
+                    &super::restore::restore_committed_outcome(),
+                );
+            }
+            match super::restore::retire_old_credential(&self.roots.config, self.credentials.as_ref()) {
+                Ok(true) => append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "workspace restore retired the old destination credential",
+                ),
+                Ok(false) => {}
+                Err(_) => append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "old workspace credential cleanup pending; will retry",
+                ),
+            }
+            return;
+        }
+        if let Some(slot) = &restoring {
+            let _ = store.fail_restore(&slot.id, "restore_failed");
+            let _ = super::restore::store_maintenance_outcome(
+                &self.roots.config,
+                &super::restore::restore_failed_outcome(),
+            );
+            if let Ok(paths) = store.slot_paths(&slot.id) {
+                let _ = remove_transfer_output(&paths.preview_json);
+            }
+            let _ = super::restore::clear_old_credential_record(&self.roots.config);
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "interrupted workspace restore marked failed; original workspace serves",
+            );
+        } else if let Some(slot) = &last {
+            match slot.state {
+                super::transfer::TransferState::Failed => {
+                    let _ = super::restore::clear_old_credential_record(&self.roots.config);
+                    if super::restore::load_maintenance_outcome(&self.roots.config)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        let _ = super::restore::store_maintenance_outcome(
+                            &self.roots.config,
+                            &super::restore::restore_failed_outcome(),
+                        );
+                    }
+                }
+                super::transfer::TransferState::Committed => {
+                    if super::restore::load_maintenance_outcome(&self.roots.config)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        let _ = super::restore::store_maintenance_outcome(
+                            &self.roots.config,
+                            &super::restore::restore_committed_outcome(),
+                        );
+                    }
+                    let _ = super::restore::retire_old_credential(&self.roots.config, self.credentials.as_ref());
+                }
+                _ => {}
+            }
+        } else if super::restore::pending_credential_cleanup(&self.roots.config)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            let _ = super::restore::retire_old_credential(&self.roots.config, self.credentials.as_ref());
         }
     }
 
@@ -3536,19 +3854,26 @@ impl Supervisor {
                 self.pending_restore = false;
                 self.poll_lock_state();
                 if self.locked {
+                    if self.opts.server.is_some()
+                        && let Some(id) = self.restore_transfer.take()
+                    {
+                        self.finish_restore_transfer_state(Some(id), false, false);
+                    }
                     self.spawn_next_generation()?;
                 } else {
                     let result = self.restore_restart();
-                    let message = match &result {
-                        Ok(message) => message.as_str(),
-                        Err(_) => {
-                            "The workspace restore failed. Your original workspace was kept. Check the supervisor log."
-                        }
-                    };
-                    rfd::MessageDialog::new()
-                        .set_title("CV workspace restore")
-                        .set_description(message)
-                        .show();
+                    if self.opts.server.is_none() {
+                        let message = match &result {
+                            Ok(message) => message.as_str(),
+                            Err(_) => {
+                                "The workspace restore failed. Your original workspace was kept. Check the supervisor log."
+                            }
+                        };
+                        rfd::MessageDialog::new()
+                            .set_title("CV workspace restore")
+                            .set_description(message)
+                            .show();
+                    }
                     result?;
                 }
             } else {
@@ -3582,14 +3907,16 @@ impl Supervisor {
             );
             "Storage operation failed. Close Chrome and check the location, permissions and free space.".to_owned()
         });
-        if let Err(error) = self.spawn_next_generation() {
-            if moved && self.stopped && storage::rollback(&self.roots.config)? {
-                self.spawn_next_generation()?;
-                return Ok("Restart failed at the new location. Restored the original settings.".to_owned());
+        match self.spawn_next_generation() {
+            Ok(true) => Ok(message),
+            Ok(false) => Err(StandaloneError::BootFailed),
+            Err(error) => {
+                if moved && self.stopped && storage::rollback(&self.roots.config)? && self.spawn_next_generation()? {
+                    return Ok("Restart failed at the new location. Restored the original settings.".to_owned());
+                }
+                Err(error)
             }
-            return Err(error);
         }
-        Ok(message)
     }
 
     /// Staged restore behind the completed drain, mirroring
@@ -3615,7 +3942,10 @@ impl Supervisor {
             // even when apply's own rollback attempt failed.
             super::restore::recover(&self.roots.config)?;
             super::restore::rollback_pending(&self.roots.config)?;
-            self.spawn_next_generation()?;
+            if !self.spawn_next_generation()? {
+                return Err(StandaloneError::BootFailed);
+            }
+            self.finish_restore_transfer_state(None, false, true);
             return Ok(
                 "The restore could not be staged, so nothing changed. Choose the archive again to retry.".to_owned(),
             );
@@ -3626,7 +3956,8 @@ impl Supervisor {
             "workspace restore staged; starting the restored generation",
         );
         match self.spawn_next_generation() {
-            Ok(()) => {
+            Ok(true) => {
+                self.finish_restore_transfer_state(None, true, false);
                 super::restore::clear_journal(&self.roots.config)?;
                 append_log(
                     &self.paths.logs,
@@ -3639,6 +3970,14 @@ impl Supervisor {
                         .to_owned(),
                 )
             }
+            Ok(false) => {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "workspace restore start stopped by shutdown; restore journal preserved",
+                );
+                Err(StandaloneError::BootFailed)
+            }
             Err(error) => {
                 append_log(
                     &self.paths.logs,
@@ -3647,11 +3986,15 @@ impl Supervisor {
                 );
                 super::restore::rollback_pending(&self.roots.config)?;
                 match self.spawn_next_generation() {
-                    Ok(()) => Ok(
-                        "The restored workspace failed to start, so your original workspace was restored. \
-                         The staged copy was kept out of service."
-                            .to_owned(),
-                    ),
+                    Ok(true) => {
+                        self.finish_restore_transfer_state(None, false, true);
+                        Ok(
+                            "The restored workspace failed to start, so your original workspace was restored. \
+                             The staged copy was kept out of service."
+                                .to_owned(),
+                        )
+                    }
+                    Ok(false) => Err(error),
                     Err(_) => Err(error),
                 }
             }
@@ -3704,10 +4047,10 @@ impl Supervisor {
     /// Spawn the replacement generation. Callers guarantee the old
     /// generation is fully stopped (drain completed or already stopped);
     /// descendant exit is positively confirmed before publishing.
-    fn spawn_next_generation(&mut self) -> Result<(), StandaloneError> {
+    fn spawn_next_generation(&mut self) -> Result<bool, StandaloneError> {
         if self.opts.signal_requested() {
             self.cancel_pending_restart();
-            return Ok(());
+            return Ok(false);
         }
         // Positive descendant-exit evidence before a replacement
         // generation may serve: no same-executable process started
@@ -3723,7 +4066,7 @@ impl Supervisor {
         }
         if self.opts.signal_requested() {
             self.cancel_pending_restart();
-            return Ok(());
+            return Ok(false);
         }
         let generation = random_hex(16)?;
         let generation_dir = match publish_generation(&self.roots.config, &generation) {
@@ -4034,7 +4377,7 @@ impl Supervisor {
         }
         append_log(&self.paths.logs, &self.secrets, "serving generation restarted");
         self.start_browser_health();
-        Ok(())
+        Ok(true)
     }
 
     fn write_status(&self) -> io::Result<()> {
@@ -6585,7 +6928,7 @@ pub fn run() -> ExitCode {
 mod tests {
     use super::*;
     use crate::standalone::TransferState;
-    use crate::standalone::credentials::CredentialOps as _;
+    use crate::standalone::credentials::{CredentialBackend as _, CredentialOps as _, FileBackend};
     use crate::standalone::updates;
     use std::process::Command as ProcCommand;
 
@@ -7757,6 +8100,473 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
     }
 
     #[cfg(unix)]
+    struct ServerRestoreHarness {
+        _dir: tempfile::TempDir,
+        roots: Roots,
+        paths: Paths,
+        epoch: i64,
+        old_account: String,
+        archive: Vec<u8>,
+        view_id: String,
+        supervisor: Supervisor,
+        shared: std::sync::Arc<std::sync::Mutex<FakeShared>>,
+    }
+
+    #[cfg(unix)]
+    fn boot_server_restore_harness(fail_http_remaining: usize) -> ServerRestoreHarness {
+        let (dir, roots) = temp_roots();
+        let (paths, owner_id, epoch, audience, _revision) = seed_real_server_workspace(&roots);
+        let installation_id = settings::installation_id(&paths.config).expect("installation id");
+        let old_account = credentials::account_for(
+            &installation_id,
+            crate::config::services::AiProvider::Anthropic,
+            "https://old-endpoint.example/v1",
+            "old-dest-ref-canary",
+        );
+        let mut prefs = Settings::load(&paths.config).unwrap_or_default();
+        prefs.scheduled_scans = true;
+        prefs.ai = Some(settings::AiPreferences {
+            provider: crate::config::services::AiProvider::Anthropic,
+            model: "old-model".to_string(),
+            endpoint: Some("https://old-endpoint.example/v1".to_string()),
+            effort: None,
+            session_id: Some("old-session".to_string()),
+            credential_ref: Some("old-dest-ref-canary".to_string()),
+        });
+        prefs.write(&paths.config, prefs.revision).expect("old settings");
+        let file_backend = FileBackend::new(paths.config.join("credentials")).expect("file backend");
+        file_backend
+            .set(&old_account, "old-dest-secret-canary")
+            .expect("old credential");
+        let archive = minimal_transfer_archive();
+        let launcher = FakeLauncher::new();
+        let shared = launcher.shared_handle();
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        opts.executable = Some(real_cv_binary());
+        opts.display = Some(None);
+        let supervisor = start_fake_opts(roots.clone(), launcher, opts).expect("server fake boot");
+        shared.lock().expect("fake lock").fail_http_remaining = fail_http_remaining;
+        let revision = supervisor.loaded_settings().revision;
+        let store = crate::standalone::transfer::TransferStore::new(&paths.config, &supervisor.generation)
+            .expect("transfer store");
+        let view = store
+            .begin_import(owner_id, &audience, epoch, revision, archive.len() as u64)
+            .expect("begin restore import");
+        let view = store.append(&view.id, 0, &archive).expect("upload archive");
+        let slot = store.slot_paths(&view.id).expect("slot paths");
+        crate::standalone::restore::prepare_pending(&supervisor.generation_dir, &slot.upload_zip, owner_id, revision)
+            .expect("prepare pending");
+        store.complete_import(&view.id).expect("ready import");
+        store
+            .claim_ready_import_for(&view.id, owner_id, &audience, epoch, revision, &slot.upload_zip)
+            .expect("claim import");
+        ServerRestoreHarness {
+            _dir: dir,
+            roots,
+            paths,
+            epoch,
+            old_account,
+            archive,
+            view_id: view.id,
+            supervisor,
+            shared,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_restore_waits_for_apply_admission_and_commits_after_admission() {
+        let _guard = unit_guard();
+        let mut harness = boot_server_restore_harness(0);
+        let old_generation = harness.supervisor.generation.clone();
+        let gate_path = harness.paths.data.join("apply/admission.lock");
+        let gate = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&gate_path)
+            .expect("admission gate");
+        gate.lock().expect("hold admission");
+        Control::new(harness.paths.config.clone())
+            .send(Action::ConfirmRestore)
+            .expect("queue restore confirmation");
+        harness.supervisor.process_pending().expect("dispatch confirm");
+        assert!(harness.supervisor.pending_restore && harness.supervisor.is_draining());
+        for _ in 0..20 {
+            let _ = harness.supervisor.poll_drain().expect("bounded blocked drain");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(harness.supervisor.is_draining(), "restore waits for Apply admission");
+        assert_eq!(harness.supervisor.generation, old_generation);
+        let store =
+            crate::standalone::transfer::TransferStore::new(&harness.paths.config, &harness.supervisor.generation)
+                .expect("store");
+        assert_eq!(
+            store.view(&harness.view_id).expect("view").state,
+            TransferState::Restoring
+        );
+        assert!(!crate::standalone::restore::journal_present(&harness.paths.config));
+        assert!(
+            FileBackend::new(harness.paths.config.join("credentials"))
+                .expect("backend")
+                .get(&harness.old_account)
+                .expect("credential read")
+                .is_some(),
+            "credential untouched before admission"
+        );
+        assert_eq!(
+            crate::standalone::restore::pending_credential_cleanup(&harness.paths.config).expect("cleanup record"),
+            None,
+            "cutover has not started while admission is held"
+        );
+        drop(gate);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let stopped = harness.supervisor.poll_drain().expect("restore drain");
+            if !harness.supervisor.is_draining() && !harness.supervisor.pending_restart {
+                break;
+            }
+            assert!(Instant::now() < deadline, "restore completes after admission opens");
+            let _ = stopped;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(harness.supervisor.generation, old_generation);
+        let new_store =
+            crate::standalone::transfer::TransferStore::new(&harness.paths.config, &harness.supervisor.generation)
+                .expect("new store");
+        let view = new_store.view(&harness.view_id).expect("restore result");
+        assert_eq!(view.state, TransferState::Committed);
+        assert_eq!(view.error, None);
+        let outcome = crate::standalone::restore::load_maintenance_outcome(&harness.paths.config)
+            .expect("maintenance")
+            .expect("outcome");
+        assert_eq!(outcome.key, "restore_committed");
+        assert!(
+            !outcome
+                .message
+                .contains(&harness.paths.config.to_string_lossy().into_owned())
+        );
+        assert!(!outcome.message.contains("old-dest"));
+        let maintenance_text = std::fs::read_to_string(
+            harness
+                .paths
+                .config
+                .join(crate::standalone::restore::SERVER_MAINTENANCE_FILE),
+        )
+        .expect("maintenance record");
+        let maintenance: serde_json::Value = serde_json::from_str(&maintenance_text).expect("maintenance json");
+        let keys: Vec<&str> = maintenance
+            .as_object()
+            .expect("maintenance object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys.len(), 3, "only version/key/message persist: {keys:?}");
+        assert!(!maintenance_text.contains(&harness.paths.config.to_string_lossy().into_owned()));
+        assert!(!maintenance_text.contains("old-dest"));
+        assert!(!maintenance_text.contains(&harness.old_account));
+        assert!(!maintenance_text.contains("current_password"));
+        assert!(!crate::standalone::restore::journal_present(&harness.paths.config));
+        assert_eq!(
+            crate::standalone::restore::pending_credential_cleanup(&harness.paths.config).expect("cleanup"),
+            None
+        );
+        assert_eq!(
+            FileBackend::new(harness.paths.config.join("credentials"))
+                .expect("backend")
+                .get(&harness.old_account)
+                .expect("credential read"),
+            None,
+            "old destination credential deleted after admission"
+        );
+        let settings = Settings::load(&harness.paths.config).expect("restored settings");
+        assert!(settings.pending_storage.is_none());
+        assert!(!settings.scheduled_scans);
+        assert_eq!(settings.browser_window, settings::BrowserWindowPref::Visible);
+        assert_eq!(settings.ports, Ports::default());
+        assert_eq!(
+            settings.ai.as_ref().and_then(|ai| ai.credential_ref.as_deref()),
+            None,
+            "restored settings cannot use old credential"
+        );
+        assert!(
+            harness
+                .supervisor
+                .role_configs
+                .iter()
+                .all(|(_, config)| !env_of(config).contains_key("AI_API_KEY")),
+            "restored children receive no old AI key; owner must enter it again"
+        );
+        let resolved = Paths::resolve(&harness.roots, &settings).expect("restored paths");
+        assert_ne!(resolved.database, harness.paths.database);
+        let db = rusqlite::Connection::open(&resolved.database).expect("restored db");
+        let (password, epoch): (String, i64) = db
+            .query_row(
+                "SELECT users.password, local_workspaces.session_epoch \
+                 FROM local_workspaces JOIN users ON users.id = local_workspaces.user_id WHERE local_workspaces.id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("owner state");
+        assert_eq!(password, "$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi");
+        assert_eq!(epoch, harness.epoch + 1);
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get::<_, i64>(0))
+                .expect("sessions"),
+            0
+        );
+        assert!(harness.paths.database.is_file(), "original DB preserved");
+        let _ = &harness.archive;
+        harness.supervisor.shutdown().expect("shutdown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_restore_provisional_boot_failure_restores_original_and_keeps_credential() {
+        let _guard = unit_guard();
+        let mut harness = boot_server_restore_harness(3);
+        assert_eq!(harness.shared.lock().expect("fake").fail_http_remaining, 3);
+        let old_generation = harness.supervisor.generation.clone();
+        Control::new(harness.paths.config.clone())
+            .send(Action::ConfirmRestore)
+            .expect("queue restore confirmation");
+        harness.supervisor.process_pending().expect("dispatch confirm");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let _ = harness.supervisor.poll_drain().expect("restore drain");
+            if !harness.supervisor.is_draining() && !harness.supervisor.pending_restart {
+                break;
+            }
+            assert!(Instant::now() < deadline, "provisional failure rolls back");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(harness.supervisor.generation, old_generation);
+        let store =
+            crate::standalone::transfer::TransferStore::new(&harness.paths.config, &harness.supervisor.generation)
+                .expect("store");
+        let view = store.view(&harness.view_id).expect("restore result");
+        assert_eq!(
+            view.state,
+            TransferState::Failed,
+            "view {view:?}; log {:?}",
+            std::fs::read_to_string(harness.paths.logs.join(LOG_FILE))
+        );
+        assert_eq!(view.error.as_deref(), Some("restore_failed"));
+        let outcome = crate::standalone::restore::load_maintenance_outcome(&harness.paths.config)
+            .expect("maintenance")
+            .expect("outcome");
+        assert_eq!(outcome.key, "restore_failed");
+        assert!(
+            FileBackend::new(harness.paths.config.join("credentials"))
+                .expect("backend")
+                .get(&harness.old_account)
+                .expect("credential read")
+                .is_some(),
+            "rollback keeps destination credential"
+        );
+        assert_eq!(
+            crate::standalone::restore::pending_credential_cleanup(&harness.paths.config).expect("cleanup"),
+            None
+        );
+        let settings = Settings::load(&harness.paths.config).expect("restored settings");
+        assert!(settings.pending_storage.is_none());
+        let resolved = Paths::resolve(&harness.roots, &settings).expect("paths");
+        assert_eq!(resolved.database, harness.paths.database);
+        assert_eq!(
+            settings.ai.as_ref().and_then(|ai| ai.credential_ref.as_deref()),
+            Some("old-dest-ref-canary"),
+            "rollback restores the destination's AI reference"
+        );
+        assert!(!crate::standalone::restore::journal_present(&harness.paths.config));
+        let db = rusqlite::Connection::open(&resolved.database).expect("db");
+        let hash: String = db
+            .query_row(
+                "SELECT users.password FROM local_workspaces JOIN users ON users.id = local_workspaces.user_id WHERE local_workspaces.id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("owner password hash");
+        assert_eq!(hash, "$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi");
+        harness.supervisor.shutdown().expect("shutdown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_boot_reconciles_interrupted_restore_transfer() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let _ = prepare_server_owner(&roots);
+        let paths = Paths::resolve(&roots, &Settings::default()).expect("paths");
+        let audience = "e".repeat(32);
+        seed_transfer_session(&paths, &audience);
+        let archive = minimal_transfer_archive();
+        let script = roots.config.join("fake-exec.sh");
+        write_transfer_script(&script, "#!/bin/sh\nexit 0\n", &[]);
+        let mut supervisor = boot_transfer_supervisor(&roots, &script);
+        let revision = supervisor.loaded_settings().revision;
+        let store =
+            crate::standalone::transfer::TransferStore::new(&paths.config, &supervisor.generation).expect("store");
+        let view = store
+            .begin_import(1, &audience, 0, revision, archive.len() as u64)
+            .expect("begin import");
+        let view = store.append(&view.id, 0, &archive).expect("upload");
+        let slot = store.slot_paths(&view.id).expect("slot");
+        crate::standalone::restore::prepare_pending(&supervisor.generation_dir, &slot.upload_zip, 1, revision)
+            .expect("pending");
+        store.complete_import(&view.id).expect("ready");
+        store
+            .claim_ready_import_for(&view.id, 1, &audience, 0, revision, &slot.upload_zip)
+            .expect("claim");
+        supervisor.shutdown().expect("shutdown");
+        drop(supervisor);
+        let original_paths = Settings::load(&paths.config).expect("settings").paths;
+        let mut candidate = original_paths.clone();
+        let stamp = "f".repeat(32);
+        candidate.database = Some(
+            paths
+                .database
+                .parent()
+                .expect("db parent")
+                .join(format!(".cv-restore-{stamp}"))
+                .join("database.sqlite"),
+        );
+        candidate.documents = Some(
+            paths
+                .documents
+                .parent()
+                .expect("documents parent")
+                .join(format!(".cv-restore-{stamp}-documents")),
+        );
+        candidate.media = Some(
+            paths
+                .media
+                .parent()
+                .expect("media parent")
+                .join(format!(".cv-restore-{stamp}-media")),
+        );
+        crate::standalone::restore::store_journal(
+            &paths.config,
+            &crate::standalone::restore::RestoreJournal {
+                version: 1,
+                stage: crate::standalone::restore::RestoreStage::Prepared,
+                previous: original_paths.clone(),
+                candidate,
+                digest: "a".repeat(64),
+                staging_id: stamp,
+            },
+        )
+        .expect("journal");
+        let mut rebooted = boot_transfer_supervisor(&roots, &script);
+        assert!(!crate::standalone::restore::journal_present(&paths.config));
+        assert_eq!(
+            Settings::load(&paths.config).expect("settings").paths,
+            original_paths,
+            "original workspace paths serve after recovery"
+        );
+        let new_store =
+            crate::standalone::transfer::TransferStore::new(&paths.config, &rebooted.generation).expect("new store");
+        let view = new_store.view(&view.id).expect("restore result");
+        assert_eq!(view.state, TransferState::Failed);
+        assert_eq!(view.error.as_deref(), Some("restore_failed"));
+        let outcome = crate::standalone::restore::load_maintenance_outcome(&paths.config)
+            .expect("maintenance")
+            .expect("outcome");
+        assert_eq!(outcome.key, "restore_failed");
+        rebooted.shutdown().expect("shutdown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_restore_apply_failure_marks_failed_and_restores_original() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let _ = prepare_server_owner(&roots);
+        let paths = Paths::resolve(&roots, &Settings::default()).expect("paths");
+        let mut prefs = Settings::load(&paths.config).unwrap_or_default();
+        prefs.ai = Some(settings::AiPreferences {
+            provider: crate::config::services::AiProvider::Anthropic,
+            model: "old-model".to_string(),
+            endpoint: Some("https://old-endpoint.example/v1".to_string()),
+            effort: None,
+            session_id: None,
+            credential_ref: Some("old-dest-ref-canary".to_string()),
+        });
+        prefs.write(&paths.config, prefs.revision).expect("old settings");
+        let installation_id = settings::installation_id(&paths.config).expect("installation");
+        let old_account = credentials::account_for(
+            &installation_id,
+            crate::config::services::AiProvider::Anthropic,
+            "https://old-endpoint.example/v1",
+            "old-dest-ref-canary",
+        );
+        let backend = FileBackend::new(paths.config.join("credentials")).expect("backend");
+        backend.set(&old_account, "old-secret").expect("credential");
+        let audience = "a".repeat(32);
+        seed_transfer_session(&paths, &audience);
+        let archive = minimal_transfer_archive();
+        let script = roots.config.join("fake-exec.sh");
+        write_transfer_script(&script, "#!/bin/sh\nexit 0\n", &[]);
+        let mut supervisor = boot_transfer_supervisor(&roots, &script);
+        let revision = supervisor.loaded_settings().revision;
+        let store =
+            crate::standalone::transfer::TransferStore::new(&paths.config, &supervisor.generation).expect("store");
+        let view = store
+            .begin_import(1, &audience, 0, revision, archive.len() as u64)
+            .expect("begin import");
+        let view = store.append(&view.id, 0, &archive).expect("upload");
+        let slot = store.slot_paths(&view.id).expect("slot");
+        crate::standalone::restore::prepare_pending(&supervisor.generation_dir, &slot.upload_zip, 1, revision)
+            .expect("pending");
+        store.complete_import(&view.id).expect("ready");
+        store
+            .claim_ready_import_for(&view.id, 1, &audience, 0, revision, &slot.upload_zip)
+            .expect("claim");
+        Control::new(paths.config.clone())
+            .send(Action::ConfirmRestore)
+            .expect("queue confirm");
+        supervisor.process_pending().expect("dispatch");
+        // Tamper the claimed archive after approval but before apply stages it.
+        std::fs::write(&slot.upload_zip, b"tampered archive").expect("tamper");
+        let old_generation = supervisor.generation.clone();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Err(error) = supervisor.poll_drain() {
+                let log = std::fs::read_to_string(paths.logs.join(LOG_FILE)).unwrap_or_default();
+                panic!("drain failed: {error}; log: {log}");
+            }
+            if !supervisor.is_draining() && !supervisor.pending_restart {
+                break;
+            }
+            assert!(Instant::now() < deadline, "restore failure settles");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(supervisor.generation, old_generation);
+        let view = store.view(&view.id).expect("result");
+        assert_eq!(view.state, TransferState::Failed);
+        assert_eq!(view.error.as_deref(), Some("restore_failed"));
+        let outcome = crate::standalone::restore::load_maintenance_outcome(&paths.config)
+            .expect("maintenance")
+            .expect("outcome");
+        assert_eq!(outcome.key, "restore_failed");
+        assert!(
+            backend.get(&old_account).expect("read").is_some(),
+            "old credential kept"
+        );
+        let restored = Settings::load(&paths.config).expect("settings");
+        assert_eq!(
+            restored.ai.as_ref().and_then(|ai| ai.credential_ref.as_deref()),
+            Some("old-dest-ref-canary")
+        );
+        assert_eq!(
+            crate::standalone::restore::pending_credential_cleanup(&paths.config).expect("cleanup"),
+            None
+        );
+        assert!(paths.database.is_file());
+        supervisor.shutdown().expect("shutdown");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn server_real_export_helper_killed_leaves_no_snapshot_and_retries_once() {
         let _guard = unit_guard();
@@ -8789,6 +9599,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         descendant_pid: Option<u32>,
         terminated: Vec<Role>,
         fail_http: bool,
+        fail_http_remaining: usize,
         fail_recover: bool,
         unready_role: Option<Role>,
         recover_calls: usize,
@@ -8831,8 +9642,14 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             if self.fail_role == Some(role) {
                 return Err(StandaloneError::BootFailed);
             }
-            if role == Role::Http && self.shared.lock().expect("fake lock").fail_http {
-                return Err(StandaloneError::BootFailed);
+            if role == Role::Http {
+                let mut shared = self.shared.lock().expect("fake lock");
+                if shared.fail_http || shared.fail_http_remaining > 0 {
+                    if shared.fail_http_remaining > 0 {
+                        shared.fail_http_remaining -= 1;
+                    }
+                    return Err(StandaloneError::BootFailed);
+                }
             }
             if self.spawn_sleeper_descendant && !self.sleeper_spawned {
                 self.sleeper_spawned = true;

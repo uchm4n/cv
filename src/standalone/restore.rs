@@ -732,7 +732,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn file_digest(source: &Path) -> Result<String, StandaloneError> {
+pub(crate) fn file_digest(source: &Path) -> Result<String, StandaloneError> {
     let mut file = fs::File::open(source).map_err(StandaloneError::Io)?;
     let mut hasher = Sha256::new();
     let mut read = [0u8; 16 * 1024];
@@ -1158,6 +1158,251 @@ fn validate_result_card(
     }
 }
 
+// ---- server restore maintenance records ----
+
+pub const SERVER_MAINTENANCE_FILE: &str = "server-maintenance.json";
+pub const RESTORE_MAINTENANCE_FILE: &str = "restore-maintenance.json";
+const MAINTENANCE_VERSION: u32 = 1;
+const MAX_MAINTENANCE_BYTES: u64 = 8 * 1024;
+const MAX_OUTCOME_KEY_BYTES: usize = 64;
+const MAX_OUTCOME_MESSAGE_BYTES: usize = 512;
+const MAX_CREDENTIAL_ACCOUNT_BYTES: usize = 2048;
+
+/// Public-safe restore outcome persisted in the bounded private
+/// `server-maintenance.json` record. Never carries paths or credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceOutcome {
+    pub key: String,
+    pub message: String,
+}
+
+pub fn restore_committed_outcome() -> MaintenanceOutcome {
+    MaintenanceOutcome {
+        key: "restore_committed".to_string(),
+        message: "Workspace restored. Your sign-in password is unchanged; set up your AI key again, \
+                  and scheduled sources are off until you enable them."
+            .to_string(),
+    }
+}
+
+pub fn restore_failed_outcome() -> MaintenanceOutcome {
+    MaintenanceOutcome {
+        key: "restore_failed".to_string(),
+        message: "The workspace restore failed. Your original workspace was kept.".to_string(),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaintenanceFile {
+    version: u32,
+    key: String,
+    message: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreMaintenanceFile {
+    version: u32,
+    #[serde(default)]
+    old_credential_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old_ai: Option<settings::AiPreferences>,
+    #[serde(default)]
+    old_ai_revision: u64,
+}
+
+fn valid_outcome(outcome: &MaintenanceOutcome) -> bool {
+    let key_ok = !outcome.key.is_empty()
+        && outcome.key.len() <= MAX_OUTCOME_KEY_BYTES
+        && outcome
+            .key
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+    let message_ok = !outcome.message.is_empty()
+        && outcome.message.len() <= MAX_OUTCOME_MESSAGE_BYTES
+        && !outcome.message.chars().any(char::is_control);
+    key_ok && message_ok
+}
+
+fn read_bounded_private(path: &Path, max: u64) -> Result<Option<Vec<u8>>, StandaloneError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StandaloneError::Io(error)),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > max {
+        return Err(StandaloneError::InvalidArchive);
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(StandaloneError::Io)?
+        .take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(StandaloneError::Io)?;
+    if bytes.len() as u64 > max {
+        return Err(StandaloneError::InvalidArchive);
+    }
+    Ok(Some(bytes))
+}
+
+pub fn load_maintenance_outcome(config: &Path) -> Result<Option<MaintenanceOutcome>, StandaloneError> {
+    let Some(bytes) = read_bounded_private(&config.join(SERVER_MAINTENANCE_FILE), MAX_MAINTENANCE_BYTES)? else {
+        return Ok(None);
+    };
+    let file: MaintenanceFile = serde_json::from_slice(&bytes).map_err(|_| StandaloneError::InvalidArchive)?;
+    if file.version != MAINTENANCE_VERSION {
+        return Err(StandaloneError::InvalidArchive);
+    }
+    let outcome = MaintenanceOutcome {
+        key: file.key,
+        message: file.message,
+    };
+    if !valid_outcome(&outcome) {
+        return Err(StandaloneError::InvalidArchive);
+    }
+    Ok(Some(outcome))
+}
+
+pub fn store_maintenance_outcome(config: &Path, outcome: &MaintenanceOutcome) -> Result<(), StandaloneError> {
+    if !valid_outcome(outcome) {
+        return Err(StandaloneError::InvalidArchive);
+    }
+    let file = MaintenanceFile {
+        version: MAINTENANCE_VERSION,
+        key: outcome.key.clone(),
+        message: outcome.message.clone(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&file).map_err(|_| StandaloneError::InvalidArchive)?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_MAINTENANCE_BYTES {
+        return Err(StandaloneError::InvalidArchive);
+    }
+    settings::write_private_atomic(&config.join(SERVER_MAINTENANCE_FILE), &bytes).map_err(StandaloneError::Io)
+}
+
+fn valid_credential_account(account: &str) -> bool {
+    !account.is_empty() && account.len() <= MAX_CREDENTIAL_ACCOUNT_BYTES && !account.chars().any(char::is_control)
+}
+
+fn read_restore_maintenance(config: &Path) -> Result<Option<RestoreMaintenanceFile>, StandaloneError> {
+    let Some(bytes) = read_bounded_private(&config.join(RESTORE_MAINTENANCE_FILE), MAX_MAINTENANCE_BYTES)? else {
+        return Ok(None);
+    };
+    let file: RestoreMaintenanceFile = serde_json::from_slice(&bytes).map_err(|_| StandaloneError::InvalidArchive)?;
+    if file.version != MAINTENANCE_VERSION
+        || file
+            .old_credential_account
+            .as_deref()
+            .is_some_and(|account| !valid_credential_account(account))
+    {
+        return Err(StandaloneError::InvalidArchive);
+    }
+    Ok(Some(file))
+}
+
+fn load_restore_maintenance(config: &Path) -> Result<RestoreMaintenanceFile, StandaloneError> {
+    Ok(read_restore_maintenance(config)?.unwrap_or(RestoreMaintenanceFile {
+        version: MAINTENANCE_VERSION,
+        old_credential_account: None,
+        old_ai: None,
+        old_ai_revision: 0,
+    }))
+}
+
+fn store_restore_maintenance(config: &Path, settings: &settings::Settings) -> Result<(), StandaloneError> {
+    let account = destination_credential_account(config, settings);
+    if account
+        .as_deref()
+        .is_some_and(|account| !valid_credential_account(account))
+    {
+        return Err(StandaloneError::InvalidArchive);
+    }
+    let file = RestoreMaintenanceFile {
+        version: MAINTENANCE_VERSION,
+        old_credential_account: account,
+        old_ai: settings.ai.clone(),
+        old_ai_revision: settings.ai_revision,
+    };
+    let mut bytes = serde_json::to_vec_pretty(&file).map_err(|_| StandaloneError::InvalidArchive)?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_MAINTENANCE_BYTES {
+        return Err(StandaloneError::InvalidArchive);
+    }
+    settings::write_private_atomic(&config.join(RESTORE_MAINTENANCE_FILE), &bytes).map_err(StandaloneError::Io)
+}
+
+/// Supervisor-only: the destination credential account recorded before
+/// provisional cutover and retained until admission or rollback resolves.
+pub fn pending_credential_cleanup(config: &Path) -> Result<Option<String>, StandaloneError> {
+    Ok(load_restore_maintenance(config)?.old_credential_account)
+}
+
+pub fn clear_old_credential_record(config: &Path) -> Result<(), StandaloneError> {
+    let path = config.join(RESTORE_MAINTENANCE_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err(StandaloneError::InvalidArchive);
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(StandaloneError::Io(error)),
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(StandaloneError::Io(error)),
+    }
+    sync_dir(config);
+    Ok(())
+}
+
+fn destination_credential_account(config: &Path, settings: &settings::Settings) -> Option<String> {
+    let preferences = settings.ai.as_ref()?;
+    let reference = preferences
+        .credential_ref
+        .as_deref()
+        .filter(|reference| !reference.is_empty())?;
+    let installation = super::settings::installation_id(config).ok()?;
+    Some(super::credentials::account_for(
+        &installation,
+        preferences.provider,
+        preferences.endpoint.as_deref().unwrap_or_default(),
+        reference,
+    ))
+}
+
+/// Retire the destination's previous credential only after the restored
+/// generation has been admitted. A deletion failure keeps the private retry
+/// record while restored settings have already dropped every credential
+/// reference. Rollback/active settings referencing the account never delete
+/// it: the stale retry record is simply cleared.
+pub fn retire_old_credential(
+    config: &Path,
+    ops: &dyn super::credentials::CredentialOps,
+) -> Result<bool, StandaloneError> {
+    let Some(account) = pending_credential_cleanup(config)? else {
+        return Ok(false);
+    };
+    if let Some(journal) = load_journal(config)?
+        && journal.stage != RestoreStage::Healthy
+    {
+        return Err(StandaloneError::RestoreFailed);
+    }
+    let current = load_settings_or_default(config)?;
+    if current.pending_storage.is_some() {
+        return Err(StandaloneError::RestoreFailed);
+    }
+    if destination_credential_account(config, &current).as_deref() == Some(account.as_str()) {
+        clear_old_credential_record(config)?;
+        return Ok(false);
+    }
+    ops.delete(&account).map_err(|_| StandaloneError::RestoreFailed)?;
+    clear_old_credential_record(config)?;
+    Ok(true)
+}
+
 // ---- staged restore: journal, apply, import, boot recovery (Task 3) ----
 
 pub(crate) const JOURNAL_FILE: &str = "restore-journal.json";
@@ -1338,11 +1583,16 @@ pub fn rollback_pending(config: &Path) -> Result<bool, StandaloneError> {
     let Some(previous) = current.pending_storage.clone() else {
         return Ok(false);
     };
+    if let Some(old) = read_restore_maintenance(config)? {
+        current.ai = old.old_ai;
+        current.ai_revision = old.old_ai_revision;
+    }
     current.paths = previous;
     current.pending_storage = None;
     current.write(config, current.revision).map_err(StandaloneError::Io)?;
     sync_dir(config);
     clear_journal(config)?;
+    clear_old_credential_record(config)?;
     Ok(true)
 }
 
@@ -1363,6 +1613,7 @@ pub fn recover(config: &Path) -> Result<(), StandaloneError> {
             // unreadable journal is cleared here instead of orphaned.
             if !rollback_pending(config)? {
                 clear_journal(config)?;
+                clear_old_credential_record(config)?;
             }
             return Ok(());
         }
@@ -1374,6 +1625,7 @@ pub fn recover(config: &Path) -> Result<(), StandaloneError> {
             rollback_pending(config)?;
         } else {
             clear_journal(config)?;
+            clear_old_credential_record(config)?;
         }
         return Ok(());
     }
@@ -1394,7 +1646,10 @@ pub fn recover(config: &Path) -> Result<(), StandaloneError> {
             }
             clear_journal(config)?;
         }
-        _ if at_previous => clear_journal(config)?,
+        _ if at_previous => {
+            clear_journal(config)?;
+            clear_old_credential_record(config)?;
+        }
         // Cutover's settings write landed before its healthy marker:
         // the new generation had already passed startup health.
         RestoreStage::Switched if at_candidate && pending.is_none() => clear_journal(config)?,
@@ -1403,6 +1658,7 @@ pub fn recover(config: &Path) -> Result<(), StandaloneError> {
                 rollback_pending(config)?;
             } else {
                 clear_journal(config)?;
+                clear_old_credential_record(config)?;
             }
         }
     }
@@ -1588,6 +1844,7 @@ pub fn apply(pending_dir: &Path, paths: &Paths, child: &ChildConfig) -> Result<S
         }
     }
 
+    let server_restore = super::server::server_root_marked(&paths.config);
     let stage = (|| -> Result<StagedRestore, StandaloneError> {
         for dir in [&database_dir, &candidate_documents, &candidate_media] {
             settings::ensure_private_dir(dir).map_err(StandaloneError::Io)?;
@@ -1635,8 +1892,26 @@ pub fn apply(pending_dir: &Path, paths: &Paths, child: &ChildConfig) -> Result<S
         next.pending_storage = Some(previous.clone());
         next.scheduled_scans = false;
         apply_archive_preferences(&mut next, loaded.records.preferences.as_ref())?;
+        if server_restore {
+            // Server overrides are reapplied after archive preferences:
+            // portable browser window/ports never replace server values.
+            next.scheduled_scans = false;
+            next.browser_window = settings::BrowserWindowPref::Visible;
+            next.ports = super::ports::Ports::default();
+            next.port_fallback = false;
+            next.open_browser_on_launch = false;
+            next.login_startup = false;
+            next.notifications = false;
+            if let Some(ai) = next.ai.as_mut() {
+                ai.credential_ref = None;
+                ai.session_id = None;
+            }
+        }
         if next.invalid_field().is_some() {
             return Err(StandaloneError::RestoreFailed);
+        }
+        if server_restore {
+            store_restore_maintenance(&paths.config, &settings)?;
         }
 
         let mut journal = RestoreJournal {
@@ -1672,6 +1947,12 @@ pub fn apply(pending_dir: &Path, paths: &Paths, child: &ChildConfig) -> Result<S
             &candidate_documents,
             &candidate_media,
         );
+        if server_restore
+            && !journal_present(&paths.config)
+            && load_settings_or_default(&paths.config).is_ok_and(|current| current.pending_storage.is_none())
+        {
+            let _ = clear_old_credential_record(&paths.config);
+        }
     }
     stage
 }

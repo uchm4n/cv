@@ -110,6 +110,7 @@ impl Action {
                 | Action::CheckUpdates
                 | Action::DownloadUpdate(_)
                 | Action::DismissUpdate(_)
+                | Action::ConfirmRestore
         )
     }
 }
@@ -524,6 +525,7 @@ mod tests {
             Action::CheckUpdates,
             Action::DownloadUpdate(key),
             Action::DismissUpdate(key),
+            Action::ConfirmRestore,
         ] {
             assert!(allowed.allowed_on_server(), "{allowed:?} stays allowed");
         }
@@ -543,7 +545,6 @@ mod tests {
             Action::InstallUpdate(key),
             Action::ExportWorkspace,
             Action::InspectWorkspace,
-            Action::ConfirmRestore,
             Action::Quit,
             Action::ForceQuit,
         ] {

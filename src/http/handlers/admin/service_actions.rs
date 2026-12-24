@@ -1,17 +1,18 @@
 use laravel::prelude::*;
-use laravel::validation::InvalidInput;
+use laravel::validation::{InvalidInput, ValidRequest};
 use serde::Serialize;
 
 use crate::config::services::{RuntimePaths, local_config_dir, local_generation};
 use crate::http::handlers::admin::requests::settings::ServiceAction;
 use crate::http::handlers::admin::settings::resolved_paths;
-use crate::models::{LocalWorkspace, User};
+use crate::models::{LocalSession, LocalWorkspace, User};
 use crate::services::browser::{BrowserHandle, BrowserSettings, owned_browser};
 use crate::standalone::backup::BackupSummary;
 use crate::standalone::control::{Action, Control};
 use crate::standalone::restore;
 use crate::standalone::settings::Settings;
 use crate::standalone::storage::StorageKind;
+use crate::standalone::transfer::{TransferError, TransferStore};
 use crate::standalone::updates::{self, Phase, ReleaseKey, Target};
 
 /// Accepted service/browser operation. `id` is an opaque accepted
@@ -271,7 +272,26 @@ fn current_settings(config: &std::path::Path) -> laravel::Result<Settings> {
     }
 }
 
-pub async fn restore_preview(Authenticated(user): Authenticated<User>) -> laravel::Result<Json<RestorePreviewView>> {
+fn transfer_http_error(error: TransferError) -> laravel::Error {
+    let status = match error {
+        TransferError::NotFound
+        | TransferError::InvalidId
+        | TransferError::InvalidGeneration
+        | TransferError::GenerationMissing
+        | TransferError::Expired => StatusCode::NOT_FOUND,
+        TransferError::RevisionConflict | TransferError::Conflict | TransferError::Active => StatusCode::CONFLICT,
+        TransferError::InvalidInput | TransferError::PasswordRequired => StatusCode::UNPROCESSABLE_ENTITY,
+        TransferError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        TransferError::InsufficientSpace => StatusCode::INSUFFICIENT_STORAGE,
+        TransferError::Corrupt | TransferError::Unsafe | TransferError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    laravel::Error::new(status, std::io::Error::other(error.code()))
+}
+
+pub async fn restore_preview(
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Json<RestorePreviewView>> {
     let workspace = LocalWorkspace::owner().await?;
     if workspace.user_id != user.id {
         laravel::abort!(403);
@@ -299,6 +319,26 @@ pub async fn restore_preview(Authenticated(user): Authenticated<User>) -> larave
                 std::io::Error::other("restore preview is no longer valid"),
             ));
         }
+        let Some(generation) = local_generation() else {
+            laravel::abort!(404);
+        };
+        let Some(audience) = LocalSession::current(&request) else {
+            laravel::abort!(404);
+        };
+        let store = TransferStore::new(&config, &generation).map_err(transfer_http_error)?;
+        let revision = pending.settings_revision;
+        let bound = store
+            .ready_import_for_source(
+                &pending.source,
+                workspace.user_id,
+                &audience,
+                workspace.session_epoch,
+                revision,
+            )
+            .map_err(transfer_http_error)?;
+        if bound.is_none() {
+            laravel::abort!(404);
+        }
     }
     Ok(Json(RestorePreviewView {
         id: pending.preview_id,
@@ -312,15 +352,31 @@ pub async fn restore_preview(Authenticated(user): Authenticated<User>) -> larave
     }))
 }
 
-async fn confirm_restore(user: &User, input: &ServiceAction) -> laravel::Result<Json<ServiceActionAccepted>> {
+async fn confirm_restore(
+    user: &User,
+    input: &ServiceAction,
+    request: &Request,
+) -> laravel::Result<Json<ServiceActionAccepted>> {
     let workspace = LocalWorkspace::owner().await?;
+    let server = crate::config::services::server_mode();
     if workspace.user_id != user.id {
+        if server {
+            laravel::abort!(404);
+        }
         laravel::abort!(403);
     }
-    // Replacing the whole workspace is a credential-level act: while
-    // password protection is on, the current password must be
-    // re-entered (same gate as the password settings themselves).
-    if workspace.password_enabled
+    if server {
+        let Some(password) = input.current_password.as_deref() else {
+            let mut errors = InvalidInput::new();
+            errors.add(
+                "current_password",
+                "Enter your current password to restore the workspace.",
+            );
+            return Err(errors.into());
+        };
+        let password = laravel::hash::Password::from(password);
+        crate::http::middleware::confirm_owner_password(user, &password).await?;
+    } else if workspace.password_enabled
         && !matches!(&input.current_password, Some(current) if laravel::hash::check(current.as_str(), &user.password).await)
     {
         let mut errors = InvalidInput::new();
@@ -335,6 +391,19 @@ async fn confirm_restore(user: &User, input: &ServiceAction) -> laravel::Result<
         );
         return Err(errors.into());
     };
+    let transfer_id = if server {
+        let Some(transfer_id) = input.transfer_id.as_deref().filter(|id| !id.is_empty()) else {
+            let mut errors = InvalidInput::new();
+            errors.add(
+                "transfer_id",
+                "Restore confirmation requires the workspace transfer id.",
+            );
+            return Err(errors.into());
+        };
+        Some(transfer_id)
+    } else {
+        None
+    };
     let Some((config, dir)) = restore_preview_dir() else {
         laravel::abort!(404);
     };
@@ -346,6 +415,53 @@ async fn confirm_restore(user: &User, input: &ServiceAction) -> laravel::Result<
         .map_err(|_| laravel::Error::new(409, std::io::Error::other("restore preview is no longer valid")))?;
     if pending.preview_id != *preview_id || pending.digest != *digest || pending.settings_revision != revision {
         laravel::abort!(409);
+    }
+    if let Some(transfer_id) = transfer_id {
+        let Some(generation) = local_generation() else {
+            laravel::abort!(404);
+        };
+        let Some(audience) = LocalSession::current(request) else {
+            laravel::abort!(404);
+        };
+        let store = TransferStore::new(&config, &generation).map_err(transfer_http_error)?;
+        let slot = store.slot_paths(transfer_id).map_err(transfer_http_error)?;
+        if slot.upload_zip != pending.source {
+            laravel::abort!(409);
+        }
+        // Atomic once-only claim binds the exact login, epoch, revision and
+        // preview source before the supervisor is signalled.
+        store
+            .claim_ready_import_for(
+                transfer_id,
+                workspace.user_id,
+                &audience,
+                workspace.session_epoch,
+                settings.revision,
+                &pending.source,
+            )
+            .map_err(transfer_http_error)?;
+        let digest_ok = restore::file_digest(&pending.source)
+            .map(|digest| digest == pending.digest)
+            .unwrap_or(false);
+        if !digest_ok {
+            let _ = store.fail_restore(transfer_id, "restore_failed");
+            let _ = restore::clear_pending(&dir);
+            let _ = restore::store_maintenance_outcome(&config, &restore::restore_failed_outcome());
+            laravel::abort!(409);
+        }
+        if Control::new(config).send(Action::ConfirmRestore).is_err() {
+            let _ = store.release_restore_claim(transfer_id);
+            laravel::abort!(503);
+        }
+        return Ok(Json(ServiceActionAccepted {
+            id: operation_id()?,
+            action: "confirm-restore".to_string(),
+            status: "accepted".to_string(),
+            message: None,
+            executable: None,
+            detected_executable: None,
+            browser_running: None,
+        }));
     }
     if Control::new(config).send(Action::ConfirmRestore).is_err() {
         laravel::abort!(503);
@@ -384,20 +500,23 @@ fn shown_release(config: &std::path::Path, key: ReleaseKey) -> Option<(String, T
 
 pub async fn store(
     Authenticated(user): Authenticated<User>,
-    Valid(input): Valid<ServiceAction>,
+    input: ValidRequest<ServiceAction>,
 ) -> laravel::Result<Json<ServiceActionAccepted>> {
+    let action = input.action.trim();
+    let server = crate::config::services::server_mode();
     let workspace = LocalWorkspace::owner().await?;
     if workspace.user_id != user.id {
+        if server && action == "confirm-restore" {
+            laravel::abort!(404);
+        }
         laravel::abort!(403);
     }
 
-    let action = input.action.trim();
-    let server = crate::config::services::server_mode();
     if action == "confirm-restore" {
         if server && !Action::ConfirmRestore.allowed_on_server() {
             laravel::abort!(403);
         }
-        return confirm_restore(&user, &input).await;
+        return confirm_restore(&user, &input, input.request()).await;
     }
     if server
         && (matches!(

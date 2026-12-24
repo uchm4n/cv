@@ -72,6 +72,10 @@ pub struct ServiceAction {
     #[validate(max_length(64))]
     pub digest: Option<String>,
     pub revision: Option<u64>,
+    /// Server-only workspace transfer handle that backs the pending
+    /// preview. Desktop ignores it; server confirmation requires it.
+    #[validate(max_length(64))]
+    pub transfer_id: Option<String>,
     /// Current-password confirmation for workspace replacement or
     /// server service restart (desktop keeps the 256-char shape limit).
     #[validate(max_length(256))]

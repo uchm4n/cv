@@ -11,7 +11,7 @@ use app::models::{Intent, JobPayload, Observation, PageType, Passage};
 use app::services::knowledge::handbook::{Content, Example, Lesson, Outline};
 use app::services::knowledge::{Field, fingerprint, key};
 use app::standalone::backup::{self, BackupSummary, Counts, Manifest, MemberDigest, Records};
-use app::standalone::credentials::CredentialBackend;
+use app::standalone::credentials::{CredentialBackend as _, CredentialOps as _, CredentialStore, FakeBackend};
 use app::standalone::knowledge::{self, KnowledgeAliasRecord, KnowledgeCounts, KnowledgeRelationRecord};
 use app::standalone::restore::{self, Limits, PendingPreview};
 use app::standalone::settings::Settings;
@@ -2344,6 +2344,13 @@ fn scalar_i64(db: &Path, sql: &str) -> i64 {
 /// enabled source, ready apply run, running scan run, streaming
 /// assistant, scheduled scans on, AI credential ref present.
 fn source_archive(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    source_archive_with(dir, |_| {})
+}
+
+fn source_archive_with(
+    dir: &Path,
+    configure: impl FnOnce(&mut Settings),
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let home = dir.join("source-other-user");
     let roots = Roots {
         config: home.join("config"),
@@ -2368,6 +2375,7 @@ fn source_archive(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
         session_id: Some("ai-session-canary".to_string()),
         credential_ref: Some("source-credential-ref-canary".to_string()),
     });
+    configure(&mut settings);
     settings.write(&paths.config, settings.revision)?;
 
     let conn = dest_open(&paths.database);
@@ -3057,6 +3065,346 @@ fn post_swap_journal_write_failure_rolls_back_to_previous() -> Result<(), Box<dy
         1,
         "previous workspace usable in-session after the failed swap"
     );
+    Ok(())
+}
+
+const DEST_PASSWORD_HASH: &str = "$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi";
+
+fn mark_server_root(paths: &Paths) -> Result<String, Box<dyn std::error::Error>> {
+    let installation_id = app::standalone::settings::installation_id(&paths.config)?;
+    let mut bytes = serde_json::to_vec_pretty(&serde_json::json!({
+        "version": 1,
+        "installation_id": installation_id,
+    }))?;
+    bytes.push(b'\n');
+    std::fs::write(paths.config.join("server-owner.json"), bytes)?;
+    Ok(installation_id)
+}
+
+fn set_destination_owner_password(paths: &Paths, hash: &str) -> Result<(), Box<dyn std::error::Error>> {
+    dest_open(&paths.database).execute(
+        "UPDATE users SET password = ?1 WHERE id = (SELECT user_id FROM local_workspaces WHERE id = 1)",
+        [hash],
+    )?;
+    Ok(())
+}
+
+fn owner_password_hash(paths: &Paths) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(dest_open(&paths.database).query_row(
+        "SELECT password FROM users WHERE id = (SELECT user_id FROM local_workspaces WHERE id = 1)",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn password_matches(hash: &str, password: &str) -> bool {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    runtime.block_on(laravel::hash::check(password, hash))
+}
+
+fn destination_credential_account(installation: &str) -> String {
+    app::standalone::credentials::account_for(
+        installation,
+        app::config::services::AiProvider::Anthropic,
+        "https://dest-endpoint.example/v1",
+        "dest-credential-ref",
+    )
+}
+
+fn server_credential_store(config: &Path, backend: &Arc<FakeBackend>) -> CredentialStore {
+    CredentialStore::with_server_backend(config, app::standalone::Backend::File, backend.clone())
+}
+
+#[test]
+fn restore_preserves_password_and_drops_ai_and_schedules() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = dest_fixture();
+    let installation_id = mark_server_root(&fixture.paths)?;
+    set_destination_owner_password(&fixture.paths, DEST_PASSWORD_HASH)?;
+    let profile_dir = fixture.roots.data.join("custom-browser-profile");
+    std::fs::create_dir_all(&profile_dir)?;
+    let mut destination_settings = Settings::load(&fixture.paths.config)?;
+    destination_settings.paths.browser_profile = Some(profile_dir.clone());
+    destination_settings.write(&fixture.paths.config, destination_settings.revision)?;
+    let old_revision = Settings::load(&fixture.paths.config)?.revision;
+    let secrets_before = std::fs::read(fixture.paths.config.join(app::standalone::settings::SECRETS_FILE))?;
+    let marker_before = std::fs::read(fixture.paths.config.join("installation.json"))?;
+    let owner_marker_before = std::fs::read(fixture.paths.config.join("server-owner.json"))?;
+    let old_account = destination_credential_account(&installation_id);
+    let backend = Arc::new(FakeBackend::new());
+    let store = server_credential_store(&fixture.paths.config, &backend);
+    store.set(&old_account, "dest-credential-secret-canary", false)?;
+
+    let source_dir = tempfile::tempdir()?;
+    let archive = source_archive_with(source_dir.path(), |settings| {
+        settings.scheduled_scans = true;
+        settings.notifications = true;
+        settings.browser_window = app::standalone::BrowserWindowPref::Headless;
+        settings.browser_mode = app::standalone::BrowserMode::Browser;
+        settings.worker_concurrency = 5;
+        settings.update_checks_enabled = false;
+    })?;
+    let (_, records, _, _) = read_archive_parts(&archive);
+    let preferences = records.preferences.expect("preferences in archive");
+    assert!(preferences.scheduled_scans);
+    assert_eq!(preferences.browser_window, "headless");
+    assert_eq!(preferences.worker_concurrency, 5);
+    let archive_bytes = std::fs::read(&archive)?;
+    let archive_text = String::from_utf8_lossy(&archive_bytes);
+    assert!(!archive_text.contains("source-credential-ref-canary"));
+    assert!(!archive_text.contains("ai-session-canary"));
+
+    let resolved = apply_and_commit(&fixture, &archive)?;
+    let restored = Settings::load(&resolved.config)?;
+    assert!(restored.revision > old_revision);
+    assert!(!restored.scheduled_scans, "schedules stay off after restore");
+    assert_eq!(
+        restored.browser_window,
+        app::standalone::BrowserWindowPref::Visible,
+        "server browser window override survives archived preferences"
+    );
+    assert_eq!(restored.ports, app::standalone::ports::Ports::default());
+    assert!(!restored.port_fallback);
+    assert!(!restored.notifications);
+    assert!(!restored.open_browser_on_launch);
+    assert!(!restored.login_startup);
+    assert_eq!(restored.worker_concurrency, 5);
+    assert!(!restored.update_checks_enabled);
+    let ai = restored.ai.as_ref().expect("archive provider/model carried");
+    assert_eq!(ai.provider.slug(), "openrouter");
+    assert_eq!(ai.model, "canary-model");
+    assert_eq!(ai.credential_ref, None, "archived credential refs are never used");
+    assert_eq!(ai.session_id, None);
+    assert_eq!(restored.paths.browser_profile.as_ref(), Some(&profile_dir));
+    assert_eq!(resolved.browser_profile, profile_dir);
+    assert_eq!(
+        std::fs::read(fixture.paths.config.join(app::standalone::settings::SECRETS_FILE))?,
+        secrets_before
+    );
+    assert_eq!(
+        std::fs::read(fixture.paths.config.join("installation.json"))?,
+        marker_before
+    );
+    assert_eq!(
+        std::fs::read(fixture.paths.config.join("server-owner.json"))?,
+        owner_marker_before
+    );
+
+    let owner_id = dest_owner_id(&resolved.database);
+    assert_eq!(owner_id, fixture.owner_id);
+    assert_eq!(
+        scalar_i64(
+            &resolved.database,
+            "SELECT session_epoch FROM local_workspaces WHERE id = 1"
+        ),
+        4
+    );
+    assert_eq!(
+        scalar_i64(
+            &resolved.database,
+            "SELECT password_enabled FROM local_workspaces WHERE id = 1"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar_i64(&resolved.database, "SELECT COUNT(*) FROM sessions"),
+        0,
+        "prior sessions are invalidated"
+    );
+    let hash = owner_password_hash(&resolved)?;
+    assert_eq!(hash, DEST_PASSWORD_HASH);
+    assert!(
+        password_matches(&hash, "password"),
+        "the old destination password still signs in"
+    );
+    assert!(store.get(&old_account)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn restore_retires_old_credential_only_after_admission() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = dest_fixture();
+    let installation_id = mark_server_root(&fixture.paths)?;
+    let old_account = destination_credential_account(&installation_id);
+    let backend = Arc::new(FakeBackend::new());
+    let store = server_credential_store(&fixture.paths.config, &backend);
+    store.set(&old_account, "dest-credential-secret-canary", false)?;
+    let source_dir = tempfile::tempdir()?;
+    let archive = source_archive(source_dir.path())?;
+
+    approve(&fixture.generation_dir, &archive, &fixture.paths)?;
+    restore::apply(&fixture.generation_dir, &fixture.paths, &fixture.child)?;
+    assert_eq!(
+        restore::pending_credential_cleanup(&fixture.paths.config)?,
+        Some(old_account.clone())
+    );
+    assert!(
+        store.get(&old_account)?.is_some(),
+        "destination credential stays intact through provisional cutover"
+    );
+    assert!(
+        restore::retire_old_credential(&fixture.paths.config, &store).is_err(),
+        "credential retirement is refused before admission"
+    );
+    assert!(store.get(&old_account)?.is_some());
+
+    // Rollback keeps the old workspace and its credential usable.
+    restore::recover(&fixture.paths.config)?;
+    assert_eq!(restore::pending_credential_cleanup(&fixture.paths.config)?, None);
+    assert_eq!(
+        store.get(&old_account)?.as_deref(),
+        Some("dest-credential-secret-canary")
+    );
+    let original = Paths::resolve(&fixture.roots, &Settings::load(&fixture.paths.config)?)?;
+    assert_eq!(
+        scalar_i64(
+            &original.database,
+            "SELECT COUNT(*) FROM cvs WHERE profile_name = 'DEST ONLY'"
+        ),
+        1
+    );
+
+    // Successful admission retires delete-failed records with a retry record
+    // while the restored settings can never resolve the old reference.
+    approve(&fixture.generation_dir, &archive, &fixture.paths)?;
+    restore::apply(&fixture.generation_dir, &fixture.paths, &fixture.child)?;
+    let mut settings = Settings::load(&fixture.paths.config)?;
+    restore::cutover(&fixture.paths.config, &mut settings)?;
+    backend.set_available(false);
+    assert!(restore::retire_old_credential(&fixture.paths.config, &store).is_err());
+    assert_eq!(
+        restore::pending_credential_cleanup(&fixture.paths.config)?,
+        Some(old_account.clone()),
+        "failed deletion records a retry"
+    );
+    let restored = Settings::load(&fixture.paths.config)?;
+    assert_eq!(
+        restored.ai.as_ref().and_then(|ai| ai.credential_ref.as_deref()),
+        None,
+        "restored settings cannot resolve the old destination reference"
+    );
+    backend.set_available(true);
+    assert!(restore::retire_old_credential(&fixture.paths.config, &store)?);
+    assert_eq!(store.get(&old_account)?, None);
+    assert_eq!(restore::pending_credential_cleanup(&fixture.paths.config)?, None);
+    restore::recover(&fixture.paths.config)?;
+    assert!(!restore::journal_present(&fixture.paths.config));
+    Ok(())
+}
+
+#[test]
+fn restore_failure_restores_original_generation() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = dest_fixture();
+    let installation_id = mark_server_root(&fixture.paths)?;
+    let old_account = destination_credential_account(&installation_id);
+    let backend = Arc::new(FakeBackend::new());
+    let store = server_credential_store(&fixture.paths.config, &backend);
+    store.set(&old_account, "dest-credential-secret-canary", false)?;
+    set_destination_owner_password(&fixture.paths, DEST_PASSWORD_HASH)?;
+    let source_dir = tempfile::tempdir()?;
+    let archive = source_archive(source_dir.path())?;
+    let original = Paths::resolve(&fixture.roots, &Settings::load(&fixture.paths.config)?)?;
+    let original_db = std::fs::read(&original.database)?;
+
+    let assert_original = || -> Result<(), Box<dyn std::error::Error>> {
+        let settings = Settings::load(&fixture.paths.config)?;
+        assert!(settings.pending_storage.is_none());
+        let resolved = Paths::resolve(&fixture.roots, &settings)?;
+        assert_eq!(resolved.database, original.database);
+        assert_eq!(std::fs::read(&resolved.database)?, original_db);
+        assert_eq!(
+            scalar_i64(
+                &resolved.database,
+                "SELECT COUNT(*) FROM cvs WHERE profile_name = 'DEST ONLY'"
+            ),
+            1
+        );
+        assert_eq!(owner_password_hash(&resolved)?, DEST_PASSWORD_HASH);
+        assert_eq!(
+            settings.ai.as_ref().and_then(|ai| ai.credential_ref.as_deref()),
+            Some("dest-credential-ref")
+        );
+        assert_eq!(
+            store.get(&old_account)?.as_deref(),
+            Some("dest-credential-secret-canary")
+        );
+        assert_eq!(restore::pending_credential_cleanup(&fixture.paths.config)?, None);
+        assert!(!restore::journal_present(&fixture.paths.config));
+        Ok(())
+    };
+
+    // Staging failure before cutover leaves the original generation serving.
+    approve(&fixture.generation_dir, &archive, &fixture.paths)?;
+    let mut stale = Settings::load(&fixture.paths.config)?;
+    stale.notifications = false;
+    stale.write(&fixture.paths.config, stale.revision)?;
+    assert!(restore::apply(&fixture.generation_dir, &fixture.paths, &fixture.child).is_err());
+    let mut restored_revision = Settings::load(&fixture.paths.config)?;
+    restored_revision.notifications = true;
+    restored_revision.write(&fixture.paths.config, restored_revision.revision)?;
+    assert_original()?;
+
+    // Provisional boot failure at the switched stage rolls back to the
+    // previous complete workspace and keeps the destination credential.
+    approve(&fixture.generation_dir, &archive, &fixture.paths)?;
+    restore::apply(&fixture.generation_dir, &fixture.paths, &fixture.child)?;
+    let switched = Settings::load(&fixture.paths.config)?;
+    let candidate_db = switched.paths.database.clone().expect("candidate database");
+    std::fs::write(&candidate_db, b"corrupt candidate")?;
+    assert!(restore::validate_provisional(&fixture.paths.config).is_err());
+    assert!(
+        restore::journal_present(&fixture.paths.config),
+        "recoverable journal remains unresolved before boot convergence"
+    );
+    restore::recover(&fixture.paths.config)?;
+    assert_original()?;
+
+    // A prepared journal left before the settings swap converges to the
+    // original workspace without touching the credential.
+    let original_paths = Settings::load(&fixture.paths.config)?.paths.clone();
+    let mut candidate = original_paths.clone();
+    let stamp = "e".repeat(32);
+    candidate.database = Some(
+        fixture
+            .paths
+            .database
+            .parent()
+            .expect("db parent")
+            .join(format!(".cv-restore-{stamp}"))
+            .join("database.sqlite"),
+    );
+    candidate.documents = Some(
+        fixture
+            .paths
+            .documents
+            .parent()
+            .expect("documents parent")
+            .join(format!(".cv-restore-{stamp}-documents")),
+    );
+    candidate.media = Some(
+        fixture
+            .paths
+            .media
+            .parent()
+            .expect("media parent")
+            .join(format!(".cv-restore-{stamp}-media")),
+    );
+    restore::store_journal(
+        &fixture.paths.config,
+        &restore::RestoreJournal {
+            version: 1,
+            stage: RestoreStage::Prepared,
+            previous: original_paths.clone(),
+            candidate,
+            digest: "a".repeat(64),
+            staging_id: stamp,
+        },
+    )?;
+    restore::recover(&fixture.paths.config)?;
+    assert_eq!(Settings::load(&fixture.paths.config)?.paths, original_paths);
+    assert_original()?;
     Ok(())
 }
 

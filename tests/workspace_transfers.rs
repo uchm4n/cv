@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use app::config::services::RuntimePaths;
-use app::models::User;
+use app::models::{LocalSession, User};
 use app::standalone::backup::MAX_TOTAL_BYTES;
-use app::standalone::restore::{self, InspectionResult};
+use app::standalone::restore::{self, InspectionResult, PendingPreview};
 use app::standalone::settings::{InstallationSecrets, Settings};
 use app::standalone::transfer::{
     MAX_CHUNK_BYTES, MAX_RETAINED_TERMINAL_SLOTS, MAX_TRANSFER_BYTES, TRANSFER_TTL, TransferError, TransferKind,
@@ -21,6 +21,7 @@ use laravel::http::client::Attachment;
 use laravel::model::update;
 use laravel::testing::prelude::*;
 use laravel::testing::{TestRequest, TestResponse};
+use laravel::time::ToSpan;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -58,6 +59,25 @@ fn server_app() -> Application {
     app::standalone::settings::ensure_installation(&dir).expect("installation marker fixture");
     let generation = dir.join("generations").join(GENERATION);
     fs::create_dir_all(generation.join("inbox")).expect("generation inbox");
+    let system = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::everything()),
+    )
+    .expect("sysinfo");
+    let started = system
+        .process(sysinfo::Pid::from(std::process::id() as usize))
+        .expect("own process")
+        .start_time();
+    fs::write(
+        generation.join("generation.json"),
+        json!({
+            "version": 1,
+            "generation": GENERATION,
+            "owner_pid": std::process::id(),
+            "owner_started": started,
+        })
+        .to_string(),
+    )
+    .expect("generation marker");
     fs::write(dir.join("active-generation"), GENERATION).expect("active generation");
     fs::write(generation.join("active-attempt"), "1").expect("active attempt");
     let apply_dir = dir.join("apply-fixture");
@@ -1567,6 +1587,312 @@ async fn limit_export_and_import_before_write(app: Application) -> laravel::Resu
     kept.assert_ok();
     assert_eq!(json_body(&kept)["state"], "cancelled");
     assert!(slot.join("upload.part").is_file());
+    Ok(())
+}
+
+async fn epoch_of() -> laravel::Result<i64> {
+    Ok(db::query!("SELECT session_epoch FROM local_workspaces WHERE id = 1")
+        .scalar()
+        .await?
+        .expect("workspace epoch"))
+}
+
+async fn new_login_with_audience(
+    app: &Application,
+    owner_id: u64,
+    known: &mut Vec<String>,
+) -> laravel::Result<(TestResponse, String)> {
+    let session = login(app).await;
+    let active = LocalSession::active_audiences(owner_id).await?;
+    let audience = active
+        .into_iter()
+        .find(|audience| !known.contains(audience))
+        .expect("fresh login audience");
+    known.push(audience.clone());
+    Ok((session, audience))
+}
+
+fn seed_ready_import_preview(
+    config: &Path,
+    archive: &[u8],
+    owner_id: u64,
+    audience: &str,
+    epoch: i64,
+    revision: u64,
+) -> (TransferView, PendingPreview) {
+    let store = TransferStore::new(config, GENERATION).expect("transfer store");
+    let generation_dir = config.join("generations").join(GENERATION);
+    fs::create_dir_all(&generation_dir).expect("generation dir");
+    let view = store
+        .begin_import(owner_id, audience, epoch, revision, archive.len() as u64)
+        .expect("begin import");
+    let view = store.append(&view.id, 0, archive).expect("append archive");
+    let slot = store.slot_paths(&view.id).expect("slot paths");
+    let pending = restore::prepare_pending(&generation_dir, &slot.upload_zip, owner_id, revision)
+        .expect("prepare pending preview");
+    let view = store.complete_import(&view.id).expect("publish ready import");
+    (view, pending)
+}
+
+fn inbox_text(config: &Path) -> Vec<String> {
+    let inbox = config.join("generations").join(GENERATION).join("inbox");
+    let mut names: Vec<_> = fs::read_dir(&inbox)
+        .expect("inbox")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+        .iter()
+        .filter_map(|name| fs::read_to_string(inbox.join(name)).ok())
+        .collect()
+}
+
+fn confirm_body(pending: &PendingPreview, transfer_id: &str, password: Option<&str>) -> Value {
+    let mut body = json!({
+        "action": "confirm-restore",
+        "preview_id": pending.preview_id,
+        "digest": pending.digest,
+        "revision": pending.settings_revision,
+        "transfer_id": transfer_id,
+    });
+    if let Some(password) = password {
+        body["current_password"] = json!(password);
+    }
+    body
+}
+
+#[laravel::test(app = server_app)]
+async fn server_restore_requires_matching_preview_and_password(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let other = User::factory().create().await?;
+    let config = dir_of();
+    let mut known = Vec::new();
+    let (session_a, audience_a) = new_login_with_audience(&app, owner.id, &mut known).await?;
+    let epoch = epoch_of().await?;
+    let revision_a = Settings::load(&config)?.revision;
+    let archive_a = minimal_archive_with(3, |_| {}, &[("first.txt", b"preview one")], None);
+    let (transfer_a, pending_a) =
+        seed_ready_import_preview(&config, &archive_a, owner.id, &audience_a, epoch, revision_a);
+    let (session_b, audience_b) = new_login_with_audience(&app, owner.id, &mut known).await?;
+
+    // Preview visibility is bound to the initiating login and never carries paths.
+    let preview_a = authed(&app, "GET", "/admin/service-actions/restore-preview", &session_a).await;
+    preview_a.assert_ok();
+    assert_private(&preview_a);
+    assert_eq!(json_body(&preview_a)["id"], pending_a.preview_id.as_str());
+    assert!(!preview_a.text().contains(&config.to_string_lossy().into_owned()));
+    assert!(!preview_a.text().contains("upload.zip"));
+    authed(&app, "GET", "/admin/service-actions/restore-preview", &session_b)
+        .await
+        .assert_status(404);
+
+    // Every mismatch is refused without enqueueing a restore.
+    let missing_password = authed(&app, "POST", "/admin/service-actions", &session_a)
+        .json(confirm_body(&pending_a, &transfer_a.id, None))
+        .await;
+    missing_password.assert_status(422);
+    let wrong_password = authed(&app, "POST", "/admin/service-actions", &session_a)
+        .json(confirm_body(
+            &pending_a,
+            &transfer_a.id,
+            Some("wrong horse battery staple"),
+        ))
+        .await;
+    wrong_password.assert_status(422);
+    let missing_transfer = authed(&app, "POST", "/admin/service-actions", &session_a)
+        .json(json!({
+            "action": "confirm-restore",
+            "preview_id": pending_a.preview_id,
+            "digest": pending_a.digest,
+            "revision": pending_a.settings_revision,
+            "current_password": PASSWORD,
+        }))
+        .await;
+    missing_transfer.assert_status(422);
+    let mut digest_body = confirm_body(&pending_a, &transfer_a.id, Some(PASSWORD));
+    digest_body["digest"] = json!("0".repeat(64));
+    authed(&app, "POST", "/admin/service-actions", &session_a)
+        .json(digest_body)
+        .await
+        .assert_status(409);
+    let mut preview_body = confirm_body(&pending_a, &transfer_a.id, Some(PASSWORD));
+    preview_body["preview_id"] = json!("0".repeat(32));
+    authed(&app, "POST", "/admin/service-actions", &session_a)
+        .json(preview_body)
+        .await
+        .assert_status(409);
+    let mut revision_body = confirm_body(&pending_a, &transfer_a.id, Some(PASSWORD));
+    revision_body["revision"] = json!(pending_a.settings_revision + 1);
+    authed(&app, "POST", "/admin/service-actions", &session_a)
+        .json(revision_body)
+        .await
+        .assert_status(409);
+    authed(&app, "POST", "/admin/service-actions", &session_a)
+        .json(confirm_body(&pending_a, &"f".repeat(32), Some(PASSWORD)))
+        .await
+        .assert_status(404);
+    authed(&app, "POST", "/admin/service-actions", &session_b)
+        .json(confirm_body(&pending_a, &transfer_a.id, Some(PASSWORD)))
+        .await
+        .assert_status(404);
+    let generation_dir = config.join("generations").join(GENERATION);
+    let mut foreign_pending = pending_a.clone();
+    foreign_pending.owner_id = other.id;
+    restore::store_pending(&generation_dir, &foreign_pending)?;
+    authed(&app, "POST", "/admin/service-actions", &session_a)
+        .json(confirm_body(&pending_a, &transfer_a.id, Some(PASSWORD)))
+        .await
+        .assert_status(409);
+    restore::store_pending(&generation_dir, &pending_a)?;
+    assert!(inbox_text(&config).is_empty(), "mismatches enqueue no restore");
+
+    // Changing settings after the preview invalidates both preview and confirm.
+    let mut changed = Settings::load(&config)?;
+    changed.notifications = false;
+    changed.write(&config, revision_a)?;
+    authed(&app, "GET", "/admin/service-actions/restore-preview", &session_a)
+        .await
+        .assert_status(409);
+    authed(&app, "POST", "/admin/service-actions", &session_a)
+        .json(confirm_body(&pending_a, &transfer_a.id, Some(PASSWORD)))
+        .await
+        .assert_status(409);
+    assert!(inbox_text(&config).is_empty(), "stale preview enqueues no restore");
+
+    // A second login owns a second, distinct preview under the new revision.
+    let store = TransferStore::new(&config, GENERATION)?;
+    store.remove_ready(&transfer_a.id)?;
+    let revision_b = Settings::load(&config)?.revision;
+    let archive_b = minimal_archive_with(3, |_| {}, &[("second.txt", b"preview two")], None);
+    let (transfer_b, pending_b) =
+        seed_ready_import_preview(&config, &archive_b, owner.id, &audience_b, epoch, revision_b);
+    assert_ne!(pending_a.preview_id, pending_b.preview_id);
+    assert_ne!(pending_a.digest, pending_b.digest);
+    assert_ne!(transfer_a.id, transfer_b.id);
+    authed(&app, "GET", "/admin/service-actions/restore-preview", &session_a)
+        .await
+        .assert_status(404);
+    authed(&app, "POST", "/admin/service-actions", &session_a)
+        .json(confirm_body(&pending_b, &transfer_b.id, Some(PASSWORD)))
+        .await
+        .assert_status(404);
+    assert!(inbox_text(&config).is_empty());
+
+    // Wrong passwords consume the shared per-owner confirmation quota; an
+    // expired quota allows one correct confirmation.
+    for _ in 0..5 {
+        authed(&app, "POST", "/admin/service-actions", &session_b)
+            .json(confirm_body(
+                &pending_b,
+                &transfer_b.id,
+                Some("wrong horse battery staple"),
+            ))
+            .await
+            .assert_status(422);
+    }
+    authed(&app, "POST", "/admin/service-actions", &session_b)
+        .json(confirm_body(&pending_b, &transfer_b.id, Some(PASSWORD)))
+        .await
+        .assert_too_many_requests();
+    assert!(inbox_text(&config).is_empty());
+    assert_eq!(store.view(&transfer_b.id)?.state, TransferState::Ready);
+    app.travel(61.seconds());
+    let accepted = authed(&app, "POST", "/admin/service-actions", &session_b)
+        .json(confirm_body(&pending_b, &transfer_b.id, Some(PASSWORD)))
+        .await;
+    accepted.assert_ok();
+    assert_private(&accepted);
+    assert_eq!(json_body(&accepted)["action"], "confirm-restore");
+    assert_eq!(json_body(&accepted)["status"], "accepted");
+    assert!(!accepted.text().contains(PASSWORD));
+    assert!(!accepted.text().contains(&pending_b.digest));
+    assert!(!accepted.text().contains(&config.to_string_lossy().into_owned()));
+    assert_eq!(store.view(&transfer_b.id)?.state, TransferState::Restoring);
+    let messages = inbox_text(&config);
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].contains("\"confirm_restore\""));
+    assert!(!messages[0].contains(PASSWORD));
+    assert!(!messages[0].contains(&pending_b.digest));
+    assert!(!messages[0].contains(&config.to_string_lossy().into_owned()));
+    // Duplicate confirmation is refused and never enqueues a second restore.
+    authed(&app, "POST", "/admin/service-actions", &session_b)
+        .json(confirm_body(&pending_b, &transfer_b.id, Some(PASSWORD)))
+        .await
+        .assert_status(409);
+    assert_eq!(inbox_text(&config).len(), 1);
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn confirm_restore_is_claimed_once(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let config = dir_of();
+    let mut known = Vec::new();
+    let (session, audience) = new_login_with_audience(&app, owner.id, &mut known).await?;
+    let epoch = epoch_of().await?;
+    let revision = Settings::load(&config)?.revision;
+    let archive = minimal_archive();
+    let (transfer, pending) = seed_ready_import_preview(&config, &archive, owner.id, &audience, epoch, revision);
+    let body = confirm_body(&pending, &transfer.id, Some(PASSWORD));
+    let accepted = authed(&app, "POST", "/admin/service-actions", &session)
+        .json(body.clone())
+        .await;
+    accepted.assert_ok();
+    assert_private(&accepted);
+    let store = TransferStore::new(&config, GENERATION)?;
+    assert_eq!(store.view(&transfer.id)?.state, TransferState::Restoring);
+    assert_eq!(inbox_text(&config).len(), 1);
+    let duplicate = authed(&app, "POST", "/admin/service-actions", &session)
+        .json(body)
+        .await;
+    duplicate.assert_status(409);
+    assert_eq!(inbox_text(&config).len(), 1, "duplicate confirmation is refused");
+    assert_eq!(store.view(&transfer.id)?.state, TransferState::Restoring);
+
+    // A dropped connection before the response leaves an outcome addressable
+    // through the public transfer view after the restore invalidates the login.
+    store.complete_restore(&transfer.id)?;
+    restore::store_maintenance_outcome(&config, &restore::restore_committed_outcome())?;
+    db::query!("UPDATE local_workspaces SET session_epoch = session_epoch + 1 WHERE id = 1")
+        .update()
+        .await?;
+    db::query!("DELETE FROM sessions").delete().await?;
+    authed(
+        &app,
+        "GET",
+        &format!("/admin/workspace-transfers/{}", transfer.id),
+        &session,
+    )
+    .await
+    .assert_status(401);
+    let fresh = login(&app).await;
+    let shown = authed(
+        &app,
+        "GET",
+        &format!("/admin/workspace-transfers/{}", transfer.id),
+        &fresh,
+    )
+    .await;
+    shown.assert_ok();
+    assert_private(&shown);
+    let view = json_body(&shown);
+    assert_eq!(view["state"], "committed");
+    let text = shown.text();
+    assert!(!text.contains(PASSWORD));
+    assert!(!text.contains(&config.to_string_lossy().into_owned()));
+    assert!(!text.contains(&pending.digest));
+    let outcome = restore::load_maintenance_outcome(&config)?.expect("maintenance outcome");
+    assert_eq!(outcome.key, "restore_committed");
+    assert!(!outcome.message.contains(&config.to_string_lossy().into_owned()));
+    authed(
+        &app,
+        "DELETE",
+        &format!("/admin/workspace-transfers/{}", transfer.id),
+        &fresh,
+    )
+    .await
+    .assert_no_content();
     Ok(())
 }
 
