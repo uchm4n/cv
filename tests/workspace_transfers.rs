@@ -1897,6 +1897,56 @@ async fn confirm_restore_is_claimed_once(app: Application) -> laravel::Result<()
 }
 
 #[laravel::test(app = server_app)]
+async fn failed_credential_cleanup_blocks_new_import_and_confirm(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let config = dir_of();
+    let mut known = Vec::new();
+    let (session, _audience) = new_login_with_audience(&app, owner.id, &mut known).await?;
+    let old_account = "cv-rust:test:anthropic:https://example.invalid/v1:retry-ref";
+    let mut record = serde_json::to_vec_pretty(&json!({
+        "version": 1,
+        "old_credential_account": old_account,
+    }))?;
+    record.push(b'\n');
+    fs::write(config.join(restore::RESTORE_MAINTENANCE_FILE), record)?;
+    assert_eq!(
+        restore::pending_credential_cleanup(&config)?,
+        Some(old_account.to_string())
+    );
+
+    let import = authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "import", "size": 1024 }))
+        .await;
+    import.assert_status(409);
+    assert_private(&import);
+    assert!(!import.text().contains(old_account));
+    assert!(!import.text().contains(&config.to_string_lossy().into_owned()));
+    assert!(!config.join("transfers").exists());
+
+    let confirm = authed(&app, "POST", "/admin/service-actions", &session)
+        .json(json!({ "action": "confirm-restore", "current_password": PASSWORD }))
+        .await;
+    confirm.assert_status(409);
+    assert_private(&confirm);
+    assert!(!confirm.text().contains(old_account));
+    assert!(!confirm.text().contains(PASSWORD));
+    assert!(!confirm.text().contains(&config.to_string_lossy().into_owned()));
+    assert!(inbox_text(&config).is_empty());
+    assert_eq!(
+        restore::pending_credential_cleanup(&config)?,
+        Some(old_account.to_string()),
+        "blocked requests never overwrite the cleanup retry record"
+    );
+
+    restore::clear_old_credential_record(&config)?;
+    authed(&app, "POST", "/admin/workspace-transfers", &session)
+        .json(json!({ "kind": "import", "size": 1024 }))
+        .await
+        .assert_status(202);
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
 async fn transfer_http_binds_epoch_current_password_and_private_errors(app: Application) -> laravel::Result<()> {
     let _owner = owner().await?;
     let session = login(&app).await;

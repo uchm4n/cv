@@ -121,6 +121,21 @@ pub async fn store(
             if size == 0 {
                 return Err(invalid_field("size", "The archive size must be positive."));
             }
+            match crate::standalone::restore::pending_credential_cleanup(&caller.config) {
+                Ok(Some(_)) => {
+                    return Err(laravel::Error::new(
+                        StatusCode::CONFLICT,
+                        std::io::Error::other("old workspace credential cleanup is pending"),
+                    ));
+                }
+                Err(_) => {
+                    return Err(laravel::Error::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        std::io::Error::other("restore maintenance state is unavailable"),
+                    ));
+                }
+                Ok(None) => {}
+            }
             let store = caller.store().map_err(transfer_error)?;
             let view = store
                 .begin_import(caller.owner_id, &caller.audience, caller.epoch, caller.revision, size)

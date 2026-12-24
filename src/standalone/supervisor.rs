@@ -955,17 +955,23 @@ impl Supervisor {
             }
         };
         let mut settings = load_settings(&paths.config).unwrap_or(loaded);
-        let restored_boot = pre_recover_journal
+        let pre_journal_candidate = pre_recover_journal
             .as_ref()
             .ok()
             .and_then(|journal| journal.as_ref())
-            .is_some_and(|journal| {
+            .filter(|journal| {
                 matches!(
                     journal.stage,
                     super::restore::RestoreStage::Healthy | super::restore::RestoreStage::Switched
-                ) && settings.pending_storage.is_none()
-                    && settings.paths == journal.candidate
-            });
+                )
+            })
+            .map(|journal| &journal.candidate);
+        let committed_marker = super::restore::committed_restore_candidate(&roots.config)
+            .ok()
+            .flatten();
+        let restored_boot = settings.pending_storage.is_none()
+            && (pre_journal_candidate.is_some_and(|candidate| settings.paths == *candidate)
+                || committed_marker.is_some_and(|candidate| settings.paths == candidate));
         let paths = match Paths::resolve(&roots, &settings) {
             Ok(paths) => paths,
             Err(error) => {
@@ -1325,6 +1331,9 @@ impl Supervisor {
         // menu or inbox message asks for them; tray gating uses the
         // same predicate (`Action::allowed_when_locked`).
         if self.locked && !action.allowed_when_locked() {
+            if self.opts.server.is_some() && action == Action::ConfirmRestore {
+                self.reject_claimed_restore("locked");
+            }
             append_log(
                 &self.paths.logs,
                 &self.secrets,
@@ -1333,6 +1342,9 @@ impl Supervisor {
             return Ok(());
         }
         if (self.pending_storage.is_some() || self.pending_restore) && !action.allowed_when_locked() {
+            if self.opts.server.is_some() && action == Action::ConfirmRestore {
+                self.reject_claimed_restore("restore busy");
+            }
             return Ok(());
         }
         if self.pending_update.is_some()
@@ -1351,6 +1363,9 @@ impl Supervisor {
                     | Action::DismissUpdate(_)
             )
         {
+            if self.opts.server.is_some() && action == Action::ConfirmRestore {
+                self.reject_claimed_restore("update busy");
+            }
             return Ok(());
         }
         match action {
@@ -1559,17 +1574,18 @@ impl Supervisor {
         if super::restore::journal_present(&self.paths.config) || self.loaded_settings().pending_storage.is_some() {
             return;
         }
-        if super::restore::pending_credential_cleanup(&self.paths.config)
-            .ok()
-            .flatten()
-            .is_some()
-            && super::restore::retire_old_credential(&self.roots.config, self.credentials.as_ref()).is_err()
-        {
-            append_log(
+        match self.retry_pending_credential_cleanup() {
+            Ok(true) => append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "workspace restore retired the old destination credential",
+            ),
+            Ok(false) => {}
+            Err(_) => append_log(
                 &self.paths.logs,
                 &self.secrets,
                 "old workspace credential cleanup pending; will retry",
-            );
+            ),
         }
         if let Err(error) = sweep_transfers_at(&self.paths.config) {
             if !matches!(error, super::transfer::TransferError::NotFound) {
@@ -1688,10 +1704,32 @@ impl Supervisor {
     /// pending preparation are sequential tracked phases under one slot),
     /// poll `try_wait` each tick, and never hold the supervisor while the
     /// helper runs.
+    fn retry_pending_credential_cleanup(&self) -> Result<bool, StandaloneError> {
+        if super::restore::pending_credential_cleanup(&self.paths.config)?.is_none() {
+            return Ok(false);
+        }
+        if super::restore::journal_present(&self.roots.config) || self.loaded_settings().pending_storage.is_some() {
+            return Ok(false);
+        }
+        super::restore::retire_old_credential(&self.roots.config, self.credentials.as_ref())
+    }
+
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn poll_transfer_jobs(&mut self) {
         if self.opts.server.is_none() || self.stopped || self.drain.is_some() || self.pending_restore {
             return;
+        }
+        if super::restore::pending_credential_cleanup(&self.paths.config)
+            .ok()
+            .flatten()
+            .is_some()
+            && matches!(self.retry_pending_credential_cleanup(), Ok(true))
+        {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "workspace restore retired the old destination credential",
+            );
         }
         let Some(store) = self.transfer_store() else {
             return;
@@ -2866,6 +2904,16 @@ impl Supervisor {
     /// once every service has stopped (Plan 04 admission discipline).
     fn confirm_restore_preview(&mut self) {
         if self.stopped || self.drain.is_some() || self.pending_restore {
+            if self.opts.server.is_some() {
+                let reason = if self.stopped {
+                    "stopped"
+                } else if self.drain.is_some() {
+                    "draining"
+                } else {
+                    "restore pending"
+                };
+                self.reject_claimed_restore(reason);
+            }
             return;
         }
         self.poll_lock_state();
@@ -2914,19 +2962,23 @@ impl Supervisor {
 
     fn confirm_server_restore_preview(&mut self) {
         if self.locked {
-            self.reject_server_restore(None, None, "restore_rejected", "locked");
+            self.reject_claimed_restore("locked");
             return;
         }
         let Some(owner_id) = self.owner_id() else {
-            self.reject_server_restore(None, None, "restore_rejected", "no owner");
+            self.reject_claimed_restore("no owner");
             return;
         };
+        if super::restore::pending_credential_cleanup(&self.roots.config)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            self.reject_claimed_restore("credential cleanup pending");
+            return;
+        }
         let Some(store) = self.transfer_store() else {
-            append_log(
-                &self.paths.logs,
-                &self.secrets,
-                "workspace restore confirmation rejected: transfer store unavailable",
-            );
+            self.reject_claimed_restore("transfer store unavailable");
             return;
         };
         let slot = match store.restoring_import() {
@@ -2953,19 +3005,14 @@ impl Supervisor {
         let pending = match super::restore::load_pending(&self.generation_dir) {
             Ok(Some(pending)) => pending,
             _ => {
-                self.reject_server_restore(Some(&slot.id), Some(&store), "restore_failed", "missing preview");
+                self.fail_restoring_slot(&store, &slot, "missing preview");
                 return;
             }
         };
         let paths = match store.slot_paths(&slot.id) {
             Ok(paths) => paths,
             Err(_) => {
-                self.reject_server_restore(
-                    Some(&slot.id),
-                    Some(&store),
-                    "restore_failed",
-                    "unreadable transfer slot",
-                );
+                self.fail_restoring_slot(&store, &slot, "unreadable transfer slot");
                 return;
             }
         };
@@ -2974,16 +3021,11 @@ impl Supervisor {
             || pending.settings_revision != slot.revision
             || pending.source != paths.upload_zip
         {
-            self.reject_server_restore(
-                Some(&slot.id),
-                Some(&store),
-                "restore_failed",
-                "preview/transfer binding mismatch",
-            );
+            self.fail_restoring_slot(&store, &slot, "preview/transfer binding mismatch");
             return;
         }
-        if let Err(code) = self.transfer_binding_valid(&slot) {
-            self.reject_server_restore(Some(&slot.id), Some(&store), code, "stale session or binding");
+        if self.transfer_binding_valid(&slot).is_err() {
+            self.fail_restoring_slot(&store, &slot, "stale session or binding");
             return;
         }
         match super::restore::approve_pending(&self.generation_dir, owner_id, self.loaded_settings().revision) {
@@ -2998,38 +3040,105 @@ impl Supervisor {
                 self.pending_restart = true;
                 self.begin_drain();
             }
-            Err(error) => {
-                self.reject_server_restore(
-                    Some(&slot.id),
-                    Some(&store),
-                    "restore_failed",
-                    &format!("approval rejected: {error}"),
-                );
+            Err(_) => {
+                self.fail_restoring_slot(&store, &slot, "approval rejected");
             }
         }
     }
 
-    fn reject_server_restore(
-        &mut self,
-        id: Option<&str>,
-        store: Option<&super::transfer::TransferStore>,
-        error_code: &'static str,
-        reason: &str,
-    ) {
-        if let (Some(id), Some(store)) = (id, store) {
-            let _ = store.fail_restore(id, error_code);
-            let _ = super::restore::clear_pending(&self.generation_dir);
-            if let Ok(paths) = store.slot_paths(id) {
-                let _ = remove_transfer_output(&paths.preview_json);
-            }
+    fn claimed_restore_store(&self) -> Option<super::transfer::TransferStore> {
+        self.transfer_store()
+            .or_else(|| super::transfer::TransferStore::recovery(&self.paths.config).ok())
+    }
+
+    /// Every post-claim supervisor rejection must leave the transfer in a
+    /// coherent terminal state: mark the Restoring slot Failed and only then
+    /// publish the matching safe outcome. Ignore duplicate confirmations for
+    /// the restore that is already actively draining.
+    fn reject_claimed_restore(&mut self, reason: &'static str) -> bool {
+        if self.opts.server.is_none() {
+            return false;
         }
-        let _ =
-            super::restore::store_maintenance_outcome(&self.roots.config, &super::restore::restore_failed_outcome());
+        let Some(store) = self.claimed_restore_store() else {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                &format!("workspace restore rejection could not open transfer store: {reason}"),
+            );
+            return false;
+        };
+        let slot = match store.restoring_import() {
+            Ok(Some(slot)) => slot,
+            Ok(None) => {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    &format!("workspace restore confirmation rejected: {reason}"),
+                );
+                return false;
+            }
+            Err(_) => {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    &format!("workspace restore rejection could not read transfer: {reason}"),
+                );
+                return false;
+            }
+        };
+        if self.pending_restore && self.restore_transfer.as_deref() == Some(slot.id.as_str()) {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "duplicate restore confirmation ignored while restore is in progress",
+            );
+            return false;
+        }
+        self.fail_restoring_slot(&store, &slot, reason)
+    }
+
+    fn fail_restoring_slot(
+        &mut self,
+        store: &super::transfer::TransferStore,
+        slot: &super::transfer::SupervisorSlot,
+        reason: &str,
+    ) -> bool {
+        if store.fail_restore(&slot.id, "restore_failed").is_err() {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                &format!("workspace restore rejection could not finalize transfer: {reason}"),
+            );
+            return false;
+        }
+        let paths = store.slot_paths(&slot.id).ok();
+        let owns_pending = paths.as_ref().is_some_and(|paths| {
+            super::restore::load_pending(&self.generation_dir)
+                .ok()
+                .flatten()
+                .is_some_and(|pending| pending.source == paths.upload_zip)
+        });
+        if owns_pending {
+            let _ = super::restore::clear_pending(&self.generation_dir);
+        }
+        if let Some(paths) = paths {
+            let _ = remove_transfer_output(&paths.preview_json);
+        }
+        if super::restore::store_maintenance_outcome(&self.roots.config, &super::restore::restore_failed_outcome())
+            .is_err()
+        {
+            append_log(
+                &self.paths.logs,
+                &self.secrets,
+                "workspace restore failure outcome could not be recorded",
+            );
+        }
         append_log(
             &self.paths.logs,
             &self.secrets,
             &format!("workspace restore confirmation rejected: {reason}"),
         );
+        true
     }
 
     fn finish_restore_transfer_state(&mut self, id: Option<String>, committed: bool, clear_credential_record: bool) {
@@ -3037,33 +3146,54 @@ impl Supervisor {
             return;
         }
         let transfer_id = id.or_else(|| self.restore_transfer.take());
-        if let Some(id) = transfer_id
-            && let Some(store) = self.transfer_store()
-        {
-            let result = if committed {
-                store.complete_restore(&id)
-            } else {
-                store.fail_restore(&id, "restore_failed")
-            };
-            if result.is_ok()
-                && let Ok(paths) = store.slot_paths(&id)
-            {
-                let _ = remove_transfer_output(&paths.preview_json);
+        let mut finalized = true;
+        if let Some(id) = transfer_id {
+            match self.claimed_restore_store() {
+                Some(store) => {
+                    let result = if committed {
+                        store.complete_restore(&id)
+                    } else {
+                        store.fail_restore(&id, "restore_failed")
+                    };
+                    if result.is_ok() {
+                        if let Ok(paths) = store.slot_paths(&id) {
+                            let _ = remove_transfer_output(&paths.preview_json);
+                        }
+                    } else {
+                        finalized = false;
+                        append_log(
+                            &self.paths.logs,
+                            &self.secrets,
+                            "workspace restore finalization could not update transfer",
+                        );
+                    }
+                }
+                None => {
+                    finalized = false;
+                    append_log(
+                        &self.paths.logs,
+                        &self.secrets,
+                        "workspace restore finalization could not open transfer store",
+                    );
+                }
             }
         }
-        let outcome = if committed {
-            super::restore::restore_committed_outcome()
-        } else {
-            super::restore::restore_failed_outcome()
-        };
-        if super::restore::store_maintenance_outcome(&self.roots.config, &outcome).is_err() {
-            append_log(
-                &self.paths.logs,
-                &self.secrets,
-                "workspace restore outcome could not be recorded",
-            );
-        }
         if committed {
+            if !finalized {
+                return;
+            }
+            if super::restore::store_maintenance_outcome(
+                &self.roots.config,
+                &super::restore::restore_committed_outcome(),
+            )
+            .is_err()
+            {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "workspace restore outcome could not be recorded",
+                );
+            }
             match super::restore::retire_old_credential(&self.roots.config, self.credentials.as_ref()) {
                 Ok(true) => append_log(
                     &self.paths.logs,
@@ -3077,12 +3207,34 @@ impl Supervisor {
                     "old workspace credential cleanup pending; will retry",
                 ),
             }
-        } else if clear_credential_record && super::restore::clear_old_credential_record(&self.roots.config).is_err() {
-            append_log(
-                &self.paths.logs,
-                &self.secrets,
-                "workspace restore credential rollback record could not be cleared",
-            );
+            if super::restore::clear_committed_candidate(&self.roots.config).is_err() {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "workspace restore committed handoff could not be cleared",
+                );
+            }
+        } else {
+            if finalized
+                && super::restore::store_maintenance_outcome(
+                    &self.roots.config,
+                    &super::restore::restore_failed_outcome(),
+                )
+                .is_err()
+            {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "workspace restore outcome could not be recorded",
+                );
+            }
+            if clear_credential_record && super::restore::clear_old_credential_record(&self.roots.config).is_err() {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "workspace restore credential rollback record could not be cleared",
+                );
+            }
         }
     }
 
@@ -3096,8 +3248,19 @@ impl Supervisor {
         let restoring = store.restoring_import().ok().flatten();
         let last = store.last_restore_slot().ok().flatten();
         if restored_boot {
+            let finalized_transfer = match &restoring {
+                Some(slot) => store.complete_restore(&slot.id).is_ok(),
+                None => true,
+            };
+            if !finalized_transfer {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "restored generation admitted but restore transfer finalization will retry",
+                );
+                return;
+            }
             if let Some(slot) = &restoring {
-                let _ = store.complete_restore(&slot.id);
                 let _ = super::restore::store_maintenance_outcome(
                     &self.roots.config,
                     &super::restore::restore_committed_outcome(),
@@ -3126,18 +3289,26 @@ impl Supervisor {
                     "old workspace credential cleanup pending; will retry",
                 ),
             }
+            if super::restore::clear_committed_candidate(&self.roots.config).is_err() {
+                append_log(
+                    &self.paths.logs,
+                    &self.secrets,
+                    "workspace restore committed handoff could not be cleared",
+                );
+            }
             return;
         }
         if let Some(slot) = &restoring {
-            let _ = store.fail_restore(&slot.id, "restore_failed");
-            let _ = super::restore::store_maintenance_outcome(
-                &self.roots.config,
-                &super::restore::restore_failed_outcome(),
-            );
-            if let Ok(paths) = store.slot_paths(&slot.id) {
-                let _ = remove_transfer_output(&paths.preview_json);
+            if store.fail_restore(&slot.id, "restore_failed").is_ok() {
+                let _ = super::restore::store_maintenance_outcome(
+                    &self.roots.config,
+                    &super::restore::restore_failed_outcome(),
+                );
+                if let Ok(paths) = store.slot_paths(&slot.id) {
+                    let _ = remove_transfer_output(&paths.preview_json);
+                }
+                let _ = super::restore::clear_old_credential_record(&self.roots.config);
             }
-            let _ = super::restore::clear_old_credential_record(&self.roots.config);
             append_log(
                 &self.paths.logs,
                 &self.secrets,
@@ -3170,6 +3341,7 @@ impl Supervisor {
                         );
                     }
                     let _ = super::restore::retire_old_credential(&self.roots.config, self.credentials.as_ref());
+                    let _ = super::restore::clear_committed_candidate(&self.roots.config);
                 }
                 _ => {}
             }
@@ -3929,6 +4101,9 @@ impl Supervisor {
         if !self.stopped || !await_descendants_gone(self.gen_started, &[], self.opts.descendant_grace) {
             return Err(StandaloneError::BootFailed);
         }
+        let prior_cleanup = super::restore::pending_credential_cleanup(&self.roots.config)
+            .ok()
+            .flatten();
         if let Err(error) = super::restore::apply(&self.generation_dir, &self.paths, &self.base_child) {
             append_log(
                 &self.paths.logs,
@@ -3945,7 +4120,7 @@ impl Supervisor {
             if !self.spawn_next_generation()? {
                 return Err(StandaloneError::BootFailed);
             }
-            self.finish_restore_transfer_state(None, false, true);
+            self.finish_restore_transfer_state(None, false, prior_cleanup.is_none());
             return Ok(
                 "The restore could not be staged, so nothing changed. Choose the archive again to retry.".to_owned(),
             );
@@ -4014,6 +4189,13 @@ impl Supervisor {
         clear_active_generation(&self.roots.config, &self.generation);
         clear_inbox(&self.generation_dir);
         child::set_liveness(None);
+        if self.opts.server.is_some()
+            && !self.pending_restore
+            && !super::restore::journal_present(&self.roots.config)
+            && self.reject_claimed_restore("stopped")
+        {
+            self.restore_transfer = None;
+        }
         let _ = self.write_status();
         if self.drain_incomplete {
             append_log(
@@ -4033,6 +4215,9 @@ impl Supervisor {
             return Ok(());
         }
         self.pending_restart = false;
+        if self.opts.server.is_some() {
+            self.pending_restore = false;
+        }
         if self.pending_update.take().is_some() {
             self.update_check_running
                 .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -8323,6 +8508,175 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
 
     #[cfg(unix)]
     #[test]
+    fn server_boot_failure_after_recover_preserves_committed_restore_handoff() {
+        let _guard = unit_guard();
+        let (dir, roots, paths, old_account, view_id) = {
+            let mut harness = boot_server_restore_harness(0);
+            let generation_dir = harness.supervisor.generation_dir.clone();
+            let revision = harness.supervisor.loaded_settings().revision;
+            crate::standalone::restore::approve_pending(&generation_dir, 1, revision).expect("approve");
+            let runtime = assets::prepare(&harness.paths.data).expect("runtime");
+            let secrets = settings::InstallationSecrets::load(&harness.paths.config).expect("secrets");
+            let child = ChildConfig {
+                executable: real_cv_binary(),
+                runtime,
+                config_file: harness.paths.config.join("fix-test-child.json"),
+                overrides: vec![("APP_KEY".to_string(), secrets.app_key)],
+            };
+            crate::standalone::restore::apply(&generation_dir, &harness.paths, &child).expect("stage restore");
+            let mut candidate = Settings::load(&harness.paths.config).expect("candidate settings");
+            crate::standalone::restore::cutover(&harness.paths.config, &mut candidate).expect("cutover");
+            assert!(crate::standalone::restore::journal_present(&harness.paths.config));
+            harness.supervisor.shutdown().expect("shutdown old generation");
+            (
+                harness._dir,
+                harness.roots.clone(),
+                harness.paths.clone(),
+                harness.old_account.clone(),
+                harness.view_id.clone(),
+            )
+        };
+        let marker_path = paths.config.join(settings::MARKER_FILE);
+        let marker_before = std::fs::read(&marker_path).expect("installation marker");
+        let mut marker: serde_json::Value = serde_json::from_slice(&marker_before).expect("marker json");
+        marker["state"] = serde_json::json!("initializing");
+        let mut bytes = serde_json::to_vec_pretty(&marker).expect("marker json bytes");
+        bytes.push(b'\n');
+        std::fs::write(&marker_path, bytes).expect("interrupted marker");
+
+        let mut opts = fast_opts();
+        opts.server = Some(server_config());
+        opts.executable = Some(real_cv_binary());
+        opts.display = Some(None);
+        let failed = start_fake_opts(roots.clone(), FakeLauncher::new(), opts.clone());
+        assert!(matches!(failed, Err(StandaloneError::InvalidServerConfig)));
+        assert!(!crate::standalone::restore::journal_present(&paths.config));
+        let candidate = Settings::load(&paths.config).expect("committed candidate settings");
+        assert_eq!(
+            crate::standalone::restore::committed_restore_candidate(&paths.config)
+                .expect("marker")
+                .expect("committed candidate handoff"),
+            candidate.paths
+        );
+        assert_eq!(
+            crate::standalone::restore::pending_credential_cleanup(&paths.config).expect("cleanup"),
+            Some(old_account.clone())
+        );
+        assert!(
+            FileBackend::new(paths.config.join("credentials"))
+                .expect("backend")
+                .get(&old_account)
+                .expect("credential read")
+                .is_some(),
+            "failed boot after recovery keeps the old destination credential"
+        );
+        let recovery_store = crate::standalone::transfer::TransferStore::recovery(&paths.config).expect("recovery");
+        assert_eq!(
+            recovery_store.view(&view_id).expect("restore view").state,
+            TransferState::Restoring,
+            "failed boot after recovery does not mark the committed restore Failed"
+        );
+
+        std::fs::write(&marker_path, marker_before).expect("restore ready marker");
+        let mut rebooted = start_fake_opts(roots.clone(), FakeLauncher::new(), opts).expect("second boot admits");
+        let store = crate::standalone::transfer::TransferStore::recovery(&paths.config).expect("store");
+        let view = store.view(&view_id).expect("restore result");
+        assert_eq!(view.state, TransferState::Committed);
+        assert_eq!(view.error, None);
+        let outcome = crate::standalone::restore::load_maintenance_outcome(&paths.config)
+            .expect("maintenance")
+            .expect("outcome");
+        assert_eq!(outcome.key, "restore_committed");
+        assert_eq!(
+            FileBackend::new(paths.config.join("credentials"))
+                .expect("backend")
+                .get(&old_account)
+                .expect("credential read"),
+            None,
+            "successful boot after failed boot retires the old credential"
+        );
+        assert_eq!(
+            crate::standalone::restore::pending_credential_cleanup(&paths.config).expect("cleanup"),
+            None
+        );
+        assert_eq!(
+            crate::standalone::restore::committed_restore_candidate(&paths.config).expect("marker"),
+            None
+        );
+        assert!(
+            !paths
+                .config
+                .join(crate::standalone::restore::RESTORE_MAINTENANCE_FILE)
+                .exists()
+        );
+        rebooted.shutdown().expect("shutdown");
+        drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_failed_credential_deletion_retains_record_until_tick_retry() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _guard = unit_guard();
+        let mut harness = boot_server_restore_harness(0);
+        let credentials_dir = harness.paths.config.join("credentials");
+        std::fs::set_permissions(&credentials_dir, std::fs::Permissions::from_mode(0o500)).expect("lock backend");
+        Control::new(harness.paths.config.clone())
+            .send(Action::ConfirmRestore)
+            .expect("queue confirm");
+        harness.supervisor.process_pending().expect("dispatch confirm");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while harness.supervisor.is_draining() || harness.supervisor.pending_restart {
+            let _ = harness.supervisor.poll_drain().expect("restore drain");
+            assert!(Instant::now() < deadline, "restore settles");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let store = crate::standalone::transfer::TransferStore::recovery(&harness.paths.config).expect("store");
+        let view = store.view(&harness.view_id).expect("view");
+        assert_eq!(view.state, TransferState::Committed);
+        let outcome = crate::standalone::restore::load_maintenance_outcome(&harness.paths.config)
+            .expect("maintenance")
+            .expect("outcome");
+        assert_eq!(outcome.key, "restore_committed");
+        assert_eq!(
+            crate::standalone::restore::pending_credential_cleanup(&harness.paths.config).expect("cleanup"),
+            Some(harness.old_account.clone()),
+            "failed deletion keeps retry record"
+        );
+        harness.supervisor.poll_transfer_jobs();
+        assert_eq!(
+            crate::standalone::restore::pending_credential_cleanup(&harness.paths.config).expect("cleanup"),
+            Some(harness.old_account.clone()),
+            "unavailable backend cannot drop the retry record"
+        );
+        std::fs::set_permissions(&credentials_dir, std::fs::Permissions::from_mode(0o700)).expect("unlock backend");
+        let backend = FileBackend::new(credentials_dir).expect("backend");
+        assert!(
+            backend.get(&harness.old_account).expect("credential read").is_some(),
+            "old credential remains until retry succeeds"
+        );
+        harness.supervisor.poll_transfer_jobs();
+        assert_eq!(
+            backend.get(&harness.old_account).expect("credential read"),
+            None,
+            "tick retry eventually deletes the old credential"
+        );
+        assert_eq!(
+            crate::standalone::restore::pending_credential_cleanup(&harness.paths.config).expect("cleanup"),
+            None
+        );
+        assert_eq!(
+            crate::standalone::restore::load_maintenance_outcome(&harness.paths.config)
+                .expect("maintenance")
+                .expect("outcome")
+                .key,
+            "restore_committed"
+        );
+        harness.supervisor.shutdown().expect("shutdown");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn server_restore_provisional_boot_failure_restores_original_and_keeps_credential() {
         let _guard = unit_guard();
         let mut harness = boot_server_restore_harness(3);
@@ -8371,6 +8725,9 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         );
         let settings = Settings::load(&harness.paths.config).expect("restored settings");
         assert!(settings.pending_storage.is_none());
+        assert!(settings.scheduled_scans, "rollback restores pre-archive schedules");
+        assert!(settings.notifications);
+        assert_eq!(settings.browser_window, settings::BrowserWindowPref::Minimized);
         let resolved = Paths::resolve(&harness.roots, &settings).expect("paths");
         assert_eq!(resolved.database, harness.paths.database);
         assert_eq!(
@@ -8403,7 +8760,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         let archive = minimal_transfer_archive();
         let script = roots.config.join("fake-exec.sh");
         write_transfer_script(&script, "#!/bin/sh\nexit 0\n", &[]);
-        let mut supervisor = boot_transfer_supervisor(&roots, &script);
+        let supervisor = boot_transfer_supervisor(&roots, &script);
         let revision = supervisor.loaded_settings().revision;
         let store =
             crate::standalone::transfer::TransferStore::new(&paths.config, &supervisor.generation).expect("store");
@@ -8418,6 +8775,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         store
             .claim_ready_import_for(&view.id, 1, &audience, 0, revision, &slot.upload_zip)
             .expect("claim");
+        let mut supervisor = supervisor;
         supervisor.shutdown().expect("shutdown");
         drop(supervisor);
         let original_paths = Settings::load(&paths.config).expect("settings").paths;
@@ -8473,7 +8831,158 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             .expect("maintenance")
             .expect("outcome");
         assert_eq!(outcome.key, "restore_failed");
+        let revision = rebooted.loaded_settings().revision;
+        let next = new_store
+            .begin_import(1, &audience, 0, revision, 32)
+            .expect("new transfer possible after interrupted restore recovery");
+        assert_eq!(next.state, TransferState::Uploading);
         rebooted.shutdown().expect("shutdown");
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug)]
+    enum RejectRestoreCase {
+        Stopped,
+        Draining,
+        PendingRestore,
+        Locked,
+        PendingUpdate,
+        PendingStorage,
+        StoreUnavailable,
+        ApprovalFailure,
+        PendingCredentialCleanup,
+    }
+
+    #[cfg(unix)]
+    fn claimed_restore_fixture() -> (
+        tempfile::TempDir,
+        Roots,
+        Paths,
+        String,
+        String,
+        u64,
+        Supervisor,
+        PathBuf,
+    ) {
+        let (dir, roots) = temp_roots();
+        let _ = prepare_server_owner(&roots);
+        let paths = Paths::resolve(&roots, &Settings::default()).expect("paths");
+        let audience = "c".repeat(32);
+        seed_transfer_session(&paths, &audience);
+        let archive = minimal_transfer_archive();
+        let script = roots.config.join("fake-exec.sh");
+        write_transfer_script(&script, "#!/bin/sh\nexit 0\n", &[]);
+        let supervisor = boot_transfer_supervisor(&roots, &script);
+        let revision = supervisor.loaded_settings().revision;
+        let store =
+            crate::standalone::transfer::TransferStore::new(&paths.config, &supervisor.generation).expect("store");
+        let view = store
+            .begin_import(1, &audience, 0, revision, archive.len() as u64)
+            .expect("begin import");
+        let view = store.append(&view.id, 0, &archive).expect("upload");
+        let slot = store.slot_paths(&view.id).expect("slot");
+        crate::standalone::restore::prepare_pending(&supervisor.generation_dir, &slot.upload_zip, 1, revision)
+            .expect("pending");
+        store.complete_import(&view.id).expect("ready");
+        store
+            .claim_ready_import_for(&view.id, 1, &audience, 0, revision, &slot.upload_zip)
+            .expect("claim");
+        let generation = supervisor.generation.clone();
+        (
+            dir,
+            roots,
+            paths,
+            generation,
+            view.id,
+            revision,
+            supervisor,
+            slot.upload_zip,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_restore_post_claim_rejections_finalize_coherently() {
+        let _guard = unit_guard();
+        for case in [
+            RejectRestoreCase::Stopped,
+            RejectRestoreCase::Draining,
+            RejectRestoreCase::PendingRestore,
+            RejectRestoreCase::Locked,
+            RejectRestoreCase::PendingUpdate,
+            RejectRestoreCase::PendingStorage,
+            RejectRestoreCase::StoreUnavailable,
+            RejectRestoreCase::ApprovalFailure,
+            RejectRestoreCase::PendingCredentialCleanup,
+        ] {
+            let (_dir, _roots, paths, generation, view_id, revision, mut supervisor, upload) =
+                claimed_restore_fixture();
+            let audience = "c".repeat(32);
+            match case {
+                RejectRestoreCase::Stopped => supervisor.stopped = true,
+                RejectRestoreCase::Draining => supervisor.begin_drain(),
+                RejectRestoreCase::PendingRestore => supervisor.pending_restore = true,
+                RejectRestoreCase::Locked => supervisor.locked = true,
+                RejectRestoreCase::PendingUpdate => {
+                    supervisor.pending_update = Some(updates::Stage {
+                        id: "update".to_string(),
+                        version: "1.10.0".to_string(),
+                        asset: "cv.zip".to_string(),
+                        sha256: [0; 32],
+                    });
+                }
+                RejectRestoreCase::PendingStorage => supervisor.pending_storage = Some(StorageOperation::Clear),
+                RejectRestoreCase::StoreUnavailable => supervisor.generation = "invalid generation!".to_string(),
+                RejectRestoreCase::ApprovalFailure => {
+                    std::fs::write(&upload, b"tampered archive").expect("tamper");
+                }
+                RejectRestoreCase::PendingCredentialCleanup => {
+                    let mut bytes = serde_json::to_vec_pretty(&serde_json::json!({
+                        "version": 1,
+                        "old_credential_account": "old-pending-account",
+                    }))
+                    .expect("cleanup record json");
+                    bytes.push(b'\n');
+                    std::fs::write(
+                        paths.config.join(crate::standalone::restore::RESTORE_MAINTENANCE_FILE),
+                        bytes,
+                    )
+                    .expect("cleanup record");
+                }
+            }
+            supervisor
+                .dispatch(Action::ConfirmRestore)
+                .unwrap_or_else(|error| panic!("{case:?}: dispatch: {error}"));
+            let store = crate::standalone::transfer::TransferStore::new(&paths.config, &generation).expect("store");
+            let view = store.view(&view_id).expect("view");
+            assert_eq!(view.state, TransferState::Failed, "{case:?}: {view:?}");
+            assert_eq!(view.error.as_deref(), Some("restore_failed"), "{case:?}");
+            let outcome = crate::standalone::restore::load_maintenance_outcome(&paths.config)
+                .expect("maintenance")
+                .expect("outcome");
+            assert_eq!(outcome.key, "restore_failed", "{case:?}");
+            assert!(!outcome.message.contains(&paths.config.to_string_lossy().into_owned()));
+            let generation_dir = paths.config.join("generations").join(&generation);
+            assert!(
+                crate::standalone::restore::load_pending(&generation_dir)
+                    .expect("pending")
+                    .is_none(),
+                "{case:?}: pending preview cleared with its rejected transfer"
+            );
+            if matches!(case, RejectRestoreCase::PendingCredentialCleanup) {
+                assert_eq!(
+                    crate::standalone::restore::pending_credential_cleanup(&paths.config).expect("cleanup"),
+                    Some("old-pending-account".to_string()),
+                    "rejected restore preserves the earlier cleanup record"
+                );
+            } else {
+                let next = store
+                    .begin_import(1, &audience, 0, revision, 32)
+                    .unwrap_or_else(|error| panic!("{case:?}: new transfer after failed claim: {error}"));
+                assert_eq!(next.state, TransferState::Uploading, "{case:?}");
+            }
+            supervisor.force_quit();
+        }
     }
 
     #[cfg(unix)]

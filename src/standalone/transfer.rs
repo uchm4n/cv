@@ -415,6 +415,24 @@ impl TransferStore {
         })
     }
 
+    /// Recovery access for supervisor rejections when the claimed
+    /// generation directory is unavailable: slot scanning/finalization never
+    /// depends on the generation binding itself.
+    pub(crate) fn recovery(config: &Path) -> Result<Self, TransferError> {
+        match fs::symlink_metadata(config.join(TRANSFERS_DIR)) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                return Err(TransferError::Unsafe);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(TransferError::Storage(error)),
+        }
+        Ok(Self {
+            config: config.to_path_buf(),
+            generation: String::new(),
+        })
+    }
+
     pub fn begin_export(
         &self,
         owner_id: u64,

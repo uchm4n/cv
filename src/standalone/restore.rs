@@ -1208,9 +1208,9 @@ struct RestoreMaintenanceFile {
     #[serde(default)]
     old_credential_account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    old_ai: Option<settings::AiPreferences>,
-    #[serde(default)]
-    old_ai_revision: u64,
+    old_settings: Option<settings::Settings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    committed_candidate: Option<settings::PathOverrides>,
 }
 
 fn valid_outcome(outcome: &MaintenanceOutcome) -> bool {
@@ -1306,9 +1306,25 @@ fn load_restore_maintenance(config: &Path) -> Result<RestoreMaintenanceFile, Sta
     Ok(read_restore_maintenance(config)?.unwrap_or(RestoreMaintenanceFile {
         version: MAINTENANCE_VERSION,
         old_credential_account: None,
-        old_ai: None,
-        old_ai_revision: 0,
+        old_settings: None,
+        committed_candidate: None,
     }))
+}
+
+fn write_restore_maintenance(config: &Path, file: &RestoreMaintenanceFile) -> Result<(), StandaloneError> {
+    if file
+        .old_credential_account
+        .as_deref()
+        .is_some_and(|account| !valid_credential_account(account))
+    {
+        return Err(StandaloneError::InvalidArchive);
+    }
+    let mut bytes = serde_json::to_vec_pretty(file).map_err(|_| StandaloneError::InvalidArchive)?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_MAINTENANCE_BYTES {
+        return Err(StandaloneError::InvalidArchive);
+    }
+    settings::write_private_atomic(&config.join(RESTORE_MAINTENANCE_FILE), &bytes).map_err(StandaloneError::Io)
 }
 
 fn store_restore_maintenance(config: &Path, settings: &settings::Settings) -> Result<(), StandaloneError> {
@@ -1319,18 +1335,50 @@ fn store_restore_maintenance(config: &Path, settings: &settings::Settings) -> Re
     {
         return Err(StandaloneError::InvalidArchive);
     }
+    // Never overwrite an earlier restore's unresolved credential cleanup
+    // or committed-restore handoff awaiting admission/finalization.
+    if let Some(existing) = read_restore_maintenance(config)?
+        && (existing.old_credential_account.is_some() || existing.committed_candidate.is_some())
+    {
+        return Err(StandaloneError::RestoreFailed);
+    }
     let file = RestoreMaintenanceFile {
         version: MAINTENANCE_VERSION,
         old_credential_account: account,
-        old_ai: settings.ai.clone(),
-        old_ai_revision: settings.ai_revision,
+        old_settings: Some(settings.clone()),
+        committed_candidate: None,
     };
-    let mut bytes = serde_json::to_vec_pretty(&file).map_err(|_| StandaloneError::InvalidArchive)?;
-    bytes.push(b'\n');
-    if bytes.len() as u64 > MAX_MAINTENANCE_BYTES {
-        return Err(StandaloneError::InvalidArchive);
+    write_restore_maintenance(config, &file)
+}
+
+/// Durable handoff: the Healthy/cutover candidate is committed on disk but
+/// the restored generation has not yet been admitted and finalized. Kept
+/// across failed boots until a serving generation is admitted.
+pub fn mark_committed_candidate(config: &Path, candidate: &settings::PathOverrides) -> Result<(), StandaloneError> {
+    let mut file = load_restore_maintenance(config)?;
+    file.committed_candidate = Some(candidate.clone());
+    write_restore_maintenance(config, &file)
+}
+
+pub fn committed_restore_candidate(config: &Path) -> Result<Option<settings::PathOverrides>, StandaloneError> {
+    Ok(load_restore_maintenance(config)?.committed_candidate)
+}
+
+/// Admission/finalization completed: clear the awaiting-admission marker
+/// and rollback-only preference snapshot while preserving any old-credential
+/// cleanup retry record.
+pub fn clear_committed_candidate(config: &Path) -> Result<(), StandaloneError> {
+    let Some(mut file) = read_restore_maintenance(config)? else {
+        return Ok(());
+    };
+    file.committed_candidate = None;
+    file.old_settings = None;
+    if file.old_credential_account.is_none() {
+        clear_old_credential_record(config)?;
+    } else {
+        write_restore_maintenance(config, &file)?;
     }
-    settings::write_private_atomic(&config.join(RESTORE_MAINTENANCE_FILE), &bytes).map_err(StandaloneError::Io)
+    Ok(())
 }
 
 /// Supervisor-only: the destination credential account recorded before
@@ -1579,17 +1627,16 @@ fn load_settings_or_default(config: &Path) -> Result<settings::Settings, Standal
 /// overrides recorded in settings (`pending_storage`), then clear the
 /// journal. Returns whether a rollback write happened.
 pub fn rollback_pending(config: &Path) -> Result<bool, StandaloneError> {
-    let mut current = load_settings_or_default(config)?;
+    let current = load_settings_or_default(config)?;
     let Some(previous) = current.pending_storage.clone() else {
         return Ok(false);
     };
-    if let Some(old) = read_restore_maintenance(config)? {
-        current.ai = old.old_ai;
-        current.ai_revision = old.old_ai_revision;
-    }
-    current.paths = previous;
-    current.pending_storage = None;
-    current.write(config, current.revision).map_err(StandaloneError::Io)?;
+    let mut restored = read_restore_maintenance(config)?
+        .and_then(|record| record.old_settings)
+        .unwrap_or_else(|| current.clone());
+    restored.paths = previous;
+    restored.pending_storage = None;
+    restored.write(config, current.revision).map_err(StandaloneError::Io)?;
     sync_dir(config);
     clear_journal(config)?;
     clear_old_credential_record(config)?;
@@ -1644,6 +1691,9 @@ pub fn recover(config: &Path) -> Result<(), StandaloneError> {
                     .map_err(StandaloneError::Io)?;
                 sync_dir(config);
             }
+            if super::server::server_root_marked(config) {
+                mark_committed_candidate(config, &journal.candidate)?;
+            }
             clear_journal(config)?;
         }
         _ if at_previous => {
@@ -1652,7 +1702,12 @@ pub fn recover(config: &Path) -> Result<(), StandaloneError> {
         }
         // Cutover's settings write landed before its healthy marker:
         // the new generation had already passed startup health.
-        RestoreStage::Switched if at_candidate && pending.is_none() => clear_journal(config)?,
+        RestoreStage::Switched if at_candidate && pending.is_none() => {
+            if super::server::server_root_marked(config) {
+                mark_committed_candidate(config, &journal.candidate)?;
+            }
+            clear_journal(config)?;
+        }
         _ => {
             if pending.is_some() {
                 rollback_pending(config)?;
@@ -1708,6 +1763,9 @@ pub fn cutover(config: &Path, current: &mut settings::Settings) -> Result<(), St
     if let Ok(Some(mut journal)) = load_journal(config) {
         journal.stage = RestoreStage::Healthy;
         store_journal(config, &journal)?;
+    }
+    if super::server::server_root_marked(config) {
+        mark_committed_candidate(config, &current.paths)?;
     }
     Ok(())
 }
@@ -1767,6 +1825,10 @@ pub fn apply(pending_dir: &Path, paths: &Paths, child: &ChildConfig) -> Result<S
     let pending = load_pending(pending_dir)?.ok_or(StandaloneError::InvalidArchive)?;
     if !pending.approved || !valid_digest(&pending.digest) {
         return bad();
+    }
+    let server_restore = super::server::server_root_marked(&paths.config);
+    if server_restore && pending_credential_cleanup(&paths.config)?.is_some() {
+        return Err(StandaloneError::RestoreFailed);
     }
     // Consume the approval immediately: every later failure (settings
     // load, owner read, fresh inspection) must leave it spent, so a
@@ -1844,7 +1906,6 @@ pub fn apply(pending_dir: &Path, paths: &Paths, child: &ChildConfig) -> Result<S
         }
     }
 
-    let server_restore = super::server::server_root_marked(&paths.config);
     let stage = (|| -> Result<StagedRestore, StandaloneError> {
         for dir in [&database_dir, &candidate_documents, &candidate_media] {
             settings::ensure_private_dir(dir).map_err(StandaloneError::Io)?;

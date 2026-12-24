@@ -3285,12 +3285,27 @@ fn restore_retires_old_credential_only_after_admission() -> Result<(), Box<dyn s
         None,
         "restored settings cannot resolve the old destination reference"
     );
+    restore::recover(&fixture.paths.config)?;
+    assert!(!restore::journal_present(&fixture.paths.config));
+
+    // A pending deletion retry blocks a new restore/apply and is never
+    // overwritten by the attempt.
+    let revision = Settings::load(&fixture.paths.config)?.revision;
+    restore::prepare_pending(&fixture.generation_dir, &archive, fixture.owner_id, revision)?;
+    restore::approve_pending(&fixture.generation_dir, fixture.owner_id, revision)?;
+    assert!(restore::apply(&fixture.generation_dir, &fixture.paths, &fixture.child).is_err());
+    assert_eq!(
+        restore::pending_credential_cleanup(&fixture.paths.config)?,
+        Some(old_account.clone()),
+        "blocked restore attempt preserves the old account record"
+    );
+    assert!(restore::load_pending(&fixture.generation_dir)?.is_some());
+    restore::clear_pending(&fixture.generation_dir)?;
+
     backend.set_available(true);
     assert!(restore::retire_old_credential(&fixture.paths.config, &store)?);
     assert_eq!(store.get(&old_account)?, None);
     assert_eq!(restore::pending_credential_cleanup(&fixture.paths.config)?, None);
-    restore::recover(&fixture.paths.config)?;
-    assert!(!restore::journal_present(&fixture.paths.config));
     Ok(())
 }
 
@@ -3304,12 +3319,28 @@ fn restore_failure_restores_original_generation() -> Result<(), Box<dyn std::err
     store.set(&old_account, "dest-credential-secret-canary", false)?;
     set_destination_owner_password(&fixture.paths, DEST_PASSWORD_HASH)?;
     let source_dir = tempfile::tempdir()?;
-    let archive = source_archive(source_dir.path())?;
+    let archive = source_archive_with(source_dir.path(), |settings| {
+        settings.update_checks_enabled = false;
+        settings.browser_mode = app::standalone::BrowserMode::Browser;
+        settings.browser_window = app::standalone::BrowserWindowPref::Headless;
+        settings.browser_timeout_seconds = 99;
+        settings.browser_settle_ms = 777;
+        settings.worker_concurrency = 7;
+        settings.notifications = false;
+        settings.scheduled_scans = true;
+    })?;
     let original = Paths::resolve(&fixture.roots, &Settings::load(&fixture.paths.config)?)?;
     let original_db = std::fs::read(&original.database)?;
+    let original_settings = Settings::load(&fixture.paths.config)?;
 
     let assert_original = || -> Result<(), Box<dyn std::error::Error>> {
         let settings = Settings::load(&fixture.paths.config)?;
+        let mut comparable = settings.clone();
+        comparable.revision = original_settings.revision;
+        assert_eq!(
+            comparable, original_settings,
+            "rollback restores all destination preferences"
+        );
         assert!(settings.pending_storage.is_none());
         let resolved = Paths::resolve(&fixture.roots, &settings)?;
         assert_eq!(resolved.database, original.database);

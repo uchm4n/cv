@@ -366,6 +366,23 @@ async fn confirm_restore(
         laravel::abort!(403);
     }
     if server {
+        if let Some(config) = local_config_dir() {
+            match restore::pending_credential_cleanup(&config) {
+                Ok(Some(_)) => {
+                    return Err(laravel::Error::new(
+                        409,
+                        std::io::Error::other("old workspace credential cleanup is pending"),
+                    ));
+                }
+                Err(_) => {
+                    return Err(laravel::Error::new(
+                        503,
+                        std::io::Error::other("restore maintenance state is unavailable"),
+                    ));
+                }
+                Ok(None) => {}
+            }
+        }
         let Some(password) = input.current_password.as_deref() else {
             let mut errors = InvalidInput::new();
             errors.add(
@@ -440,9 +457,15 @@ async fn confirm_restore(
                 &pending.source,
             )
             .map_err(transfer_http_error)?;
-        let digest_ok = restore::file_digest(&pending.source)
-            .map(|digest| digest == pending.digest)
-            .unwrap_or(false);
+        let source = pending.source.clone();
+        let expected_digest = pending.digest.clone();
+        let digest_ok = tokio::task::spawn_blocking(move || {
+            restore::file_digest(&source)
+                .map(|digest| digest == expected_digest)
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
         if !digest_ok {
             let _ = store.fail_restore(transfer_id, "restore_failed");
             let _ = restore::clear_pending(&dir);
