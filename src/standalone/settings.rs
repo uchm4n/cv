@@ -606,7 +606,9 @@ impl InstallationSecrets {
             // Reverb requires an ASCII alphanumeric/_/- application ID;
             // standard base64 (`+`, `/`, `=`) is rejected at boot.
             reverb_app_id: hex(&random_bytes(32)?),
-            reverb_app_key: base64::engine::general_purpose::STANDARD.encode(random_bytes(32)?),
+            // pusher-js inserts the public key raw into `/app/{key}`;
+            // keep it URL-path-safe so `/` can never split the route.
+            reverb_app_key: hex(&random_bytes(32)?),
             reverb_app_secret: base64::engine::general_purpose::STANDARD.encode(random_bytes(32)?),
         })
     }

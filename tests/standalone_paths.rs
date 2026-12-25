@@ -326,6 +326,14 @@ fn installation_secrets_are_independent_and_required_when_ready() -> std::io::Re
     assert_ne!(secrets.reverb_app_id, secrets.reverb_app_key);
     assert_ne!(secrets.reverb_app_key, secrets.reverb_app_secret);
     assert_ne!(secrets.reverb_app_id, secrets.reverb_app_secret);
+    assert_eq!(secrets.reverb_app_key.len(), 64, "reverb app key is 32-byte hex");
+    assert!(
+        secrets
+            .reverb_app_key
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "reverb app key must be URL-path-safe lowercase hex"
+    );
 
     // Re-ensuring an interrupted install reuses the same secrets.
     let (_, again) = ensure_installation(&config)?;
