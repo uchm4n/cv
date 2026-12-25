@@ -71,16 +71,11 @@ created by CI.
    `Cargo.lock`, commits just those files (`chore: release vX.Y.Z`),
    tags, and pushes branch + tag. Run the full test suites before
    cutting.
-2. The tag push runs the `verify` job, five `build` jobs, and the
-   Ubuntu `server-rehearsal` job. Tag runs require canary material and
-   the complete license-notices generation; any failure stops the
-   release (failures include `canary-material-missing` and
-   `notices-incomplete`, which names any crate whose license text could
-   not be sourced). `server-rehearsal` downloads `cv-linux-x64`, builds
-   a temporary next-version release from the same checkout, and runs
-   the isolated headless Linux server lifecycle under Supervisor and
-   loopback Nginx; `publish` waits for it, so a failed rehearsal blocks
-   publication.
+2. The tag push runs the `verify` job and five `build` jobs. Tag runs
+   require canary material and the complete license-notices generation;
+   any failure stops the release (failures include
+   `canary-material-missing` and `notices-incomplete`, which names any
+   crate whose license text could not be sourced).
 3. Approve the `release` environment deployment when prompted. The
    publish job then:
    - validates the tag shape, the `VERSION` attested by the verify
@@ -193,30 +188,10 @@ Procedure for each target, on a disposable OS account and staged fixtures
 | Linux x64 | `cv-linux-x64` | Unverified — not run |
 | Linux arm64 | `cv-linux-arm64` | Unverified — not run |
 
-## Linux server release rehearsal and recovery
+## Linux server release checks and recovery
 
-Every release tag runs the `server-rehearsal` CI job on Ubuntu 22.04.
-It downloads the built `cv-linux-x64` artifact, builds a second
-temporary next-patch release with the configured
-`CV_RELEASE_REPOSITORY`, and runs `scripts/server-rehearsal.sh` in an
-unprivileged account with isolated XDG roots and test-only TLS for
-loopback `cv.test`/`browser.test` fixtures. Headless checks cover
-offline password enrollment, the four supervised services, HTTPS public
-CV/PDF/media, exact Host/forwarding boundary and direct-origin forged
-`CF-Connecting-IP` rate limiting, password login with CSRF and secure
-cookies, private WSS subscribe/reconnect/revocation, a scheduled scan
-with no admin session, >100 MB workspace transfer with a dropped
-response, a real staged update to the second build under the same
-Supervisor PID, crash-before-run recovery with the preserved previous
-executable, post-migration interruption refusing automatic rollback and
-offline snapshot restore preserving the failed database, and private
-storage/log permissions. It installs nothing outside the disposable
-runner and uses no production hostname, credential, firewall, TLS, or
-Cloudflare configuration.
-
-The CI job is intentionally headless: it does not exercise TigerVNC,
-graphical Chrome rendering, or Cloudflare Access. Those remain a
-mandatory manual pre-release gate for Linux server mode.
+Manual graphical/Cloudflare verification remains a mandatory
+pre-release gate for Linux server mode.
 
 ### Mandatory manual graphical/Cloudflare checklist (unchecked blocks publication)
 
@@ -247,8 +222,7 @@ or published credentials.
       - Evidence/run link:
 
 Unchecked boxes or missing date/digest block publication for that
-release. Do not cite the headless `server-rehearsal` job as graphical
-TigerVNC, Chrome, or Cloudflare Access evidence.
+release.
 
 ### Offline recovery procedure (server updates)
 
@@ -285,16 +259,14 @@ auto-roll back.
 
 ### Linux server smoke evidence
 
-Record the headless job result and the manual graphical checklist for
-each published Linux server release. Missing evidence blocks
-advertising Linux server mode for that target.
+Record the manual graphical checklist for each published Linux server
+release. Missing evidence blocks advertising Linux server mode for that
+target.
 
 | Evidence | Linux x64 | Linux arm64 |
 | --- | --- | --- |
-| `server-rehearsal` CI run URL + result | | n/a — not covered by CI |
 | Release artifact SHA-256 + date | | |
 | Manual graphical TigerVNC/Chrome/Cloudflare checklist date + digest | | |
-| Local/disposable rehearsal result + date | | |
 | Observed limitations | | |
 
 ## Local dry run (no credentials, no upload)
