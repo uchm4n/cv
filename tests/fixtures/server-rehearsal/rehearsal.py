@@ -879,7 +879,8 @@ class Rehearsal:
         key = secrets["reverb_app_key"]
         secret = secrets["reverb_app_secret"]
         channel = f"private-server.scan-runs.{self.audience}"
-        ws_url_path = f"/app/{urllib.parse.quote(key, safe='')}?protocol=7&client=js&version=8.4.0"
+        check(re.fullmatch(r"[A-Za-z0-9_-]+", key) is not None, "reverb app key is URL-safe")
+        ws_url_path = f"/app/{key}?protocol=7&client=js&version=8.4.0"
 
         def open_socket():
             ws = WebSocket(client, ws_url_path)

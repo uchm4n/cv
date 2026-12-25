@@ -301,8 +301,14 @@ mod services {
         let secrets = InstallationSecrets::load(&f.roots.config).unwrap();
         let key = secrets.reverb_app_key;
         let port = f.ports.reverb;
-        let encoded: String = url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
-        let mut req = format!("ws://127.0.0.1:{port}/app/{encoded}?protocol=7&client=js&version=8.4.0")
+        assert!(
+            !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
+            "reverb app key must be URL-path-safe"
+        );
+        let mut req = format!("ws://127.0.0.1:{port}/app/{key}?protocol=7&client=js&version=8.4.0")
             .into_client_request()
             .unwrap();
         req.headers_mut()
