@@ -18,7 +18,7 @@ const CLIENT_IP: &str = "203.0.113.7";
 const GENERATION: &str = "server-login-generation-0001";
 const SESSION_COOKIE: &str = "__Host-cv_testfixture";
 const PASSWORD: &str = "correct horse battery staple";
-const NEW_PASSWORD: &str = "new correct horse battery staple";
+const NEW_PASSWORD: &str = "sixsix";
 
 fn config_dir() -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -547,18 +547,19 @@ async fn password_change_keeps_only_this_session(app: Application) -> laravel::R
 async fn confirmation_requires_current_password(app: Application) -> laravel::Result<()> {
     let owner = owner().await?;
 
-    // The shared server password policy: 15 Unicode characters, 72 bytes max.
+    // The shared server password policy: 6 Unicode characters, 72 bytes max.
     {
         use app::http::middleware::server_password::valid_password;
-        assert!(!valid_password(&"x".repeat(14)));
-        assert!(valid_password(&"x".repeat(15)));
-        assert!(valid_password(&"é".repeat(15)));
+        assert!(!valid_password(&"x".repeat(5)));
+        assert!(valid_password(&"x".repeat(6)));
+        assert!(!valid_password(&"é".repeat(5)));
+        assert!(valid_password(&"é".repeat(6)));
         assert!(valid_password(&"é".repeat(36)));
         assert!(!valid_password(&"é".repeat(37)));
         assert!(!valid_password(" trailing-whitespace-password"));
         assert!(!valid_password("trailing-whitespace-password "));
-        assert!(!valid_password("fifteen-chars\0but-nul"));
-        assert!(!valid_password("fifteen-chars\nbut-newline"));
+        assert!(!valid_password("six-six\0but-nul"));
+        assert!(!valid_password("six-six\nbut-newline"));
     }
 
     let session = login(&app, PASSWORD).await;
@@ -597,8 +598,8 @@ async fn confirmation_requires_current_password(app: Application) -> laravel::Re
         .from("/admin/settings")
         .form([
             ("current_password", PASSWORD),
-            ("password", "fourteen-chars"),
-            ("password_confirmation", "fourteen-chars"),
+            ("password", "short"),
+            ("password_confirmation", "short"),
         ])
         .await;
     short.assert_redirect_back_with_errors(&["password"]);

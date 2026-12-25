@@ -1287,6 +1287,30 @@ mod server_password_flow {
     }
 
     #[test]
+    fn server_password_policy_accepts_six_and_rejects_short() {
+        let _guard = serial_guard();
+
+        let (_dir, home) = fresh_home();
+        let mut process = starter(&home, &[]);
+        wait_prompt(&mut process, PROMPT);
+        process.write_bytes(b"short\n");
+        let status = process
+            .wait_exit(Duration::from_secs(15))
+            .expect("short password exits");
+        assert!(!status.success(), "5-character password refused");
+        let (_, paths) = paths_for(&home);
+        assert!(
+            !paths.config.join("server-owner.json").exists(),
+            "short password does not enroll"
+        );
+        assert!(!paths.database.exists(), "short password creates no database");
+
+        let (_dir, home) = fresh_home();
+        let (paths, installation_id) = enroll(&home, "sixsix");
+        assert!(app::standalone::server::require_owner(&paths, &installation_id).is_ok());
+    }
+
+    #[test]
     fn server_reset_revokes_old_sessions() {
         let _guard = serial_guard();
         let (_dir, home) = fresh_home();

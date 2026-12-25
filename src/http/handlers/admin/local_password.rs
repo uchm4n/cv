@@ -21,7 +21,7 @@ fn current_password_error() -> laravel::Error {
 fn password_policy_error() -> laravel::Error {
     let mut errors = InvalidInput::new();
     let message = if crate::config::services::server_mode() {
-        "The password must be at least 15 characters and no more than 72 bytes."
+        "The password must be at least 6 characters and no more than 72 bytes."
     } else {
         "The password must be between 6 and 72 bytes."
     };
@@ -31,7 +31,7 @@ fn password_policy_error() -> laravel::Error {
 
 /// Enable protection or change the password. In server mode the current
 /// password is always reconfirmed through the shared per-owner limiter,
-/// the new password follows the 15-character/72-byte policy, and the hash,
+/// the new password follows the 6-character/72-byte policy, and the hash,
 /// protection flag, epoch, remember state and other sessions change in one
 /// transaction. Desktop keeps its 6–72 byte behavior.
 pub async fn update(auth: Auth<User>, session: Session, input: ValidRequest<SetPassword>) -> laravel::Result<Redirect> {

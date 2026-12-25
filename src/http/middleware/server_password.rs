@@ -9,7 +9,7 @@ const MIN_DESKTOP_PASSWORD_BYTES: usize = 6;
 const MAX_PASSWORD_BYTES: usize = 72;
 const CONFIRMATION_LIMIT: u32 = 5;
 
-/// Password validation for the current runtime: the 15-character server
+/// Password validation for the current runtime: the 6-character server
 /// policy in server mode, and the existing 6–72 byte desktop policy
 /// elsewhere.
 pub fn valid_password(value: &str) -> bool {

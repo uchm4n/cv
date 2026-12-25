@@ -314,6 +314,8 @@ describe('server Settings surface', () => {
         expect(html).toContain('Password protection is required on this server');
         expect(html).toContain('Current password');
         expect(html).toContain('New password');
+        expect(html).toContain('At least 6 characters, up to 72 bytes.');
+        expect(html).not.toContain('At least 15 characters');
         expect(html).toContain('Change password');
         expect(html).not.toContain('Turn off password protection');
     });

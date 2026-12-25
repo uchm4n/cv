@@ -74,7 +74,7 @@ export default function SecurityPanel({ passwordEnabled, serverMode = false }: S
                                 aria-describedby={setForm.errors.password ? 'new-password-error' : undefined}
                             />
                             <p className="text-xs text-muted-foreground">
-                                {serverMode ? 'At least 15 characters, up to 72 bytes.' : '6 to 72 bytes.'}
+                                {serverMode ? 'At least 6 characters, up to 72 bytes.' : '6 to 72 bytes.'}
                             </p>
                             {setForm.errors.password && (
                                 <p id="new-password-error" className="text-xs text-destructive">

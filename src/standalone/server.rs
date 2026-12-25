@@ -267,11 +267,11 @@ pub(crate) const SESSION_LIFETIME_MINUTES: i64 = 120;
 /// Same lifetime in seconds for supervisor lock/session checks.
 pub(crate) const SESSION_LIFETIME_SECS: i64 = SESSION_LIFETIME_MINUTES * 60;
 
-/// Server-mode password policy: 15 Unicode characters minimum, bcrypt's
+/// Server-mode password policy: 6 Unicode characters minimum, bcrypt's
 /// 72-byte ceiling, no NUL/newline, and no leading/trailing whitespace or
 /// NUL that framework input normalization would silently change.
 pub fn valid_password(value: &str) -> bool {
-    value.chars().count() >= 15
+    value.chars().count() >= 6
         && value.len() <= 72
         && !value.contains(['\0', '\n', '\r'])
         && value.trim_matches(|c: char| c.is_whitespace() || c == '\0') == value
@@ -691,17 +691,19 @@ mod tests {
 
     #[test]
     fn server_password_boundaries() {
-        assert!(!valid_password(&"x".repeat(14)));
-        assert!(valid_password(&"x".repeat(15)));
+        assert!(!valid_password(&"x".repeat(5)));
+        assert!(valid_password(&"x".repeat(6)));
+        assert!(!valid_password(&"é".repeat(5)));
+        assert!(valid_password(&"é".repeat(6)));
         assert!(valid_password(&"é".repeat(36)));
         assert!(!valid_password(&"é".repeat(37)));
         assert!(!valid_password(" trailing space "));
         assert!(!valid_password(" leading-whitespace-password"));
         assert!(!valid_password("trailing-whitespace-password "));
-        assert!(!valid_password("fifteen-chars\0but-nul"));
-        assert!(!valid_password("fifteen-chars\nbut-newline"));
-        assert!(!valid_password("fifteen-chars\rbut-cr"));
-        assert!(valid_password("correct horse battery staple"));
+        assert!(!valid_password("six-six\0but-nul"));
+        assert!(!valid_password("six-six\nbut-newline"));
+        assert!(!valid_password("six-six\rbut-cr"));
+        assert!(valid_password("six-six"));
         assert!(!valid_password(""));
         assert!(!valid_password(&"x".repeat(73)));
     }
