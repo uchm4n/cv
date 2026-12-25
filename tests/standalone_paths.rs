@@ -406,6 +406,36 @@ fn legacy_reverb_key_is_rotated_once_and_other_secrets_survive() -> std::io::Res
     Ok(())
 }
 
+#[test]
+fn interrupted_install_with_legacy_reverb_key_is_repaired() -> std::io::Result<()> {
+    let dir = temp_home();
+    let config = dir.path().join("config");
+    let (_, generated) = ensure_installation(&config)?;
+    assert_eq!(installation_state(&config)?, InstallationState::Interrupted);
+
+    let legacy_key = "legacy/reverb+key=";
+    InstallationSecrets {
+        reverb_app_key: legacy_key.into(),
+        ..generated.clone()
+    }
+    .write(&config)?;
+
+    let (_, repaired) = ensure_installation(&config)?;
+    assert_ne!(repaired.reverb_app_key, legacy_key);
+    assert!(
+        repaired
+            .reverb_app_key
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    );
+    assert_eq!(repaired.app_key, generated.app_key);
+    assert_eq!(repaired.reverb_app_id, generated.reverb_app_id);
+    assert_eq!(repaired.reverb_app_secret, generated.reverb_app_secret);
+    assert_eq!(InstallationSecrets::load(&config)?, repaired);
+
+    Ok(())
+}
+
 /// Child-process probe for `discover_uses_temp_home_in_child_process`: only
 /// asserts when the parent test spawned this binary with a temp HOME/XDG set
 /// in the child's own environment. In every normal run it is a no-op pass.

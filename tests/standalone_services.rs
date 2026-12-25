@@ -655,8 +655,14 @@ mod server_realtime {
     }
 
     fn connect_socket(port: u16) -> Socket {
-        let encoded: String = url::form_urlencoded::byte_serialize(REVERB_KEY.as_bytes()).collect();
-        let mut request = format!("ws://127.0.0.1:{port}/app/{encoded}?protocol=7&client=js&version=8.4.0")
+        assert!(
+            !REVERB_KEY.is_empty()
+                && REVERB_KEY
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
+            "reverb app key must be URL-path-safe"
+        );
+        let mut request = format!("ws://127.0.0.1:{port}/app/{REVERB_KEY}?protocol=7&client=js&version=8.4.0")
             .into_client_request()
             .expect("websocket request");
         request
