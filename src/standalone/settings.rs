@@ -658,6 +658,21 @@ fn invalid_secrets() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "installation secrets are invalid")
 }
 
+fn url_safe_reverb_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn repair_reverb_key(config: &Path, secrets: &mut InstallationSecrets) -> io::Result<()> {
+    if url_safe_reverb_key(&secrets.reverb_app_key) {
+        return Ok(());
+    }
+    secrets.reverb_app_key = hex(&random_bytes(32)?);
+    secrets.write(config)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallationState {
     New,
@@ -704,15 +719,18 @@ pub fn ensure_installation(config: &Path) -> io::Result<(InstallationMarker, Ins
     if state == InstallationState::Ready {
         // A ready install must load cleanly as-is: settings are recreated
         // only for new/interrupted bootstraps below, never silently here.
+        // The one repair is rotating a legacy non-URL-safe Reverb key so
+        // existing installs recover the `/app/{key}` websocket route.
         Settings::load(config)?;
         let marker = read_marker(config)?;
-        let secrets = InstallationSecrets::load(config)?;
+        let mut secrets = InstallationSecrets::load(config)?;
+        repair_reverb_key(config, &mut secrets)?;
         return Ok((marker, secrets));
     }
 
     ensure_settings(config)?;
 
-    let secrets = match InstallationSecrets::load(config) {
+    let mut secrets = match InstallationSecrets::load(config) {
         Ok(secrets) => secrets,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let secrets = InstallationSecrets::generate()?;
@@ -721,6 +739,7 @@ pub fn ensure_installation(config: &Path) -> io::Result<(InstallationMarker, Ins
         }
         Err(error) => return Err(error),
     };
+    repair_reverb_key(config, &mut secrets)?;
 
     let marker = match read_marker(config) {
         Ok(marker) => marker,

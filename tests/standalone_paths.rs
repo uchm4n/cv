@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use app::config::services::RuntimePaths;
 use app::standalone::settings::{
-    InstallationState, PathOverrides, ensure_installation, installation_state, mark_installation_ready,
+    InstallationSecrets, InstallationState, PathOverrides, ensure_installation, installation_state,
+    mark_installation_ready,
 };
 use app::standalone::{Paths, Roots, Settings};
 
@@ -356,6 +357,51 @@ fn installation_secrets_are_independent_and_required_when_ready() -> std::io::Re
     std::fs::write(config.join("settings.json"), br#"{"version":1,"revision":1}"#)?;
     std::fs::remove_file(config.join("secrets.json"))?;
     assert!(ensure_installation(&config).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn legacy_reverb_key_is_rotated_once_and_other_secrets_survive() -> std::io::Result<()> {
+    let dir = temp_home();
+    let config = dir.path().join("config");
+    let (_, generated) = ensure_installation(&config)?;
+    mark_installation_ready(&config)?;
+
+    let legacy_key = "kS5OyyMErpAKcsOO6Lr7j0sO5o3pzj/L3Yb5+mRaO1k=";
+    InstallationSecrets {
+        reverb_app_key: legacy_key.into(),
+        ..generated.clone()
+    }
+    .write(&config)?;
+
+    let (_, repaired) = ensure_installation(&config)?;
+    assert_ne!(repaired.reverb_app_key, legacy_key);
+    assert_eq!(repaired.reverb_app_key.len(), 64);
+    assert!(
+        repaired
+            .reverb_app_key
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    );
+    assert_eq!(repaired.app_key, generated.app_key);
+    assert_eq!(repaired.reverb_app_id, generated.reverb_app_id);
+    assert_eq!(repaired.reverb_app_secret, generated.reverb_app_secret);
+    assert_eq!(InstallationSecrets::load(&config)?, repaired);
+
+    let (_, again) = ensure_installation(&config)?;
+    assert_eq!(again, repaired, "rotation is one-time and idempotent");
+
+    InstallationSecrets {
+        reverb_app_key: "legacy_key-safe-1".into(),
+        ..repaired.clone()
+    }
+    .write(&config)?;
+    let (_, preserved) = ensure_installation(&config)?;
+    assert_eq!(
+        preserved.reverb_app_key, "legacy_key-safe-1",
+        "already URL-safe legacy keys are preserved"
+    );
 
     Ok(())
 }
