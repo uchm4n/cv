@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 
 use laravel::db::{self, Driver, Json, Transaction, values};
 
-const THEMES: [(&str, &str, &str, [(&str, &str); 11], bool); 3] = [
+type Palette = [(&'static str, &'static str); 11];
+type ThemeSeed = (&'static str, &'static str, &'static str, Palette, bool);
+
+const THEMES: [ThemeSeed; 3] = [
     (
         "classic",
         "Classic",
