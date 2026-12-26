@@ -3516,6 +3516,7 @@ async fn items_page_exposes_description_salary_and_capped_metadata(_app: Applica
 
     let page = app::support::scan_sources::items_page(&source, 1, "", "new").await?;
 
+    assert_eq!(page.evaluation_timeout_seconds, 300);
     assert_eq!(page.data.len(), 1);
     let card = &page.data[0];
     assert_eq!(card.description.as_ref().map(|d| d.chars().count()), Some(300));

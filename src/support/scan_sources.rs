@@ -269,6 +269,7 @@ pub struct ItemsPage {
     pub page: usize,
     pub per_page: usize,
     pub last_page: usize,
+    pub evaluation_timeout_seconds: u32,
 }
 
 pub async fn cards_for_user(user_id: u64) -> laravel::Result<Vec<ScanSourceCard>> {
@@ -373,5 +374,8 @@ pub async fn items_page(source: &ScanSource, page: usize, q: &str, tab: &str) ->
         page,
         per_page: ITEMS_PAGE_SIZE,
         last_page,
+        evaluation_timeout_seconds: laravel::config()
+            .section::<crate::config::services::AiEvaluation>()
+            .effective_timeout_seconds(),
     })
 }

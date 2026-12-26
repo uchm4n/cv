@@ -95,18 +95,24 @@ export default function SourceGroup({
     const [editOpen, setEditOpen] = useState(false);
     const [pickerOpen, setPickerOpen] = useState(false);
     const [faviconError, setFaviconError] = useState(false);
+    const [evaluationTimeoutSeconds, setEvaluationTimeoutSeconds] = useState(300);
     const loadedForRef = useRef<string | null>(null);
     const loadedPageRef = useRef(0);
     loadedPageRef.current = page;
 
+    const evaluationTimeoutMs = evaluationTimeoutSeconds * 1000;
     const domain = domainOf(source.url);
     const pinned = source.settings.pinned_at !== null;
     const scanIntervalMs = scanPollSeconds(source.settings.scan_interval_seconds) * 1000;
     const letter = domain.match(/[a-zA-Z]/)?.[0].toUpperCase() ?? '?';
     const selectedIds = items
-        .filter((item) => rowSelection[String(item.id)] && ['new', 'failed', 'stalled'].includes(evaluationState(item)))
+        .filter(
+            (item) =>
+                rowSelection[String(item.id)] &&
+                ['new', 'failed', 'stalled'].includes(evaluationState(item, evaluationTimeoutMs)),
+        )
         .map((item) => item.id);
-    const anyEvaluating = items.some((item) => item.evaluation_started_at !== null);
+    const anyEvaluating = items.some((item) => evaluationState(item, evaluationTimeoutMs) === 'evaluating');
 
     const fetchItems = useCallback(
         async (pageNumber: number, q: string, activeTab: 'new' | 'evaluated'): Promise<ItemsPage> => {
@@ -119,7 +125,10 @@ export default function SourceGroup({
                 throw new Error(`Could not load items (${response.status}).`);
             }
 
-            return (await response.json()) as ItemsPage;
+            const result = (await response.json()) as ItemsPage;
+            setEvaluationTimeoutSeconds(result.evaluation_timeout_seconds);
+
+            return result;
         },
         [source.id],
     );
@@ -487,6 +496,7 @@ export default function SourceGroup({
                 evaluationsBlocked,
             },
             source.mapping?.metadata ?? null,
+            evaluationTimeoutMs,
         ),
         data: items,
         getCoreRowModel: getCoreRowModel(),

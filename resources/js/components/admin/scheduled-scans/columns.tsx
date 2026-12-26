@@ -23,7 +23,6 @@ export interface SourceColumnHandlers {
 
 export type EvaluationState = 'new' | 'evaluating' | 'stalled' | 'failed' | 'evaluated';
 
-const STALE_MS = 15 * 60 * 1000;
 const NEW_MS = 60 * 60 * 1000;
 
 export function isFresh(fetchedAt: string | null): boolean {
@@ -173,20 +172,20 @@ function MatchDot({ tags }: { tags: string[] }) {
     );
 }
 
-export function evaluationState(item: ScheduledItemCard): EvaluationState {
+export function evaluationState(item: ScheduledItemCard, timeoutMs: number): EvaluationState {
     if (item.status === 'evaluated' || item.evaluated_at) {
         return 'evaluated';
     }
 
     if (item.evaluation_started_at) {
-        return Date.now() - new Date(item.evaluation_started_at).getTime() < STALE_MS ? 'evaluating' : 'stalled';
+        return Date.now() - new Date(item.evaluation_started_at).getTime() < timeoutMs ? 'evaluating' : 'stalled';
     }
 
     return item.error ? 'failed' : 'new';
 }
 
-function StatusBadge({ item }: { item: ScheduledItemCard }) {
-    const state = evaluationState(item);
+function StatusBadge({ item, timeoutMs }: { item: ScheduledItemCard; timeoutMs: number }) {
+    const state = evaluationState(item, timeoutMs);
 
     if (state === 'evaluated') {
         return (
@@ -237,6 +236,7 @@ function StatusBadge({ item }: { item: ScheduledItemCard }) {
 export function sourceColumns(
     handlers: SourceColumnHandlers,
     metadataFields: SourceMapping['metadata'] | null = null,
+    evaluationTimeoutMs = 300_000,
 ): LegacyColumnDef<ScheduledItemCard>[] {
     return [
         {
@@ -362,7 +362,7 @@ export function sourceColumns(
         {
             accessorKey: 'status',
             header: 'Status',
-            cell: ({ row }) => <StatusBadge item={row.original} />,
+            cell: ({ row }) => <StatusBadge item={row.original} timeoutMs={evaluationTimeoutMs} />,
         },
         {
             id: 'actions',
@@ -370,8 +370,8 @@ export function sourceColumns(
             enableHiding: false,
             cell: ({ row }) => {
                 const item = row.original;
-                const evaluating = evaluationState(item) === 'evaluating';
-                const evaluated = evaluationState(item) === 'evaluated';
+                const evaluating = evaluationState(item, evaluationTimeoutMs) === 'evaluating';
+                const evaluated = evaluationState(item, evaluationTimeoutMs) === 'evaluated';
 
                 return (
                     <span onClick={(event) => event.stopPropagation()}>

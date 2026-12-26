@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vite-plus/test';
 
-import { formatFetchedAt, formatTimeAgo, isFresh, matchDotClass, splitMatches } from './columns';
+import type { ScheduledItemCard } from '@/types';
+
+import { evaluationState, formatFetchedAt, formatTimeAgo, isFresh, matchDotClass, splitMatches } from './columns';
 
 describe('isFresh', () => {
     it('is fresh within the last hour', () => {
@@ -13,6 +15,32 @@ describe('isFresh', () => {
 
     it('is not fresh without a fetched_at', () => {
         expect(isFresh(null)).toBe(false);
+    });
+});
+
+describe('evaluationState', () => {
+    const item: ScheduledItemCard = {
+        id: 1,
+        url: 'https://example.com/job',
+        title: 'Rust Dev',
+        company: null,
+        location: null,
+        description: null,
+        salary: null,
+        metadata: {},
+        metadata_truncated: false,
+        posted_at: null,
+        status: 'fetched',
+        error: null,
+        evaluated_at: null,
+        evaluation_started_at: new Date(Date.now() - 4 * 60 * 1000).toISOString(),
+        fetched_at: null,
+        matched_tags: [],
+    };
+
+    it('compares elapsed time against the supplied timeout', () => {
+        expect(evaluationState(item, 5 * 60 * 1000)).toBe('evaluating');
+        expect(evaluationState(item, 3 * 60 * 1000)).toBe('stalled');
     });
 });
 

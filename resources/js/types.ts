@@ -103,6 +103,7 @@ export interface ItemsPage {
     page: number;
     per_page: number;
     last_page: number;
+    evaluation_timeout_seconds: number;
 }
 
 export interface FieldMapping {
