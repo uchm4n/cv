@@ -60,6 +60,7 @@ const draft: AiDraft = {
     endpoint: 'https://openrouter.ai/api/v1',
     effort: 'low',
     session_id: 'session-1',
+    evaluation_timeout_minutes: '5',
 };
 
 describe('provider_change_clears_draft', () => {
@@ -74,6 +75,7 @@ describe('provider_change_clears_draft', () => {
             effort: '',
             session_id: '',
         });
+        expect(next.evaluation_timeout_minutes).toBe('5');
     });
 
     it('keeps the draft when the provider is unchanged', () => {

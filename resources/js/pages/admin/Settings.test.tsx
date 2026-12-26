@@ -73,6 +73,7 @@ function settingsView(overrides: SettingsOverrides = {}): SettingsView {
             browser_window: 'minimized',
             browser_timeout_seconds: 30,
             browser_settle_ms: 1200,
+            evaluation_timeout_seconds: 300,
             open_browser_on_launch: true,
             login_startup: false,
             notifications: true,
@@ -343,6 +344,7 @@ describe('server Settings surface', () => {
                         endpoint: 'https://openrouter.ai/api/v1',
                         effort: null,
                         session_id: null,
+                        evaluation_timeout_seconds: 300,
                     },
                 })}
                 providers={providers}
@@ -354,6 +356,8 @@ describe('server Settings surface', () => {
         expect(html).not.toContain('Session ID (optional)');
         expect(html).not.toContain('keep the key in supervisor memory');
         expect(html).toContain('Current password');
+        expect(html).toContain('Evaluation time limit (minutes)');
+        expect(html).toContain('value="5"');
     });
 });
 

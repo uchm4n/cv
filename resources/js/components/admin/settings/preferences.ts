@@ -7,6 +7,7 @@ export interface AiDraft {
     endpoint: string;
     effort: string;
     session_id: string;
+    evaluation_timeout_minutes: string;
 }
 
 /** Switching provider discards every destination-bound draft field. */
@@ -15,7 +16,15 @@ export function clearDraftForProvider(draft: AiDraft, provider: string): AiDraft
         return draft;
     }
 
-    return { provider, model: '', key: '', endpoint: '', effort: '', session_id: '' };
+    return {
+        provider,
+        model: '',
+        key: '',
+        endpoint: '',
+        effort: '',
+        session_id: '',
+        evaluation_timeout_minutes: draft.evaluation_timeout_minutes,
+    };
 }
 
 export interface CredentialView {
@@ -59,6 +68,7 @@ export interface SettingsView {
         endpoint: string | null;
         effort: string | null;
         session_id: string | null;
+        evaluation_timeout_seconds: number;
     } | null;
     browser: {
         mode: string;
@@ -87,6 +97,7 @@ export interface SettingsView {
         browser_window: string;
         browser_timeout_seconds: number;
         browser_settle_ms: number;
+        evaluation_timeout_seconds: number;
         open_browser_on_launch: boolean;
         login_startup: boolean;
         notifications: boolean;

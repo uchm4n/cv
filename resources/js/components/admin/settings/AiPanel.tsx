@@ -40,6 +40,9 @@ export default function AiPanel({ settings, providers, credential, serverMode = 
         endpoint: saved?.endpoint ?? '',
         effort: saved?.effort ?? '',
         session_id: saved?.session_id ?? '',
+        evaluation_timeout_minutes: String(
+            Math.round((saved?.evaluation_timeout_seconds ?? settings.defaults.evaluation_timeout_seconds) / 60),
+        ),
     });
     const [clearKey, setClearKey] = useState(false);
     const [allowSession, setAllowSession] = useState(false);
@@ -97,6 +100,7 @@ export default function AiPanel({ settings, providers, credential, serverMode = 
                     model: draft.model,
                     endpoint: draft.endpoint,
                     effort: draft.effort,
+                    evaluation_timeout_seconds: Math.round(Number(draft.evaluation_timeout_minutes) * 60),
                     ...(serverMode ? {} : { session_id: draft.session_id }),
                     api_key: draft.key,
                     clear_key: clearKey,
@@ -289,6 +293,37 @@ export default function AiPanel({ settings, providers, credential, serverMode = 
                         {fieldErrors.effort && (
                             <p id="ai-effort-error" className="text-xs text-destructive">
                                 {fieldErrors.effort}
+                            </p>
+                        )}
+                    </div>
+                    <div className="space-y-2">
+                        <label className="text-sm font-medium" htmlFor="ai-evaluation-timeout">
+                            Evaluation time limit (minutes)
+                        </label>
+                        <Input
+                            id="ai-evaluation-timeout"
+                            type="number"
+                            min={1}
+                            max={15}
+                            step={1}
+                            value={draft.evaluation_timeout_minutes}
+                            onChange={(event) => {
+                                clearFieldError('evaluation_timeout_seconds');
+                                setDraft({ ...draft, evaluation_timeout_minutes: event.target.value });
+                            }}
+                            aria-invalid={Boolean(fieldErrors.evaluation_timeout_seconds)}
+                            aria-describedby={
+                                fieldErrors.evaluation_timeout_seconds
+                                    ? 'ai-evaluation-timeout-error'
+                                    : 'ai-evaluation-timeout-help'
+                            }
+                        />
+                        <p id="ai-evaluation-timeout-help" className="text-xs text-muted-foreground">
+                            How long one evaluation may run before failing. 1–15 minutes.
+                        </p>
+                        {fieldErrors.evaluation_timeout_seconds && (
+                            <p id="ai-evaluation-timeout-error" className="text-xs text-destructive">
+                                {fieldErrors.evaluation_timeout_seconds}
                             </p>
                         )}
                     </div>
