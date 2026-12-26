@@ -19,6 +19,7 @@ pub struct PipelineDetail {
     matched_tags: Vec<String>,
     metadata: BTreeMap<String, Vec<String>>,
     metadata_fields: Option<BTreeMap<String, FieldMapping>>,
+    evaluation_timeout_seconds: u32,
 }
 
 pub async fn show(pipeline: Pipeline) -> laravel::Result<Json<PipelineDetail>> {
@@ -70,5 +71,8 @@ pub async fn show(pipeline: Pipeline) -> laravel::Result<Json<PipelineDetail>> {
         matched_tags,
         metadata,
         metadata_fields,
+        evaluation_timeout_seconds: laravel::config()
+            .section::<crate::config::services::AiEvaluation>()
+            .effective_timeout_seconds(),
     }))
 }

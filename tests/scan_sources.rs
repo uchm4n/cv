@@ -2636,6 +2636,7 @@ async fn pipeline_detail_carries_metadata_and_display_fields(app: Application) -
     );
     assert!(body["metadata"].get("description_html").is_none());
     assert_eq!(body["metadata_fields"]["cities"]["display"], "badges");
+    assert_eq!(body["evaluation_timeout_seconds"], serde_json::json!(300));
 
     let mut legacy_extra = serde_json::Map::new();
     legacy_extra.insert("skills".into(), serde_json::json!(["Rust", "React"]));

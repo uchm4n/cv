@@ -441,6 +441,7 @@ export interface PipelineDetail {
     matched_tags: string[];
     metadata: Record<string, string[]>;
     metadata_fields: SourceMapping['metadata'] | null;
+    evaluation_timeout_seconds: number;
 }
 
 export type ApplyRunStatus = 'queued' | 'running' | 'needs_human' | 'ready' | 'failed' | 'cancelled';

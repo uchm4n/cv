@@ -199,7 +199,7 @@ export default function PipelineDetailSheet({
     const scan = detail?.scan;
     const evaluateable = onEvaluate !== undefined && detail !== null && detail.status === 'fetched' && !scan;
     const evalFresh = detail?.evaluation_started_at
-        ? Date.now() - new Date(detail.evaluation_started_at).getTime() < 15 * 60 * 1000
+        ? Date.now() - new Date(detail.evaluation_started_at).getTime() < detail.evaluation_timeout_seconds * 1000
         : false;
     const evalBusy = evaluating || evalPending || evalFresh;
 
