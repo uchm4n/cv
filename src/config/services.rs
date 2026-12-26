@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use laravel::config::Section;
 
 use crate::models::CvType;
@@ -176,6 +178,27 @@ impl<'de> serde::Deserialize<'de> for AiProvider {
         }
 
         deserializer.deserialize_str(ProviderVisitor)
+    }
+}
+
+pub const DEFAULT_EVALUATION_TIMEOUT_SECONDS: u32 = 300;
+pub const MIN_EVALUATION_TIMEOUT_SECONDS: u32 = 60;
+pub const MAX_EVALUATION_TIMEOUT_SECONDS: u32 = 900;
+
+#[derive(Debug, Clone, Section)]
+pub struct AiEvaluation {
+    #[env("AI_EVALUATION_TIMEOUT_SECONDS", default = 300)]
+    pub timeout_seconds: u32,
+}
+
+impl AiEvaluation {
+    pub fn effective_timeout_seconds(&self) -> u32 {
+        self.timeout_seconds
+            .clamp(MIN_EVALUATION_TIMEOUT_SECONDS, MAX_EVALUATION_TIMEOUT_SECONDS)
+    }
+
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.effective_timeout_seconds() as u64)
     }
 }
 

@@ -593,6 +593,8 @@ pub struct AiClient {
     base_url: String,
     reasoning_effort: Option<AiEffort>,
     session_id: Option<String>,
+    request_timeout: Duration,
+    request_retries: u32,
 }
 
 const fn is_legacy_provider(provider: AiProvider) -> bool {
@@ -762,7 +764,15 @@ impl AiClient {
             base_url,
             reasoning_effort,
             session_id,
+            request_timeout: AI_TIMEOUT,
+            request_retries: 2,
         })
+    }
+
+    pub fn with_request_policy(mut self, timeout: Duration, retries: u32) -> Self {
+        self.request_timeout = timeout;
+        self.request_retries = retries;
+        self
     }
 
     pub fn model(&self) -> &str {
@@ -867,14 +877,16 @@ impl AiClient {
     where
         T: JsonSchema + DeserializeOwned,
     {
-        self.generate_with_retries(system, prompt, 2, AI_TIMEOUT).await
+        self.generate_with_retries(system, prompt, self.request_retries, self.request_timeout)
+            .await
     }
 
     pub async fn generate_once<T>(&self, system: &str, prompt: String) -> Result<T, AiError>
     where
         T: JsonSchema + DeserializeOwned,
     {
-        self.generate_with_retries(system, prompt, 0, AI_TIMEOUT).await
+        self.generate_with_retries(system, prompt, 0, self.request_timeout)
+            .await
     }
 
     async fn generate_with_retries<T>(

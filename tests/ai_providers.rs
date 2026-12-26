@@ -2766,3 +2766,63 @@ async fn gemini_v1beta_origin_is_not_duplicated(_app: Application) {
         assert_eq!(request.path, "/v1beta/models/gemini-test:generateContent", "{suffix}");
     }
 }
+
+#[test]
+fn evaluation_timeout_clamps_to_supported_range() {
+    use app::config::services::AiEvaluation;
+
+    assert_eq!(AiEvaluation { timeout_seconds: 0 }.effective_timeout_seconds(), 60);
+    assert_eq!(AiEvaluation { timeout_seconds: 45 }.effective_timeout_seconds(), 60);
+    assert_eq!(AiEvaluation { timeout_seconds: 300 }.effective_timeout_seconds(), 300);
+    assert_eq!(AiEvaluation { timeout_seconds: 900 }.effective_timeout_seconds(), 900);
+    assert_eq!(AiEvaluation { timeout_seconds: 901 }.effective_timeout_seconds(), 900);
+}
+
+#[laravel::test]
+async fn evaluation_request_policy_makes_one_attempt_on_provider_error(_app: Application) {
+    let (base_url, requests) = serve_responses(vec![
+        (500, "application/json", "{}".into()),
+        (
+            200,
+            "application/json",
+            chat_completion_body(&listing_content("https://example.com/apply")),
+        ),
+    ]);
+    let client = AiClient::new(&wire_config(
+        AiProvider::Custom,
+        format!("{base_url}/v1"),
+        "policy-test",
+    ))
+    .unwrap()
+    .with_request_policy(Duration::from_secs(60), 0);
+
+    let error = client
+        .extract_page("page text", "https://example.com/jobs")
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, AiError::ProviderHttp { status: 500, .. }));
+    assert_eq!(requests.try_iter().count(), 1);
+}
+
+#[laravel::test]
+async fn evaluation_request_policy_bounds_hanging_request(_app: Application) {
+    let (base_url, requests) = serve_hang();
+    let client = AiClient::new(&wire_config(
+        AiProvider::Custom,
+        format!("{base_url}/v1"),
+        "policy-test",
+    ))
+    .unwrap()
+    .with_request_policy(Duration::from_millis(50), 0);
+    let started = std::time::Instant::now();
+
+    let error = client
+        .extract_page("page text", "https://example.com/jobs")
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, AiError::Request(ref message) if message == "timed out"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(requests.try_iter().count(), 1);
+}
