@@ -1,0 +1,44 @@
+{% extends "cv.core" %}
+{% import "cv.sections" as sections %}
+{% block header %}
+<div class="cv-editorial-header">{{ sections.cv_header(cv) }}</div>
+{% endblock %}
+{% block content %}
+{{ sections.summary(cv) }}
+{% if cv.work_history %}
+<h2>Work History</h2>
+<div class="work-history">
+    {% for job in cv.work_history %}
+    <section class="cv-gutter-entry">
+        <div class="cv-entry-dates">{{ date_range(job.start_date, job.end_date) }}</div>
+        <div class="cv-entry-detail">
+            <div class="job-head">
+                <h3>{{ job.position|rich_text }} at {% if job.company_url %}<a href="{{ job.company_url }}" target="_blank" rel="noopener">{% endif %}{{ job.company|rich_text }}{% if job.company_url %}</a>{% endif %}</h3>
+                {% if job.tagline %}<p class="tagline">{{ job.tagline|rich_text }}</p>{% endif %}
+                {% set arrangement = job.work_type|capitalize if job.work_type != 'unspecified' else '' %}
+                {% if job.location or arrangement %}
+                <p class="meta">
+                    {% if job.location %}<span class="loc">{{ job.location|rich_text }}{% if arrangement %} ({{ arrangement }}){% endif %}</span>
+                    {% elif arrangement %}<span class="loc">{{ arrangement }}</span>{% endif %}
+                </p>
+                {% endif %}
+            </div>
+            {% if job.bullets %}
+            <div class="body">
+                <ul>
+                    {% for bullet in job.bullets %}
+                    <li>{{ bullet|rich_text }}</li>
+                    {% endfor %}
+                </ul>
+            </div>
+            {% endif %}
+        </div>
+    </section>
+    {% endfor %}
+</div>
+{% endif %}
+{{ sections.skills(cv) }}
+{{ sections.projects(cv) }}
+{{ sections.education(cv) }}
+{{ sections.certificates(cv) }}
+{% endblock %}

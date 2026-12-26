@@ -1,0 +1,16 @@
+{% extends "cv.core" %}
+{% import "cv.sections" as sections %}
+{% block content %}
+<div class="cv-columns">
+    <main class="cv-main">
+        {{ sections.summary(cv) }}
+        {{ sections.work_history(cv) }}
+        {{ sections.projects(cv) }}
+    </main>
+    <aside class="cv-rail">
+        {{ sections.skills(cv) }}
+        {{ sections.education(cv) }}
+        {{ sections.certificates(cv) }}
+    </aside>
+</div>
+{% endblock %}

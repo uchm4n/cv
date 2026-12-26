@@ -2,9 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use app::models::CvTheme;
+use app::actions::cover_letter::save;
+use app::models::{CoverLetterContent, Cv, CvTheme, CvType, Pipeline, PipelineStatus, User};
 use app::support::cv_themes;
 use laravel::db::{self, values};
+use laravel::model::create;
 use laravel::testing::prelude::*;
 
 #[laravel::test]
@@ -56,5 +58,106 @@ async fn palette_css_emits_custom_properties_and_skips_bad_names(_app: Applicati
     let css = cv_themes::palette_css(&tokens);
     assert!(css.contains("--accent: #345d7d;"));
     assert!(!css.contains("bad name"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn classic_renders_through_core_and_theme_view(app: Application) -> laravel::Result<()> {
+    app.get("/")
+        .await
+        .assert_ok()
+        .assert_see("class=\"theme-classic\"")
+        .assert_see("--accent: #b85045")
+        .assert_see("<p class=\"summary\">")
+        .assert_see("Work History");
+    Ok(())
+}
+
+#[laravel::test]
+async fn active_column_theme_selects_template_palette_and_column_markup(app: Application) -> laravel::Result<()> {
+    CvTheme::set_active("column").await?;
+    let response = app.get("/").await;
+    response
+        .assert_ok()
+        .assert_see("class=\"theme-column\"")
+        .assert_see("--accent: #345d7d")
+        .assert_see("class=\"cv-columns\"")
+        .assert_see("class=\"cv-main\"")
+        .assert_see("class=\"cv-rail\"");
+    let html = response.text();
+    let work = html.find("Work History").expect("work heading");
+    let skills = html.find("Technical Skills").expect("skills heading");
+    assert!(work < skills, "main content should precede the rail in DOM order");
+    Ok(())
+}
+
+#[laravel::test]
+async fn editorial_theme_renders_date_gutter_and_pdf(app: Application) -> laravel::Result<()> {
+    CvTheme::set_active("editorial").await?;
+    let response = app.get("/").await;
+    response
+        .assert_ok()
+        .assert_see("class=\"theme-editorial\"")
+        .assert_see("--accent: #386150")
+        .assert_see("class=\"cv-editorial-header\"")
+        .assert_see("class=\"cv-gutter-entry\"")
+        .assert_see("class=\"cv-entry-dates\"")
+        .assert_see("Certificates");
+    let pdf = app::services::cv_pdf::generate(&response.text(), "Alex Example").unwrap();
+    assert!(pdf.starts_with(b"%PDF"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn no_active_theme_row_still_renders_classic(app: Application) -> laravel::Result<()> {
+    db::table("cv_themes").update(values! { active: false }).await?;
+    app.get("/").await.assert_ok().assert_see("class=\"theme-classic\"");
+    Ok(())
+}
+
+#[laravel::test]
+async fn active_theme_reaches_editor_preview_and_not_cover_letters(app: Application) -> laravel::Result<()> {
+    let admin = User::factory().admin().create().await?;
+    let cv = Cv::query()
+        .filter(Cv::cv_type.eq(CvType::FullStackDeveloper))
+        .first_or_fail()
+        .await?;
+    let pipeline = create!(Pipeline {
+        url: "https://example.com/jobs/theme-letter",
+        original_url: "https://example.com/jobs/theme-letter",
+        source_url: None::<String>,
+        status: PipelineStatus::Evaluated,
+        payload: None,
+        error: None::<String>,
+        fetched_at: None,
+    })
+    .await?;
+    let letter = save(
+        &cv,
+        &pipeline,
+        CoverLetterContent {
+            greeting: "Dear Hiring Team,".into(),
+            opening: "Opening.".into(),
+            highlights: vec![],
+            body: vec!["Body.".into()],
+            closing: "Closing.".into(),
+        },
+    )
+    .await?;
+
+    CvTheme::set_active("column").await?;
+    app.get(format!("/admin/cv/{}/preview", cv.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_see("class=\"theme-column\"");
+    let cover = app
+        .get(format!("/admin/cover-letters/{}", letter.id))
+        .acting_as(&admin)
+        .await;
+    cover
+        .assert_ok()
+        .assert_dont_see("theme-column")
+        .assert_dont_see("--accent: #345d7d");
     Ok(())
 }

@@ -53,8 +53,11 @@ pub async fn page(for_pdf: bool, has_audio: bool, has_video: bool) -> laravel::R
 
 pub async fn render(cv: &Cv, for_pdf: bool, has_audio: bool, has_video: bool, pdf_url: &str) -> laravel::Result<View> {
     let css = tokio::fs::read_to_string(css_path()).await?;
+    let theme = crate::support::cv_themes::active().await?;
+    let css = format!("{css}\n{}", crate::support::cv_themes::palette_css(&theme.tokens));
+    let template = format!("cv.{}", theme.key);
 
-    Ok(view("cv", data! { cv, for_pdf, has_audio, has_video, pdf_url }).with_html("css", Html::raw(css)))
+    Ok(view(template, data! { cv, theme, for_pdf, has_audio, has_video, pdf_url }).with_html("css", Html::raw(css)))
 }
 
 pub fn date_range(start: String, end: Option<String>) -> String {

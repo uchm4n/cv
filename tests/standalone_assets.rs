@@ -11,7 +11,11 @@ fn offline_assets_are_complete_and_self_healing() -> io::Result<()> {
     let root = app::standalone::assets::prepare(data.path())?;
 
     assert!(root.join("resources/views/app.html").is_file());
-    assert!(root.join("resources/views/cv.html").is_file());
+    assert!(root.join("resources/views/cv/core.html").is_file());
+    assert!(root.join("resources/views/cv/sections.html").is_file());
+    assert!(root.join("resources/views/cv/classic.html").is_file());
+    assert!(root.join("resources/views/cv/column.html").is_file());
+    assert!(root.join("resources/views/cv/editorial.html").is_file());
     assert!(root.join("resources/views/cover_letter.html").is_file());
     assert!(root.join("resources/css/cv.css").is_file());
     assert!(root.join("public/build/manifest.json").is_file());

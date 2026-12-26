@@ -13,12 +13,6 @@ fn generate() {
     use std::path::{Component, Path, PathBuf};
 
     const MISSING: &str = "Run npm run build before building standalone";
-    const VIEWS: [&str; 4] = [
-        "resources/views/app.html",
-        "resources/views/cv.html",
-        "resources/views/cover_letter.html",
-        "resources/views/launch.html",
-    ];
     const FONTS: [&str; 14] = [
         "public/fonts/IBMPlexMono-LICENSE.txt",
         "public/fonts/IBMPlexMono-Medium.ttf",
@@ -62,17 +56,18 @@ fn generate() {
         .as_object()
         .unwrap_or_else(|| panic!("invalid public/build/manifest.json: expected an object"));
 
-    let mut bundle: BTreeSet<String> = VIEWS
-        .into_iter()
-        .chain(FONTS)
-        .chain([
+    let mut bundle: BTreeSet<String> = view_files(&root).into_iter().collect();
+    bundle.extend(FONTS.into_iter().map(str::to_owned));
+    bundle.extend(
+        [
             "resources/css/cv.css",
             "public/favicon.ico",
             "public/favicon.svg",
             "public/build/manifest.json",
-        ])
-        .map(str::to_owned)
-        .collect();
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
 
     let mut queue: VecDeque<String> = entries
         .iter()
@@ -200,6 +195,29 @@ fn generate() {
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     std::fs::write(out_dir.join("standalone_assets.rs"), lines).expect("write standalone_assets.rs");
+
+    fn view_files(root: &Path) -> Vec<String> {
+        fn visit(root: &Path, relative: &str, out: &mut Vec<String>) {
+            let mut entries: Vec<_> = std::fs::read_dir(root.join(relative))
+                .unwrap_or_else(|_| panic!("{MISSING}: {relative}"))
+                .map(|entry| entry.unwrap_or_else(|_| panic!("{MISSING}: {relative}")))
+                .collect();
+            entries.sort_by_key(std::fs::DirEntry::file_name);
+
+            for entry in entries {
+                let relative = format!("{relative}/{}", entry.file_name().to_string_lossy());
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    visit(root, &relative, out);
+                } else if relative.ends_with(".html") {
+                    out.push(relative);
+                }
+            }
+        }
+
+        let mut views = Vec::new();
+        visit(root, "resources/views", &mut views);
+        views
+    }
 
     fn normalize(path: &str) -> String {
         if path.is_empty()
