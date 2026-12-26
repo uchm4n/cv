@@ -2,6 +2,7 @@ import { Head, Link, router, useForm } from '@inertiajs/react';
 import { Download, ExternalLink, Plus, Power, Save, Trash2 } from 'lucide-react';
 import type { FormEvent, ReactNode } from 'react';
 
+import CvThemePicker from '@/components/admin/CvThemePicker';
 import RichText from '@/components/admin/RichText';
 import { setupIncomplete, type OnboardingStep } from '@/components/admin/onboarding';
 import { Badge } from '@/components/ui/badge';
@@ -294,6 +295,7 @@ export default function CvEdit(props: CvEditorProps) {
                         </h1>
                         {label && <Badge variant="outline">{label}</Badge>}
                         {cv && (cv.status === 1 ? <Badge>Active</Badge> : <Badge variant="outline">Disabled</Badge>)}
+                        <CvThemePicker theme={props.theme} themes={props.themes} />
                     </div>
                     <div className="flex shrink-0 flex-wrap items-center gap-2">
                         {cv && cv.status !== 1 && (

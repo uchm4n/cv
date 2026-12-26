@@ -8,6 +8,7 @@ use app::support::cv_themes;
 use laravel::db::{self, values};
 use laravel::model::create;
 use laravel::testing::prelude::*;
+use serde_json::json;
 
 #[laravel::test]
 async fn seeded_themes_start_with_classic_active(_app: Application) -> laravel::Result<()> {
@@ -185,5 +186,63 @@ async fn theme_css_is_scoped_and_editorial_fonts_embed(_app: Application) -> lar
         "expected Editorial serif font embedded"
     );
     assert!(text.contains("InstrumentSans"), "expected Editorial sans font embedded");
+    Ok(())
+}
+
+#[laravel::test]
+async fn switching_theme_requires_authentication(app: Application) {
+    app.patch("/admin/cv-theme").await.assert_redirect_to("/admin/login");
+}
+
+#[laravel::test]
+async fn admin_switches_the_global_theme(app: Application) -> laravel::Result<()> {
+    let admin = User::factory().admin().create().await?;
+    app.patch("/admin/cv-theme")
+        .acting_as(&admin)
+        .from("/admin/cv/1")
+        .json(json!({ "key": "column" }))
+        .await
+        .assert_redirect_to("/admin/cv/1")
+        .assert_session_has("status", "Theme applied.");
+    assert_eq!(CvTheme::current().await?.expect("active theme").key, "column");
+    app.get("/").await.assert_ok().assert_see("class=\"theme-column\"");
+    Ok(())
+}
+
+#[laravel::test]
+async fn unknown_theme_key_is_rejected_without_changing_active(app: Application) -> laravel::Result<()> {
+    let admin = User::factory().admin().create().await?;
+    app.patch("/admin/cv-theme")
+        .acting_as(&admin)
+        .json(json!({ "key": "missing" }))
+        .await
+        .assert_unprocessable();
+    assert_eq!(CvTheme::current().await?.expect("active theme").key, "classic");
+    Ok(())
+}
+
+#[laravel::test]
+async fn cv_editor_exposes_theme_picker_props(app: Application) -> laravel::Result<()> {
+    let admin = User::factory().admin().create().await?;
+    let cv = Cv::query()
+        .filter(Cv::cv_type.eq(CvType::FullStackDeveloper))
+        .first_or_fail()
+        .await?;
+    let response = app.get(format!("/admin/cv/{}", cv.id)).acting_as(&admin).await;
+    let page = response.assert_ok().assert_inertia();
+    page.equals("theme", "classic")
+        .has_count("themes", 3)
+        .equals("themes.0.key", "classic")
+        .equals("themes.0.name", "Classic")
+        .equals("themes.0.tokens.accent", "#b85045")
+        .equals("themes.1.key", "column")
+        .equals("themes.2.key", "editorial");
+
+    let create = app.get("/admin/cv/create").acting_as(&admin).await;
+    create
+        .assert_ok()
+        .assert_inertia()
+        .equals("theme", "classic")
+        .has_count("themes", 3);
     Ok(())
 }

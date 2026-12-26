@@ -15,6 +15,7 @@ use crate::models::LocalWorkspace;
 use crate::models::OnboardingStep;
 use crate::models::{Cv, Pipeline, User};
 use crate::services::cv_import::{self, ProfileDraft};
+use crate::support::cv_themes;
 use crate::support::cvs;
 
 #[laravel::query]
@@ -141,6 +142,8 @@ pub async fn create(
     #[cfg(not(feature = "standalone"))]
     let (wizard_step, wizard_attempt): (Option<crate::models::OnboardingStep>, Option<String>) = (None, None);
 
+    let theme = cv_themes::active().await?.key;
+    let themes = cv_themes::options().await?;
     Ok(inertia::render(
         "admin/Cv/Edit",
         inertia::props! {
@@ -150,6 +153,8 @@ pub async fn create(
             label => Option::<String>::None,
             preview_url => Option::<String>::None,
             pdf_url => Option::<String>::None,
+            theme,
+            themes,
             wizard_step,
             wizard_attempt,
             from_wizard => wizard_step.is_some(),
@@ -236,6 +241,8 @@ pub async fn edit(Authenticated(user): Authenticated<User>, cv: Cv) -> laravel::
     let preview_url = format!("/admin/cv/{}/preview", cv.id);
     let pdf_url = format!("/admin/cv/{}/pdf", cv.id);
     let onboarding_step = onboarding_step_for(user.id).await?;
+    let theme = cv_themes::active().await?.key;
+    let themes = cv_themes::options().await?;
 
     Ok(inertia::render(
         "admin/Cv/Edit",
@@ -246,6 +253,8 @@ pub async fn edit(Authenticated(user): Authenticated<User>, cv: Cv) -> laravel::
             label,
             preview_url,
             pdf_url,
+            theme,
+            themes,
             onboarding_step,
         },
     ))

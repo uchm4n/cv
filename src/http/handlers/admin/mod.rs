@@ -9,6 +9,7 @@ pub mod cover_letters;
 pub mod cv;
 pub mod cv_exports;
 pub mod cv_imports;
+pub mod cv_themes;
 pub mod dashboard;
 pub mod knowledge;
 pub mod knowledge_archives;

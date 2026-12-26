@@ -237,6 +237,13 @@ export interface Cv {
 
 export type CvForm = Omit<Cv, 'id' | 'cv_type' | 'base_cv_id' | 'status' | 'pipeline_id' | 'created_at' | 'updated_at'>;
 
+export interface CvThemeOption {
+    key: string;
+    name: string;
+    description: string;
+    tokens: Record<string, string>;
+}
+
 export type CvEditorProps =
     | {
           mode: 'create';
@@ -245,6 +252,8 @@ export type CvEditorProps =
           label: null;
           preview_url: null;
           pdf_url: null;
+          theme: string;
+          themes: CvThemeOption[];
           wizard_step: string | null;
           wizard_attempt: string | null;
           from_wizard: boolean;
@@ -257,6 +266,8 @@ export type CvEditorProps =
           label: string;
           preview_url: string;
           pdf_url: string;
+          theme: string;
+          themes: CvThemeOption[];
           onboarding_step: string | null;
       };
 

@@ -2,6 +2,7 @@
 pub mod ai_tests;
 pub mod assistant;
 pub mod cv_imports;
+pub mod cv_themes;
 pub mod dashboard;
 pub mod knowledge;
 #[cfg(feature = "standalone")]

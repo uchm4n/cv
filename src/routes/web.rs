@@ -312,6 +312,7 @@ pub fn routes(route: &mut Router, server: bool) {
             route.post("/cv", admin::cv::store);
             route.get("/cv/{cv}", admin::cv::edit);
             route.patch("/cv/{cv}", admin::cv::update);
+            route.patch("/cv-theme", admin::cv_themes::update);
             route.get("/cv/{cv}/preview", admin::cv::preview);
             route.get("/cv/{cv}/pdf", admin::cv::pdf);
             route.get("/cv/{cv}/export", admin::cv_exports::show);
