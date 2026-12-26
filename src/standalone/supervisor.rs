@@ -5408,6 +5408,18 @@ fn verify_empty_bootstrap_database(paths: &Paths) -> Result<(), StandaloneError>
                     return Err(StandaloneError::InvalidDatabase);
                 }
             }
+            "cv_themes" => {
+                let extra: i64 = connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM cv_themes WHERE key NOT IN ('classic', 'column', 'editorial')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| StandaloneError::InvalidDatabase)?;
+                if extra != 0 {
+                    return Err(StandaloneError::InvalidDatabase);
+                }
+            }
             _ => {
                 let quoted = table.replace('"', "\"\"");
                 let count: i64 = connection
@@ -13268,6 +13280,50 @@ grep -q "\"role\":\"queue:restart\",\"pid\":$$," pids.json
             await_descendants_gone(started_after, &[], Duration::from_secs(3)),
             "scan confirms exit after kill"
         );
+    }
+
+    #[test]
+    fn seeded_theme_rows_do_not_count_as_application_content() {
+        let _guard = unit_guard();
+        let (_dir, roots) = temp_roots();
+        let paths = Paths::resolve(&roots, &Settings::default()).expect("paths");
+        std::fs::create_dir_all(&paths.data).expect("data");
+        {
+            let connection = rusqlite::Connection::open(&paths.database).expect("db");
+            connection
+                .execute_batch(
+                    "CREATE TABLE cv_themes (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        key TEXT NOT NULL UNIQUE,
+                        name TEXT NOT NULL,
+                        description TEXT NOT NULL,
+                        tokens TEXT NOT NULL,
+                        active BOOLEAN NOT NULL DEFAULT 0,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+                    INSERT INTO cv_themes (key, name, description, tokens, active, created_at, updated_at) VALUES
+                        ('classic', 'Classic', 'd', '{}', 1, 0, 0),
+                        ('column', 'Column', 'd', '{}', 0, 0, 0),
+                        ('editorial', 'Editorial', 'd', '{}', 0, 0, 0);",
+                )
+                .expect("seed theme rows");
+        }
+
+        verify_empty_bootstrap_database(&paths).expect("seeded theme rows are migration-owned");
+
+        rusqlite::Connection::open(&paths.database)
+            .expect("db")
+            .execute(
+                "INSERT INTO cv_themes (key, name, description, tokens, active, created_at, updated_at) \
+                 VALUES ('custom', 'Custom', 'd', '{}', 0, 0, 0)",
+                [],
+            )
+            .expect("extra theme");
+        assert!(matches!(
+            verify_empty_bootstrap_database(&paths),
+            Err(StandaloneError::InvalidDatabase)
+        ));
     }
 
     fn poll_until_scan(started_after: u64) -> bool {
