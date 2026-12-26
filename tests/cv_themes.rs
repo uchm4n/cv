@@ -157,7 +157,33 @@ async fn active_theme_reaches_editor_preview_and_not_cover_letters(app: Applicat
         .await;
     cover
         .assert_ok()
-        .assert_dont_see("theme-column")
+        .assert_dont_see("class=\"theme-column\"")
         .assert_dont_see("--accent: #345d7d");
+    Ok(())
+}
+
+#[laravel::test]
+async fn theme_css_is_scoped_and_editorial_fonts_embed(_app: Application) -> laravel::Result<()> {
+    let cv = app::support::cvs::active().await?.expect("active cv");
+    let classic = app::http::handlers::cv::render(&cv, false, false, false, "")
+        .await?
+        .render()?
+        .into_string();
+    assert!(classic.contains(".theme-column .cv-columns"));
+    assert!(classic.contains(".theme-editorial .cv-gutter-entry"));
+
+    CvTheme::set_active("editorial").await?;
+    let editorial = app::http::handlers::cv::render(&cv, false, false, false, "")
+        .await?
+        .render()?
+        .into_string();
+    let pdf = app::services::cv_pdf::generate(&editorial, "Alex Example").unwrap();
+    assert!(pdf.starts_with(b"%PDF"));
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(
+        text.contains("InstrumentSerif"),
+        "expected Editorial serif font embedded"
+    );
+    assert!(text.contains("InstrumentSans"), "expected Editorial sans font embedded");
     Ok(())
 }

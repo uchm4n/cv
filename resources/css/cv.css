@@ -51,6 +51,27 @@
     font-weight: 700;
 }
 
+@font-face {
+    font-family: 'Instrument Serif';
+    src: url('fonts/InstrumentSerif-Regular.ttf') format('truetype');
+    font-style: normal;
+    font-weight: 400;
+}
+
+@font-face {
+    font-family: 'Instrument Sans';
+    src: url('fonts/InstrumentSans.ttf') format('truetype');
+    font-style: normal;
+    font-weight: 400;
+}
+
+@font-face {
+    font-family: 'Instrument Sans';
+    src: url('fonts/InstrumentSans.ttf') format('truetype');
+    font-style: normal;
+    font-weight: 700;
+}
+
 @page {
     size: A4;
     margin: 12mm 14mm;
@@ -676,5 +697,577 @@ button.cv-control {
     .cv-control,
     .cv-video-panel {
         display: none;
+    }
+}
+
+/* ---- theme: column ---- */
+
+.theme-column .cv-header {
+    padding: 0 0 10px;
+    margin: 0 0 14px;
+    background: transparent;
+    border-top: 0;
+    border-bottom: 1px solid var(--accent-line);
+    border-radius: 0;
+}
+
+.theme-column h1 {
+    font-size: 27px;
+    letter-spacing: -0.035em;
+}
+
+.theme-column .role {
+    color: var(--accent);
+}
+
+.theme-column .contact {
+    padding-top: 5px;
+    border-top: 0;
+}
+
+.theme-column .contact .sep {
+    color: var(--accent-rail);
+}
+
+.theme-column .contact a:hover {
+    color: var(--accent-deep);
+    border-bottom-color: var(--accent);
+}
+
+.theme-column .cv-columns {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 31%);
+    gap: 20px;
+    align-items: start;
+}
+
+.theme-column .cv-main,
+.theme-column .cv-rail {
+    min-width: 0;
+}
+
+.theme-column .cv-rail {
+    padding-left: 14px;
+    border-left: 1px solid var(--accent-line);
+}
+
+.theme-column .cv-main > br {
+    display: none;
+}
+
+.theme-column .cv-main .summary-divider {
+    display: none;
+}
+
+.theme-column .cv-main .summary {
+    margin: 0 0 2px;
+    padding-left: 10px;
+    border-left: 2px solid var(--accent);
+    font-size: 11.2px;
+    line-height: 1.55;
+}
+
+.theme-column .cv-main h2,
+.theme-column .cv-rail h2 {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 16px 0 8px;
+    font-family: 'CVSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: 0.12em;
+    color: var(--accent-deep);
+}
+
+.theme-column .cv-main h2::after,
+.theme-column .cv-rail h2::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: var(--accent-line);
+}
+
+.theme-column .cv-main > h2:first-child,
+.theme-column .cv-rail > h2:first-child {
+    margin-top: 0;
+}
+
+.theme-column .cv-rail h2 {
+    margin: 14px 0 6px;
+    font-size: 9px;
+    letter-spacing: 0.11em;
+}
+
+.theme-column .cv-main .job {
+    display: block;
+    margin: 0;
+    padding: 10px 0 11px;
+    border: 0;
+    border-bottom: 1px solid var(--accent-line);
+    border-radius: 0;
+}
+
+.theme-column .cv-main .job:first-child {
+    padding-top: 2px;
+}
+
+.theme-column .cv-main .job:last-child {
+    padding-bottom: 0;
+    border-bottom: 0;
+}
+
+.theme-column .cv-main .job-head {
+    border-left: 2px solid var(--accent);
+}
+
+.theme-column .cv-main .job-head h3 {
+    font-size: 11.4px;
+    letter-spacing: -0.005em;
+}
+
+.theme-column .cv-main .tagline {
+    font-size: 10.2px;
+    color: var(--muted);
+}
+
+.theme-column .cv-main .meta {
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--accent-line);
+}
+
+.theme-column .cv-main .meta .dates {
+    color: var(--accent-deep);
+}
+
+.theme-column .cv-main .body {
+    padding: 5px 0 0 11px;
+}
+
+.theme-column .cv-main .job ul {
+    padding-left: 13px;
+    line-height: 1.5;
+}
+
+.theme-column .cv-main .job li {
+    margin: 2px 0;
+}
+
+.theme-column .cv-main .project {
+    display: block;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--accent-line);
+}
+
+.theme-column .cv-main .project:last-child {
+    padding-bottom: 0;
+    border-bottom: 0;
+}
+
+.theme-column .cv-main .project-name strong {
+    font-family: 'CVSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    color: var(--ink);
+}
+
+.theme-column .cv-main .project-desc {
+    font-size: 10.4px;
+    line-height: 1.5;
+}
+
+.theme-column .cv-rail .line {
+    display: block;
+    margin: 0 0 7px;
+    padding: 0 0 7px;
+    border-bottom: 1px solid var(--accent-line);
+}
+
+.theme-column .cv-rail .line:last-child {
+    margin-bottom: 0;
+    padding-bottom: 0;
+    border-bottom: 0;
+}
+
+.theme-column .cv-rail .line strong {
+    display: block;
+    margin-bottom: 2px;
+    font-family: 'CVSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-size: 9.8px;
+    font-weight: 700;
+    color: var(--ink);
+}
+
+.theme-column .cv-rail .line span {
+    display: block;
+    font-size: 10px;
+    line-height: 1.5;
+    color: var(--muted);
+}
+
+.theme-column .cv-rail .edu {
+    display: block;
+    margin: 0 0 7px;
+    padding: 0 0 7px;
+    border-bottom: 1px solid var(--accent-line);
+}
+
+.theme-column .cv-rail .edu:last-child {
+    margin-bottom: 0;
+    padding-bottom: 0;
+    border-bottom: 0;
+}
+
+.theme-column .cv-rail .edu-school {
+    margin: 0;
+    font-size: 10px;
+}
+
+.theme-column .cv-rail .edu-school strong {
+    font-family: 'CVSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+}
+
+.theme-column .cv-rail .edu-dates {
+    display: block;
+    margin-top: 2px;
+    font-size: 8.5px;
+    color: var(--accent-deep);
+}
+
+.theme-column .cv-rail .edu-sub {
+    margin-top: 2px;
+    font-size: 9.8px;
+    line-height: 1.45;
+}
+
+.theme-column .cv-rail .certs {
+    margin-top: 0;
+    padding-left: 13px;
+}
+
+.theme-column .cv-rail .certs li {
+    margin: 4px 0;
+    font-size: 10px;
+    line-height: 1.45;
+}
+
+/* ---- theme: editorial ---- */
+
+.theme-editorial {
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    line-height: 1.5;
+}
+
+.theme-editorial strong,
+.theme-editorial b {
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 700;
+}
+
+.theme-editorial .cv-editorial-header {
+    break-inside: avoid;
+}
+
+.theme-editorial .cv-header {
+    margin: 0 0 2px;
+    padding: 0 0 8px;
+    background: transparent;
+    border-top: 0;
+    border-bottom: 1px solid var(--ink);
+    border-radius: 0;
+}
+
+.theme-editorial .cv-header-top {
+    align-items: baseline;
+}
+
+.theme-editorial h1 {
+    font-family: 'Instrument Serif', Georgia, serif;
+    font-size: 36px;
+    font-weight: 400;
+    line-height: 0.98;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+}
+
+.theme-editorial .role {
+    margin-top: 5px;
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.16em;
+    color: var(--accent-deep);
+}
+
+.theme-editorial .contact {
+    padding-top: 6px;
+    border-top: 0;
+    font-size: 8.8px;
+    letter-spacing: 0.01em;
+    color: var(--muted);
+}
+
+.theme-editorial .contact .sep {
+    color: var(--accent);
+}
+
+.theme-editorial .contact a:hover {
+    color: var(--accent-deep);
+    border-bottom-color: var(--accent);
+}
+
+.theme-editorial h2 {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    margin: 16px 0 9px;
+    font-family: 'Instrument Serif', Georgia, serif;
+    font-size: 15px;
+    font-weight: 400;
+    line-height: 1;
+    letter-spacing: 0;
+    text-transform: none;
+    color: var(--ink);
+}
+
+.theme-editorial h2::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: var(--accent-line);
+}
+
+.theme-editorial .summary-divider {
+    margin: 10px 0 11px;
+    background: var(--accent-line);
+}
+
+.theme-editorial .summary {
+    padding-left: 0;
+    font-size: 11.2px;
+    line-height: 1.62;
+    color: var(--ink);
+}
+
+.theme-editorial .summary strong,
+.theme-editorial .summary b {
+    font-weight: 600;
+    color: var(--accent-deep);
+}
+
+.theme-editorial .cv-gutter-entry {
+    display: grid;
+    grid-template-columns: 86px minmax(0, 1fr);
+    gap: 12px;
+    margin: 0;
+    padding: 10px 0 11px;
+    border-bottom: 1px solid var(--accent-line);
+    break-inside: avoid;
+}
+
+.theme-editorial .cv-gutter-entry:last-child {
+    padding-bottom: 0;
+    border-bottom: 0;
+}
+
+.theme-editorial .cv-entry-dates {
+    padding-top: 1px;
+    font-family: 'CVMonoMedium', ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+    font-size: 8.2px;
+    font-weight: 500;
+    line-height: 1.5;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--accent-deep);
+}
+
+.theme-editorial .cv-entry-detail {
+    min-width: 0;
+}
+
+.theme-editorial .cv-entry-detail .job-head {
+    display: block;
+    width: 100%;
+    padding: 0;
+    border-left: 0;
+}
+
+.theme-editorial .cv-entry-detail .job-head > * {
+    width: auto;
+}
+
+.theme-editorial .cv-entry-detail .job-head h3 {
+    margin: 0;
+    text-indent: 0;
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-size: 11.4px;
+    font-weight: 600;
+    line-height: 1.35;
+    letter-spacing: -0.005em;
+    color: var(--ink);
+}
+
+.theme-editorial .cv-entry-detail .job-head h3 a {
+    color: var(--ink);
+}
+
+.theme-editorial .cv-entry-detail .job-head h3 a:hover {
+    color: var(--accent-deep);
+    text-decoration-color: var(--accent);
+}
+
+.theme-editorial .cv-entry-detail .tagline {
+    margin: 1px 0 0;
+    text-indent: 0;
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-size: 10.2px;
+    font-weight: 400;
+    color: var(--muted);
+}
+
+.theme-editorial .cv-entry-detail .meta {
+    margin: 3px 0 0;
+    padding: 0;
+    border-bottom: 0;
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-size: 9.4px;
+    line-height: 1.45;
+    color: var(--muted);
+}
+
+.theme-editorial .cv-entry-detail .meta .loc {
+    display: inline;
+}
+
+.theme-editorial .cv-entry-detail .body {
+    padding: 5px 0 0;
+}
+
+.theme-editorial .cv-entry-detail ul {
+    margin: 0;
+    padding-left: 13px;
+    line-height: 1.5;
+    list-style: square;
+}
+
+.theme-editorial .cv-entry-detail li {
+    margin: 2px 0;
+}
+
+.theme-editorial .cv-entry-detail li::marker {
+    color: var(--accent);
+}
+
+.theme-editorial .line {
+    grid-template-columns: 92px minmax(0, 1fr);
+    gap: 0 12px;
+    padding: 5px 0;
+    border-bottom: 1px solid var(--accent-line);
+}
+
+.theme-editorial .line strong {
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 600;
+    color: var(--ink);
+}
+
+.theme-editorial .line span {
+    font-size: 10.4px;
+    line-height: 1.5;
+    color: var(--muted);
+}
+
+.theme-editorial .project {
+    display: block;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--accent-line);
+}
+
+.theme-editorial .project:last-child {
+    padding-bottom: 0;
+    border-bottom: 0;
+}
+
+.theme-editorial .project-name strong {
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 600;
+}
+
+.theme-editorial .project-desc {
+    font-size: 10.4px;
+    line-height: 1.5;
+}
+
+.theme-editorial .edu {
+    padding: 6px 0;
+    border-bottom: 1px solid var(--accent-line);
+}
+
+.theme-editorial .edu:last-child {
+    padding-bottom: 0;
+    border-bottom: 0;
+}
+
+.theme-editorial .edu-school strong {
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 600;
+}
+
+.theme-editorial .edu-dates {
+    font-family: 'CVMonoMedium', ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+    font-size: 8.4px;
+    letter-spacing: 0.05em;
+    color: var(--accent-deep);
+}
+
+.theme-editorial .edu-sub {
+    font-size: 10.2px;
+    line-height: 1.5;
+}
+
+.theme-editorial .certs {
+    padding-left: 14px;
+}
+
+.theme-editorial .certs li {
+    margin: 4px 0;
+}
+
+.theme-editorial .certs a {
+    border-bottom: 1px solid var(--accent-line);
+}
+
+@media screen and (max-width: 680px) {
+    .theme-column .cv-columns {
+        display: block;
+    }
+
+    .theme-column .cv-rail {
+        margin-top: 16px;
+        padding-top: 2px;
+        padding-left: 0;
+        border-top: 1px solid var(--accent-line);
+        border-left: 0;
+    }
+
+    .theme-column .cv-rail > h2:first-child {
+        margin-top: 12px;
+    }
+
+    .theme-editorial .cv-gutter-entry {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 3px;
+    }
+
+    .theme-editorial .cv-entry-dates {
+        padding-top: 0;
+    }
+}
+
+@media print {
+    .theme-column .cv-main .job,
+    .theme-column .cv-rail .line,
+    .theme-column .cv-rail .edu,
+    .theme-editorial .cv-gutter-entry {
+        break-inside: avoid;
     }
 }
