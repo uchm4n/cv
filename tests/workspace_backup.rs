@@ -66,6 +66,7 @@ fn fixture() -> Fixture {
             endpoint: Some("https://custom-endpoint-canary.example/v1".to_string()),
             effort: Some("high".to_string()),
             session_id: Some("ai-session-canary".to_string()),
+            evaluation_timeout_seconds: 300,
             credential_ref: Some("credential-ref-canary".to_string()),
         }),
         ..Settings::default()

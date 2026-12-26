@@ -5,7 +5,9 @@ use laravel::prelude::*;
 use laravel::validation::InvalidInput;
 use serde::Serialize;
 
-use crate::config::services::{AiProtocol, AiProvider, RuntimePaths, validate_standalone_endpoint};
+use crate::config::services::{
+    AiProtocol, AiProvider, DEFAULT_EVALUATION_TIMEOUT_SECONDS, RuntimePaths, validate_standalone_endpoint,
+};
 use crate::http::handlers::admin::requests::settings::UpdateSettings;
 use crate::http::handlers::admin::service_actions::maintenance_http_error;
 use crate::http::middleware::confirm_owner_password;
@@ -144,6 +146,7 @@ pub struct AiView {
     pub endpoint: Option<String>,
     pub effort: Option<String>,
     pub session_id: Option<String>,
+    pub evaluation_timeout_seconds: u32,
 }
 
 #[derive(Serialize)]
@@ -183,6 +186,7 @@ pub struct DefaultsView {
     pub notifications: bool,
     pub scheduled_scans: bool,
     pub update_checks_enabled: bool,
+    pub evaluation_timeout_seconds: u32,
 }
 
 #[derive(Serialize)]
@@ -284,6 +288,7 @@ fn settings_view(
             endpoint: ai.endpoint.clone(),
             effort: ai.effort.clone(),
             session_id: if server { None } else { ai.session_id.clone() },
+            evaluation_timeout_seconds: ai.evaluation_timeout_seconds,
         }),
         browser: BrowserView {
             mode: settings.browser_mode.as_str().to_string(),
@@ -340,6 +345,7 @@ fn settings_view(
             notifications: defaults.notifications,
             scheduled_scans: defaults.scheduled_scans,
             update_checks_enabled: defaults.update_checks_enabled,
+            evaluation_timeout_seconds: DEFAULT_EVALUATION_TIMEOUT_SECONDS,
         },
         update,
     }
@@ -841,6 +847,7 @@ async fn update_ai(
         endpoint: Some(endpoint),
         effort: trimmed(input.effort.clone()),
         session_id: trimmed(input.session_id.clone()),
+        evaluation_timeout_seconds: input.evaluation_timeout_seconds,
         api_key: replacement,
         clear_key,
         allow_session: input.allow_session.unwrap_or(false),
@@ -859,6 +866,8 @@ async fn update_ai(
                 "model"
             } else if message.contains("effort") {
                 "effort"
+            } else if message.contains("evaluation") {
+                "evaluation_timeout_seconds"
             } else if message.contains("session") {
                 "session_id"
             } else {

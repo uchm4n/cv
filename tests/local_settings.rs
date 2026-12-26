@@ -740,6 +740,65 @@ async fn ai_save_sequences_supervisor_restart(app: Application) -> laravel::Resu
 }
 
 #[laravel::test(app = local_app)]
+async fn ai_evaluation_timeout_save_and_invalid_value(app: Application) -> laravel::Result<()> {
+    let owner = owner().await?;
+    let backend = Arc::new(FakeBackend::new());
+    let server = start_credentials(backend);
+
+    let revision = settings().revision;
+    app.patch("/admin/settings/ai")
+        .header("origin", ORIGIN)
+        .acting_as(&owner)
+        .form([
+            ("revision", revision.to_string().as_str()),
+            ("provider", "openrouter"),
+            ("model", "openai/gpt-4o-mini"),
+            ("endpoint", ""),
+            ("api_key", "secret-canary"),
+            ("effort", ""),
+            ("session_id", ""),
+            ("clear_key", "false"),
+            ("allow_session", "false"),
+            ("evaluation_timeout_seconds", "600"),
+        ])
+        .await
+        .assert_redirect();
+    let saved = settings();
+    assert_eq!(saved.ai.as_ref().expect("ai").evaluation_timeout_seconds, 600);
+
+    let invalid = app
+        .patch("/admin/settings/ai")
+        .header("origin", ORIGIN)
+        .header("accept", "application/json")
+        .acting_as(&owner)
+        .form([
+            ("revision", saved.revision.to_string().as_str()),
+            ("provider", "openrouter"),
+            ("model", "openai/gpt-4o-mini"),
+            ("endpoint", ""),
+            ("api_key", ""),
+            ("effort", ""),
+            ("session_id", ""),
+            ("clear_key", "false"),
+            ("allow_session", "false"),
+            ("evaluation_timeout_seconds", "59"),
+        ])
+        .await;
+    invalid
+        .assert_status(422)
+        .assert_invalid(&["evaluation_timeout_seconds"]);
+    assert_eq!(settings().ai.as_ref().expect("ai").evaluation_timeout_seconds, 600);
+
+    let page = app.get("/admin/settings").acting_as(&owner).await;
+    page.assert_ok()
+        .assert_inertia()
+        .component("admin/Settings")
+        .equals("settings.ai.evaluation_timeout_seconds", 600);
+    server.stop();
+    Ok(())
+}
+
+#[laravel::test(app = local_app)]
 async fn ai_save_json_patch_returns_see_other(app: Application) -> laravel::Result<()> {
     let owner = owner().await?;
     let backend = Arc::new(FakeBackend::new());
@@ -2874,6 +2933,7 @@ async fn server_file_credentials_root_failure_serves_with_recovery_and_keeps_ref
         endpoint: Some(endpoint.into()),
         effort: None,
         session_id: None,
+        evaluation_timeout_seconds: 300,
         credential_ref: Some("kept-reference".into()),
     });
     prefs.write(&dir, prefs.revision).expect("settings write");

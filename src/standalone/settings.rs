@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::services::browser::BrowserIdentity;
 use crate::services::browser::{BrowserSettings, BrowserWindow};
 
-use crate::config::services::AiProvider;
+use crate::config::services::{AiProvider, DEFAULT_EVALUATION_TIMEOUT_SECONDS};
 
 use super::ports::Ports;
 
@@ -120,6 +120,10 @@ fn default_worker_concurrency() -> u32 {
     DEFAULT_WORKER_CONCURRENCY
 }
 
+fn default_evaluation_timeout_seconds() -> u32 {
+    DEFAULT_EVALUATION_TIMEOUT_SECONDS
+}
+
 /// Public AI preferences persisted in `settings.json`: canonical provider
 /// slug, model, normalized endpoint and overrides. This type never
 /// carries key material — `credential_ref` is an opaque reference into
@@ -137,6 +141,8 @@ pub struct AiPreferences {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default = "default_evaluation_timeout_seconds")]
+    pub evaluation_timeout_seconds: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_ref: Option<String>,
 }

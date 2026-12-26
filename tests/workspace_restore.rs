@@ -2262,6 +2262,7 @@ fn dest_fixture() -> DestFixture {
         endpoint: Some("https://dest-endpoint.example/v1".to_string()),
         effort: None,
         session_id: Some("dest-session-id".to_string()),
+        evaluation_timeout_seconds: 300,
         credential_ref: Some("dest-credential-ref".to_string()),
     });
     settings
@@ -2373,6 +2374,7 @@ fn source_archive_with(
         endpoint: Some("https://custom-endpoint-canary.example/v1".to_string()),
         effort: Some("high".to_string()),
         session_id: Some("ai-session-canary".to_string()),
+        evaluation_timeout_seconds: 300,
         credential_ref: Some("source-credential-ref-canary".to_string()),
     });
     configure(&mut settings);
@@ -3320,6 +3322,7 @@ fn legacy_restore_maintenance_decodes_rolls_back_and_retries_retirement() -> Res
         endpoint: Some("https://dest-endpoint.example/v1".to_string()),
         effort: Some("high".to_string()),
         session_id: Some("dest-session-id".to_string()),
+        evaluation_timeout_seconds: 300,
         credential_ref: Some("dest-credential-ref".to_string()),
     };
     let write_legacy = || -> Result<(), Box<dyn std::error::Error>> {

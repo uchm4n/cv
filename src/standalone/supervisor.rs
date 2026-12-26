@@ -8659,6 +8659,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             endpoint: Some("https://old-endpoint.example/v1".to_string()),
             effort: None,
             session_id: Some("old-session".to_string()),
+            evaluation_timeout_seconds: 300,
             credential_ref: Some("old-dest-ref-canary".to_string()),
         });
         prefs.write(&paths.config, prefs.revision).expect("old settings");
@@ -9545,6 +9546,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             endpoint: Some("https://old-endpoint.example/v1".to_string()),
             effort: None,
             session_id: None,
+            evaluation_timeout_seconds: 300,
             credential_ref: Some("old-dest-ref-canary".to_string()),
         });
         prefs.write(&paths.config, prefs.revision).expect("old settings");
@@ -11053,6 +11055,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
             endpoint: Some(endpoint.into()),
             effort: None,
             session_id: None,
+            evaluation_timeout_seconds: 300,
             credential_ref: Some("existing-ref".into()),
         });
         prefs.write(&roots.config, prefs.revision).expect("settings");

@@ -72,6 +72,7 @@ fn submission(provider: AiProvider, model: &str, revision: u64) -> AiSubmission 
         endpoint: None,
         effort: None,
         session_id: None,
+        evaluation_timeout_seconds: None,
         api_key: None,
         clear_key: false,
         allow_session: false,
@@ -792,6 +793,7 @@ fn endpoint_policy_runs_before_key_resolution() {
         endpoint: Some("https://openrouter.ai/api/v1".into()),
         effort: None,
         session_id: None,
+        evaluation_timeout_seconds: 300,
         credential_ref: Some("ref-1".into()),
     });
     let tampered_env = ai_child_env(&tampered, &store, INSTALLATION, Role::Queue);
@@ -811,6 +813,7 @@ fn supervisor_rederives_child_env_after_switch() {
 
     let mut first = submission(AiProvider::OpenRouter, "model-a", current.revision);
     first.api_key = Some("old-key-canary".into());
+    first.evaluation_timeout_seconds = Some(420);
     let saved = apply_submission(&dir, INSTALLATION, &store, first).expect("save first");
     let settings = Settings::load(&dir).expect("settings");
     let queue_env = ai_child_env(&settings, &store, INSTALLATION, Role::Queue);
@@ -820,6 +823,10 @@ fn supervisor_rederives_child_env_after_switch() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(joined.contains("old-key-canary"), "{joined}");
+    assert!(
+        joined.contains("AI_EVALUATION_TIMEOUT_SECONDS=420"),
+        "child env must carry the saved evaluation timeout: {joined}"
+    );
     assert!(ai_child_env(&settings, &store, INSTALLATION, Role::Reverb).is_empty());
     assert!(ai_child_env(&settings, &store, INSTALLATION, Role::Scheduler).is_empty());
 
@@ -843,6 +850,89 @@ fn supervisor_rederives_child_env_after_switch() {
         joined.contains(&format!("STANDALONE_AI_REVISION={}", settings.ai_revision)),
         "child env must carry its spawn-time ai_revision: {joined}"
     );
+}
+
+#[test]
+fn evaluation_timeout_persists_defaults_and_validates() {
+    let dir = config_dir();
+    let backend = Arc::new(FakeBackend::new());
+    let store = CredentialStore::with_backend(backend);
+    let current = init_settings(&dir);
+
+    let mut first = submission(AiProvider::OpenRouter, "model-a", current.revision);
+    first.api_key = Some("key-canary".into());
+    first.evaluation_timeout_seconds = Some(420);
+    let saved = apply_submission(&dir, INSTALLATION, &store, first).expect("save first");
+    assert_eq!(saved.preferences.evaluation_timeout_seconds, 420);
+    let settings = Settings::load(&dir).expect("settings");
+    assert_eq!(settings.ai.as_ref().expect("ai prefs").evaluation_timeout_seconds, 420);
+
+    let mut follow = submission(AiProvider::OpenRouter, "model-a", saved.revision);
+    follow.evaluation_timeout_seconds = None;
+    let followed = apply_submission(&dir, INSTALLATION, &store, follow).expect("follow-up");
+    assert_eq!(followed.preferences.evaluation_timeout_seconds, 420);
+    assert_eq!(followed.ai_revision, saved.ai_revision);
+    assert!(!followed.restart_required);
+
+    let mut change = submission(AiProvider::OpenRouter, "model-a", followed.revision);
+    change.evaluation_timeout_seconds = Some(600);
+    let changed = apply_submission(&dir, INSTALLATION, &store, change).expect("timeout change");
+    assert_eq!(changed.preferences.evaluation_timeout_seconds, 600);
+    assert_eq!(changed.ai_revision, saved.ai_revision);
+    assert!(changed.restart_required);
+    let settings = Settings::load(&dir).expect("settings");
+    let queue_env = ai_child_env(&settings, &store, INSTALLATION, Role::Queue);
+    assert!(
+        queue_env
+            .iter()
+            .any(|(name, value)| name == "AI_EVALUATION_TIMEOUT_SECONDS" && value == "600"),
+        "child env must carry the timeout: {queue_env:?}"
+    );
+
+    for invalid in [0, 59, 901] {
+        let mut bad = submission(AiProvider::OpenRouter, "model-a", changed.revision);
+        bad.evaluation_timeout_seconds = Some(invalid);
+        let error = apply_submission(&dir, INSTALLATION, &store, bad).expect_err("invalid timeout must fail");
+        assert!(
+            matches!(error, CredentialError::Validation(ref message) if message.contains("evaluation")),
+            "unexpected error for {invalid}: {error:?}"
+        );
+    }
+    assert_eq!(
+        Settings::load(&dir)
+            .expect("settings")
+            .ai
+            .expect("ai")
+            .evaluation_timeout_seconds,
+        600
+    );
+
+    let fresh_dir = config_dir();
+    let fresh_current = init_settings(&fresh_dir);
+    let mut fresh = submission(AiProvider::OpenRouter, "model-a", fresh_current.revision);
+    fresh.api_key = Some("fresh-key".into());
+    fresh.evaluation_timeout_seconds = None;
+    let fresh_outcome = apply_submission(&fresh_dir, INSTALLATION, &store, fresh).expect("fresh save");
+    assert_eq!(fresh_outcome.preferences.evaluation_timeout_seconds, 300);
+    assert_eq!(
+        Settings::load(&fresh_dir)
+            .expect("settings")
+            .ai
+            .expect("ai")
+            .evaluation_timeout_seconds,
+        300
+    );
+
+    let migration_dir = config_dir();
+    let mut raw = serde_json::to_value(Settings::default()).expect("settings json");
+    raw["ai"] = json!({ "provider": "openrouter", "model": "model-a" });
+    std::fs::write(
+        migration_dir.join("settings.json"),
+        serde_json::to_vec(&raw).expect("json"),
+    )
+    .expect("migration settings");
+    let migrated = Settings::load(&migration_dir).expect("load migrated");
+    assert_eq!(migrated.ai.expect("ai").evaluation_timeout_seconds, 300);
 }
 
 #[test]
@@ -1490,6 +1580,7 @@ fn server_file_root_failure_is_serving_unavailable_with_recovery() {
         endpoint: Some(endpoint.into()),
         effort: None,
         session_id: None,
+        evaluation_timeout_seconds: 300,
         credential_ref: Some("stored-ref".into()),
     });
     prefs.write(&dir, prefs.revision).expect("settings write");

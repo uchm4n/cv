@@ -11,7 +11,10 @@ use interprocess::local_socket::{ConnectOptions, GenericFilePath, ListenerNonblo
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::config::services::{AiProvider, RuntimePaths, validate_standalone_endpoint};
+use crate::config::services::{
+    AiProvider, DEFAULT_EVALUATION_TIMEOUT_SECONDS, MAX_EVALUATION_TIMEOUT_SECONDS, MIN_EVALUATION_TIMEOUT_SECONDS,
+    RuntimePaths, validate_standalone_endpoint,
+};
 
 use super::server::Backend;
 use super::settings::{AiPreferences, Settings};
@@ -1394,6 +1397,7 @@ pub struct AiSubmission {
     pub endpoint: Option<String>,
     pub effort: Option<String>,
     pub session_id: Option<String>,
+    pub evaluation_timeout_seconds: Option<u32>,
     pub api_key: Option<String>,
     pub clear_key: bool,
     pub allow_session: bool,
@@ -1506,6 +1510,16 @@ pub fn apply_submission(
         return Err(CredentialError::Validation("AI session is invalid".into()));
     }
 
+    let evaluation_timeout_seconds = input
+        .evaluation_timeout_seconds
+        .or(old.as_ref().map(|ai| ai.evaluation_timeout_seconds))
+        .unwrap_or(DEFAULT_EVALUATION_TIMEOUT_SECONDS);
+    if !(MIN_EVALUATION_TIMEOUT_SECONDS..=MAX_EVALUATION_TIMEOUT_SECONDS).contains(&evaluation_timeout_seconds) {
+        return Err(CredentialError::Validation(
+            "AI evaluation time limit is invalid".into(),
+        ));
+    }
+
     let replacement = match &input.api_key {
         Some(key) => {
             let key = key.trim();
@@ -1571,6 +1585,7 @@ pub fn apply_submission(
         endpoint: Some(endpoint),
         effort: effort.map(str::to_string),
         session_id: session_id.map(str::to_string),
+        evaluation_timeout_seconds,
         credential_ref: credential_ref.clone(),
     };
     let ai_revision_changed = destination_changed || model_changed || key_changed;
@@ -1676,6 +1691,10 @@ pub fn ai_child_env(
     if let Some(session_id) = &preferences.session_id {
         env.push(("AI_SESSION_ID".to_string(), session_id.clone()));
     }
+    env.push((
+        "AI_EVALUATION_TIMEOUT_SECONDS".to_string(),
+        preferences.evaluation_timeout_seconds.to_string(),
+    ));
     if let Some(reference) = &preferences.credential_ref
         && let Ok(Some(secret)) = ops.get(&account_for(installation, preferences.provider, &endpoint, reference))
     {

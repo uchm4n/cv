@@ -1693,6 +1693,7 @@ mod server_browser_health {
             endpoint: Some(endpoint.into()),
             effort: None,
             session_id: None,
+            evaluation_timeout_seconds: 300,
             credential_ref: Some("kept-reference".into()),
         });
         prefs.write(&fixture.roots.config, prefs.revision).expect("settings");

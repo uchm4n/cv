@@ -16,7 +16,7 @@ use super::backup::{
 use super::child::{self, ChildConfig};
 use super::settings;
 use super::{Paths, database, knowledge};
-use crate::config::services::AiProvider;
+use crate::config::services::{AiProvider, DEFAULT_EVALUATION_TIMEOUT_SECONDS};
 use crate::models::{CvType, PICKED_MAPPING_VERSION};
 use crate::services::knowledge::key;
 use crate::support::rich_text::sanitize_rich_text;
@@ -2143,6 +2143,7 @@ fn apply_archive_preferences(
                 endpoint: None,
                 effort: None,
                 session_id: None,
+                evaluation_timeout_seconds: DEFAULT_EVALUATION_TIMEOUT_SECONDS,
                 credential_ref: None,
             });
             next.ai_revision = next.ai_revision.saturating_add(1);

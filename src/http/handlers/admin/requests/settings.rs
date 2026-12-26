@@ -34,6 +34,8 @@ pub struct UpdateSettings {
     pub endpoint: Option<String>,
     pub effort: Option<String>,
     pub session_id: Option<String>,
+    #[validate(min_value(60), max_value(900))]
+    pub evaluation_timeout_seconds: Option<u32>,
     pub api_key: Option<String>,
     pub clear_key: Option<bool>,
     pub allow_session: Option<bool>,
