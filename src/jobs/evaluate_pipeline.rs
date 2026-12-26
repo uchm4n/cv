@@ -105,18 +105,16 @@ pub async fn execute_evaluate_pipeline<S: JobSource>(pipeline: &Pipeline, source
     }
 
     let timeout = laravel::config().section::<AiEvaluation>().timeout();
-    let started_at = match row.evaluation_started_at {
-        Some(started) => started,
-        None => {
-            let started = laravel::now().timestamp();
-            let evaluation_started_at = Some(started);
-            update!(row { evaluation_started_at }).await?;
-            let Some(reloaded) = Pipeline::find(pipeline.id).await? else {
-                return Ok(());
-            };
-            row = reloaded;
-            started
-        }
+    if row.evaluation_started_at.is_none() {
+        let evaluation_started_at = Some(laravel::now().timestamp());
+        update!(row { evaluation_started_at }).await?;
+        let Some(reloaded) = Pipeline::find(pipeline.id).await? else {
+            return Ok(());
+        };
+        row = reloaded;
+    }
+    let Some(started_at) = row.evaluation_started_at else {
+        return Ok(());
     };
     let attempt = EvaluationAttempt {
         pipeline_id: row.id,

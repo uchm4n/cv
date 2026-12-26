@@ -2100,6 +2100,30 @@ async fn evaluation_claim_past_deadline_fails_without_calling_source(_app: Appli
 }
 
 #[laravel::test]
+async fn evaluation_matches_claim_after_subsecond_round_trip(app: Application) -> laravel::Result<()> {
+    let subsecond: Timestamp = "2026-12-20T10:00:00.123456789Z".parse().unwrap();
+    app.travel_to(subsecond);
+
+    let pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/subsecond-claim",
+        PipelineStatus::Fetched,
+        Some(staged_payload(Some("d".repeat(600)))),
+        None,
+        None,
+    )
+    .await?;
+    let source = FakeEvalSource::new(eval_job_extraction());
+
+    execute_evaluate_pipeline(&pipeline, &source).await?;
+
+    assert_eq!(source.score_calls(), 1);
+    let reloaded = Pipeline::find_or_fail(pipeline.id).await?;
+    assert_eq!(reloaded.status, PipelineStatus::Evaluated);
+    assert!(reloaded.evaluated_at.is_some());
+    Ok(())
+}
+
+#[laravel::test]
 async fn evaluation_deadline_cancels_running_attempt(_app: Application) -> laravel::Result<()> {
     let started = laravel::now().minus(298.seconds()).timestamp();
     let pipeline = insert_fetched_pipeline(
