@@ -44,6 +44,8 @@
     <video id="cv-video" src="/intro.mp4" playsinline preload="metadata" class="cv-video"></video>
 </div>
 {% endif %}
+<!-- ironpress unwraps <body>; keep the theme class on a real wrapper for PDF styles. -->
+<div class="theme-{{ theme.key }}">
 {% block page %}
 {% block header %}{{ sections.cv_header(cv) }}{% endblock %}
 {% block content %}
@@ -55,6 +57,7 @@
 {{ sections.certificates(cv) }}
 {% endblock %}
 {% endblock %}
+</div>
 {% if not for_pdf %}
 <script>
     const video = document.getElementById("cv-video");
