@@ -1,12 +1,14 @@
+use std::time::Duration;
+
 use laravel::config;
 use laravel::db;
 use laravel::model::update;
 use laravel::queue::{IntoMiddleware, Queueable, job};
-use laravel::time::{Dates, Timestamp, ToSpan};
+use laravel::time::Timestamp;
 use url::Url;
 
 use crate::actions::knowledge as knowledge_actions;
-use crate::config::services::{Ai as AiConfig, Scan as ScanConfig};
+use crate::config::services::{Ai as AiConfig, AiEvaluation, Scan as ScanConfig};
 use crate::models::{JobPayload, PageType, Pipeline, PipelineStatus};
 use crate::services::job_scan::ai::{AiClient, ai_pin_mismatch, truncate_chars};
 use crate::services::job_scan::browser::auth_wall_reason;
@@ -29,7 +31,7 @@ pub struct EvaluatePipeline {
     pub attempt_payload: Option<serde_json::Value>,
 }
 
-#[job(queue = "scans", timeout = 10.minutes())]
+#[job(queue = "scans", timeout = 20.minutes())]
 impl EvaluatePipeline {
     fn middleware(&self) -> impl IntoMiddleware {
         crate::jobs::standalone_admission
@@ -54,7 +56,9 @@ impl EvaluatePipeline {
         }
 
         let app_config = config();
-        let ai = match AiClient::new(app_config.section::<AiConfig>()) {
+        let ai = match AiClient::new(app_config.section::<AiConfig>())
+            .map(|ai| ai.with_request_policy(app_config.section::<AiEvaluation>().timeout(), 0))
+        {
             Ok(ai) => ai,
             Err(error) => {
                 let _ = record_attempt_failure(&job_attempt, &error.to_string()).await;
@@ -100,29 +104,54 @@ pub async fn execute_evaluate_pipeline<S: JobSource>(pipeline: &Pipeline, source
         return Ok(());
     }
 
-    let now = laravel::now();
+    let timeout = laravel::config().section::<AiEvaluation>().timeout();
     let started_at = match row.evaluation_started_at {
-        Some(started) if started > now.minus(15.minutes()).timestamp() => started,
-        _ => now.timestamp(),
-    };
-    let evaluation_started_at = Some(started_at);
-    update!(row { evaluation_started_at }).await?;
-    let Some(row) = Pipeline::find(pipeline.id).await? else {
-        return Ok(());
+        Some(started) => started,
+        None => {
+            let started = laravel::now().timestamp();
+            let evaluation_started_at = Some(started);
+            update!(row { evaluation_started_at }).await?;
+            let Some(reloaded) = Pipeline::find(pipeline.id).await? else {
+                return Ok(());
+            };
+            row = reloaded;
+            started
+        }
     };
     let attempt = EvaluationAttempt {
         pipeline_id: row.id,
-        started_at: row.evaluation_started_at,
+        started_at: Some(started_at),
         payload: row.payload.clone(),
     };
 
+    let deadline_secs = started_at.as_second() + timeout.as_secs() as i64;
+    let now_secs = laravel::now().timestamp().as_second();
+    if now_secs >= deadline_secs {
+        return record_attempt_failure(&attempt, &evaluation_timeout_message(timeout)).await;
+    }
+
     let retained = attempt.clone();
-    match Box::pin(execute_attempt(attempt, row, source)).await {
-        Ok(()) => Ok(()),
-        Err(error) => {
+    match tokio::time::timeout(
+        Duration::from_secs((deadline_secs - now_secs) as u64),
+        Box::pin(execute_attempt(attempt, row, source)),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => {
             let _ = record_attempt_failure(&retained, &error.to_string()).await;
             Err(error)
         }
+        Err(_elapsed) => record_attempt_failure(&retained, &evaluation_timeout_message(timeout)).await,
+    }
+}
+
+fn evaluation_timeout_message(timeout: Duration) -> String {
+    let seconds = timeout.as_secs();
+    if seconds.is_multiple_of(60) {
+        format!("Evaluation timed out after {} minutes.", seconds / 60)
+    } else {
+        format!("Evaluation timed out after {seconds} seconds.")
     }
 }
 

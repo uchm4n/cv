@@ -1603,8 +1603,6 @@ struct FakeEvalSource {
     modes: StdMutex<Vec<String>>,
     scored: StdMutex<Option<ScoredJob>>,
     on_score: StdMutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
-    probe_pipeline_id: StdMutex<Option<i64>>,
-    probed_started_at: StdMutex<Option<Option<Timestamp>>>,
     page_text: StdMutex<Option<String>>,
     used_browser: bool,
 }
@@ -1621,8 +1619,6 @@ impl FakeEvalSource {
             modes: StdMutex::new(Vec::new()),
             scored: StdMutex::new(None),
             on_score: StdMutex::new(None),
-            probe_pipeline_id: StdMutex::new(None),
-            probed_started_at: StdMutex::new(None),
             page_text: StdMutex::new(None),
             used_browser: false,
         }
@@ -1652,10 +1648,6 @@ impl FakeEvalSource {
         self
     }
 
-    fn probe_started_at(&self, pipeline_id: i64) {
-        *self.probe_pipeline_id.lock().unwrap() = Some(pipeline_id);
-    }
-
     fn fetch_calls(&self) -> usize {
         self.fetch_calls.load(Ordering::SeqCst)
     }
@@ -1671,22 +1663,11 @@ impl FakeEvalSource {
     fn scored_jobs(&self) -> Vec<JobPayload> {
         self.scored_jobs.lock().unwrap().clone()
     }
-
-    fn probed_started_at(&self) -> Option<Option<Timestamp>> {
-        *self.probed_started_at.lock().unwrap()
-    }
 }
 
 impl JobSource for FakeEvalSource {
     async fn fetch(&self, url: &Url) -> Result<FetchedPage, FetchError> {
         self.fetch_calls.fetch_add(1, Ordering::SeqCst);
-
-        let probe_pipeline_id = *self.probe_pipeline_id.lock().unwrap();
-        if let Some(pipeline_id) = probe_pipeline_id
-            && let Ok(Some(row)) = Pipeline::find(pipeline_id).await
-        {
-            *self.probed_started_at.lock().unwrap() = Some(row.evaluation_started_at);
-        }
 
         let text = self
             .page_text
@@ -2044,7 +2025,21 @@ async fn dispatch_guard_blocks_fresh_claim_and_allows_stale(_app: Application) -
     assert_eq!(blocked, EvalDispatch::AlreadyEvaluating);
     queue.assert_nothing_pushed();
 
-    let stale_started = now.minus(16.minutes()).timestamp();
+    let recent_started = now.minus(4.minutes()).timestamp();
+    let recent = insert_fetched_pipeline(
+        "https://example.com/jobs/recent-claim",
+        PipelineStatus::Fetched,
+        Some(staged_payload(None)),
+        Some(recent_started),
+        None,
+    )
+    .await?;
+
+    let blocked_recent = dispatch_evaluation(&recent).await?;
+    assert_eq!(blocked_recent, EvalDispatch::AlreadyEvaluating);
+    queue.assert_nothing_pushed();
+
+    let stale_started = now.minus(6.minutes()).timestamp();
     let stale = insert_fetched_pipeline(
         "https://example.com/jobs/stale-claim",
         PipelineStatus::Fetched,
@@ -2078,29 +2073,54 @@ async fn dispatch_guard_blocks_fresh_claim_and_allows_stale(_app: Application) -
 }
 
 #[laravel::test]
-async fn execution_refreshes_started_at(_app: Application) -> laravel::Result<()> {
-    let stale_started = laravel::now().minus(16.minutes()).timestamp();
+async fn evaluation_claim_past_deadline_fails_without_calling_source(_app: Application) -> laravel::Result<()> {
+    let started = laravel::now().minus(6.minutes()).timestamp();
     let pipeline = insert_fetched_pipeline(
-        "https://example.com/jobs/refresh-claim",
+        "https://example.com/jobs/expired-claim",
         PipelineStatus::Fetched,
-        Some(staged_payload(Some("short snippet".into()))),
-        Some(stale_started),
+        Some(staged_payload(Some("d".repeat(600)))),
+        Some(started),
         None,
     )
     .await?;
     let source = FakeEvalSource::new(eval_job_extraction());
-    source.probe_started_at(pipeline.id);
 
     execute_evaluate_pipeline(&pipeline, &source).await?;
 
-    let probed = source
-        .probed_started_at()
-        .expect("fetch should have probed the pipeline row");
-    assert!(
-        probed.is_some_and(|started| started > stale_started),
-        "probed: {probed:?}, stale: {stale_started:?}"
-    );
+    assert_eq!(source.fetch_calls(), 0);
+    assert_eq!(source.extract_calls(), 0);
+    assert_eq!(source.score_calls(), 0);
+    let reloaded = Pipeline::find_or_fail(pipeline.id).await?;
+    assert_eq!(reloaded.status, PipelineStatus::Fetched);
+    assert!(reloaded.evaluation_started_at.is_none());
+    assert!(reloaded.evaluated_at.is_none());
+    assert_eq!(reloaded.error.as_deref(), Some("Evaluation timed out after 5 minutes."));
+    assert!(Scan::first_where(Scan::pipeline_id.eq(pipeline.id)).await?.is_none());
+    Ok(())
+}
 
+#[laravel::test]
+async fn evaluation_deadline_cancels_running_attempt(_app: Application) -> laravel::Result<()> {
+    let started = laravel::now().minus(298.seconds()).timestamp();
+    let pipeline = insert_fetched_pipeline(
+        "https://example.com/jobs/deadline-cancel",
+        PipelineStatus::Fetched,
+        Some(staged_payload(Some("d".repeat(600)))),
+        Some(started),
+        None,
+    )
+    .await?;
+    let source =
+        FakeEvalSource::new(eval_job_extraction()).on_score(Box::pin(async { std::future::pending::<()>().await }));
+    let before = std::time::Instant::now();
+
+    execute_evaluate_pipeline(&pipeline, &source).await?;
+
+    assert!(before.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(source.score_calls(), 1);
+    let reloaded = Pipeline::find_or_fail(pipeline.id).await?;
+    assert!(reloaded.evaluation_started_at.is_none());
+    assert_eq!(reloaded.error.as_deref(), Some("Evaluation timed out after 5 minutes."));
     Ok(())
 }
 

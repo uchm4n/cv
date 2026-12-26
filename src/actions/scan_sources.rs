@@ -4,6 +4,7 @@ use laravel::time::{Dates, Timestamp, ToSpan};
 use serde::Serialize;
 use url::Url;
 
+use crate::config::services::AiEvaluation;
 use crate::jobs::{EvaluatePipeline, FetchScanSource};
 use crate::models::{Pipeline, PipelineStatus, ScanSource, ScanSourceSettings, User};
 use crate::services::job_scan::url::{is_public_host, normalize_url};
@@ -201,10 +202,14 @@ pub async fn dispatch_evaluation(pipeline: &Pipeline) -> laravel::Result<EvalDis
         }
 
         let now = laravel::now();
-        let stale_cutoff = now.minus(15.minutes()).timestamp();
+        let timeout = laravel::config().section::<AiEvaluation>().timeout();
+        let stale_cutoff = laravel::now()
+            .timestamp()
+            .as_second()
+            .saturating_sub(timeout.as_secs() as i64);
         if locked
             .evaluation_started_at
-            .is_some_and(|started| started > stale_cutoff)
+            .is_some_and(|started| started.as_second() > stale_cutoff)
         {
             return Ok(Claim::Refused(EvalDispatch::AlreadyEvaluating));
         }
