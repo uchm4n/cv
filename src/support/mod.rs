@@ -1,5 +1,6 @@
 pub mod apply_runs;
 pub mod assistant;
+pub mod cv_themes;
 pub mod cvs;
 pub mod knowledge;
 pub mod knowledge_settings;

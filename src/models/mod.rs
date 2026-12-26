@@ -2,6 +2,7 @@ mod apply_run;
 mod assistant_message;
 mod cover_letter;
 mod cv;
+mod cv_theme;
 mod knowledge;
 #[cfg(feature = "standalone")]
 mod local_session;
@@ -17,6 +18,7 @@ pub use apply_run::{ApplyRun, ApplyRunStatus, ApplyRunStep};
 pub use assistant_message::{AssistantMessage, AssistantRole, AssistantStatus};
 pub use cover_letter::{CoverLetter, CoverLetterContent};
 pub use cv::{Certificate, Cv, CvType, Education, Project, SkillGroup, WorkExperience, WorkType};
+pub use cv_theme::CvTheme;
 pub use knowledge::{
     ChapterAuthorship, ChapterKind, ChapterState, Finding, Intent, KnowledgeCategory, KnowledgeChapter,
     KnowledgeExtraction, KnowledgeResource, KnowledgeTopic, KnowledgeTopicAlias, KnowledgeTopicRelation, Observation,
