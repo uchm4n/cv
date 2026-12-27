@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
@@ -24,6 +24,19 @@ export interface MobileScanMapProps {
     onSelect: (pipelineId: number) => void;
     onToday: () => void;
     onWeek: () => void;
+}
+
+export interface DaySheetState {
+    day: Date;
+    open: boolean;
+}
+
+export function openDaySheet(day: Date): DaySheetState {
+    return { day, open: true };
+}
+
+export function closeDaySheet(state: DaySheetState): DaySheetState {
+    return state.open ? { ...state, open: false } : state;
 }
 
 function DayDots({ entries }: { entries: PipelineCard[] }) {
@@ -193,23 +206,25 @@ export function DaySheetEntries({
 }
 
 function DaySheet({
-    day,
+    sheet,
     entries,
     onSelect,
     onOpenChange,
+    onClosed,
 }: {
-    day: Date | null;
+    sheet: DaySheetState | null;
     entries: PipelineCard[];
     onSelect: (pipelineId: number) => void;
     onOpenChange: (open: boolean) => void;
+    onClosed: () => void;
 }) {
     return (
-        <Sheet open={day !== null} onOpenChange={onOpenChange}>
-            <SheetContent side="bottom" className="max-h-[80vh] gap-0 overflow-y-auto">
-                {day && (
+        <Sheet open={sheet?.open ?? false} onOpenChange={onOpenChange}>
+            <SheetContent side="bottom" className="max-h-[80vh] gap-0 overflow-y-auto" onCloseAutoFocus={onClosed}>
+                {sheet && (
                     <>
                         <SheetHeader>
-                            <SheetTitle>{fullDayFormat.format(day)}</SheetTitle>
+                            <SheetTitle>{fullDayFormat.format(sheet.day)}</SheetTitle>
                             <SheetDescription>{pipelineCountLabel(entries.length)}</SheetDescription>
                         </SheetHeader>
                         <DaySheetEntries entries={entries} onSelect={onSelect} />
@@ -275,7 +290,8 @@ function MobileDayList({
 }
 
 export default function MobileScanMap({ view, scanMap, onSelect, onToday, onWeek }: MobileScanMapProps) {
-    const [selectedDay, setSelectedDay] = useState<Date | null>(null);
+    const [daySheet, setDaySheet] = useState<DaySheetState | null>(null);
+    const pendingPipelineRef = useRef<number | null>(null);
     const [today, setToday] = useState<string | null>(null);
     const byDay = groupByDay(scanMap.entries);
 
@@ -283,37 +299,52 @@ export default function MobileScanMap({ view, scanMap, onSelect, onToday, onWeek
         setToday(formatDateParam(new Date()));
     }, [scanMap.date]);
 
+    function openDay(day: Date) {
+        pendingPipelineRef.current = null;
+        setDaySheet(openDaySheet(day));
+    }
+
+    function closeSheet() {
+        setDaySheet((current) => (current ? closeDaySheet(current) : current));
+    }
+
+    function handleSheetClosed() {
+        const pipelineId = pendingPipelineRef.current;
+        pendingPipelineRef.current = null;
+
+        if (pipelineId !== null) {
+            onSelect(pipelineId);
+        }
+    }
+
     if (view === 'day') {
         return <MobileDayList scanMap={scanMap} onSelect={onSelect} onToday={onToday} onWeek={onWeek} />;
     }
 
-    const selectedEntries = selectedDay ? (byDay.get(formatDateParam(selectedDay)) ?? []) : [];
+    const selectedEntries = daySheet ? (byDay.get(formatDateParam(daySheet.day)) ?? []) : [];
 
     return (
         <>
             {view === 'week' && (
-                <WeekOverview start={new Date(scanMap.from)} byDay={byDay} today={today} onSelectDay={setSelectedDay} />
+                <WeekOverview start={new Date(scanMap.from)} byDay={byDay} today={today} onSelectDay={openDay} />
             )}
             {view === 'month' && (
-                <MonthOverview
-                    date={parseDateParam(scanMap.date)}
-                    byDay={byDay}
-                    today={today}
-                    onSelectDay={setSelectedDay}
-                />
+                <MonthOverview date={parseDateParam(scanMap.date)} byDay={byDay} today={today} onSelectDay={openDay} />
             )}
             <DaySheet
-                day={selectedDay}
+                sheet={daySheet}
                 entries={selectedEntries}
                 onSelect={(pipelineId) => {
-                    setSelectedDay(null);
-                    onSelect(pipelineId);
+                    pendingPipelineRef.current = pipelineId;
+                    closeSheet();
                 }}
                 onOpenChange={(open) => {
                     if (!open) {
-                        setSelectedDay(null);
+                        pendingPipelineRef.current = null;
+                        closeSheet();
                     }
                 }}
+                onClosed={handleSheetClosed}
             />
         </>
     );

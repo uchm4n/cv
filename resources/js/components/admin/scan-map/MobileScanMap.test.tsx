@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import type { PipelineCard, ScanMapData } from '@/types';
 
-import MobileScanMap, { DaySheetEntries } from './MobileScanMap';
+import MobileScanMap, { DaySheetEntries, closeDaySheet, openDaySheet } from './MobileScanMap';
 
 const longDayFormat = new Intl.DateTimeFormat(undefined, {
     weekday: 'long',
@@ -80,7 +80,9 @@ describe('MobileScanMap', () => {
         const positions = titles.map((title) => html.indexOf(title));
         expect(positions.every((position) => position >= 0)).toBe(true);
         expect([...positions].sort((a, b) => a - b)).toEqual(positions);
-        expect(html).toContain(timeFormat.format(new Date(localIso(9))));
+        const earlierTime = timeFormat.format(new Date(localIso(9)));
+        expect(html).toContain(earlierTime);
+        expect(html).toContain(`aria-label="Earlier Role, Acme · jobs.example.com, apply, score 4.2, ${earlierTime}"`);
         expect(html).toContain('3 pipelines');
     });
 
@@ -95,8 +97,10 @@ describe('MobileScanMap', () => {
             display_at: localIso(11, 5),
         });
         const html = renderMobile('day', [failed]);
+        const failedTime = timeFormat.format(new Date(localIso(11, 5)));
 
-        expect(html).toContain(timeFormat.format(new Date(localIso(11, 5))));
+        expect(html).toContain(failedTime);
+        expect(html).toContain(`aria-label="jobs.example.com, failed, ${failedTime}"`);
     });
 
     it('keeps the empty Day state with Today and This week actions', () => {
@@ -145,5 +149,23 @@ describe('MobileScanMap', () => {
 
         const empty = renderToStaticMarkup(<DaySheetEntries entries={[]} onSelect={() => {}} />);
         expect(empty).toContain('No scans on this day.');
+    });
+});
+
+describe('day sheet state', () => {
+    const day = new Date(2026, 11, 7);
+
+    it('keeps the day content while closing so the sheet does not blank during exit', () => {
+        const closed = closeDaySheet(openDaySheet(day));
+
+        expect(closed.open).toBe(false);
+        expect(closed.day).toBe(day);
+        expect(closeDaySheet(closed)).toBe(closed);
+    });
+
+    it('replaces the retained day when another day opens', () => {
+        const other = new Date(2026, 11, 8);
+
+        expect(openDaySheet(other)).toEqual({ day: other, open: true });
     });
 });

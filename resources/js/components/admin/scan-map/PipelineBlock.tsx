@@ -74,12 +74,15 @@ export function pipelineDotTone(card: PipelineCard): string {
 export default function PipelineBlock({ card, compact = false, onSelect }: PipelineBlockProps) {
     const text = pipelineCardText(card);
     const score = card.score === null ? null : card.score.toFixed(1);
+    const time = timeFormat.format(new Date(card.display_at));
     const ariaLabel = [
         text.title,
+        text.subtitle,
         text.status,
         card.decision,
         score === null ? null : `score ${score}`,
         card.applied_at === null ? null : 'applied',
+        time,
     ]
         .filter(Boolean)
         .join(', ');
@@ -111,7 +114,7 @@ export default function PipelineBlock({ card, compact = false, onSelect }: Pipel
             {!compact && (
                 <span className="mt-0.5 flex items-center justify-between gap-2 opacity-70">
                     <span className="min-w-0 truncate">{text.subtitle}</span>
-                    <span className="shrink-0">{timeFormat.format(new Date(card.display_at))}</span>
+                    <span className="shrink-0">{time}</span>
                 </span>
             )}
         </button>
