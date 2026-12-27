@@ -14,12 +14,13 @@ use serde_json::json;
 async fn seeded_themes_start_with_classic_active(_app: Application) -> laravel::Result<()> {
     let themes = CvTheme::query().order_by(CvTheme::id.asc()).get().await?;
     let keys: Vec<_> = themes.iter().map(|theme| theme.key.as_str()).collect();
-    assert_eq!(keys, ["classic", "column", "editorial"]);
+    assert_eq!(keys, ["classic", "column", "editorial", "notebook"]);
     assert_eq!(themes.iter().filter(|theme| theme.active).count(), 1);
     assert_eq!(CvTheme::current().await?.expect("active theme").key, "classic");
     assert_eq!(themes[0].tokens.0["accent"], "#b85045");
     assert_eq!(themes[1].tokens.0["accent"], "#345d7d");
     assert_eq!(themes[2].tokens.0["accent"], "#386150");
+    assert_eq!(themes[3].tokens.0["accent"], "#1f4e8c");
     Ok(())
 }
 
@@ -44,7 +45,7 @@ async fn missing_active_row_falls_back_to_classic(_app: Application) -> laravel:
     assert_eq!(cv_themes::palette_css(&active.tokens), "");
 
     let options = cv_themes::options().await?;
-    assert_eq!(options.len(), 3);
+    assert_eq!(options.len(), 4);
     assert_eq!(options[0].key, "classic");
     assert_eq!(options[0].name, "Classic");
     Ok(())
@@ -231,18 +232,55 @@ async fn cv_editor_exposes_theme_picker_props(app: Application) -> laravel::Resu
     let response = app.get(format!("/admin/cv/{}", cv.id)).acting_as(&admin).await;
     let page = response.assert_ok().assert_inertia();
     page.equals("theme", "classic")
-        .has_count("themes", 3)
+        .has_count("themes", 4)
         .equals("themes.0.key", "classic")
         .equals("themes.0.name", "Classic")
         .equals("themes.0.tokens.accent", "#b85045")
         .equals("themes.1.key", "column")
-        .equals("themes.2.key", "editorial");
+        .equals("themes.2.key", "editorial")
+        .equals("themes.3.key", "notebook")
+        .equals("themes.3.name", "Notebook")
+        .equals("themes.3.tokens.accent", "#1f4e8c");
 
     let create = app.get("/admin/cv/create").acting_as(&admin).await;
     create
         .assert_ok()
         .assert_inertia()
         .equals("theme", "classic")
-        .has_count("themes", 3);
+        .has_count("themes", 4);
+    Ok(())
+}
+
+#[laravel::test]
+async fn active_notebook_theme_renders_doodle_markup_and_kalam_pdf(app: Application) -> laravel::Result<()> {
+    CvTheme::set_active("notebook").await?;
+    let response = app.get("/").await;
+    response
+        .assert_ok()
+        .assert_see("class=\"theme-notebook\"")
+        .assert_see("--accent: #1f4e8c")
+        .assert_see("class=\"cv-header nb-masthead\"")
+        .assert_see("class=\"nb-contact\"");
+    let html = response.text();
+    assert!(html.contains(".theme-notebook .nb-masthead"));
+    assert!(html.contains(".theme-notebook h2::before"));
+    assert!(html.contains(".theme-notebook .skills .line"));
+    assert!(html.contains("Kalam"));
+    assert!(!html.contains("data:image/png;base64,"));
+    assert!(!html.contains("repeating-linear-gradient"));
+
+    let cv = app::support::cvs::active().await?.expect("active cv");
+    let pdf_html = app::http::handlers::cv::render(&cv, true, false, false, "/cv.pdf")
+        .await?
+        .render()?
+        .into_string();
+    assert!(pdf_html.contains("class=\"cv-header nb-masthead\""));
+    let pdf = app::services::cv_pdf::generate(&pdf_html, "Alex Example").unwrap();
+    assert!(pdf.starts_with(b"%PDF"));
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(
+        text.contains("Kalam"),
+        "expected Notebook hand-lettered font embedded in PDF"
+    );
     Ok(())
 }

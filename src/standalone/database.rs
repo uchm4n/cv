@@ -51,6 +51,7 @@ pub const EMBEDDED_MIGRATIONS: &[&str] = &[
     "2026_12_21_000001_manage_knowledge_vault",
     "2026_12_22_000000_create_knowledge_cleared_scans",
     "2026_12_27_000000_create_cv_themes_table",
+    "2026_12_27_000001_add_notebook_cv_theme",
 ];
 
 pub const RECOVERY_FILE: &str = "database-recovery.json";

@@ -72,6 +72,20 @@
     font-weight: 700;
 }
 
+@font-face {
+    font-family: 'Kalam';
+    src: url('fonts/Kalam-Regular.ttf') format('truetype');
+    font-style: normal;
+    font-weight: 400;
+}
+
+@font-face {
+    font-family: 'Kalam';
+    src: url('fonts/Kalam-Bold.ttf') format('truetype');
+    font-style: normal;
+    font-weight: 700;
+}
+
 @page {
     size: A4;
     margin: 12mm 14mm;
@@ -1236,6 +1250,389 @@ button.cv-control {
     border-bottom: 1px solid var(--accent-line);
 }
 
+/* ---- theme: notebook ---- */
+
+div.theme-notebook {
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+}
+
+.theme-notebook .nb-masthead {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 30%);
+    gap: 12px 22px;
+    align-items: start;
+    margin: 0 0 11px;
+    padding: 0 0 10px;
+    background: transparent;
+    border: 0;
+    border-bottom: 1px dashed var(--accent-rail);
+    border-radius: 0;
+}
+
+.theme-notebook .nb-identity {
+    min-width: 0;
+}
+
+.theme-notebook .nb-masthead h1 {
+    margin: 0;
+    font-family: 'Kalam', 'Instrument Sans', sans-serif;
+    font-size: 37px;
+    font-weight: 700;
+    line-height: 0.98;
+    letter-spacing: -0.01em;
+    color: var(--accent-deep);
+}
+
+.theme-notebook .nb-masthead .role {
+    margin: 4px 0 0;
+    font-family: 'Kalam', 'Instrument Sans', sans-serif;
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 1.25;
+    letter-spacing: 0.02em;
+    text-transform: none;
+    color: var(--accent);
+}
+
+.theme-notebook .nb-contact {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    min-width: 0;
+    padding: 2px 0 2px 12px;
+    border-left: 1px dotted var(--accent-rail);
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-size: 9px;
+    line-height: 1.45;
+    color: var(--muted);
+}
+
+.theme-notebook .nb-contact .location {
+    font-family: 'Kalam', 'Instrument Sans', sans-serif;
+    font-size: 11px;
+    line-height: 1.25;
+    color: var(--ink);
+    text-align: left;
+}
+
+.theme-notebook .nb-contact a {
+    color: var(--accent-deep);
+    border-bottom: 1px dashed var(--accent-rail);
+}
+
+.theme-notebook .nb-contact a:hover {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+}
+
+.theme-notebook h2 {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 15px 0 9px;
+    font-family: 'Kalam', 'Instrument Sans', sans-serif;
+    font-size: 16px;
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: 0.01em;
+    text-transform: none;
+    color: var(--accent-deep);
+}
+
+.theme-notebook h2::before {
+    content: '';
+    flex: 0 0 auto;
+    width: 7px;
+    height: 7px;
+    border: 1.4px solid var(--accent);
+    border-radius: 2px 3px 2px 3px;
+    background: var(--accent-soft);
+}
+
+.theme-notebook h2::after {
+    content: '';
+    flex: 1;
+    height: 0;
+    background: none;
+    border-top: 1px dashed var(--accent-rail);
+}
+
+.theme-notebook .summary-divider {
+    display: none;
+}
+
+.theme-notebook > br {
+    display: none;
+}
+
+.theme-notebook .summary {
+    margin: 0 0 13px;
+    padding: 9px 12px 10px;
+    border: 1px solid var(--accent-rail);
+    border-radius: 7px 10px 8px 9px;
+    background: var(--accent-soft);
+    box-shadow: 2px 2px 0 var(--accent-line);
+    font-size: 11px;
+    line-height: 1.55;
+    color: var(--ink);
+}
+
+.theme-notebook .summary strong,
+.theme-notebook .summary b {
+    color: var(--accent-deep);
+}
+
+.theme-notebook .job {
+    display: block;
+    margin: 0 0 11px;
+    padding: 0 0 10px;
+    border: 0;
+    border-bottom: 1px dotted var(--accent-rail);
+    border-radius: 0;
+    break-inside: avoid;
+}
+
+.theme-notebook .job:last-child {
+    margin-bottom: 0;
+    padding-bottom: 0;
+    border-bottom: 0;
+}
+
+.theme-notebook .job-head {
+    border-left: 0;
+}
+
+.theme-notebook .job-head h3,
+.theme-notebook .job-head .tagline,
+.theme-notebook .meta .loc,
+.theme-notebook .meta .dates {
+    text-indent: 0;
+}
+
+.theme-notebook .job-head h3 {
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-size: 11.4px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--ink);
+}
+
+.theme-notebook .job-head h3 a {
+    color: var(--accent-deep);
+    text-decoration: underline;
+    text-decoration-style: dotted;
+    text-decoration-color: var(--accent-rail);
+    text-underline-offset: 2px;
+}
+
+.theme-notebook .job-head h3 a:hover {
+    color: var(--accent);
+    text-decoration-color: var(--accent);
+}
+
+.theme-notebook .tagline {
+    margin: 1px 0 0;
+    font-size: 10.2px;
+    font-weight: 400;
+    color: var(--muted);
+}
+
+.theme-notebook .meta {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: baseline;
+    gap: 2px 12px;
+    margin-top: 3px;
+    padding: 3px 0 0;
+    border-bottom: 0;
+    font-family: 'Kalam', 'Instrument Sans', sans-serif;
+    font-size: 10.5px;
+    line-height: 1.3;
+    color: var(--muted);
+}
+
+.theme-notebook .meta .loc {
+    display: block;
+    color: var(--muted);
+}
+
+.theme-notebook .meta .dates {
+    display: block;
+    margin-top: 0;
+    font-size: 11px;
+    letter-spacing: 0.01em;
+    color: var(--accent);
+    text-align: right;
+    white-space: normal;
+}
+
+.theme-notebook .body {
+    padding: 5px 0 0;
+}
+
+.theme-notebook .job ul {
+    margin: 0;
+    padding-left: 14px;
+    line-height: 1.48;
+    list-style: square;
+}
+
+.theme-notebook .job li {
+    margin: 2px 0;
+}
+
+.theme-notebook .job li::marker {
+    color: var(--accent);
+}
+
+.theme-notebook .lines.skills {
+    display: block;
+    margin: 0;
+}
+
+.theme-notebook .skills .line {
+    display: block;
+    width: auto;
+    margin: 0;
+    padding: 5px 0;
+    border: 0;
+    border-bottom: 1px dotted var(--accent-rail);
+    border-radius: 0;
+    background: transparent;
+    font-size: 10.2px;
+    line-height: 1.5;
+    color: var(--ink);
+}
+
+.theme-notebook .skills .line:last-child {
+    padding-bottom: 0;
+    border-bottom: 0;
+}
+
+.theme-notebook .skills .line strong {
+    display: inline;
+    margin-right: 5px;
+    font-family: 'Kalam', 'Instrument Sans', sans-serif;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--accent-deep);
+}
+
+.theme-notebook .skills .line span {
+    font-size: 10.2px;
+    line-height: 1.5;
+    color: var(--ink);
+}
+
+.theme-notebook .lines.projects {
+    margin: 0;
+}
+
+.theme-notebook .project {
+    display: block;
+    padding: 6px 0;
+    border-bottom: 1px dotted var(--accent-rail);
+}
+
+.theme-notebook .project:last-child {
+    padding-bottom: 0;
+    border-bottom: 0;
+}
+
+.theme-notebook .project-name {
+    margin: 0;
+    font-size: 11px;
+    line-height: 1.4;
+}
+
+.theme-notebook .project-name strong {
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 600;
+    color: var(--ink);
+}
+
+.theme-notebook .project-name a {
+    color: var(--accent-deep);
+    border-bottom: 1px dashed var(--accent-rail);
+}
+
+.theme-notebook .project-name a:hover {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+}
+
+.theme-notebook .project-desc {
+    margin-top: 1px;
+    font-size: 10.2px;
+    line-height: 1.48;
+    color: var(--muted);
+}
+
+.theme-notebook .edu {
+    padding: 5px 0;
+    border-bottom: 1px dotted var(--accent-rail);
+}
+
+.theme-notebook .edu:last-child {
+    padding-bottom: 0;
+    border-bottom: 0;
+}
+
+.theme-notebook .edu-school strong {
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 600;
+}
+
+.theme-notebook .edu-loc {
+    font-weight: 400;
+    color: var(--muted);
+}
+
+.theme-notebook .edu-dates {
+    font-family: 'Kalam', 'Instrument Sans', sans-serif;
+    font-size: 11px;
+    font-weight: 400;
+    line-height: 1.45;
+    letter-spacing: 0.01em;
+    color: var(--accent);
+}
+
+.theme-notebook .edu-sub {
+    font-size: 10.1px;
+    line-height: 1.48;
+    color: var(--muted);
+}
+
+.theme-notebook .certs {
+    margin-top: 2px;
+    padding-left: 14px;
+    list-style: square;
+}
+
+.theme-notebook .certs li {
+    margin: 2px 0;
+}
+
+.theme-notebook .certs li::marker {
+    color: var(--accent);
+}
+
+.theme-notebook .certs a {
+    color: var(--ink);
+    border-bottom: 1px dashed var(--accent-rail);
+}
+
+.theme-notebook .certs a:hover {
+    color: var(--accent-deep);
+    border-bottom-color: var(--accent);
+}
+
+.theme-notebook .certs strong {
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 600;
+}
+
 @media screen and (max-width: 680px) {
     .theme-column .cv-columns {
         display: block;
@@ -1260,6 +1657,35 @@ button.cv-control {
 
     .theme-editorial .cv-entry-dates {
         padding-top: 0;
+    }
+
+    .theme-notebook .nb-masthead {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 8px;
+    }
+
+    .theme-notebook .nb-contact {
+        flex-direction: row;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 3px 10px;
+        min-width: 0;
+        padding: 6px 0 0;
+        border-top: 1px dotted var(--accent-rail);
+        border-left: 0;
+    }
+
+    .theme-notebook .nb-masthead h1 {
+        font-size: 31px;
+    }
+
+    .theme-notebook .meta {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 1px;
+    }
+
+    .theme-notebook .meta .dates {
+        text-align: left;
     }
 }
 

@@ -5411,7 +5411,7 @@ fn verify_empty_bootstrap_database(paths: &Paths) -> Result<(), StandaloneError>
             "cv_themes" => {
                 let extra: i64 = connection
                     .query_row(
-                        "SELECT COUNT(*) FROM cv_themes WHERE key NOT IN ('classic', 'column', 'editorial')",
+                        "SELECT COUNT(*) FROM cv_themes WHERE key NOT IN ('classic', 'column', 'editorial', 'notebook')",
                         [],
                         |row| row.get(0),
                     )
@@ -13305,7 +13305,8 @@ grep -q "\"role\":\"queue:restart\",\"pid\":$$," pids.json
                     INSERT INTO cv_themes (key, name, description, tokens, active, created_at, updated_at) VALUES
                         ('classic', 'Classic', 'd', '{}', 1, 0, 0),
                         ('column', 'Column', 'd', '{}', 0, 0, 0),
-                        ('editorial', 'Editorial', 'd', '{}', 0, 0, 0);",
+                        ('editorial', 'Editorial', 'd', '{}', 0, 0, 0),
+                        ('notebook', 'Notebook', 'd', '{}', 0, 0, 0);",
                 )
                 .expect("seed theme rows");
         }

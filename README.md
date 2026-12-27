@@ -45,7 +45,7 @@ platform, including the macOS “Open Anyway” and terminal options.
 ## What CV does
 
 - Manage multiple CVs, choose one for your public profile, and download PDF copies.
-- Pick a CV theme — Classic, Column or Editorial — for your public CV, preview and PDFs.
+- Pick a CV theme — Classic, Column, Editorial or Notebook — for your public CV, preview and PDFs.
 - Group job sites and set a scan schedule for each group.
 - Get an AI match score for each job and see where your experience fits or falls short.
 - See which skills employers ask for most and read the exact wording in saved job descriptions.

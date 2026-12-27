@@ -1,0 +1,26 @@
+{% extends "cv.core" %}
+{% import "cv.sections" as sections %}
+{% block header %}
+<header class="cv-header nb-masthead">
+    <div class="nb-identity">
+        <h1>{{ cv.full_name|rich_text }}</h1>
+        <p class="role">{{ cv.role|rich_text }}</p>
+    </div>
+    {% if cv.location or cv.linkedin_url or cv.github_url %}
+    <div class="nb-contact">
+        {% if cv.location %}<span class="location">{{ cv.location|rich_text }}</span>{% endif %}
+        {% for url in [cv.linkedin_url, cv.github_url] if url %}
+        <a href="{{ url }}" target="_blank" rel="noopener">{{ url|replace("https://", "")|replace("www.", "") }}</a>
+        {% endfor %}
+    </div>
+    {% endif %}
+</header>
+{% endblock %}
+{% block content %}
+{{ sections.summary(cv) }}
+{{ sections.work_history(cv) }}
+{{ sections.skills(cv) }}
+{{ sections.projects(cv) }}
+{{ sections.education(cv) }}
+{{ sections.certificates(cv) }}
+{% endblock %}

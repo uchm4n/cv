@@ -24,6 +24,9 @@ fn offline_assets_are_complete_and_self_healing() -> io::Result<()> {
     assert!(root.join("public/fonts/InstrumentSans.ttf").is_file());
     assert!(root.join("public/fonts/InstrumentSerif-Regular.ttf").is_file());
     assert!(root.join("public/fonts/InstrumentSerif-Italic.ttf").is_file());
+    assert!(root.join("public/fonts/Kalam-Regular.ttf").is_file());
+    assert!(root.join("public/fonts/Kalam-Bold.ttf").is_file());
+    assert!(root.join("public/fonts/Kalam-LICENSE.txt").is_file());
     assert!(root.join("storage/app").is_dir());
     assert!(root.join("storage/logs").is_dir());
     assert!(!root.join("public/hot").exists());
