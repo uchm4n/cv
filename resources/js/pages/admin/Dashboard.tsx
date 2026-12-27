@@ -108,8 +108,8 @@ export default function Dashboard({
                 </Card>
             )}
 
-            <div className="mt-6 grid gap-6 xl:grid-cols-[minmax(0,1fr)_420px]">
-                <div className="space-y-6">
+            <div className="mt-6 grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1fr)_420px]">
+                <div className="min-w-0 space-y-6">
                     <ScanMap
                         scanMap={scan_map}
                         scanRuns={scan_runs}

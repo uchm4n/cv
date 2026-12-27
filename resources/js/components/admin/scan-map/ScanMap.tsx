@@ -9,6 +9,7 @@ import { useScanRuns } from '@/hooks/useScanRuns';
 import type { CvOption, ScanMapData, ScanRunCard, ScanView, SharedData } from '@/types';
 
 import DayView from './DayView';
+import MobileScanMap from './MobileScanMap';
 import MonthView from './MonthView';
 import PipelineDetailSheet from './PipelineDetailSheet';
 import ScanDialog from './ScanDialog';
@@ -200,16 +201,28 @@ export default function ScanMap({
                 <ScanRunStrip runs={runs} serverMode={serverMode} remoteBrowserUrl={remoteBrowserUrl} />
             </CardHeader>
             <CardContent>
-                {view === 'month' && <MonthView scanMap={scanMap} onSelect={selectPipeline} onMore={showDay} />}
-                {view === 'week' && <WeekView scanMap={scanMap} onSelect={selectPipeline} />}
-                {view === 'day' && (
-                    <DayView
+                <div className="hidden lg:block">
+                    {view === 'month' && <MonthView scanMap={scanMap} onSelect={selectPipeline} onMore={showDay} />}
+                    {view === 'week' && <WeekView scanMap={scanMap} onSelect={selectPipeline} />}
+                    {view === 'day' && (
+                        <DayView
+                            scanMap={scanMap}
+                            onSelect={selectPipeline}
+                            onToday={() => showDay(new Date())}
+                            onWeek={() => setView('week')}
+                        />
+                    )}
+                </div>
+                <div className="lg:hidden">
+                    <MobileScanMap
+                        key={`${view}:${scanMap.date}`}
+                        view={view}
                         scanMap={scanMap}
                         onSelect={selectPipeline}
                         onToday={() => showDay(new Date())}
                         onWeek={() => setView('week')}
                     />
-                )}
+                </div>
             </CardContent>
 
             <PipelineDetailSheet

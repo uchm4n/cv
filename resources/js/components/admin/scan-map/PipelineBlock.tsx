@@ -108,7 +108,7 @@ export default function PipelineBlock({ card, compact = false, onSelect }: Pipel
                     {score !== null && <span className="rounded bg-background/60 px-1 font-mono">{score}</span>}
                 </span>
             </span>
-            {!compact && text.subtitle && (
+            {!compact && (
                 <span className="mt-0.5 flex items-center justify-between gap-2 opacity-70">
                     <span className="min-w-0 truncate">{text.subtitle}</span>
                     <span className="shrink-0">{timeFormat.format(new Date(card.display_at))}</span>
