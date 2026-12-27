@@ -25,6 +25,12 @@ This is a full-stack Laravel for Rust application with an Inertia + React + Type
 - Typecheck frontend: `npm run types:check`
 - Lint/format frontend: `npm run check` / `npm run check:fix`
 - Build frontend assets: `npm run build` (or `npm run build:ssr` for SSR)
+- This project uses mise's native mbx integration (`mise.toml`). From agent/non-interactive shells, run Cargo through mise so it uses mbx's cache:
+  - `mise exec -- cargo build --locked`
+  - `mise exec -- cargo test --locked`
+  - `mise exec -- cargo clippy --all-targets`
+- Plain `cargo` and `npm run dev` go through mbx in an activated interactive shell, but agent shells may not inherit that activation.
+- The project `target` is a symlink to mbx's managed target directory. Do not replace or delete it, clear mbx caches, or run `mbx setup`; the missing standalone Cargo shim warning from `mbx doctor` is expected.
 
 ## Conventions
 
