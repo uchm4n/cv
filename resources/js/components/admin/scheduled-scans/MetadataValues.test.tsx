@@ -143,6 +143,7 @@ describe('Description cell metadata', () => {
             location: null,
             description: null,
             salary: null,
+            score: null,
             metadata: {},
             metadata_truncated: false,
             posted_at: null,

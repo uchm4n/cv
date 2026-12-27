@@ -86,6 +86,7 @@ export interface ScheduledItemCard {
     location: string | null;
     description: string | null;
     salary: string | null;
+    score: number | null;
     metadata: Record<string, string[]>;
     metadata_truncated: boolean;
     posted_at: string | null;

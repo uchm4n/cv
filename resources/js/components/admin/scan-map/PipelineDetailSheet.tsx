@@ -10,7 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { realtimeChannel } from '@/lib/realtime';
 import { cn, xsrfToken, truncateText } from '@/lib/utils';
-import { Highlighted, MARK_CLASS, tagPattern } from '@/components/admin/scheduled-scans/columns';
+import { Highlighted, MARK_CLASS, ScoreBadge, tagPattern } from '@/components/admin/scheduled-scans/columns';
 import type { ApplyRunCard, ApplyRunFrame, PipelineDetail, SharedData } from '@/types';
 
 import ApplyRunSection, { withoutStaleResumeInstruction } from './ApplyRunSection';
@@ -511,7 +511,7 @@ export default function PipelineDetailSheet({
                                     <Badge variant="outline">{detail.status}</Badge>
                                     {scan && (
                                         <>
-                                            <Badge>{scan.score.toFixed(1)} / 5</Badge>
+                                            <ScoreBadge score={scan.score} />
                                             <Badge variant="secondary">
                                                 {decisionLabel[scan.decision] ?? scan.decision}
                                             </Badge>

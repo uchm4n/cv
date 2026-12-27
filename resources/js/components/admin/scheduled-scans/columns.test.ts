@@ -2,7 +2,15 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import type { ScheduledItemCard } from '@/types';
 
-import { evaluationState, formatFetchedAt, formatTimeAgo, isFresh, matchDotClass, splitMatches } from './columns';
+import {
+    evaluationState,
+    formatFetchedAt,
+    formatTimeAgo,
+    isFresh,
+    matchDotClass,
+    scoreTone,
+    splitMatches,
+} from './columns';
 
 describe('isFresh', () => {
     it('is fresh within the last hour', () => {
@@ -27,6 +35,7 @@ describe('evaluationState', () => {
         location: null,
         description: null,
         salary: null,
+        score: null,
         metadata: {},
         metadata_truncated: false,
         posted_at: null,
@@ -120,5 +129,17 @@ describe('splitMatches', () => {
 
     it('returns no segments for empty text', () => {
         expect(splitMatches('', ['rust'])).toEqual([]);
+    });
+});
+
+describe('scoreTone', () => {
+    it('matches the decision palette thresholds', () => {
+        expect(scoreTone(5)).toContain('emerald');
+        expect(scoreTone(4)).toContain('emerald');
+        expect(scoreTone(3.9)).toContain('sky');
+        expect(scoreTone(3.5)).toContain('sky');
+        expect(scoreTone(3.4)).toContain('amber');
+        expect(scoreTone(3)).toContain('amber');
+        expect(scoreTone(2.9)).toContain('muted');
     });
 });

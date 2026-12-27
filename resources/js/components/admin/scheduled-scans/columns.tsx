@@ -172,6 +172,34 @@ function MatchDot({ tags }: { tags: string[] }) {
     );
 }
 
+export function scoreTone(score: number): string {
+    if (score >= 4) {
+        return 'border-emerald-300/60 bg-emerald-50 text-emerald-950 dark:border-emerald-700/50 dark:bg-emerald-950/30 dark:text-emerald-100';
+    }
+
+    if (score >= 3.5) {
+        return 'border-sky-300/60 bg-sky-50 text-sky-950 dark:border-sky-700/50 dark:bg-sky-950/30 dark:text-sky-100';
+    }
+
+    if (score >= 3) {
+        return 'border-amber-300/60 bg-amber-50 text-amber-950 dark:border-amber-700/50 dark:bg-amber-950/30 dark:text-amber-100';
+    }
+
+    return 'border-border bg-muted/70 text-muted-foreground';
+}
+
+export function ScoreBadge({ score }: { score: number | null }) {
+    if (score === null) {
+        return <span className="text-muted-foreground">—</span>;
+    }
+
+    return (
+        <Badge variant="outline" className={scoreTone(score)}>
+            {score.toFixed(1)} / 5
+        </Badge>
+    );
+}
+
 export function evaluationState(item: ScheduledItemCard, timeoutMs: number): EvaluationState {
     if (item.status === 'evaluated' || item.evaluated_at) {
         return 'evaluated';
