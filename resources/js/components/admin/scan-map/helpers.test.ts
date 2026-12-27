@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import type { PipelineCard } from '@/types';
 
+import { pipelineDotTone } from './PipelineBlock';
+
 import {
     canTailor,
     clusterByGap,
@@ -9,8 +11,10 @@ import {
     groupByDay,
     groupByHost,
     initialCalendarDate,
+    monthGridDays,
     parseDateParam,
     pipelineCardText,
+    pipelineCountLabel,
     shiftDate,
     viewRange,
 } from './helpers';
@@ -142,5 +146,43 @@ describe('clusterByGap', () => {
         expect(clusters).toHaveLength(2);
         expect(clusters[0].items.map((item) => item.pipeline_id)).toEqual([1, 2]);
         expect(clusters[1].items.map((item) => item.pipeline_id)).toEqual([3]);
+    });
+});
+
+describe('monthGridDays', () => {
+    it('returns a Monday-first 42-day grid around the month', () => {
+        const days = monthGridDays(new Date(2026, 11, 28));
+
+        expect(days).toHaveLength(42);
+        expect(formatDateParam(days[0])).toBe('2026-11-30');
+        expect(formatDateParam(days[41])).toBe('2027-01-10');
+    });
+
+    it('starts on the first when the month starts on Monday', () => {
+        const days = monthGridDays(new Date(2026, 5, 15));
+
+        expect(formatDateParam(days[0])).toBe('2026-06-01');
+    });
+});
+
+describe('pipelineCountLabel', () => {
+    it('pluralizes only counts other than one', () => {
+        expect(pipelineCountLabel(0)).toBe('0 pipelines');
+        expect(pipelineCountLabel(1)).toBe('1 pipeline');
+        expect(pipelineCountLabel(4)).toBe('4 pipelines');
+    });
+});
+
+describe('pipelineDotTone', () => {
+    it('maps statuses and decisions to dot colors with status precedence', () => {
+        const base = card(1, '2026-12-28T10:00:00Z');
+
+        expect(pipelineDotTone({ ...base, status: 'failed', decision: null })).toBe('bg-destructive');
+        expect(pipelineDotTone({ ...base, status: 'skipped', decision: 'apply' })).toBe('bg-muted-foreground/40');
+        expect(pipelineDotTone({ ...base, status: 'evaluated', decision: 'apply' })).toBe('bg-emerald-500');
+        expect(pipelineDotTone({ ...base, status: 'evaluated', decision: 'consider' })).toBe('bg-sky-500');
+        expect(pipelineDotTone({ ...base, status: 'evaluated', decision: 'research_first' })).toBe('bg-amber-500');
+        expect(pipelineDotTone({ ...base, status: 'evaluated', decision: 'skip' })).toBe('bg-muted-foreground/50');
+        expect(pipelineDotTone({ ...base, status: 'evaluated', decision: null })).toBe('bg-muted-foreground/40');
     });
 });

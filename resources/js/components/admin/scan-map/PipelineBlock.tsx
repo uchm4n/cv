@@ -48,6 +48,29 @@ export function pipelineTone(card: PipelineCard): string {
     }
 }
 
+export function pipelineDotTone(card: PipelineCard): string {
+    if (card.status === 'failed') {
+        return 'bg-destructive';
+    }
+
+    if (card.status === 'skipped') {
+        return 'bg-muted-foreground/40';
+    }
+
+    switch (card.decision) {
+        case 'apply':
+            return 'bg-emerald-500';
+        case 'consider':
+            return 'bg-sky-500';
+        case 'research_first':
+            return 'bg-amber-500';
+        case 'skip':
+            return 'bg-muted-foreground/50';
+        default:
+            return 'bg-muted-foreground/40';
+    }
+}
+
 export default function PipelineBlock({ card, compact = false, onSelect }: PipelineBlockProps) {
     const text = pipelineCardText(card);
     const score = card.score === null ? null : card.score.toFixed(1);

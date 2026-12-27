@@ -4,7 +4,7 @@ import { cn } from '@/lib/utils';
 import type { ScanMapData } from '@/types';
 
 import PipelineBlock from './PipelineBlock';
-import { formatDateParam, groupByDay, parseDateParam } from './helpers';
+import { formatDateParam, groupByDay, monthGridDays, parseDateParam } from './helpers';
 
 const weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
@@ -17,12 +17,7 @@ interface MonthViewProps {
 export default function MonthView({ scanMap, onSelect, onMore }: MonthViewProps) {
     const [today, setToday] = useState<string | null>(null);
     const month = parseDateParam(scanMap.date);
-    const first = new Date(month.getFullYear(), month.getMonth(), 1);
-    const offset = (first.getDay() + 6) % 7;
-    const days = Array.from(
-        { length: 42 },
-        (_, index) => new Date(month.getFullYear(), month.getMonth(), 1 - offset + index),
-    );
+    const days = monthGridDays(month);
     const byDay = groupByDay(scanMap.entries);
 
     useEffect(() => {

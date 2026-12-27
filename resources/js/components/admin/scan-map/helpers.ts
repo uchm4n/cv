@@ -84,6 +84,20 @@ export function pipelineCardText(card: PipelineCard): PipelineCardText {
     };
 }
 
+export function monthGridDays(date: Date): Date[] {
+    const first = new Date(date.getFullYear(), date.getMonth(), 1);
+    const offset = (first.getDay() + 6) % 7;
+
+    return Array.from(
+        { length: 42 },
+        (_, index) => new Date(first.getFullYear(), first.getMonth(), 1 - offset + index),
+    );
+}
+
+export function pipelineCountLabel(count: number): string {
+    return `${count} pipeline${count === 1 ? '' : 's'}`;
+}
+
 export function groupByDay(entries: PipelineCard[]): Map<string, PipelineCard[]> {
     const groups = new Map<string, PipelineCard[]>();
 
