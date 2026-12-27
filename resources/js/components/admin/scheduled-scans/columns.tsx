@@ -265,7 +265,14 @@ export function sourceColumns(
     handlers: SourceColumnHandlers,
     metadataFields: SourceMapping['metadata'] | null = null,
     evaluationTimeoutMs = 300_000,
+    includeScore = false,
 ): LegacyColumnDef<ScheduledItemCard>[] {
+    const scoreColumn: LegacyColumnDef<ScheduledItemCard> = {
+        accessorKey: 'score',
+        header: 'Score',
+        cell: ({ row }) => <ScoreBadge score={row.original.score} />,
+    };
+
     return [
         {
             id: 'select',
@@ -362,6 +369,7 @@ export function sourceColumns(
                 );
             },
         },
+        ...(includeScore ? [scoreColumn] : []),
         {
             accessorKey: 'company',
             header: 'Company',

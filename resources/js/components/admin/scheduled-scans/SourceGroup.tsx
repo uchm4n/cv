@@ -497,6 +497,7 @@ export default function SourceGroup({
             },
             source.mapping?.metadata ?? null,
             evaluationTimeoutMs,
+            tab === 'evaluated',
         ),
         data: items,
         getCoreRowModel: getCoreRowModel(),

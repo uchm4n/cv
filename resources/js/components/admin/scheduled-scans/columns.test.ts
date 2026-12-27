@@ -9,6 +9,7 @@ import {
     isFresh,
     matchDotClass,
     scoreTone,
+    sourceColumns,
     splitMatches,
 } from './columns';
 
@@ -141,5 +142,24 @@ describe('scoreTone', () => {
         expect(scoreTone(3.4)).toContain('amber');
         expect(scoreTone(3)).toContain('amber');
         expect(scoreTone(2.9)).toContain('muted');
+    });
+});
+
+describe('sourceColumns score column', () => {
+    const handlers = { onEvaluate: () => {}, onView: () => {} };
+
+    function keys(includeScore: boolean) {
+        return sourceColumns(handlers, null, 300_000, includeScore).map(
+            (column) => column.id ?? (column as { accessorKey?: string }).accessorKey,
+        );
+    }
+
+    it('omits score from the new table', () => {
+        expect(keys(false)).not.toContain('score');
+    });
+
+    it('places score directly after description in the evaluated table', () => {
+        const order = keys(true);
+        expect(order.indexOf('score')).toBe(order.indexOf('description') + 1);
     });
 });
