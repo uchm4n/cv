@@ -160,7 +160,24 @@ async fn repeated_failed_logins_are_rate_limited(app: Application) {
 
     app.post("/admin/login")
         .with_ip([203, 0, 113, 7])
+        .from("/admin/login")
         .form([("email", "rate-limit@example.com"), ("password", "wrong")])
         .await
-        .assert_too_many_requests();
+        .assert_redirect_back_with_errors(&["email"])
+        .assert_guest();
+
+    let throttled = app
+        .post("/admin/login")
+        .with_ip([203, 0, 113, 7])
+        .header("accept", "application/json")
+        .json(serde_json::json!({ "email": "rate-limit@example.com", "password": "wrong" }))
+        .await;
+    throttled.assert_too_many_requests();
+    let body = throttled.json();
+    assert!(
+        body["errors"]["email"][0]
+            .as_str()
+            .is_some_and(|message| message.contains("Too many login attempts")),
+        "{body}"
+    );
 }
