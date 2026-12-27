@@ -3559,6 +3559,61 @@ async fn items_page_exposes_description_salary_and_capped_metadata(_app: Applica
 }
 
 #[laravel::test]
+async fn items_page_exposes_evaluated_score(_app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let cv = Cv::query()
+        .filter(Cv::cv_type.eq(CvType::FullStackDeveloper))
+        .first_or_fail()
+        .await?;
+    let source = insert_http_source(&user, "https://example.com/feed").await?;
+    let evaluated = insert_http_pipeline(
+        Some(&source),
+        "https://example.com/jobs/evaluated",
+        PipelineStatus::Evaluated,
+        Some(laravel::now().timestamp()),
+        None,
+        Some(laravel::now().timestamp()),
+        Some("Acme"),
+    )
+    .await?;
+    create!(Scan {
+        pipeline_id: evaluated.id,
+        cv_id: cv.id,
+        score: 4.2,
+        decision: Decision::Apply,
+        archetype: "test",
+        confidence: Confidence::High,
+        summary: "test",
+        evaluation: Json(fake_evaluation()),
+        model: "test/model",
+        evaluated_at: laravel::now(),
+    })
+    .await?;
+    let fetched = insert_http_pipeline(
+        Some(&source),
+        "https://example.com/jobs/fetched",
+        PipelineStatus::Fetched,
+        Some(laravel::now().timestamp()),
+        None,
+        None,
+        Some("Acme"),
+    )
+    .await?;
+
+    let evaluated_page = app::support::scan_sources::items_page(&source, 1, "", "evaluated").await?;
+    assert_eq!(evaluated_page.data.len(), 1);
+    assert_eq!(evaluated_page.data[0].id, evaluated.id);
+    assert_eq!(evaluated_page.data[0].score, Some(4.2));
+
+    let new_page = app::support::scan_sources::items_page(&source, 1, "", "new").await?;
+    assert_eq!(new_page.data.len(), 1);
+    assert_eq!(new_page.data[0].id, fetched.id);
+    assert_eq!(new_page.data[0].score, None);
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn items_page_filters_metadata_by_configured_keys_before_limits(_app: Application) -> laravel::Result<()> {
     let mut picked = mapping(
         SourceKind::Json,

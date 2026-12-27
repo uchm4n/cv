@@ -96,6 +96,7 @@ pub struct ScheduledItemCard {
     pub location: Option<String>,
     pub description: Option<String>,
     pub salary: Option<String>,
+    pub score: Option<f64>,
     pub metadata: BTreeMap<String, Vec<String>>,
     pub metadata_truncated: bool,
     pub posted_at: Option<String>,
@@ -151,6 +152,7 @@ impl ScheduledItemCard {
                 .and_then(|job| job.description.clone())
                 .map(|text| text.chars().take(DESCRIPTION_EXCERPT_CHARS).collect()),
             salary: job.as_ref().and_then(|job| job.salary.clone()),
+            score: pipeline.scan.as_ref().map(|scan| scan.score),
             metadata,
             metadata_truncated,
             posted_at: job.as_ref().and_then(|job| job.posted_at.clone()),
@@ -343,6 +345,7 @@ pub async fn items_page(source: &ScanSource, page: usize, q: &str, tab: &str) ->
     };
 
     let mut query = Pipeline::query()
+        .with(Pipeline::scan)
         .filter(Pipeline::source_id.eq(source.id))
         .filter(Pipeline::status.eq(status));
 
