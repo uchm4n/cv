@@ -60,14 +60,21 @@
 
 @font-face {
     font-family: 'Instrument Sans';
-    src: url('fonts/InstrumentSans.ttf') format('truetype');
+    src: url('fonts/InstrumentSans-Regular.ttf') format('truetype');
     font-style: normal;
     font-weight: 400;
 }
 
 @font-face {
     font-family: 'Instrument Sans';
-    src: url('fonts/InstrumentSans.ttf') format('truetype');
+    src: url('fonts/InstrumentSans-Bold.ttf') format('truetype');
+    font-style: normal;
+    font-weight: 700;
+}
+
+@font-face {
+    font-family: 'InstrumentSansSemiBold';
+    src: url('fonts/InstrumentSans-SemiBold.ttf') format('truetype');
     font-style: normal;
     font-weight: 700;
 }
@@ -135,7 +142,6 @@ b {
 
 /* ---- header nameplate ---- */
 
-/* ironpress drops link annotations inside decorated block containers; flex columns keep them. */
 .cv-header {
     display: flex;
     flex-direction: column;
@@ -350,16 +356,9 @@ h2::after {
     width: 100%;
 }
 
-.job-head h3,
-.job-head .tagline,
-.meta .loc,
-.meta .dates {
-    text-indent: 9px;
-}
-
 .job-head h3 {
     margin: 0;
-    padding: 0;
+    padding: 0 0 0 9px;
     font-family: 'CVSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
     font-size: 11.5px;
     font-weight: 700;
@@ -379,7 +378,7 @@ h2::after {
 
 .tagline {
     margin: 1px 0 2px;
-    padding: 0;
+    padding: 0 0 0 9px;
     font-family: 'CVSansMedium', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
     font-size: 10.5px;
     font-weight: 500;
@@ -399,12 +398,14 @@ h2::after {
 
 .meta .loc {
     display: block;
+    padding-left: 9px;
     color: var(--muted);
 }
 
 .meta .dates {
     display: block;
     margin-top: 5px;
+    padding-left: 9px;
     color: var(--muted);
     white-space: nowrap;
 }
@@ -1005,9 +1006,9 @@ button.cv-control {
 
 .theme-editorial .role {
     margin-top: 5px;
-    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-family: 'InstrumentSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
     font-size: 9px;
-    font-weight: 600;
+    font-weight: 700;
     letter-spacing: 0.16em;
     color: var(--accent-deep);
 }
@@ -1064,7 +1065,8 @@ button.cv-control {
 
 .theme-editorial .summary strong,
 .theme-editorial .summary b {
-    font-weight: 600;
+    font-family: 'InstrumentSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 700;
     color: var(--accent-deep);
 }
 
@@ -1111,10 +1113,10 @@ button.cv-control {
 
 .theme-editorial .cv-entry-detail .job-head h3 {
     margin: 0;
-    text-indent: 0;
-    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    padding-left: 0;
+    font-family: 'InstrumentSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
     font-size: 11.4px;
-    font-weight: 600;
+    font-weight: 700;
     line-height: 1.35;
     letter-spacing: -0.005em;
     color: var(--ink);
@@ -1131,7 +1133,7 @@ button.cv-control {
 
 .theme-editorial .cv-entry-detail .tagline {
     margin: 1px 0 0;
-    text-indent: 0;
+    padding-left: 0;
     font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
     font-size: 10.2px;
     font-weight: 400;
@@ -1150,6 +1152,11 @@ button.cv-control {
 
 .theme-editorial .cv-entry-detail .meta .loc {
     display: inline;
+}
+
+.theme-editorial .cv-entry-detail .meta .loc,
+.theme-editorial .cv-entry-detail .meta .dates {
+    padding-left: 0;
 }
 
 .theme-editorial .cv-entry-detail .body {
@@ -1179,8 +1186,8 @@ button.cv-control {
 }
 
 .theme-editorial .line strong {
-    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-    font-weight: 600;
+    font-family: 'InstrumentSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 700;
     color: var(--ink);
 }
 
@@ -1202,8 +1209,8 @@ button.cv-control {
 }
 
 .theme-editorial .project-name strong {
-    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-    font-weight: 600;
+    font-family: 'InstrumentSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 700;
 }
 
 .theme-editorial .project-desc {
@@ -1222,8 +1229,8 @@ button.cv-control {
 }
 
 .theme-editorial .edu-school strong {
-    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-    font-weight: 600;
+    font-family: 'InstrumentSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 700;
 }
 
 .theme-editorial .edu-dates {
@@ -1407,13 +1414,13 @@ div.theme-notebook {
 .theme-notebook .job-head .tagline,
 .theme-notebook .meta .loc,
 .theme-notebook .meta .dates {
-    text-indent: 0;
+    padding-left: 0;
 }
 
 .theme-notebook .job-head h3 {
-    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-family: 'InstrumentSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
     font-size: 11.4px;
-    font-weight: 600;
+    font-weight: 700;
     line-height: 1.35;
     color: var(--ink);
 }
@@ -1547,8 +1554,8 @@ div.theme-notebook {
 }
 
 .theme-notebook .project-name strong {
-    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-    font-weight: 600;
+    font-family: 'InstrumentSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 700;
     color: var(--ink);
 }
 
@@ -1580,8 +1587,8 @@ div.theme-notebook {
 }
 
 .theme-notebook .edu-school strong {
-    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-    font-weight: 600;
+    font-family: 'InstrumentSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 700;
 }
 
 .theme-notebook .edu-loc {
@@ -1629,8 +1636,8 @@ div.theme-notebook {
 }
 
 .theme-notebook .certs strong {
-    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-    font-weight: 600;
+    font-family: 'InstrumentSansSemiBold', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    font-weight: 700;
 }
 
 @media screen and (max-width: 680px) {

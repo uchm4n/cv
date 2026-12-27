@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use app::models::{Cv, CvType, User, WorkType};
+use app::models::{Cv, CvTheme, CvType, User, WorkType};
 use app::support::cvs;
 use laravel::model::update;
 use laravel::testing::prelude::*;
@@ -635,16 +635,7 @@ async fn ironpress_loads_the_cv_stylesheet_font_faces(_app: Application) {
 
 #[laravel::test]
 async fn the_cv_pdf_annotates_all_links(_app: Application) {
-    let html = app::http::handlers::cv::page(true, false, false)
-        .await
-        .unwrap()
-        .render()
-        .unwrap()
-        .into_string();
-    let pdf = app::services::cv_pdf::generate(&html, AUTHOR).unwrap();
-    let text = String::from_utf8_lossy(&pdf);
-
-    for url in [
+    let mut expected: Vec<&str> = vec![
         "https://linkedin.com/in/alex-example",
         "https://github.com/alex-example",
         "https://lantern.example.org",
@@ -657,15 +648,57 @@ async fn the_cv_pdf_annotates_all_links(_app: Application) {
         "https://example.org/index",
         "https://example.org/cloud",
         "https://example.org/design",
-    ] {
-        assert!(text.contains(url), "missing PDF link annotation for {url}");
-    }
+    ];
+    expected.sort_unstable();
 
-    assert_eq!(
-        text.matches("/NewWindow true").count(),
-        12,
-        "expected every PDF link to request a new window"
-    );
+    for theme in ["classic", "column", "editorial", "notebook"] {
+        CvTheme::set_active(theme).await.unwrap();
+        let html = app::http::handlers::cv::page(true, false, false)
+            .await
+            .unwrap()
+            .render()
+            .unwrap()
+            .into_string();
+        let pdf = app::services::cv_pdf::generate(&html, AUTHOR).unwrap();
+        let document = lopdf::Document::load_mem(&pdf).unwrap();
+
+        let mut links = Vec::new();
+        for (_, page_id) in document.get_pages() {
+            let page = document.get_dictionary(page_id).unwrap();
+            let Ok(annots) = page.get(b"Annots") else {
+                continue;
+            };
+            for annot in annots.as_array().unwrap() {
+                let object = match annot {
+                    lopdf::Object::Reference(id) => document.get_object(*id).unwrap(),
+                    other => other,
+                };
+                let dict = object.as_dict().unwrap();
+                if dict.get(b"Subtype").and_then(lopdf::Object::as_name).ok() != Some(b"Link") {
+                    continue;
+                }
+                let action = dict.get(b"A").unwrap().as_dict().unwrap();
+                assert!(
+                    matches!(action.get(b"NewWindow"), Ok(lopdf::Object::Boolean(true))),
+                    "{theme}: link annotation missing /NewWindow true"
+                );
+                let uri = action.get(b"URI").unwrap().as_str().unwrap();
+                links.push(String::from_utf8(uri.to_vec()).unwrap());
+            }
+        }
+        links.sort_unstable();
+
+        for url in &expected {
+            assert!(
+                links.iter().any(|link| link == url),
+                "{theme}: missing PDF link annotation for {url}"
+            );
+        }
+        assert!(
+            links.iter().all(|link| expected.iter().any(|url| url == link)),
+            "{theme}: unexpected PDF link annotation: {links:?}"
+        );
+    }
 }
 
 fn unseeded_app() -> Application {

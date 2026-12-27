@@ -51,3 +51,34 @@ against the new published sources and re-apply only deviations still
 missing upstream. Delete each deviation (or the whole patch and the
 `[patch.crates-io]` entry) once upstream covers it. Until then the adapter
 must not be released against the unpatched crate.
+
+## ironpress 1.7.0 — local deviation (`patches/ironpress/`)
+
+Vendored copy of the crates.io `ironpress` 1.7.0 package (MIT License; see
+`patches/ironpress/LICENSE` and <https://github.com/gastongouron/ironpress>),
+wired in via `[patch.crates-io]` in the root `Cargo.toml`. Only the library
+sources and manifest are included; tests, benches, and bin targets are omitted.
+
+Local deviations from the published 1.7.0 sources:
+
+1. **Emit link annotations in nested text paths** — the published crate only
+   calls `text_run_link_annotation` for top-level `TextBlock`s, top-level
+   `FlexRow` cells, and table cells. Text painted inside block containers
+   (`src/render/pdf/container/text.rs`), nested flex cells
+   (`src/render/pdf/container/flex.rs`), and grid cells
+   (`src/render/pdf/nested_rows/grid.rs`) never records a `/Subtype /Link`
+   annotation, so CV job/project/header links inside padded, bordered, or
+   grid layout containers became unclickable in the PDF. The three nested loops
+   now push link annotations with the same run-rect math as the top-level flex
+   path.
+
+2. **Keep the `href` on blockified anchors** — `src/layout/block.rs`,
+   `src/layout/flex.rs`, and `src/layout/grid.rs`: when an `<a>` is laid out
+   as a block, flex item, or grid item (e.g. a direct child of a flex
+   container), its inline content was collected with no `link_url`, so the PDF
+   had no URI annotation. Those inline collections now pass the anchor's
+   `href` the same way inline collection already does.
+
+Upstream tracking: on every ironpress upgrade, re-check whether nested
+container, flex, and grid text paths emit link annotations; delete the
+patch and `[patch.crates-io]` entry once upstream includes the fix.

@@ -7,7 +7,7 @@ use lopdf::{Dictionary, Document, Object};
 
 // Bump when the PDF renderer, embedded fonts, or ironpress version changes.
 // CV data, CSS, template, and CV_TYPE changes invalidate through the HTML hash.
-const CACHE_VERSION: u64 = 1;
+const CACHE_VERSION: u64 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -3585,8 +3585,6 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 [[package]]
 name = "ironpress"
 version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb193cd0e4909bf5203ab6d074594d75674a3cd034e7966114a3bc1283301e61"
 dependencies = [
  "cssparser 0.33.0",
  "cssparser-color",

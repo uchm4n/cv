@@ -183,10 +183,17 @@ async fn theme_css_is_scoped_and_editorial_fonts_embed(_app: Application) -> lar
     assert!(pdf.starts_with(b"%PDF"));
     let text = String::from_utf8_lossy(&pdf);
     assert!(
+        text.contains("InstrumentSans-SemiBold"),
+        "expected Editorial semibold sans font embedded"
+    );
+    assert!(
+        text.contains("InstrumentSans-Bold"),
+        "expected Editorial bold sans font embedded"
+    );
+    assert!(
         text.contains("InstrumentSerif"),
         "expected Editorial serif font embedded"
     );
-    assert!(text.contains("InstrumentSans"), "expected Editorial sans font embedded");
     Ok(())
 }
 
@@ -281,6 +288,10 @@ async fn active_notebook_theme_renders_doodle_markup_and_kalam_pdf(app: Applicat
     assert!(
         text.contains("Kalam"),
         "expected Notebook hand-lettered font embedded in PDF"
+    );
+    assert!(
+        text.contains("InstrumentSans-SemiBold"),
+        "expected Notebook work-history titles in semibold sans"
     );
     Ok(())
 }

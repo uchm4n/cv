@@ -169,9 +169,12 @@ windows-sys = { version = "0.61", features = [
 
 # Pinned local aisdk 0.6.20: refuses HTTP redirects on both shared reqwest
 # clients so credentials are never forwarded to a redirected origin.
-# See patches/README.md before upgrading or dropping this patch.
+# Pinned local ironpress 1.7.0: emits link annotations in nested container,
+# nested flex, and grid text paths.
+# See patches/README.md before upgrading or dropping these patches.
 [patch.crates-io]
 aisdk = { path = "patches/aisdk" }
+ironpress = { path = "patches/ironpress" }
 
 # Release artifacts ship stripped (no symbol/debug sidecars to leak paths).
 [profile.release]

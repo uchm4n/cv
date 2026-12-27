@@ -13,13 +13,16 @@ fn generate() {
     use std::path::{Component, Path, PathBuf};
 
     const MISSING: &str = "Run npm run build before building standalone";
-    const FONTS: [&str; 17] = [
+    const FONTS: [&str; 20] = [
         "public/fonts/IBMPlexMono-LICENSE.txt",
         "public/fonts/IBMPlexMono-Medium.ttf",
         "public/fonts/IBMPlexMono-Regular.ttf",
         "public/fonts/IBMPlexMono-SemiBold.ttf",
+        "public/fonts/InstrumentSans-Bold.ttf",
         "public/fonts/InstrumentSans-LICENSE.txt",
-        "public/fonts/InstrumentSans.ttf",
+        "public/fonts/InstrumentSans-Medium.ttf",
+        "public/fonts/InstrumentSans-Regular.ttf",
+        "public/fonts/InstrumentSans-SemiBold.ttf",
         "public/fonts/InstrumentSerif-Italic.ttf",
         "public/fonts/InstrumentSerif-Regular.ttf",
         "public/fonts/InstrumentSerif-LICENSE.txt",

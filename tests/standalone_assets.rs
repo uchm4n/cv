@@ -21,7 +21,10 @@ fn offline_assets_are_complete_and_self_healing() -> io::Result<()> {
     assert!(root.join("public/build/manifest.json").is_file());
     assert!(root.join("public/favicon.svg").is_file());
     assert!(root.join("public/favicon.ico").is_file());
-    assert!(root.join("public/fonts/InstrumentSans.ttf").is_file());
+    assert!(root.join("public/fonts/InstrumentSans-Regular.ttf").is_file());
+    assert!(root.join("public/fonts/InstrumentSans-Medium.ttf").is_file());
+    assert!(root.join("public/fonts/InstrumentSans-SemiBold.ttf").is_file());
+    assert!(root.join("public/fonts/InstrumentSans-Bold.ttf").is_file());
     assert!(root.join("public/fonts/InstrumentSerif-Regular.ttf").is_file());
     assert!(root.join("public/fonts/InstrumentSerif-Italic.ttf").is_file());
     assert!(root.join("public/fonts/Kalam-Regular.ttf").is_file());
