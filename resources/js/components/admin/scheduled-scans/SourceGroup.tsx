@@ -102,6 +102,7 @@ export default function SourceGroup({
 
     const evaluationTimeoutMs = evaluationTimeoutSeconds * 1000;
     const domain = domainOf(source.url);
+    const totalCount = source.fetched_count + source.evaluated_count;
     const pinned = source.settings.pinned_at !== null;
     const scanIntervalMs = scanPollSeconds(source.settings.scan_interval_seconds) * 1000;
     const letter = domain.match(/[a-zA-Z]/)?.[0].toUpperCase() ?? '?';
@@ -570,7 +571,7 @@ export default function SourceGroup({
                                         title="New in the last hour"
                                     />
                                 )}
-                                {source.fresh_count} new
+                                {source.fresh_count} New / Total {totalCount}
                             </span>
                             {(sourceRefreshing || (refreshing && items.length > 0)) && (
                                 <Loader2
