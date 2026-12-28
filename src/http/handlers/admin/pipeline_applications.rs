@@ -2,9 +2,9 @@ use laravel::http::{Json, StatusCode};
 use laravel::prelude::*;
 
 use crate::actions::application;
-use crate::models::{Pipeline, User};
+use crate::models::{Pipeline, PipelineStatus, User};
 use crate::services::application::ApplyError;
-use crate::support::apply_runs::ApplyRunCard;
+use crate::support::apply_runs::{self, ApplyRunCard};
 
 pub async fn store(Authenticated(user): Authenticated<User>, pipeline: Pipeline) -> laravel::Result<Response> {
     match application::start(&user, &pipeline).await {
@@ -30,4 +30,19 @@ pub async fn store(Authenticated(user): Authenticated<User>, pipeline: Pipeline)
             Ok(Json(body).into_response().with_status(status))
         }
     }
+}
+
+pub async fn mark_applied(pipeline: Pipeline) -> laravel::Result<Response> {
+    if pipeline.applied_at.is_none() && pipeline.status != PipelineStatus::Evaluated {
+        return Ok(Json(serde_json::json!({
+            "message": "Only evaluated jobs can be marked as applied."
+        }))
+        .into_response()
+        .with_status(StatusCode::UNPROCESSABLE_ENTITY));
+    }
+
+    apply_runs::mark_applied(pipeline.id).await?;
+    let pipeline = Pipeline::find_or_fail(pipeline.id).await?;
+
+    Ok(Json(serde_json::json!({ "applied_at": pipeline.applied_at })).into_response())
 }

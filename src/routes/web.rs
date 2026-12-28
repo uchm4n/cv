@@ -173,6 +173,10 @@ pub fn routes(route: &mut Router, server: bool) {
                 "/pipelines/{pipeline}/applications",
                 admin::pipeline_applications::store,
             );
+            route.put(
+                "/pipelines/{pipeline}/applied",
+                admin::pipeline_applications::mark_applied,
+            );
             route.get("/cover-letters/{cover_letter}", admin::cover_letters::show);
             route.get("/cover-letters/{cover_letter}/pdf", admin::cover_letters::pdf);
             route.post("/scans", admin::scans::store);

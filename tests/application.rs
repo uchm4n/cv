@@ -2405,6 +2405,76 @@ async fn the_endpoint_returns_409_for_an_applied_pipeline(app: Application) -> l
 }
 
 #[laravel::test]
+async fn manual_applied_stamps_and_repeats_idempotently(app: Application) -> laravel::Result<()> {
+    let admin = User::factory().admin().create().await?;
+    let pipeline = evaluated_pipeline("https://example.com/jobs/manual-applied").await?;
+
+    let first = app
+        .put(format!("/admin/pipelines/{}/applied", pipeline.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .json();
+    let stored = Pipeline::find_or_fail(pipeline.id)
+        .await?
+        .applied_at
+        .expect("the pipeline is stamped");
+    assert_eq!(first["applied_at"], serde_json::to_value(&stored)?);
+
+    let second = app
+        .put(format!("/admin/pipelines/{}/applied", pipeline.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(second["applied_at"], first["applied_at"]);
+    assert_eq!(Pipeline::find_or_fail(pipeline.id).await?.applied_at, Some(stored));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn manual_applied_keeps_an_existing_timestamp(app: Application) -> laravel::Result<()> {
+    let admin = User::factory().admin().create().await?;
+    let mut pipeline = evaluated_pipeline("https://example.com/jobs/manual-applied-existing").await?;
+    let original = "2026-12-06T10:30:00Z".parse::<laravel::time::Timestamp>().unwrap();
+    update!(pipeline {
+        applied_at: Some(original)
+    })
+    .await?;
+
+    let body = app
+        .put(format!("/admin/pipelines/{}/applied", pipeline.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .json();
+
+    assert_eq!(body["applied_at"], serde_json::to_value(original)?);
+    assert_eq!(Pipeline::find_or_fail(pipeline.id).await?.applied_at, Some(original));
+    Ok(())
+}
+
+#[laravel::test]
+async fn manual_applied_rejects_a_non_evaluated_pipeline(app: Application) -> laravel::Result<()> {
+    let admin = User::factory().admin().create().await?;
+    let pipeline = pipeline(
+        "https://example.com/jobs/manual-applied-unscored",
+        PipelineStatus::Fetched,
+    )
+    .await?;
+
+    app.put(format!("/admin/pipelines/{}/applied", pipeline.id))
+        .acting_as(&admin)
+        .await
+        .assert_status(422)
+        .assert_json_path("message", "Only evaluated jobs can be marked as applied.");
+
+    assert!(Pipeline::find_or_fail(pipeline.id).await?.applied_at.is_none());
+    Ok(())
+}
+
+#[laravel::test]
 async fn starting_without_a_cv_is_rejected(_app: Application) -> laravel::Result<()> {
     use app::actions::application::start;
     use app::services::application::ApplyError;
