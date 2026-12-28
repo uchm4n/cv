@@ -1,3 +1,4 @@
+import { xsrfToken } from '@/lib/utils';
 import type { PipelineCard, PipelineStatus, ScanView } from '@/types';
 
 export interface Cluster {
@@ -153,4 +154,21 @@ export function clusterByGap(entries: PipelineCard[], gapMinutes: number): Clust
     }
 
     return clusters;
+}
+
+export async function markPipelineApplied(pipelineId: number): Promise<string> {
+    const response = await fetch(`/admin/pipelines/${pipelineId}/applied`, {
+        method: 'PUT',
+        headers: { Accept: 'application/json', 'X-XSRF-TOKEN': xsrfToken() },
+    });
+    const payload = (await response.json().catch(() => null)) as {
+        applied_at?: unknown;
+        message?: string;
+    } | null;
+
+    if (!response.ok || typeof payload?.applied_at !== 'string') {
+        throw new Error(payload?.message ?? `Could not mark the job as applied (${response.status}).`);
+    }
+
+    return payload.applied_at;
 }

@@ -1,12 +1,20 @@
 import { useConnectionStatus, useEcho } from '@laravel/echo-react';
 import { Link, router, usePage } from '@inertiajs/react';
-import { Check, Download, ExternalLink, FileText, Loader2, Mail, RotateCcw, Send, Sparkles } from 'lucide-react';
+import { Download, ExternalLink, FileText, Loader2, Mail, RotateCcw, Sparkles } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 
 import { ManualBrowserHelp, hasManualAuthMarker } from '@/components/admin/RemoteBrowserLink';
 import MetadataValues from '@/components/admin/scheduled-scans/MetadataValues';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+    Dialog,
+    DialogContent,
+    DialogDescription,
+    DialogFooter,
+    DialogHeader,
+    DialogTitle,
+} from '@/components/ui/dialog';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { realtimeChannel } from '@/lib/realtime';
 import { cn, xsrfToken, truncateText } from '@/lib/utils';
@@ -14,7 +22,8 @@ import { Highlighted, MARK_CLASS, ScoreBadge, tagPattern } from '@/components/ad
 import type { ApplyRunCard, ApplyRunFrame, PipelineDetail, SharedData } from '@/types';
 
 import ApplyRunSection, { withoutStaleResumeInstruction } from './ApplyRunSection';
-import { canTailor } from './helpers';
+import ApplyStatusActions from './ApplyStatusActions';
+import { canTailor, markPipelineApplied } from './helpers';
 import { shouldRefreshOnReconnect } from './scan-run-helpers';
 
 export { ApplyRunSection };
@@ -89,6 +98,8 @@ export default function PipelineDetailSheet({
     const [evalPending, setEvalPending] = useState(false);
     const [writingCoverLetter, setWritingCoverLetter] = useState(false);
     const [applying, setApplying] = useState(false);
+    const [confirmAppliedOpen, setConfirmAppliedOpen] = useState(false);
+    const [markingApplied, setMarkingApplied] = useState(false);
     const [run, setRun] = useState<ApplyRunCard | null>(null);
     const [error, setError] = useState<string | null>(null);
     const currentPipelineId = useRef(pipelineId);
@@ -107,6 +118,8 @@ export default function PipelineDetailSheet({
         currentPipelineId.current = pipelineId;
         setWritingCoverLetter(false);
         setApplying(false);
+        setMarkingApplied(false);
+        setConfirmAppliedOpen(false);
         setEvalPending(false);
         setRun(null);
     }, [pipelineId]);
@@ -404,6 +417,37 @@ export default function PipelineDetailSheet({
         }
     }
 
+    async function markApplied() {
+        if (pipelineId === null || markingApplied) {
+            return;
+        }
+
+        const targetPipelineId = pipelineId;
+        setMarkingApplied(true);
+        setError(null);
+
+        try {
+            const nextAppliedAt = await markPipelineApplied(targetPipelineId);
+
+            if (currentPipelineId.current !== targetPipelineId) {
+                return;
+            }
+
+            setDetail((current) => (current ? { ...current, applied_at: nextAppliedAt } : current));
+            setConfirmAppliedOpen(false);
+            router.reload();
+        } catch (reason) {
+            if (currentPipelineId.current === targetPipelineId) {
+                setConfirmAppliedOpen(false);
+                setError(reason instanceof Error ? reason.message : 'Could not mark the job as applied.');
+            }
+        } finally {
+            if (currentPipelineId.current === targetPipelineId) {
+                setMarkingApplied(false);
+            }
+        }
+    }
+
     async function resume() {
         if (run === null) {
             return;
@@ -660,28 +704,17 @@ export default function PipelineDetailSheet({
                                             <ExternalLink /> Open posting
                                         </a>
                                     </Button>
-                                    {tailorable && !active && !documentConflict && (
-                                        <Button
-                                            size="sm"
-                                            disabled={applied || applying || applyBlocked}
-                                            title={
-                                                applied
-                                                    ? 'Already applied'
-                                                    : applyBlocked
-                                                      ? 'Finish setup or configure AI first'
-                                                      : undefined
-                                            }
-                                            onClick={() => void apply()}
-                                        >
-                                            {applying ? (
-                                                <Loader2 className="animate-spin" />
-                                            ) : applied ? (
-                                                <Check />
-                                            ) : (
-                                                <Send />
-                                            )}
-                                            {applying ? 'Applying…' : applied ? 'Applied' : 'Apply'}
-                                        </Button>
+                                    {tailorable && (
+                                        <ApplyStatusActions
+                                            showApply={!active && !documentConflict}
+                                            applied={applied}
+                                            applying={applying}
+                                            applyBlocked={applyBlocked}
+                                            activeRun={active}
+                                            marking={markingApplied}
+                                            onApply={() => void apply()}
+                                            onMarkApplied={() => setConfirmAppliedOpen(true)}
+                                        />
                                     )}
                                     {evaluateable ? (
                                         <Button
@@ -886,6 +919,37 @@ export default function PipelineDetailSheet({
                         </>
                     )}
                 </div>
+
+                <Dialog
+                    open={confirmAppliedOpen}
+                    onOpenChange={(next) => {
+                        if (!markingApplied) {
+                            setConfirmAppliedOpen(next);
+                        }
+                    }}
+                >
+                    <DialogContent showCloseButton={!markingApplied}>
+                        <DialogHeader>
+                            <DialogTitle>Mark this job as applied?</DialogTitle>
+                            <DialogDescription>
+                                You won’t be able to use Apply for this job afterward. This can’t be undone.
+                            </DialogDescription>
+                        </DialogHeader>
+                        <DialogFooter>
+                            <Button
+                                variant="outline"
+                                disabled={markingApplied}
+                                onClick={() => setConfirmAppliedOpen(false)}
+                            >
+                                Cancel
+                            </Button>
+                            <Button disabled={markingApplied} onClick={() => void markApplied()}>
+                                {markingApplied && <Loader2 className="animate-spin" />}
+                                Mark as applied
+                            </Button>
+                        </DialogFooter>
+                    </DialogContent>
+                </Dialog>
             </SheetContent>
         </Sheet>
     );

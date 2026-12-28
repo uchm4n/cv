@@ -11,6 +11,7 @@ import {
     groupByDay,
     groupByHost,
     initialCalendarDate,
+    markPipelineApplied,
     monthGridDays,
     parseDateParam,
     pipelineCardText,
@@ -21,6 +22,14 @@ import {
 
 function card(id: number, displayAt: string, host = 'example.com'): PipelineCard {
     return { pipeline_id: id, display_at: displayAt, host } as PipelineCard;
+}
+
+function requestUrl(input: RequestInfo | URL): string {
+    if (typeof input === 'string') {
+        return input;
+    }
+
+    return input instanceof URL ? input.href : input.url;
 }
 
 describe('viewRange', () => {
@@ -184,5 +193,65 @@ describe('pipelineDotTone', () => {
         expect(pipelineDotTone({ ...base, status: 'evaluated', decision: 'research_first' })).toBe('bg-amber-500');
         expect(pipelineDotTone({ ...base, status: 'evaluated', decision: 'skip' })).toBe('bg-muted-foreground/50');
         expect(pipelineDotTone({ ...base, status: 'evaluated', decision: null })).toBe('bg-muted-foreground/40');
+    });
+});
+
+describe('markPipelineApplied', () => {
+    it('PUTs the applied state with the XSRF token and returns the timestamp', async () => {
+        const originalFetch = globalThis.fetch;
+        const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+        Object.defineProperty(globalThis, 'document', {
+            value: { cookie: 'XSRF-TOKEN=xsrf-test-token' },
+            configurable: true,
+        });
+        const calls: Array<{ url: string; init?: RequestInit }> = [];
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            calls.push({ url: requestUrl(input), init });
+            return new Response(JSON.stringify({ applied_at: '2026-12-29T10:00:00Z' }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+            });
+        }) as typeof fetch;
+
+        try {
+            await expect(markPipelineApplied(42)).resolves.toBe('2026-12-29T10:00:00Z');
+        } finally {
+            globalThis.fetch = originalFetch;
+            if (previousDocument) {
+                Object.defineProperty(globalThis, 'document', previousDocument);
+            } else {
+                delete (globalThis as { document?: unknown }).document;
+            }
+        }
+
+        expect(calls).toHaveLength(1);
+        expect(calls[0].url).toBe('/admin/pipelines/42/applied');
+        expect(calls[0].init?.method).toBe('PUT');
+        expect(calls[0].init?.headers).toMatchObject({
+            Accept: 'application/json',
+            'X-XSRF-TOKEN': 'xsrf-test-token',
+        });
+    });
+
+    it('surfaces the server message when the PUT fails', async () => {
+        const originalFetch = globalThis.fetch;
+        const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+        Object.defineProperty(globalThis, 'document', { value: { cookie: '' }, configurable: true });
+        globalThis.fetch = (async () =>
+            new Response(JSON.stringify({ message: 'Only evaluated jobs can be marked as applied.' }), {
+                status: 422,
+                headers: { 'content-type': 'application/json' },
+            })) as typeof fetch;
+
+        try {
+            await expect(markPipelineApplied(42)).rejects.toThrow('Only evaluated jobs can be marked as applied.');
+        } finally {
+            globalThis.fetch = originalFetch;
+            if (previousDocument) {
+                Object.defineProperty(globalThis, 'document', previousDocument);
+            } else {
+                delete (globalThis as { document?: unknown }).document;
+            }
+        }
     });
 });
