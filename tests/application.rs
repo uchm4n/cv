@@ -2419,7 +2419,7 @@ async fn manual_applied_stamps_and_repeats_idempotently(app: Application) -> lar
         .await?
         .applied_at
         .expect("the pipeline is stamped");
-    assert_eq!(first["applied_at"], serde_json::to_value(&stored)?);
+    assert_eq!(first["applied_at"], serde_json::to_value(stored)?);
 
     let second = app
         .put(format!("/admin/pipelines/{}/applied", pipeline.id))
