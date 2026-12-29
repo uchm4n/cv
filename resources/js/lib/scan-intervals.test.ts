@@ -5,8 +5,10 @@ import {
     SCAN_INTERVALS,
     describeScanInterval,
     formatScanInterval,
+    nextScanRefreshSeconds,
     scanIntervalIndex,
-    scanPollSeconds,
+    scanRefreshSeconds,
+    type ScanRefreshSource,
 } from './scan-intervals';
 
 describe('scan intervals', () => {
@@ -38,10 +40,61 @@ describe('scan intervals', () => {
         });
         expect(scanIntervalIndex(45)).toBe(scanIntervalIndex(300));
     });
+});
 
-    it('clamps polling to between 10 seconds and 5 minutes', () => {
-        expect(scanPollSeconds(30)).toBe(30);
-        expect(scanPollSeconds(5)).toBe(10);
-        expect(scanPollSeconds(86400)).toBe(300);
+describe('scan refresh timing', () => {
+    const now = Date.parse('2026-12-29T12:00:00Z');
+
+    function source(enabled: boolean, intervalSeconds: number, lastFetchedAt: string | null): ScanRefreshSource {
+        return {
+            enabled,
+            last_fetched_at: lastFetchedAt,
+            settings: { scan_interval_seconds: intervalSeconds },
+        };
+    }
+
+    it('waits one interval plus 60 seconds after the last fetch', () => {
+        expect(scanRefreshSeconds(30, '2026-12-29T11:59:00Z', now)).toBe(30);
+        expect(scanRefreshSeconds(300, '2026-12-29T11:59:30Z', now)).toBe(330);
+        expect(scanRefreshSeconds(3600, '2026-12-29T11:30:00Z', now)).toBe(1860);
+    });
+
+    it('retries after 60 seconds when a source has never fetched or is overdue', () => {
+        expect(scanRefreshSeconds(300, null, now)).toBe(60);
+        expect(scanRefreshSeconds(300, '2026-12-29T11:50:00Z', now)).toBe(60);
+        expect(scanRefreshSeconds(300, 'not-a-date', now)).toBe(60);
+    });
+
+    it('caps intervals longer than an hour at a 60 minute wait for freshness', () => {
+        expect(scanRefreshSeconds(7200, '2026-12-29T11:30:00Z', now)).toBe(1800);
+        expect(scanRefreshSeconds(86400, '2026-12-29T11:30:00Z', now)).toBe(1800);
+    });
+
+    it('keeps polling hourly while waiting for a long-interval scan', () => {
+        const lastFetched = '2026-12-29T09:00:00Z';
+
+        expect(scanRefreshSeconds(86400, lastFetched, Date.parse('2026-12-29T12:30:00Z'))).toBe(1800);
+        expect(scanRefreshSeconds(86400, lastFetched, Date.parse('2026-12-29T13:00:00Z'))).toBe(3600);
+    });
+
+    it('retries after 60 seconds once the long interval itself is overdue', () => {
+        expect(scanRefreshSeconds(86400, '2026-12-28T12:00:00Z', Date.parse('2026-12-29T12:01:00Z'))).toBe(60);
+    });
+
+    it('picks the earliest refresh among enabled sources and skips disabled ones', () => {
+        const dueSoon = source(true, 30, '2026-12-29T11:59:00Z');
+        const dueLater = source(true, 3600, '2026-12-29T11:00:00Z');
+        const disabled = source(false, 30, '2026-12-29T11:59:50Z');
+
+        expect(nextScanRefreshSeconds([dueLater, disabled, dueSoon], now)).toBe(30);
+        expect(nextScanRefreshSeconds([disabled], now)).toBeNull();
+        expect(nextScanRefreshSeconds([], now)).toBeNull();
+    });
+
+    it('uses the 60 second retry when an enabled source has never fetched', () => {
+        const neverFetched = source(true, 86400, null);
+        const waiting = source(true, 300, '2026-12-29T11:59:30Z');
+
+        expect(nextScanRefreshSeconds([waiting, neverFetched], now)).toBe(60);
     });
 });

@@ -1,6 +1,14 @@
 export const SCAN_INTERVALS = [30, 60, 120, 300, 900, 1800, 3600, 7200, 18000, 43200, 86400] as const;
 export const DEFAULT_SCAN_INTERVAL_SECONDS = 300;
-export const MAX_SCAN_POLL_SECONDS = 300;
+
+const SCAN_REFRESH_BUFFER_SECONDS = 60;
+const MAX_SCAN_REFRESH_SECONDS = 3600;
+
+export interface ScanRefreshSource {
+    enabled: boolean;
+    last_fetched_at: string | null;
+    settings: { scan_interval_seconds: number };
+}
 
 const LABELS: Record<number, { compact: string; description: string }> = {
     30: { compact: '30s', description: '30 seconds' },
@@ -30,6 +38,40 @@ export function scanIntervalIndex(seconds: number): number {
     return index === -1 ? SCAN_INTERVALS.indexOf(DEFAULT_SCAN_INTERVAL_SECONDS) : index;
 }
 
-export function scanPollSeconds(intervalSeconds: number): number {
-    return Math.min(MAX_SCAN_POLL_SECONDS, Math.max(10, intervalSeconds));
+export function scanRefreshSeconds(intervalSeconds: number, lastFetchedAt: string | null, now: number): number {
+    if (!lastFetchedAt) {
+        return SCAN_REFRESH_BUFFER_SECONDS;
+    }
+
+    const lastFetched = Date.parse(lastFetchedAt);
+    if (!Number.isFinite(lastFetched)) {
+        return SCAN_REFRESH_BUFFER_SECONDS;
+    }
+
+    const scanDueAt = lastFetched + (intervalSeconds + SCAN_REFRESH_BUFFER_SECONDS) * 1000;
+    if (scanDueAt <= now) {
+        return SCAN_REFRESH_BUFFER_SECONDS;
+    }
+
+    if (intervalSeconds <= MAX_SCAN_REFRESH_SECONDS) {
+        return Math.ceil((scanDueAt - now) / 1000);
+    }
+
+    const hourMs = MAX_SCAN_REFRESH_SECONDS * 1000;
+    const freshnessAt = lastFetched + hourMs;
+    if (freshnessAt > now) {
+        return Math.ceil((freshnessAt - now) / 1000);
+    }
+
+    const intoHour = (now - freshnessAt) % hourMs;
+
+    return Math.ceil((intoHour === 0 ? hourMs : hourMs - intoHour) / 1000);
+}
+
+export function nextScanRefreshSeconds(sources: readonly ScanRefreshSource[], now = Date.now()): number | null {
+    const delays = sources
+        .filter((source) => source.enabled)
+        .map((source) => scanRefreshSeconds(source.settings.scan_interval_seconds, source.last_fetched_at, now));
+
+    return delays.length === 0 ? null : Math.min(...delays);
 }

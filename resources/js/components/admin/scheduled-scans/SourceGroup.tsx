@@ -38,7 +38,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { describeScanInterval, formatScanInterval, scanPollSeconds } from '@/lib/scan-intervals';
+import { describeScanInterval, formatScanInterval } from '@/lib/scan-intervals';
 import { cn, xsrfToken } from '@/lib/utils';
 import type { DispatchCounts, ItemsPage, ScanSourceCard, ScheduledItemCard } from '@/types';
 
@@ -109,7 +109,6 @@ export default function SourceGroup({
     const displayName = groupDisplayName(source.name, domain);
     const totalCount = source.fetched_count + source.evaluated_count;
     const pinned = source.settings.pinned_at !== null;
-    const scanIntervalMs = scanPollSeconds(source.settings.scan_interval_seconds) * 1000;
     const letter = domain.match(/[a-zA-Z]/)?.[0].toUpperCase() ?? '?';
     const selectedIds = items
         .filter(
@@ -175,11 +174,19 @@ export default function SourceGroup({
     refreshRef.current = refreshLoaded;
 
     useEffect(() => {
-        if (lastFetchedAtRef.current !== source.last_fetched_at) {
-            lastFetchedAtRef.current = source.last_fetched_at;
-            setSourceRefreshing(false);
+        if (lastFetchedAtRef.current === source.last_fetched_at) {
+            return;
         }
-    }, [source.last_fetched_at]);
+
+        lastFetchedAtRef.current = source.last_fetched_at;
+        setSourceRefreshing(false);
+
+        if (open) {
+            void refreshRef.current();
+        } else {
+            loadedForRef.current = null;
+        }
+    }, [open, source.last_fetched_at]);
 
     useEffect(() => {
         const timeout = setTimeout(() => setDebouncedQuery(query.trim()), 300);
@@ -241,18 +248,6 @@ export default function SourceGroup({
 
         return () => clearInterval(interval);
     }, [open, anyEvaluating]);
-
-    useEffect(() => {
-        if (!open) {
-            return;
-        }
-
-        const interval = setInterval(() => {
-            void refreshRef.current();
-        }, scanIntervalMs);
-
-        return () => clearInterval(interval);
-    }, [open, scanIntervalMs]);
 
     async function loadMore() {
         if (loading || page >= lastPage) {

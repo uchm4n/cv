@@ -7,7 +7,7 @@ import AddSourceDialog from '@/components/admin/scheduled-scans/AddSourceDialog'
 import SourceGroup from '@/components/admin/scheduled-scans/SourceGroup';
 import { Button } from '@/components/ui/button';
 import AdminLayout from '@/layouts/AdminLayout';
-import { MAX_SCAN_POLL_SECONDS, scanPollSeconds } from '@/lib/scan-intervals';
+import { nextScanRefreshSeconds } from '@/lib/scan-intervals';
 import type { ScanSourceCard, SharedData } from '@/types';
 
 interface ScheduledScansProps {
@@ -24,17 +24,16 @@ export default function ScheduledScans({ sources, onboarding_step, ai_configured
     const evaluationsBlocked = pending || (local_standalone && !ai_configured);
     const blockedLabel = pending ? 'Continue setup' : 'Configure AI';
 
-    const enabledIntervals = sources
-        .filter((source) => source.enabled)
-        .map((source) => source.settings.scan_interval_seconds);
-    const pollSeconds =
-        enabledIntervals.length === 0 ? MAX_SCAN_POLL_SECONDS : scanPollSeconds(Math.min(...enabledIntervals));
-
     useEffect(() => {
-        const poll = router.poll(pollSeconds * 1000, { only: ['sources'] });
+        const delaySeconds = nextScanRefreshSeconds(sources);
+        if (delaySeconds === null) {
+            return;
+        }
+
+        const poll = router.poll(delaySeconds * 1000, { only: ['sources'] }, { mode: 'rest' });
 
         return () => poll.destroy();
-    }, [pollSeconds]);
+    }, [sources]);
 
     return (
         <AdminLayout active="scheduled-scans">
