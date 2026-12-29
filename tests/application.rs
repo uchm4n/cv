@@ -1616,6 +1616,207 @@ impl LocalFixture {
     }
 }
 
+async fn eval_in_apply_page(
+    browser: &app::services::application::browser::ApplyBrowser,
+    settings: &app::services::browser::BrowserSettings,
+    script: &str,
+) -> serde_json::Value {
+    let handle = app::services::browser::BrowserHandle::open(settings).await.unwrap();
+    let target = browser.target_id();
+    let page = handle
+        .pages()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|page| page.target_id().as_ref() == target.as_str())
+        .expect("apply page");
+    page.evaluate_expression(script)
+        .await
+        .unwrap()
+        .value()
+        .cloned()
+        .unwrap_or(serde_json::Value::Null)
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn refs_resolve_inside_shadow_roots_and_same_origin_frames(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+
+    use app::services::application::browser::{ApplyBrowser, FieldValue};
+    use std::time::Duration;
+
+    const PAGE: &str = r#"<!doctype html><html><body><form>
+        <div id="host"></div>
+        <iframe id="frame" srcdoc="<form><input name='frame_email' aria-label='Email'></form>"></iframe>
+        <input name="main_name" aria-label="Full name">
+    </form><script>
+        document.getElementById('host').attachShadow({mode:'open'}).innerHTML =
+            '<input name="shadow_name" aria-label="Shadow name">';
+    </script></body></html>"#;
+
+    let fixture = LocalFixture::start("refs-roots", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let mut snapshot = browser.snapshot().await.unwrap();
+    for _ in 0..20 {
+        if snapshot
+            .elements
+            .iter()
+            .any(|e| e.name.as_deref() == Some("frame_email"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        snapshot = browser.snapshot().await.unwrap();
+    }
+
+    let by_name = |name: &str| {
+        snapshot
+            .elements
+            .iter()
+            .find(|element| element.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("missing {name} field: {snapshot:?}"))
+            .reference
+    };
+    let fields = [
+        FieldValue {
+            reference: by_name("main_name"),
+            value: Some("Main".into()),
+            checked: None,
+        },
+        FieldValue {
+            reference: by_name("shadow_name"),
+            value: Some("Shadow".into()),
+            checked: None,
+        },
+        FieldValue {
+            reference: by_name("frame_email"),
+            value: Some("frame@example.com".into()),
+            checked: None,
+        },
+    ];
+    let report = browser.fill_fields(&fields).await.unwrap();
+    assert_eq!(report.filled, 3, "all roots fill: {:?}", report.errors);
+    assert!(report.errors.is_empty());
+
+    assert_eq!(
+        eval_in_apply_page(
+            &browser,
+            &fixture.settings,
+            "document.getElementById('host').shadowRoot.querySelector('input').value"
+        )
+        .await,
+        "Shadow"
+    );
+    assert_eq!(
+        eval_in_apply_page(
+            &browser,
+            &fixture.settings,
+            "document.getElementById('frame').contentDocument.querySelector('input').value"
+        )
+        .await,
+        "frame@example.com"
+    );
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn a_replaced_virtual_dom_node_is_not_reported_as_filled(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+
+    use app::services::application::browser::{ApplyBrowser, FieldValue};
+
+    const PAGE: &str = r#"<!doctype html><html><body><form>
+        <input id="first" name="first_name" aria-label="First name">
+    </form></body></html>"#;
+
+    let fixture = LocalFixture::start("refs-detached", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let snapshot = browser.snapshot().await.unwrap();
+    let field = snapshot
+        .elements
+        .iter()
+        .find(|e| e.name.as_deref() == Some("first_name"))
+        .unwrap();
+    let reference = field.reference;
+
+    eval_in_apply_page(
+        &browser,
+        &fixture.settings,
+        "document.getElementById('first').replaceWith(document.getElementById('first').cloneNode())",
+    )
+    .await;
+
+    let report = browser
+        .fill_fields(&[FieldValue {
+            reference,
+            value: Some("Ana".into()),
+            checked: None,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(report.filled, 0, "a detached node is never filled");
+    assert!(!report.errors.is_empty());
+    assert_eq!(
+        eval_in_apply_page(
+            &browser,
+            &fixture.settings,
+            "document.querySelector('[name=first_name]').value"
+        )
+        .await,
+        ""
+    );
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn upload_sets_a_file_inside_a_shadow_root(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+
+    use app::services::application::browser::ApplyBrowser;
+
+    const PAGE: &str = r#"<!doctype html><html><body><form>
+        <div id="host"></div>
+    </form><script>
+        document.getElementById('host').attachShadow({mode:'open'}).innerHTML =
+            '<input type="file" name="resume" aria-label="Resume">';
+    </script></body></html>"#;
+
+    let fixture = LocalFixture::start("upload-shadow", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let snapshot = browser.snapshot().await.unwrap();
+    let file = snapshot.elements.iter().find(|e| e.kind == "file").expect("file input");
+
+    let path = std::env::temp_dir().join(format!("cv-rust-apply-shadow-{}.pdf", std::process::id()));
+    std::fs::write(&path, b"%PDF-1.4\n%%EOF\n").unwrap();
+    browser.upload(file.reference, &path).await.unwrap();
+    assert_eq!(
+        eval_in_apply_page(
+            &browser,
+            &fixture.settings,
+            "document.getElementById('host').shadowRoot.querySelector('input[type=file]').files.length"
+        )
+        .await,
+        1
+    );
+    let _ = std::fs::remove_file(path);
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
+
 #[laravel::test]
 #[ignore = "requires Chrome and DNS for nip.io"]
 async fn misleading_submit_entry_opens_the_form(_app: Application) {

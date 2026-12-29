@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use ::url::Url;
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::dom::SetFileInputFilesParams;
+use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -244,6 +245,21 @@ impl ApplyBrowser {
 
         let before = self.handle.tabs().await.unwrap_or_default();
 
+        let resolved: bool = self
+            .evaluate_bool(&format!(
+                r#"(() => {{
+  const resolve = (ref) => (window.__applyResolve ? window.__applyResolve(ref) : document.querySelector('[data-apply-ref="' + ref + '"]'));
+  return !!resolve({reference});
+}})()"#
+            ))
+            .await?;
+
+        if !resolved {
+            return Err(ApplyError::Browser(
+                "The element is no longer on the page; take a snapshot again.".into(),
+            ));
+        }
+
         let selector = format!("[data-apply-ref=\"{reference}\"]");
         let trusted = match self.page.find_element(selector.as_str()).await {
             Ok(element) => element.click().await.is_ok(),
@@ -253,7 +269,8 @@ impl ApplyBrowser {
         if !trusted {
             let script = format!(
                 r#"(() => {{
-  const el = document.querySelector('[data-apply-ref="{reference}"]');
+  const resolve = (ref) => (window.__applyResolve ? window.__applyResolve(ref) : document.querySelector('[data-apply-ref="' + ref + '"]'));
+  const el = resolve({reference});
   if (!el) return false;
   el.scrollIntoView({{ block: 'center' }});
   el.click();
@@ -380,27 +397,49 @@ impl ApplyBrowser {
             .await
             .map_err(|error| ApplyError::Browser(format!("could not find {}: {error}", path.display())))?;
 
-        let selector = format!("[data-apply-ref=\"{reference}\"]");
-        let target = self.page.find_element(selector).await.map_err(|_| {
-            ApplyError::Browser("The file input is no longer on the page; take a snapshot again.".into())
-        })?;
-
-        let is_file: bool = self
-            .evaluate_bool(&format!(
+        let state: String = self
+            .evaluate(&format!(
                 r#"(() => {{
-  const el = document.querySelector('[data-apply-ref="{reference}"]');
-  return el instanceof HTMLInputElement && el.type === 'file';
+  const resolve = (ref) => (window.__applyResolve ? window.__applyResolve(ref) : document.querySelector('[data-apply-ref="' + ref + '"]'));
+  const el = resolve({reference});
+  if (!el || !el.isConnected) return 'missing';
+  return el instanceof HTMLInputElement && el.type === 'file' ? 'file' : 'other';
 }})()"#
             ))
             .await?;
 
-        if !is_file {
-            return Err(ApplyError::Browser("That element is not a file input.".into()));
+        if state != "file" {
+            return Err(ApplyError::Browser(
+                if state == "missing" {
+                    "The file input is no longer on the page; take a snapshot again."
+                } else {
+                    "That element is not a file input."
+                }
+                .into(),
+            ));
         }
+
+        let evaluated = self
+            .page
+            .execute(
+                EvaluateParams::builder()
+                    .expression(format!("window.__applyResolve({reference})"))
+                    .return_by_value(false)
+                    .build()
+                    .map_err(ApplyError::Browser)?,
+            )
+            .await
+            .map_err(|error| ApplyError::Browser(error.to_string()))?;
+
+        let Some(object_id) = evaluated.result.result.object_id else {
+            return Err(ApplyError::Browser(
+                "The file input is no longer on the page; take a snapshot again.".into(),
+            ));
+        };
 
         let params = SetFileInputFilesParams::builder()
             .file(absolute.to_string_lossy().into_owned())
-            .backend_node_id(target.backend_node_id)
+            .object_id(object_id)
             .build()
             .map_err(ApplyError::Browser)?;
 
@@ -424,15 +463,17 @@ impl ApplyBrowser {
 
         self.evaluate_bool(&format!(
             r#"(() => {{
-  const el = document.querySelector('[data-apply-ref="{reference}"]');
+  const resolve = (ref) => (window.__applyResolve ? window.__applyResolve(ref) : document.querySelector('[data-apply-ref="' + ref + '"]'));
+  const el = resolve({reference});
   if (!el) return false;
   const value = {value};
-  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const win = el.ownerDocument.defaultView;
+  const proto = el instanceof win.HTMLTextAreaElement ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
   const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
   if (!setter) return false;
   setter.call(el, value);
-  el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  el.dispatchEvent(new win.Event('input', {{ bubbles: true }}));
+  el.dispatchEvent(new win.Event('change', {{ bubbles: true }}));
   return true;
 }})()"#
         ))
@@ -444,14 +485,16 @@ impl ApplyBrowser {
 
         self.evaluate_bool(&format!(
             r#"(() => {{
-  const el = document.querySelector('[data-apply-ref="{reference}"]');
+  const resolve = (ref) => (window.__applyResolve ? window.__applyResolve(ref) : document.querySelector('[data-apply-ref="' + ref + '"]'));
+  const el = resolve({reference});
   if (!el || el.tagName.toLowerCase() !== 'select') return false;
   const value = {value};
   const option = Array.from(el.options).find((item) => item.value === value || (item.textContent || '').trim() === value);
   if (!option) return false;
   el.value = option.value;
-  el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  const win = el.ownerDocument.defaultView;
+  el.dispatchEvent(new win.Event('input', {{ bubbles: true }}));
+  el.dispatchEvent(new win.Event('change', {{ bubbles: true }}));
   return true;
 }})()"#
         ))
@@ -461,7 +504,8 @@ impl ApplyBrowser {
     async fn set_checked(&self, reference: u32, checked: bool) -> Result<bool, ApplyError> {
         self.evaluate_bool(&format!(
             r#"(() => {{
-  const el = document.querySelector('[data-apply-ref="{reference}"]');
+  const resolve = (ref) => (window.__applyResolve ? window.__applyResolve(ref) : document.querySelector('[data-apply-ref="' + ref + '"]'));
+  const el = resolve({reference});
   if (!el || !('checked' in el)) return false;
   if (el.checked !== {checked}) el.click();
   return el.checked === {checked};

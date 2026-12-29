@@ -47,11 +47,30 @@
         'закончить',
     ];
 
-    document.querySelectorAll('[data-apply-ref]').forEach((el) => el.removeAttribute('data-apply-ref'));
+    const roots = [];
+    const collectRoots = (root) => {
+        roots.push(root);
+        root.querySelectorAll('*').forEach((el) => {
+            if (el.shadowRoot) collectRoots(el.shadowRoot);
+            if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+                try {
+                    const child = el.contentDocument;
+                    if (child) collectRoots(child);
+                } catch {
+                    // Cross-origin frame documents are inaccessible; skip them.
+                }
+            }
+        });
+    };
+    collectRoots(document);
+
+    roots.forEach((root) => {
+        root.querySelectorAll('[data-apply-ref]').forEach((el) => el.removeAttribute('data-apply-ref'));
+    });
 
     const isVisible = (el) => {
         if (!el.isConnected) return false;
-        const style = window.getComputedStyle(el);
+        const style = (el.ownerDocument.defaultView || window).getComputedStyle(el);
         if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
         const rect = el.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0;
@@ -254,20 +273,23 @@
         return options;
     };
 
+    const refs = new Map();
     const seen = new Set();
     const candidates = [];
 
-    document.querySelectorAll(SELECTOR).forEach((el) => {
-        if (seen.has(el)) return;
-        seen.add(el);
+    roots.forEach((root) => {
+        root.querySelectorAll(SELECTOR).forEach((el) => {
+            if (seen.has(el)) return;
+            seen.add(el);
 
-        if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return;
+            if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return;
 
-        const tag = el.tagName.toLowerCase();
-        const isFile = tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'file';
-        if (!isFile && !isVisible(el)) return;
+            const tag = el.tagName.toLowerCase();
+            const isFile = tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'file';
+            if (!isFile && !isVisible(el)) return;
 
-        candidates.push(el);
+            candidates.push(el);
+        });
     });
 
     const elements = candidates.map((el, index) => {
@@ -281,6 +303,7 @@
             value = clean(el.value) || null;
         }
 
+        refs.set(reference, el);
         el.setAttribute('data-apply-ref', String(reference));
 
         const label = labelOf(el, tag, kind);
@@ -377,6 +400,12 @@
             .replace(/\n{3,}/g, '\n\n')
             .trim();
     }
+
+    window.__applyRefs = refs;
+    window.__applyResolve = (ref) => {
+        const el = window.__applyRefs.get(ref);
+        return el && el.isConnected ? el : null;
+    };
 
     return JSON.stringify({
         url: location.href,
