@@ -12,9 +12,14 @@ export function clampGroupName(value: string): string {
     return characters.length <= GROUP_NAME_MAX_LENGTH ? value : characters.slice(0, GROUP_NAME_MAX_LENGTH).join('');
 }
 
-export function groupNameChange(current: string | null, draft: string): { name: string | null; changed: boolean } {
+export function groupNameChange(
+    current: string | null,
+    draft: string,
+    fallback: string | null = null,
+): { name: string | null; changed: boolean } {
     const trimmed = draft.trim();
-    const name = trimmed === '' ? null : clampGroupName(trimmed);
+    const desired = trimmed === '' ? null : clampGroupName(trimmed);
+    const name = current === null && fallback !== null && desired === fallback ? null : desired;
 
     return { name, changed: name !== current };
 }

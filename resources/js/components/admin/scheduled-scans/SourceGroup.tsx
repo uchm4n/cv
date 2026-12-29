@@ -24,6 +24,7 @@ import { ManualBrowserHelp, hasManualAuthMarker } from '@/components/admin/Remot
 import AddSourceDialog from '@/components/admin/scheduled-scans/AddSourceDialog';
 import GroupSettingsDialog from '@/components/admin/scheduled-scans/GroupSettingsDialog';
 import GroupTagsDialog from '@/components/admin/scheduled-scans/GroupTagsDialog';
+import GroupTitle from '@/components/admin/scheduled-scans/GroupTitle';
 import PickerDialog from '@/components/admin/scheduled-scans/PickerDialog';
 import PipelineDetailSheet from '@/components/admin/scan-map/PipelineDetailSheet';
 import { Badge } from '@/components/ui/badge';
@@ -42,6 +43,7 @@ import { cn, xsrfToken } from '@/lib/utils';
 import type { DispatchCounts, ItemsPage, ScanSourceCard, ScheduledItemCard } from '@/types';
 
 import { evaluationState, formatFetchedAt, formatTimeAgo, sourceColumns } from './columns';
+import { groupDisplayName } from './group-name';
 
 const kindLabel: Record<string, string> = { json: 'JSON', xml: 'XML', html: 'HTML' };
 
@@ -95,13 +97,16 @@ export default function SourceGroup({
     const [editOpen, setEditOpen] = useState(false);
     const [pickerOpen, setPickerOpen] = useState(false);
     const [faviconError, setFaviconError] = useState(false);
+    const [editingName, setEditingName] = useState(false);
     const [evaluationTimeoutSeconds, setEvaluationTimeoutSeconds] = useState(300);
     const loadedForRef = useRef<string | null>(null);
     const loadedPageRef = useRef(0);
+    const skipNextToggleRef = useRef(false);
     loadedPageRef.current = page;
 
     const evaluationTimeoutMs = evaluationTimeoutSeconds * 1000;
     const domain = domainOf(source.url);
+    const displayName = groupDisplayName(source.name, domain);
     const totalCount = source.fetched_count + source.evaluated_count;
     const pinned = source.settings.pinned_at !== null;
     const scanIntervalMs = scanPollSeconds(source.settings.scan_interval_seconds) * 1000;
@@ -482,7 +487,9 @@ export default function SourceGroup({
     }
 
     function deleteGroup() {
-        if (!window.confirm(`Delete ${domain} and all its gathered postings? This permanently removes the group.`)) {
+        if (
+            !window.confirm(`Delete ${displayName} and all its gathered postings? This permanently removes the group.`)
+        ) {
             return;
         }
 
@@ -520,51 +527,102 @@ export default function SourceGroup({
         setOpen((value) => !value);
     }
 
+    function handleHeaderClick() {
+        if (skipNextToggleRef.current) {
+            skipNextToggleRef.current = false;
+            return;
+        }
+
+        toggleOpen();
+    }
+
     return (
         <section className="overflow-hidden rounded-xl border bg-card text-card-foreground shadow">
-            <div className="flex items-stretch gap-2 pr-3 sm:pr-4">
+            <div
+                className="flex items-stretch gap-2 pr-3 sm:pr-4"
+                onMouseDownCapture={() => {
+                    skipNextToggleRef.current = false;
+                }}
+            >
                 <div
                     role="button"
                     tabIndex={0}
-                    onClick={toggleOpen}
+                    onClick={handleHeaderClick}
                     onKeyDown={(event) => {
+                        if (event.target !== event.currentTarget) {
+                            return;
+                        }
+
                         if (event.key === 'Enter' || event.key === ' ') {
                             event.preventDefault();
                             toggleOpen();
                         }
                     }}
                     aria-expanded={open}
-                    aria-label={`${open ? 'Collapse' : 'Expand'} ${domain}`}
+                    aria-label={`${open ? 'Collapse' : 'Expand'} ${displayName}`}
                     className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 p-3 text-left transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:p-4"
                 >
-                    {faviconError ? (
-                        <span
-                            aria-hidden="true"
-                            className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted text-sm font-semibold"
-                        >
-                            {letter}
-                        </span>
-                    ) : (
-                        <img
-                            src={`/admin/scheduled-scans/${source.id}/favicon`}
-                            alt=""
-                            className="size-8 shrink-0 rounded-md object-cover"
-                            onError={() => setFaviconError(true)}
-                        />
-                    )}
+                    <span className="relative shrink-0">
+                        {faviconError ? (
+                            <span
+                                aria-hidden="true"
+                                className="flex size-8 items-center justify-center rounded-md bg-muted text-sm font-semibold"
+                            >
+                                {letter}
+                            </span>
+                        ) : (
+                            <img
+                                src={`/admin/scheduled-scans/${source.id}/favicon`}
+                                alt=""
+                                className="size-8 rounded-md object-cover"
+                                onError={() => setFaviconError(true)}
+                            />
+                        )}
+                        {editingName && (
+                            <span
+                                aria-hidden="true"
+                                className="absolute -right-1 -bottom-1 flex size-4 items-center justify-center rounded-full bg-card text-muted-foreground shadow-sm ring-1 ring-border"
+                            >
+                                <Pencil className="size-2.5" />
+                            </span>
+                        )}
+                    </span>
                     <span className="min-w-0 flex-1">
-                        <span className="flex flex-wrap items-center gap-2">
-                            <span className="font-semibold">{domain}</span>
-                            {source.kind && <Badge variant="secondary">{kindLabel[source.kind] ?? source.kind}</Badge>}
+                        <span className="flex flex-nowrap items-center gap-2">
+                            <GroupTitle
+                                sourceId={source.id}
+                                name={source.name}
+                                domain={domain}
+                                onEditingChange={setEditingName}
+                                onCommitByBlur={() => {
+                                    skipNextToggleRef.current = true;
+                                }}
+                                onSaved={onChanged}
+                                onError={setActionError}
+                            />
+                            {source.kind && (
+                                <Badge variant="secondary" className="shrink-0">
+                                    {kindLabel[source.kind] ?? source.kind}
+                                </Badge>
+                            )}
                             <Badge
                                 variant="outline"
+                                className="shrink-0"
                                 title={`${describeScanInterval(source.settings.scan_interval_seconds)} · manual refresh is unaffected`}
                             >
                                 Every {formatScanInterval(source.settings.scan_interval_seconds)}
                             </Badge>
-                            {!source.has_mapping && <Badge variant="outline">Structure not learned</Badge>}
-                            {!source.enabled && <Badge variant="outline">Paused</Badge>}
-                            <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                            {!source.has_mapping && (
+                                <Badge variant="outline" className="shrink-0">
+                                    Structure not learned
+                                </Badge>
+                            )}
+                            {!source.enabled && (
+                                <Badge variant="outline" className="shrink-0">
+                                    Paused
+                                </Badge>
+                            )}
+                            <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
                                 {source.fresh_count > 0 && (
                                     <span
                                         className="size-1.5 shrink-0 rounded-full bg-amber-500"
@@ -671,7 +729,7 @@ export default function SourceGroup({
                                 variant="ghost"
                                 size="icon"
                                 className="size-8 shrink-0"
-                                aria-label={`Actions for ${domain}`}
+                                aria-label={`Actions for ${displayName}`}
                             >
                                 <MoreHorizontal />
                             </Button>
@@ -726,6 +784,15 @@ export default function SourceGroup({
                     </DropdownMenu>
                 </div>
             </div>
+
+            {shownError && (
+                <p
+                    role="alert"
+                    className="mx-3 mt-3 rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive sm:mx-4"
+                >
+                    {shownError}
+                </p>
+            )}
 
             {serverMode && source.last_error && hasManualAuthMarker(source.last_error) && (
                 <div className="border-t px-3 pt-3 sm:px-4">
@@ -802,12 +869,6 @@ export default function SourceGroup({
                                 <X />
                             </Button>
                         </div>
-                    )}
-
-                    {shownError && (
-                        <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">
-                            {shownError}
-                        </p>
                     )}
 
                     {loading && items.length === 0 ? (

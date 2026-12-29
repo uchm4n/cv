@@ -21,5 +21,10 @@ describe('group name helpers', () => {
         expect(groupNameChange(null, '  ')).toEqual({ name: null, changed: false });
         expect(groupNameChange(null, '  New name  ')).toEqual({ name: 'New name', changed: true });
         expect(groupNameChange(null, `  ${'n'.repeat(85)}  `)).toEqual({ name: 'n'.repeat(80), changed: true });
+        expect(groupNameChange(null, 'example.com', 'example.com')).toEqual({ name: null, changed: false });
+        expect(groupNameChange('Old name', ' example.com ', 'example.com')).toEqual({
+            name: 'example.com',
+            changed: true,
+        });
     });
 });

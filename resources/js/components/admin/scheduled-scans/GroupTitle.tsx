@@ -76,7 +76,7 @@ export default function GroupTitle({
 
         leaveEditing();
 
-        const change = groupNameChange(savedName, draft);
+        const change = groupNameChange(savedName, draft, domain);
 
         if (!change.changed) {
             return;
