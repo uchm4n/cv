@@ -1,4 +1,6 @@
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,11 +13,13 @@ use tokio::sync::Mutex;
 use crate::models::{ApplyRun, ApplyRunStatus, Pipeline};
 use crate::services::application::Documents;
 use crate::services::application::browser::{
-    ApplyBrowser, ClickIntent, ClickVerdict, FieldValue, blocked_reason, click_verdict, is_consent_element,
+    ApplyBrowser, ClickIntent, ClickVerdict, FORM_WAIT, FieldValue, blocked_reason, click_verdict, is_consent_element,
 };
 use crate::services::application::documents::{self, DocKind};
 use crate::services::application::files::ApplyFiles;
+use crate::services::application::form::{self, PlannedWrite};
 use crate::services::application::{ApplyError, ApplyOutcome, ApplyStatus, end_without_outcome};
+use crate::services::job_scan::ai::AiClient;
 use crate::support::apply_runs;
 
 pub const MAX_STEPS: usize = 60;
@@ -35,6 +39,11 @@ pub struct RunState {
     pub user_id: u64,
     pub apply_run_id: i64,
     pub cancelled: bool,
+    pub ai: Option<Arc<AiClient>>,
+    pub system: String,
+    pub prepared_cv: Option<String>,
+    pub prepared_cover_letter: Option<String>,
+    pub required_gaps: Vec<String>,
 }
 
 impl RunState {
@@ -52,6 +61,11 @@ impl RunState {
             user_id: 0,
             apply_run_id: 0,
             cancelled: false,
+            ai: None,
+            system: String::new(),
+            prepared_cv: None,
+            prepared_cover_letter: None,
+            required_gaps: Vec::new(),
         }
     }
 
@@ -76,6 +90,11 @@ impl RunState {
             user_id,
             apply_run_id,
             cancelled: false,
+            ai: None,
+            system: String::new(),
+            prepared_cv: None,
+            prepared_cover_letter: None,
+            required_gaps: Vec::new(),
         }
     }
 
@@ -138,6 +157,12 @@ pub struct ClickInput {
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct FillFieldsInput {
     pub fields: Vec<FieldValue>,
+    #[serde(default)]
+    pub generation: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct FillFormInput {
     #[serde(default)]
     pub generation: Option<String>,
 }
@@ -217,6 +242,7 @@ pub fn tools(browser: Browser, state: State, gate: PhaseGate) -> Vec<Tool> {
                                             let mut state = state.lock().await;
                                             state.current_url = Some(snapshot.url.clone());
                                             state.saw_form |= snapshot.has_form;
+                                            state.required_gaps = form::required_gaps(&snapshot);
                                         }
 
                                         if let Some(reason) = blocked_reason(&snapshot) {
@@ -345,6 +371,7 @@ pub fn tools(browser: Browser, state: State, gate: PhaseGate) -> Vec<Tool> {
                                             state.application_started |= just_started;
                                             state.saw_form |= snapshot.has_form || just_started;
                                             state.current_url = Some(snapshot.url.clone());
+                                            state.required_gaps = form::required_gaps(&snapshot);
                                             just_started
                                         };
 
@@ -433,18 +460,205 @@ pub fn tools(browser: Browser, state: State, gate: PhaseGate) -> Vec<Tool> {
                                         return Ok(error_json("Take a snapshot again."));
                                     }
 
-                                    browser.fill_fields(&input.fields).await
+                                    browser
+                                        .fill_fields(&input.fields)
+                                        .await
+                                        .map(|report| {
+                                            let gaps = browser
+                                                .last_snapshot()
+                                                .map(form::required_gaps)
+                                                .unwrap_or_default();
+                                            (report, gaps)
+                                        })
                                 };
 
                                 match report {
-                                    Ok(report) => {
-                                        let current_url = state.lock().await.current_url.clone();
+                                    Ok((report, gaps)) => {
+                                        let current_url = {
+                                            let mut state = state.lock().await;
+                                            state.required_gaps = gaps;
+                                            state.current_url.clone()
+                                        };
                                         record(&state, format!("Filled {} fields", report.filled), current_url).await;
 
                                         Ok(serde_json::json!({
                                             "ok": true,
                                             "filled": report.filled,
                                             "errors": report.errors,
+                                        })
+                                        .to_string())
+                                    }
+                                    Err(error) => {
+                                        record_fatal(&state, &error).await;
+                                        Ok(error_json(error))
+                                    }
+                                }
+                            }),
+                        )
+                        .await
+                    }
+                }
+            }),
+        },
+        Tool {
+            name: "fill_form".into(),
+            description: "Wait for the application form, build one complete plan for the whole form, fill and verify every field, and return the filled count, unresolved fields, and a fresh snapshot. Pass the latest snapshot's generation. Use once after reaching the form and preparing documents.".into(),
+            input_schema: schema_for!(FillFormInput),
+            execute: ToolExecute::from_async({
+                let browser = browser.clone();
+                let state = state.clone();
+                let gate = gate.clone();
+                let context = context.clone();
+
+                move |_context, input| {
+                    let browser = browser.clone();
+                    let state = state.clone();
+                    let gate = gate.clone();
+                    let context = context.clone();
+
+                    async move {
+                        guarded_tool(
+                            state.clone(),
+                            "fill_form",
+                            context.clone(),
+                            context.scope(async move {
+                                if let Some(error) = inactive_error(&state, &gate).await {
+                                    return Ok(error);
+                                }
+
+                                if let Some(error) = step_budget(&state).await {
+                                    return Ok(error);
+                                }
+
+                                let input = match serde_json::from_value::<FillFormInput>(input) {
+                                    Ok(input) => input,
+                                    Err(error) => return Ok(error_json(format!("invalid tool input: {error}"))),
+                                };
+
+                                {
+                                    let browser = browser.lock().await;
+
+                                    if !generation_matches(
+                                        input.generation.as_deref(),
+                                        browser.last_snapshot().map(|snapshot| snapshot.generation.as_str()),
+                                    ) {
+                                        return Ok(error_json("Take a snapshot again."));
+                                    }
+                                }
+
+                                let (target_id, snapshot) = {
+                                    let mut browser = browser.lock().await;
+                                    let target_id = browser.target_id();
+                                    (target_id, browser.wait_for_form(FORM_WAIT).await)
+                                };
+
+                                let snapshot = match snapshot {
+                                    Ok(snapshot) => snapshot,
+                                    Err(error) => {
+                                        record_fatal(&state, &error).await;
+                                        return Ok(error_json(error));
+                                    }
+                                };
+
+                                if let Some(reason) = blocked_reason(&snapshot) {
+                                    state.lock().await.set_outcome(ApplyOutcome {
+                                        status: ApplyStatus::NeedsHuman,
+                                        message: reason.clone(),
+                                    });
+
+                                    persist_tab(&state, &target_id, &snapshot.url).await;
+
+                                    record(
+                                        &state,
+                                        format!("Needs you: {reason}"),
+                                        Some(snapshot.url.clone()),
+                                    )
+                                    .await;
+
+                                    return Ok(error_json(reason));
+                                }
+
+                                if !form::has_planner_fields(&snapshot) {
+                                    return Ok(error_json("No form fields are visible on this page yet."));
+                                }
+
+                                let (ai, system, prepared_cv, prepared_cover_letter) = {
+                                    let state = state.lock().await;
+                                    (
+                                        state.ai.clone(),
+                                        state.system.clone(),
+                                        state.prepared_cv.clone(),
+                                        state.prepared_cover_letter.clone(),
+                                    )
+                                };
+
+                                let Some(ai) = ai else {
+                                    return Ok(error_json("AI is not available for form planning."));
+                                };
+
+                                let mut planner_system = system;
+                                if let Some(text) = prepared_cv {
+                                    planner_system.push_str("\n\nPREPARED CV TEXT:\n");
+                                    planner_system.push_str(&text);
+                                }
+                                if let Some(text) = prepared_cover_letter {
+                                    planner_system.push_str("\n\nPREPARED COVER LETTER TEXT:\n");
+                                    planner_system.push_str(&text);
+                                }
+
+                                let plan = match form::plan_form(&ai, &planner_system, &snapshot).await {
+                                    Ok(plan) => plan,
+                                    Err(error) => {
+                                        record(&state, "Form plan failed", Some(snapshot.url.clone())).await;
+                                        return Ok(error_json(format!(
+                                            "The form plan could not be prepared: {error}"
+                                        )));
+                                    }
+                                };
+
+                                let validated = form::validate_plan(&snapshot, plan);
+                                let needed: HashSet<DocKind> = validated
+                                    .writes
+                                    .iter()
+                                    .filter_map(|write| match write {
+                                        PlannedWrite::Upload { kind, .. } => Some(*kind),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                let mut uploads: HashMap<DocKind, PathBuf> = HashMap::new();
+
+                                for kind in needed {
+                                    if let Ok(path) = resolved_upload_path(&state, kind).await {
+                                        uploads.insert(kind, path);
+                                    }
+                                }
+
+                                let executed = {
+                                    let mut browser = browser.lock().await;
+                                    form::execute_plan(&mut browser, &snapshot, validated, &uploads).await
+                                };
+
+                                match executed {
+                                    Ok(result) => {
+                                        {
+                                            let mut state = state.lock().await;
+                                            state.current_url = Some(result.snapshot.url.clone());
+                                            state.saw_form |= result.snapshot.has_form;
+                                            state.required_gaps = form::required_gaps(&result.snapshot);
+                                        }
+
+                                        record(
+                                            &state,
+                                            format!("Filled {} fields", result.filled),
+                                            Some(result.snapshot.url.clone()),
+                                        )
+                                        .await;
+
+                                        Ok(serde_json::json!({
+                                            "ok": true,
+                                            "filled": result.filled,
+                                            "unresolved": result.unresolved,
+                                            "snapshot": result.snapshot,
                                         })
                                         .to_string())
                                     }
@@ -638,10 +852,12 @@ pub fn prepare_document_tool(state: State, gate: PhaseGate) -> Tool {
                                 DocKind::Cv => {
                                     state.documents.tailored_cv_id = Some(prepared.document_id);
                                     state.documents.cv_pdf = prepared.upload.clone();
+                                    state.prepared_cv = Some(prepared.text.clone());
                                 }
                                 DocKind::CoverLetter => {
                                     state.documents.cover_letter_id = Some(prepared.document_id);
                                     state.documents.cover_letter_pdf = prepared.upload.clone();
+                                    state.prepared_cover_letter = Some(prepared.text.clone());
                                 }
                             }
                         }
@@ -700,9 +916,14 @@ pub fn done_tool(state: State, gate: PhaseGate) -> Tool {
                             Err(error) => return Ok(error_json(format!("invalid tool input: {error}"))),
                         };
 
-                        let (saw_form, application_started, steps) = {
+                        let (saw_form, application_started, steps, required_gaps) = {
                             let state = state.lock().await;
-                            (state.saw_form, state.application_started, state.steps)
+                            (
+                                state.saw_form,
+                                state.application_started,
+                                state.steps,
+                                state.required_gaps.clone(),
+                            )
                         };
 
                         let outcome = if steps >= MAX_STEPS {
@@ -716,6 +937,11 @@ pub fn done_tool(state: State, gate: PhaseGate) -> Tool {
                             return Ok(error_json(
                                 "The application form has not been observed yet. Take a snapshot and keep working before reporting ready.",
                             ));
+                        } else if input.status == ApplyStatus::Ready && !required_gaps.is_empty() {
+                            return Ok(error_json(format!(
+                                "Required fields are still empty: {}. Fill them or call done with needs_human.",
+                                required_gaps.join(", ")
+                            )));
                         } else {
                             ApplyOutcome {
                                 status: input.status.clone(),

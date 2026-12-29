@@ -890,6 +890,7 @@ async fn the_apply_prompt_teaches_intents_and_documents(_app: Application) {
     assert!(prompt.contains("open_application"));
     assert!(prompt.contains("advance_step"));
     assert!(prompt.contains("prepare_document"));
+    assert!(prompt.contains("fill_form"));
 }
 
 #[laravel::test]
@@ -3888,6 +3889,14 @@ async fn prepare_document_tool_reuses_an_existing_tailored_cv(_app: Application)
         assert_eq!(state.documents.tailored_cv_id, Some(tailored.id));
         assert!(state.documents.cv_pdf.as_deref().is_some_and(|path| path.exists()));
     }
+    assert!(
+        state
+            .lock()
+            .await
+            .prepared_cv
+            .as_deref()
+            .is_some_and(|text| text.contains("Manual edit"))
+    );
 
     assert!(
         ApplyRun::find_or_fail(run.id)
@@ -4070,6 +4079,60 @@ async fn done_ready_requires_an_observed_started_form(_app: Application) -> lara
     let outcome = state.lock().await.outcome.clone().expect("a forced outcome");
     assert_eq!(outcome.status, ApplyStatus::Failed);
     assert!(outcome.message.contains("step budget"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn done_ready_refuses_unfilled_required_fields(_app: Application) -> laravel::Result<()> {
+    use app::services::application::ApplyStatus;
+    use app::services::application::files::ApplyFiles;
+    use app::services::application::tools::{PhaseGate, RunState, done_tool};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let (run, user, pipeline) = queued_apply_run().await?;
+    let state = Arc::new(Mutex::new(RunState::for_run(
+        ApplyFiles {
+            cv: "/tmp/cv.pdf".into(),
+            cover_letter: None,
+        },
+        pipeline.url.clone(),
+        user.id,
+        run.id,
+        pipeline.id,
+        Default::default(),
+    )));
+    {
+        let mut state = state.lock().await;
+        state.application_started = true;
+        state.saw_form = true;
+        state.required_gaps = vec!["Salary expectation".into()];
+    }
+    let tool = done_tool(state.clone(), PhaseGate::new());
+    let output = tool
+        .execute
+        .call(
+            aisdk::core::tools::ToolContext::default(),
+            json!({"status": "ready", "message": "done"}),
+        )
+        .await
+        .unwrap();
+    assert!(output.contains("\"ok\":false"), "{output}");
+    assert!(
+        output.contains("Required fields are still empty: Salary expectation"),
+        "{output}"
+    );
+    assert!(state.lock().await.outcome.is_none());
+
+    state.lock().await.required_gaps.clear();
+    tool.execute
+        .call(
+            aisdk::core::tools::ToolContext::default(),
+            json!({"status": "ready", "message": "done"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.lock().await.outcome.as_ref().unwrap().status, ApplyStatus::Ready);
     Ok(())
 }
 
@@ -4549,6 +4612,44 @@ async fn form_plan_validation_reports_missing_invalid_and_unmatched_fields(_app:
 }
 
 #[laravel::test]
+async fn required_gaps_lists_empty_required_answerable_controls(_app: Application) {
+    use app::services::application::browser::Element;
+    use app::services::application::form::required_gaps;
+
+    fn field(reference: u32, kind: &str, name: &str, label: &str) -> Element {
+        let mut e = el(label, "input", false, 1, false);
+        e.reference = reference;
+        e.kind = kind.into();
+        e.name = Some(name.into());
+        e.required = true;
+        e
+    }
+    let mut snapshot = snap(true);
+    let mut filled = field(2, "email", "email", "Email");
+    filled.value = Some("ana@example.com".into());
+    let mut select = field(3, "select", "country", "Country");
+    select.value = None;
+    let mut consent = field(4, "checkbox", "", "I agree to the privacy policy");
+    consent.checked = true;
+    let mut yes = field(5, "radio", "availability", "Yes");
+    yes.group_label = Some("Availability".into());
+    let mut no = field(6, "radio", "availability", "No");
+    no.group_label = Some("Availability".into());
+    let mut file = field(7, "file", "resume", "Resume");
+    file.kind = "file".into();
+    snapshot.elements = vec![
+        field(1, "text", "first_name", "First name"),
+        filled,
+        select,
+        consent,
+        yes,
+        no,
+        file,
+    ];
+    assert_eq!(required_gaps(&snapshot), vec!["First name", "Country", "Availability"]);
+}
+
+#[laravel::test]
 async fn form_inventory_carries_field_descriptors_for_the_planner(_app: Application) {
     use app::services::application::form::inventory_prompt;
 
@@ -4904,4 +5005,151 @@ async fn execute_plan_picks_an_aria_combobox_option_and_reports_unknown_ones(_ap
     drop(browser);
     app::services::browser::BrowserHandle::shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn fill_form_plans_and_fills_the_whole_form_with_one_ai_call(_app: Application) -> laravel::Result<()> {
+    let _serial = BROWSER_TESTS.lock().await;
+    use app::config::services::{Ai, AiProvider};
+    use app::services::application::browser::ApplyBrowser;
+    use app::services::application::files::ApplyFiles;
+    use app::services::application::tools::{PhaseGate, RunState, tools};
+    use app::services::job_scan::ai::AiClient;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Mutex;
+
+    const PAGE: &str = r#"<!doctype html><html><body><form>
+        <h2>Contact details</h2>
+        <label>First name <input name="first_name" required></label>
+        <label>Email <input type="email" name="email" required></label>
+        <label>Phone <input name="phone" required></label>
+        <button type="button">Next</button>
+    </form></body></html>"#;
+
+    let fixture = LocalFixture::start("fill-form", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let snapshot = browser.snapshot().await.unwrap();
+    let reference = |name: &str| {
+        snapshot
+            .elements
+            .iter()
+            .find(|e| e.name.as_deref() == Some(name))
+            .unwrap()
+            .reference
+    };
+
+    let plan = json!({"fields": [
+        {"ref": reference("first_name"), "action": "fill", "value": "Ana Silva"},
+        {"ref": reference("email"), "action": "fill", "value": "ana@example.com"}
+    ]})
+    .to_string();
+    let (base_url, request) = support::ai_http::serve_ok(support::ai_http::chat_completion_body(&plan));
+    let client = AiClient::new(&Ai {
+        provider: AiProvider::OpenCodeGo,
+        api_key: Some("oc_sk_test".into()),
+        model: "kimi-k3".into(),
+        base_url: Some(format!("{base_url}/v1")),
+        reasoning_effort: None,
+        session_id: None,
+    })
+    .unwrap();
+
+    let mut state = RunState::new(ApplyFiles {
+        cv: "/tmp/cv.pdf".into(),
+        cover_letter: None,
+    });
+    state.application_started = true;
+    state.posting_url = fixture.url("/apply").to_string();
+    state.current_url = Some(snapshot.url.clone());
+    state.system = "You fill job applications.".into();
+    state.ai = Some(Arc::new(client));
+    let state = Arc::new(Mutex::new(state));
+    let browser = Arc::new(Mutex::new(browser));
+    let tool = tools(browser.clone(), state.clone(), PhaseGate::new())
+        .into_iter()
+        .find(|tool| tool.name == "fill_form")
+        .expect("fill_form tool");
+
+    let stale = tool
+        .execute
+        .call(
+            aisdk::core::tools::ToolContext::default(),
+            json!({"generation": "stale"}),
+        )
+        .await
+        .unwrap();
+    assert!(stale.contains("Take a snapshot again."), "{stale}");
+
+    let output = tool
+        .execute
+        .call(
+            aisdk::core::tools::ToolContext::default(),
+            json!({"generation": snapshot.generation}),
+        )
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&output)?;
+    assert_eq!(value["ok"], true, "{output}");
+    assert_eq!(value["filled"], 2, "{output}");
+    let unresolved = value["unresolved"].as_array().unwrap();
+    assert_eq!(unresolved.len(), 1, "{output}");
+    assert_eq!(unresolved[0]["label"], "Phone", "{output}");
+    assert_eq!(unresolved[0]["reason"], "Not covered by the form plan.", "{output}");
+    assert_eq!(
+        value["snapshot"]["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "first_name")
+            .unwrap()["value"],
+        "Ana Silva"
+    );
+    assert_eq!(
+        value["snapshot"]["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "email")
+            .unwrap()["value"],
+        "ana@example.com"
+    );
+    assert_eq!(state.lock().await.required_gaps, vec!["Phone".to_string()]);
+
+    // A leftover field filled by the agent through fill_fields clears the gap.
+    let phone_ref = value["snapshot"]["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "phone")
+        .unwrap()["ref"]
+        .clone();
+    let generation = value["snapshot"]["generation"].clone();
+    let fill_fields = tools(browser.clone(), state.clone(), PhaseGate::new())
+        .into_iter()
+        .find(|tool| tool.name == "fill_fields")
+        .expect("fill_fields tool");
+    let output = fill_fields
+        .execute
+        .call(
+            aisdk::core::tools::ToolContext::default(),
+            json!({"fields": [{"ref": phone_ref, "value": "+380501112233"}], "generation": generation}),
+        )
+        .await
+        .unwrap();
+    assert!(output.contains("\"filled\":1"), "{output}");
+    assert!(state.lock().await.required_gaps.is_empty());
+
+    let captured = request.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body = captured.body.to_string();
+    assert!(body.contains("FORM INVENTORY"), "{body}");
+    assert!(body.contains("first_name"), "{body}");
+
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+    Ok(())
 }

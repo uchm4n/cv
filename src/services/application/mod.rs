@@ -324,6 +324,8 @@ pub async fn run_phase(
     );
     state.application_started = session.application_started;
     state.saw_form = session.application_started;
+    state.ai = Some(Arc::new(ai.clone()));
+    state.system = session.system.clone();
     let state = Arc::new(Mutex::new(state));
 
     let instruction = if resume {

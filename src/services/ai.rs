@@ -586,6 +586,7 @@ pub fn ai_pin_mismatch(pinned: Option<u64>) -> Option<String> {
     }
 }
 
+#[derive(Clone)]
 pub struct AiClient {
     provider: AiProvider,
     model: String,

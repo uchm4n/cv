@@ -139,6 +139,101 @@ pub fn inventory_prompt(snapshot: &PageSnapshot) -> String {
     )
 }
 
+pub fn has_planner_fields(snapshot: &PageSnapshot) -> bool {
+    snapshot
+        .elements
+        .iter()
+        .any(|element| FIELD_KINDS.contains(&element.kind.as_str()))
+}
+
+fn answerable_required_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "text" | "email" | "tel" | "url" | "textarea" | "select" | "checkbox" | "radio"
+    )
+}
+
+fn gap_label(element: &Element) -> String {
+    let label = element.label.trim();
+    if label.is_empty() {
+        format!("Field {}", element.reference)
+    } else {
+        label.to_string()
+    }
+}
+
+fn radio_group_key(element: &Element) -> (u32, String) {
+    let group = element
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            element
+                .group_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+        })
+        .unwrap_or_default();
+
+    (element.form_index, group.to_string())
+}
+
+pub fn required_gaps(snapshot: &PageSnapshot) -> Vec<String> {
+    let checked_radios: HashSet<(u32, String)> = snapshot
+        .elements
+        .iter()
+        .filter(|element| element.kind == "radio" && element.checked)
+        .map(radio_group_key)
+        .collect();
+
+    let mut gaps = Vec::new();
+    let mut seen_labels = HashSet::new();
+    let mut seen_radio_groups = HashSet::new();
+
+    for element in &snapshot.elements {
+        if !element.required || !answerable_required_kind(&element.kind) || is_consent_element(element) {
+            continue;
+        }
+
+        let label = match element.kind.as_str() {
+            "text" | "email" | "tel" | "url" | "textarea" | "select" => {
+                if element.value.as_deref().is_some_and(|value| !value.trim().is_empty()) {
+                    continue;
+                }
+                gap_label(element)
+            }
+            "checkbox" => {
+                if element.checked {
+                    continue;
+                }
+                gap_label(element)
+            }
+            "radio" => {
+                let key = radio_group_key(element);
+                if !seen_radio_groups.insert(key.clone()) || checked_radios.contains(&key) {
+                    continue;
+                }
+                element
+                    .group_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|label| !label.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| gap_label(element))
+            }
+            _ => continue,
+        };
+
+        if seen_labels.insert(label.clone()) {
+            gaps.push(label);
+        }
+    }
+
+    gaps
+}
+
 pub async fn plan_form(ai: &AiClient, system: &str, snapshot: &PageSnapshot) -> Result<FormPlan, AiError> {
     let system = format!("{}\n\n{}", system, PLAN_PROMPT.trim());
     ai.generate::<FormPlan>(&system, inventory_prompt(snapshot)).await

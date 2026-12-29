@@ -521,6 +521,8 @@ impl ApplyBrowser {
     pub async fn fill_fields(&mut self, fields: &[FieldValue]) -> Result<FillReport, ApplyError> {
         let mut filled = 0;
         let mut errors = Vec::new();
+        let mut written_values: Vec<(u32, String)> = Vec::new();
+        let mut written_checks: Vec<(u32, bool)> = Vec::new();
 
         for field in fields {
             let Some(element) = self.element(field.reference).cloned() else {
@@ -563,12 +565,46 @@ impl ApplyBrowser {
             };
 
             match result {
-                Ok(true) => filled += 1,
+                Ok(true) => {
+                    filled += 1;
+
+                    match element.kind.as_str() {
+                        "checkbox" | "radio" => {
+                            if let Some(checked) = field.checked {
+                                written_checks.push((field.reference, checked));
+                            }
+                        }
+                        "text" | "email" | "tel" | "url" | "textarea" | "select" => {
+                            if let Some(value) = &field.value {
+                                written_values.push((field.reference, value.clone()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 Ok(false) => errors.push(field_error(
                     field.reference,
                     "The field could not be filled; take a snapshot again.",
                 )),
                 Err(error) => return Err(error),
+            }
+        }
+
+        if let Some(last) = self.last.as_mut() {
+            for element in &mut last.elements {
+                if let Some((_, value)) = written_values
+                    .iter()
+                    .find(|(reference, _)| *reference == element.reference)
+                {
+                    element.value = Some(value.clone());
+                }
+
+                if let Some((_, checked)) = written_checks
+                    .iter()
+                    .find(|(reference, _)| *reference == element.reference)
+                {
+                    element.checked = *checked;
+                }
             }
         }
 
