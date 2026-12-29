@@ -4358,3 +4358,269 @@ async fn an_apply_stream_reports_a_sanitized_provider_rejection(_app: Applicatio
 
     Ok(())
 }
+
+#[laravel::test]
+async fn form_plan_validation_filters_guards_and_canonicalizes_options(_app: Application) {
+    use app::services::application::browser::Element;
+    use app::services::application::documents::DocKind;
+    use app::services::application::form::{FormPlan, PlanAction, PlanField, PlannedWrite, validate_plan};
+
+    fn field(reference: u32, kind: &str, tag: &str, name: &str, label: &str) -> Element {
+        let mut e = el(label, tag, false, 7, false);
+        e.reference = reference;
+        e.kind = kind.into();
+        e.name = Some(name.into());
+        e.html = format!("<{tag} name=\"{name}\">");
+        e
+    }
+    let mut snapshot = snap(true);
+    let mut first = field(1, "text", "input", "first_name", "First name");
+    first.required = true;
+    let mut country = field(2, "select", "select", "country", "Country");
+    country.options = vec!["Choose".into(), "Ukraine".into(), "Poland".into()];
+    let news = field(3, "checkbox", "input", "news", "News");
+    let resume = field(4, "file", "input", "resume", "Resume");
+    let agree = field(5, "checkbox", "input", "agree", "I agree to the privacy policy");
+    let salary = field(6, "text", "input", "salary", "Salary expectation");
+    let mut password = field(7, "password", "input", "pw", "Password");
+    password.kind = "password".into();
+    snapshot.elements = vec![first, country, news, resume, agree, salary, password];
+
+    let plan = FormPlan {
+        fields: vec![
+            PlanField {
+                reference: 1,
+                action: PlanAction::Fill,
+                value: Some("Ana".into()),
+                checked: None,
+                reason: None,
+            },
+            PlanField {
+                reference: 2,
+                action: PlanAction::Fill,
+                value: Some(" ukraine ".into()),
+                checked: None,
+                reason: None,
+            },
+            PlanField {
+                reference: 3,
+                action: PlanAction::Check,
+                value: None,
+                checked: Some(true),
+                reason: None,
+            },
+            PlanField {
+                reference: 4,
+                action: PlanAction::Upload,
+                value: Some("cv".into()),
+                checked: None,
+                reason: None,
+            },
+            PlanField {
+                reference: 5,
+                action: PlanAction::Fill,
+                value: Some("yes".into()),
+                checked: None,
+                reason: None,
+            },
+            PlanField {
+                reference: 6,
+                action: PlanAction::Skip,
+                value: None,
+                checked: None,
+                reason: Some("Not in the CV.".into()),
+            },
+            PlanField {
+                reference: 7,
+                action: PlanAction::Fill,
+                value: Some("secret".into()),
+                checked: None,
+                reason: None,
+            },
+            PlanField {
+                reference: 99,
+                action: PlanAction::Fill,
+                value: Some("ghost".into()),
+                checked: None,
+                reason: None,
+            },
+        ],
+    };
+    let validated = validate_plan(&snapshot, plan);
+
+    assert_eq!(
+        validated.writes,
+        vec![
+            PlannedWrite::Text {
+                reference: 1,
+                value: "Ana".into()
+            },
+            PlannedWrite::Select {
+                reference: 2,
+                value: "Ukraine".into()
+            },
+            PlannedWrite::Check {
+                reference: 3,
+                checked: true
+            },
+            PlannedWrite::Upload {
+                reference: 4,
+                kind: DocKind::Cv
+            },
+        ]
+    );
+    assert!(
+        validated
+            .unresolved
+            .iter()
+            .any(|u| u.reference == 6 && u.reason == "Not in the CV.")
+    );
+    assert!(validated.unresolved.iter().any(|u| u.reference == 99));
+    assert!(
+        validated
+            .unresolved
+            .iter()
+            .all(|u| u.reference != 5 && u.reference != 7),
+        "consent and password controls are never writes or unresolved noise"
+    );
+}
+
+#[laravel::test]
+async fn form_plan_validation_reports_missing_invalid_and_unmatched_fields(_app: Application) {
+    use app::services::application::browser::Element;
+    use app::services::application::form::{FormPlan, PlanAction, PlanField, validate_plan};
+
+    fn field(reference: u32, kind: &str, tag: &str, name: &str, label: &str) -> Element {
+        let mut e = el(label, tag, false, 7, false);
+        e.reference = reference;
+        e.kind = kind.into();
+        e.name = Some(name.into());
+        e
+    }
+    let mut snapshot = snap(true);
+    let mut country = field(2, "select", "select", "country", "Country");
+    country.options = vec!["Choose".into(), "Ukraine".into()];
+    snapshot.elements = vec![
+        field(1, "text", "input", "first_name", "First name"),
+        country,
+        field(3, "checkbox", "input", "news", "News"),
+        field(4, "file", "input", "resume", "Resume"),
+    ];
+    let plan = FormPlan {
+        fields: vec![
+            PlanField {
+                reference: 2,
+                action: PlanAction::Fill,
+                value: Some("Mars".into()),
+                checked: None,
+                reason: None,
+            },
+            PlanField {
+                reference: 3,
+                action: PlanAction::Fill,
+                value: Some("yes".into()),
+                checked: None,
+                reason: None,
+            },
+            PlanField {
+                reference: 4,
+                action: PlanAction::Upload,
+                value: Some("photo".into()),
+                checked: None,
+                reason: None,
+            },
+        ],
+    };
+    let validated = validate_plan(&snapshot, plan);
+    assert!(validated.writes.is_empty());
+    let reason = |reference: u32| {
+        validated
+            .unresolved
+            .iter()
+            .find(|u| u.reference == reference)
+            .unwrap()
+            .reason
+            .clone()
+    };
+    assert_eq!(reason(1), "Not covered by the form plan.");
+    assert_eq!(reason(2), "No matching option.");
+    assert!(reason(3).contains("Checkbox or radio"));
+    assert!(reason(4).contains("cv or cover_letter"));
+}
+
+#[laravel::test]
+async fn form_inventory_carries_field_descriptors_for_the_planner(_app: Application) {
+    use app::services::application::form::inventory_prompt;
+
+    let mut snapshot = snap(true);
+    snapshot.text = "Apply now".into();
+    let mut first = el("First name", "input", false, 1, false);
+    first.kind = "text".into();
+    first.name = Some("first_name".into());
+    first.html = "<input type=\"text\" name=\"first_name\" required>".into();
+    first.section = Some("Contact details".into());
+    first.required = true;
+    let mut checkbox = el("Send me updates", "input", false, 1, false);
+    checkbox.reference = 2;
+    checkbox.kind = "checkbox".into();
+    checkbox.name = Some("news".into());
+    checkbox.hidden = true;
+    let mut next = el("Next", "button", false, 0, false);
+    next.reference = 3;
+    snapshot.elements = vec![first, checkbox, next];
+
+    let prompt = inventory_prompt(&snapshot);
+    assert!(prompt.contains("FORM INVENTORY"), "{prompt}");
+    assert!(
+        prompt.contains("<input type=\\\"text\\\" name=\\\"first_name\\\" required>"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("\"label\": \"First name\""), "{prompt}");
+    assert!(prompt.contains("\"section\": \"Contact details\""), "{prompt}");
+    assert!(prompt.contains("\"hidden\": true"), "{prompt}");
+    assert!(
+        !prompt.contains("\"label\": \"Next\""),
+        "buttons are not planner fields: {prompt}"
+    );
+    assert!(prompt.contains("Apply now"), "visible page text is included");
+}
+
+#[laravel::test]
+async fn form_planner_sends_the_inventory_and_parses_a_structured_plan(_app: Application) -> laravel::Result<()> {
+    use app::config::services::{Ai, AiProvider};
+    use app::services::application::form::plan_form;
+    use app::services::job_scan::ai::AiClient;
+    use std::time::Duration;
+
+    let content = r#"{"fields":[{"ref":1,"action":"fill","value":"Ana Silva"}]}"#;
+    let (base_url, request) = support::ai_http::serve_ok(support::ai_http::chat_completion_body(content));
+    let client = AiClient::new(&Ai {
+        provider: AiProvider::OpenCodeGo,
+        api_key: Some("oc_sk_test".into()),
+        model: "kimi-k3".into(),
+        base_url: Some(format!("{base_url}/v1")),
+        reasoning_effort: None,
+        session_id: None,
+    })
+    .unwrap();
+
+    let mut snapshot = snap(true);
+    let mut first = el("First name", "input", false, 1, false);
+    first.kind = "text".into();
+    first.name = Some("first_name".into());
+    first.html = "<input type=\"text\" name=\"first_name\">".into();
+    snapshot.elements = vec![first];
+
+    let plan = plan_form(&client, "SYSTEM RULES", &snapshot).await.unwrap();
+    assert_eq!(plan.fields.len(), 1);
+    assert_eq!(plan.fields[0].reference, 1);
+    assert_eq!(plan.fields[0].value.as_deref(), Some("Ana Silva"));
+
+    let captured = request.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(captured.path, "/v1/chat/completions");
+    let body = captured.body.to_string();
+    assert!(body.contains("SYSTEM RULES"), "{body}");
+    assert!(body.contains("FORM INVENTORY"), "{body}");
+    assert!(body.contains("first_name"), "{body}");
+    Ok(())
+}

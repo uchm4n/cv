@@ -1,6 +1,7 @@
 pub mod browser;
 pub mod documents;
 pub mod files;
+pub mod form;
 pub mod prompt;
 pub mod tabs;
 pub mod tools;
