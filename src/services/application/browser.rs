@@ -403,7 +403,8 @@ impl ApplyBrowser {
   const resolve = (ref) => (window.__applyResolve ? window.__applyResolve(ref) : document.querySelector('[data-apply-ref="' + ref + '"]'));
   const el = resolve({reference});
   if (!el || !el.isConnected) return 'missing';
-  return el instanceof HTMLInputElement && el.type === 'file' ? 'file' : 'other';
+  const win = el.ownerDocument.defaultView;
+  return win && el instanceof win.HTMLInputElement && el.type === 'file' ? 'file' : 'other';
 }})()"#
             ))
             .await?;

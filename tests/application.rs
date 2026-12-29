@@ -1648,7 +1648,7 @@ async fn refs_resolve_inside_shadow_roots_and_same_origin_frames(_app: Applicati
 
     const PAGE: &str = r#"<!doctype html><html><body><form>
         <div id="host"></div>
-        <iframe id="frame" srcdoc="<form><input name='frame_email' aria-label='Email'></form>"></iframe>
+        <iframe id="frame" srcdoc="<form><input name='frame_email' aria-label='Email'><input type='file' name='frame_resume' aria-label='Resume'></form>"></iframe>
         <input name="main_name" aria-label="Full name">
     </form><script>
         document.getElementById('host').attachShadow({mode:'open'}).innerHTML =
@@ -1719,6 +1719,26 @@ async fn refs_resolve_inside_shadow_roots_and_same_origin_frames(_app: Applicati
         .await,
         "frame@example.com"
     );
+
+    let file = snapshot
+        .elements
+        .iter()
+        .find(|element| element.name.as_deref() == Some("frame_resume"))
+        .expect("iframe file input");
+    assert_eq!(file.kind, "file");
+    let path = std::env::temp_dir().join(format!("cv-rust-apply-frame-{}.pdf", std::process::id()));
+    std::fs::write(&path, b"%PDF-1.4\n%%EOF\n").unwrap();
+    browser.upload(file.reference, &path).await.unwrap();
+    assert_eq!(
+        eval_in_apply_page(
+            &browser,
+            &fixture.settings,
+            "document.getElementById('frame').contentDocument.querySelector('input[type=file]').files.length"
+        )
+        .await,
+        1
+    );
+    let _ = std::fs::remove_file(path);
     drop(browser);
     app::services::browser::BrowserHandle::shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
