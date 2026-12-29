@@ -4612,6 +4612,202 @@ async fn form_plan_validation_reports_missing_invalid_and_unmatched_fields(_app:
 }
 
 #[laravel::test]
+async fn validate_plan_check_false_unchecks_only_prefilled_checkboxes(_app: Application) {
+    use app::services::application::browser::Element;
+    use app::services::application::form::{FormPlan, PlanAction, PlanField, PlannedWrite, validate_plan};
+
+    fn field(reference: u32, kind: &str, name: &str, label: &str) -> Element {
+        let mut e = el(label, "input", false, 1, false);
+        e.reference = reference;
+        e.kind = kind.into();
+        e.name = Some(name.into());
+        e
+    }
+    let mut snapshot = snap(true);
+    let mut checked = field(1, "checkbox", "news", "News");
+    checked.checked = true;
+    let unchecked = field(2, "checkbox", "alerts", "Alerts");
+    let mut radio = field(3, "radio", "shift", "Day");
+    radio.checked = true;
+    snapshot.elements = vec![checked, unchecked, radio];
+
+    let plan = FormPlan {
+        fields: vec![
+            PlanField {
+                reference: 1,
+                action: PlanAction::Check,
+                value: None,
+                checked: Some(false),
+                reason: None,
+            },
+            PlanField {
+                reference: 2,
+                action: PlanAction::Check,
+                value: None,
+                checked: Some(false),
+                reason: None,
+            },
+            PlanField {
+                reference: 3,
+                action: PlanAction::Check,
+                value: None,
+                checked: Some(false),
+                reason: None,
+            },
+        ],
+    };
+    let validated = validate_plan(&snapshot, plan);
+    assert_eq!(
+        validated.writes,
+        vec![PlannedWrite::Check {
+            reference: 1,
+            checked: false
+        }]
+    );
+    assert!(validated.unresolved.is_empty(), "{:?}", validated.unresolved);
+}
+
+#[laravel::test]
+async fn validate_plan_covers_remaining_branches(_app: Application) {
+    use app::services::application::browser::Element;
+    use app::services::application::documents::DocKind;
+    use app::services::application::form::{FormPlan, PlanAction, PlanField, PlannedWrite, validate_plan};
+
+    fn field(reference: u32, kind: &str, tag: &str, name: &str, label: &str) -> Element {
+        let mut e = el(label, tag, false, 1, false);
+        e.reference = reference;
+        e.kind = kind.into();
+        e.name = Some(name.into());
+        e
+    }
+    let mut snapshot = snap(true);
+    let mut salary = field(5, "text", "input", "salary", "");
+    salary.label.clear();
+    snapshot.elements = vec![
+        field(1, "select", "div", "country", "Country"),
+        field(2, "file", "input", "resume", "Resume"),
+        field(3, "text", "input", "notes", "Notes"),
+        field(4, "checkbox", "input", "news", "News"),
+        salary,
+        field(6, "text", "input", "first_name", "First name"),
+        field(7, "text", "input", "bio", "Bio"),
+    ];
+    let plan = FormPlan {
+        fields: vec![
+            PlanField {
+                reference: 1,
+                action: PlanAction::Fill,
+                value: Some("  Ukraine  ".into()),
+                checked: None,
+                reason: None,
+            },
+            PlanField {
+                reference: 2,
+                action: PlanAction::Upload,
+                value: Some("cover_letter".into()),
+                checked: None,
+                reason: None,
+            },
+            PlanField {
+                reference: 3,
+                action: PlanAction::Fill,
+                value: Some("   ".into()),
+                checked: None,
+                reason: None,
+            },
+            PlanField {
+                reference: 4,
+                action: PlanAction::Check,
+                value: None,
+                checked: None,
+                reason: None,
+            },
+            PlanField {
+                reference: 5,
+                action: PlanAction::Skip,
+                value: None,
+                checked: None,
+                reason: Some("   ".into()),
+            },
+            PlanField {
+                reference: 6,
+                action: PlanAction::Fill,
+                value: Some("Ana".into()),
+                checked: None,
+                reason: None,
+            },
+            PlanField {
+                reference: 6,
+                action: PlanAction::Fill,
+                value: Some("Bob".into()),
+                checked: None,
+                reason: None,
+            },
+            PlanField {
+                reference: 7,
+                action: PlanAction::Fill,
+                value: None,
+                checked: None,
+                reason: None,
+            },
+            PlanField {
+                reference: 99,
+                action: PlanAction::Fill,
+                value: Some("ghost".into()),
+                checked: None,
+                reason: None,
+            },
+            PlanField {
+                reference: 99,
+                action: PlanAction::Fill,
+                value: Some("ghost again".into()),
+                checked: None,
+                reason: None,
+            },
+        ],
+    };
+    let validated = validate_plan(&snapshot, plan);
+    assert_eq!(
+        validated.writes,
+        vec![
+            PlannedWrite::Select {
+                reference: 1,
+                value: "Ukraine".into()
+            },
+            PlannedWrite::Upload {
+                reference: 2,
+                kind: DocKind::CoverLetter
+            },
+            PlannedWrite::Text {
+                reference: 6,
+                value: "Ana".into()
+            },
+        ]
+    );
+    let unresolved = |reference: u32| {
+        validated
+            .unresolved
+            .iter()
+            .find(|u| u.reference == reference)
+            .unwrap_or_else(|| panic!("missing unresolved {reference}: {:?}", validated.unresolved))
+    };
+    assert_eq!(unresolved(3).reason, "The plan returned an empty value.");
+    assert_eq!(
+        unresolved(4).reason,
+        "The plan did not say whether to check this field."
+    );
+    assert_eq!(unresolved(5).label, "Field 5");
+    assert_eq!(unresolved(5).reason, "Left for the human.");
+    assert_eq!(unresolved(7).reason, "The plan returned an empty value.");
+    assert_eq!(unresolved(99).label, "Unknown field");
+    assert_eq!(
+        validated.unresolved.iter().filter(|u| u.reference == 99).count(),
+        1,
+        "duplicate unknown refs are reported once"
+    );
+}
+
+#[laravel::test]
 async fn required_gaps_lists_empty_required_answerable_controls(_app: Application) {
     use app::services::application::browser::Element;
     use app::services::application::form::required_gaps;
@@ -4647,6 +4843,44 @@ async fn required_gaps_lists_empty_required_answerable_controls(_app: Applicatio
         file,
     ];
     assert_eq!(required_gaps(&snapshot), vec!["First name", "Country", "Availability"]);
+}
+
+#[laravel::test]
+async fn required_gaps_handles_checkboxes_radios_and_guards(_app: Application) {
+    use app::services::application::browser::Element;
+    use app::services::application::form::required_gaps;
+
+    fn field(reference: u32, kind: &str, name: &str, label: &str) -> Element {
+        let mut e = el(label, "input", false, 1, false);
+        e.reference = reference;
+        e.kind = kind.into();
+        e.name = Some(name.into());
+        e.required = true;
+        e
+    }
+    let mut snapshot = snap(true);
+    let mut checked_checkbox = field(2, "checkbox", "updates", "Updates");
+    checked_checkbox.checked = true;
+    let mut checked_radio = field(3, "radio", "availability", "Yes");
+    checked_radio.checked = true;
+    checked_radio.group_label = Some("Availability".into());
+    let mut unchecked_radio = field(4, "radio", "availability", "No");
+    unchecked_radio.group_label = Some("Availability".into());
+    let mut auth_yes = field(5, "radio", "authorized", "Yes");
+    auth_yes.group_label = Some("Work authorization".into());
+    let mut auth_no = field(6, "radio", "authorized", "No");
+    auth_no.group_label = Some("Work authorization".into());
+    snapshot.elements = vec![
+        field(1, "checkbox", "news", "News"),
+        checked_checkbox,
+        checked_radio,
+        unchecked_radio,
+        auth_yes,
+        auth_no,
+        field(7, "password", "password", "Password"),
+        field(8, "checkbox", "consent", "I agree to the privacy policy"),
+    ];
+    assert_eq!(required_gaps(&snapshot), vec!["News", "Work authorization"]);
 }
 
 #[laravel::test]
@@ -4774,7 +5008,8 @@ async fn execute_plan_relocates_fields_after_a_virtual_dom_rerender(_app: Applic
             root.innerHTML = `
                 <input name="first" aria-label="First name" value="${state.first}">
                 <input name="second" aria-label="Last name" value="${state.second}">
-                <select name="country" aria-label="Country"><option value="">Choose</option><option value="UA">Ukraine</option></select>
+                <select name="country" aria-label="Country"><option value="">Choose</option><option value="UA">United
+                    States</option></select>
                 <input type="checkbox" name="news" aria-label="News" ${state.news ? 'checked' : ''}>`;
             root.querySelector('[name=first]').addEventListener('input', e => { state.first = e.target.value; render(); });
             root.querySelector('[name=second]').addEventListener('input', e => { state.second = e.target.value; });
@@ -4809,7 +5044,7 @@ async fn execute_plan_relocates_fields_after_a_virtual_dom_rerender(_app: Applic
             },
             PlannedWrite::Select {
                 reference: reference("country"),
-                value: "Ukraine".into(),
+                value: "United States".into(),
             },
             PlannedWrite::Check {
                 reference: reference("news"),
@@ -4823,6 +5058,7 @@ async fn execute_plan_relocates_fields_after_a_virtual_dom_rerender(_app: Applic
         &snapshot,
         plan,
         &HashMap::<DocKind, std::path::PathBuf>::new(),
+        || std::future::ready(false),
     )
     .await
     .unwrap();
@@ -4898,6 +5134,7 @@ async fn execute_plan_reports_fields_that_do_not_keep_their_value(_app: Applicat
         &snapshot,
         plan,
         &HashMap::<DocKind, std::path::PathBuf>::new(),
+        || std::future::ready(false),
     )
     .await
     .unwrap();
@@ -4972,6 +5209,7 @@ async fn execute_plan_picks_an_aria_combobox_option_and_reports_unknown_ones(_ap
             unresolved: vec![],
         },
         &empty,
+        || std::future::ready(false),
     )
     .await
     .unwrap();
@@ -4993,6 +5231,7 @@ async fn execute_plan_picks_an_aria_combobox_option_and_reports_unknown_ones(_ap
             unresolved: vec![],
         },
         &empty,
+        || std::future::ready(false),
     )
     .await
     .unwrap();
@@ -5002,6 +5241,540 @@ async fn execute_plan_picks_an_aria_combobox_option_and_reports_unknown_ones(_ap
         "{:?}",
         miss.unresolved
     );
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn execute_plan_unchecks_a_default_checked_checkbox(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+    use app::services::application::browser::ApplyBrowser;
+    use app::services::application::documents::DocKind;
+    use app::services::application::form::{PlannedWrite, ValidatedPlan, execute_plan};
+    use std::collections::HashMap;
+
+    const PAGE: &str = r#"<!doctype html><html><body><form>
+        <input type="checkbox" name="news" aria-label="News" checked>
+        <input type="checkbox" name="alerts" aria-label="Alerts">
+    </form></body></html>"#;
+
+    let fixture = LocalFixture::start("exec-uncheck", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let snapshot = browser.snapshot().await.unwrap();
+    let reference = |name: &str| {
+        snapshot
+            .elements
+            .iter()
+            .find(|e| e.name.as_deref() == Some(name))
+            .unwrap()
+            .reference
+    };
+    let plan = ValidatedPlan {
+        writes: vec![
+            PlannedWrite::Check {
+                reference: reference("news"),
+                checked: false,
+            },
+            PlannedWrite::Check {
+                reference: reference("alerts"),
+                checked: true,
+            },
+        ],
+        unresolved: vec![],
+    };
+    let executed = execute_plan(
+        &mut browser,
+        &snapshot,
+        plan,
+        &HashMap::<DocKind, std::path::PathBuf>::new(),
+        || std::future::ready(false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(executed.filled, 2, "unresolved: {:?}", executed.unresolved);
+    assert!(executed.unresolved.is_empty());
+    let checked = |name: &str| {
+        executed
+            .snapshot
+            .elements
+            .iter()
+            .find(|e| e.name.as_deref() == Some(name))
+            .unwrap()
+            .checked
+    };
+    assert!(!checked("news"), "the prefilled checkbox is unchecked");
+    assert!(checked("alerts"));
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn execute_plan_selects_an_input_role_combobox_option(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+    use app::services::application::browser::ApplyBrowser;
+    use app::services::application::documents::DocKind;
+    use app::services::application::form::{PlannedWrite, ValidatedPlan, execute_plan};
+    use std::collections::HashMap;
+
+    const PAGE: &str = r#"<!doctype html><html><body><form>
+        <input role="combobox" name="country" aria-label="Country" placeholder="Choose" aria-expanded="false">
+        <ul id="menu" role="listbox" hidden>
+            <li role="option">Ukraine</li><li role="option">Poland</li>
+        </ul>
+    </form><script>
+        const combo = document.querySelector('[role=combobox]');
+        const menu = document.getElementById('menu');
+        combo.addEventListener('click', () => {
+            menu.hidden = !menu.hidden;
+            combo.setAttribute('aria-expanded', String(!menu.hidden));
+        });
+        menu.addEventListener('click', (event) => {
+            const option = event.target.closest('[role=option]');
+            if (!option) return;
+            combo.value = option.textContent;
+            combo.setAttribute('aria-expanded', 'false');
+            menu.hidden = true;
+        });
+    </script></body></html>"#;
+
+    let fixture = LocalFixture::start("aria-input-combo", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let snapshot = browser.snapshot().await.unwrap();
+    let combo = snapshot.elements.iter().find(|e| e.kind == "select").expect("combobox");
+    assert_eq!(combo.tag, "input");
+    assert_eq!(combo.value, None);
+
+    let executed = execute_plan(
+        &mut browser,
+        &snapshot,
+        ValidatedPlan {
+            writes: vec![PlannedWrite::Select {
+                reference: combo.reference,
+                value: "Ukraine".into(),
+            }],
+            unresolved: vec![],
+        },
+        &HashMap::<DocKind, std::path::PathBuf>::new(),
+        || std::future::ready(false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(executed.filled, 1, "unresolved: {:?}", executed.unresolved);
+    assert!(executed.unresolved.is_empty());
+    let fresh = executed
+        .snapshot
+        .elements
+        .iter()
+        .find(|e| e.kind == "select")
+        .expect("combobox after selection");
+    assert_eq!(fresh.tag, "input");
+    assert_eq!(fresh.value.as_deref(), Some("Ukraine"));
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn password_and_captcha_metadata_scan_open_shadow_roots(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+    use app::services::application::browser::{ApplyBrowser, blocked_reason};
+
+    const PAGE: &str = r#"<!doctype html><html><body>
+        <span id="country-label">Wrong label</span>
+        <div id="host"></div>
+        <script>
+            const shadow = document.getElementById('host').attachShadow({ mode: 'open' });
+            shadow.innerHTML = `
+                <input type="password" aria-label="Password">
+                <div id="hcaptcha-widget" style="width:120px;height:60px">challenge</div>
+                <input type="file" aria-label="Attachment" style="display:none">
+                <span id="country-label">Country</span>
+                <div role="combobox" aria-labelledby="country-label"></div>
+                <label><input type="radio" name="shift" value="day">Day</label>
+                <label><input type="radio" name="shift" value="night">Night</label>
+            `;
+        </script>
+    </body></html>"#;
+
+    let fixture = LocalFixture::start("metadata-shadow", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let snapshot = browser.snapshot().await.unwrap();
+    assert!(snapshot.has_password, "password in an open shadow root is detected");
+    assert!(
+        snapshot.has_captcha,
+        "captcha marker in an open shadow root is detected"
+    );
+    assert!(snapshot.has_form, "hidden file input in a shadow root counts as a form");
+    assert!(blocked_reason(&snapshot).is_some());
+    let combo = snapshot.elements.iter().find(|e| e.kind == "select").expect("combobox");
+    assert_eq!(
+        combo.label, "Country",
+        "aria-labelledby resolves in the owning shadow root"
+    );
+    let radio = snapshot.elements.iter().find(|e| e.kind == "radio").expect("radio");
+    assert_eq!(
+        radio.options,
+        vec!["Day", "Night"],
+        "radio options resolve in the owning shadow root"
+    );
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn password_and_captcha_metadata_scan_same_origin_iframes(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+    use app::services::application::browser::{ApplyBrowser, blocked_reason};
+    use std::time::Duration;
+
+    const PAGE: &str = r#"<!doctype html><html><body>
+        <iframe id="frame" srcdoc="<input type='password' aria-label='Password'><div id='turnstile-box' style='width:120px;height:60px'>check</div><input type='file' aria-label='Attachment' style='display:none'>"></iframe>
+    </body></html>"#;
+
+    let fixture = LocalFixture::start("metadata-frame", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let mut snapshot = browser.snapshot().await.unwrap();
+    for _ in 0..20 {
+        if snapshot.has_password && snapshot.has_captcha && snapshot.has_form {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        snapshot = browser.snapshot().await.unwrap();
+    }
+    assert!(snapshot.has_password, "password in a same-origin iframe is detected");
+    assert!(
+        snapshot.has_captcha,
+        "captcha marker in a same-origin iframe is detected"
+    );
+    assert!(snapshot.has_form, "hidden file input in an iframe counts as a form");
+    assert!(blocked_reason(&snapshot).is_some());
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn execute_plan_recovers_when_an_upload_node_is_replaced_during_the_write(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+    use app::services::application::browser::ApplyBrowser;
+    use app::services::application::documents::DocKind;
+    use app::services::application::form::{PlannedWrite, ValidatedPlan, execute_plan};
+    use std::collections::HashMap;
+
+    const PAGE: &str = r#"<!doctype html><html><body><form>
+        <input type="file" name="resume" aria-label="Resume">
+    </form></body></html>"#;
+
+    let fixture = LocalFixture::start("exec-upload-detach", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let snapshot = browser.snapshot().await.unwrap();
+    let file = snapshot.elements.iter().find(|e| e.kind == "file").expect("file input");
+    let path = std::env::temp_dir().join(format!("cv-rust-apply-detach-upload-{}.pdf", std::process::id()));
+    std::fs::write(&path, b"%PDF-1.4\n%%EOF\n").unwrap();
+    eval_in_apply_page(
+        &browser,
+        &fixture.settings,
+        r#"(() => {
+            const base = window.__applyResolve;
+            let calls = 0;
+            window.__applyResolve = (ref) => {
+                calls += 1;
+                if (calls === 2) {
+                    const old = base(ref);
+                    if (old) old.replaceWith(old.cloneNode(true));
+                    return null;
+                }
+                return base(ref);
+            };
+        })()"#,
+    )
+    .await;
+    let uploads = HashMap::from([(DocKind::Cv, path.clone())]);
+    let executed = execute_plan(
+        &mut browser,
+        &snapshot,
+        ValidatedPlan {
+            writes: vec![PlannedWrite::Upload {
+                reference: file.reference,
+                kind: DocKind::Cv,
+            }],
+            unresolved: vec![],
+        },
+        &uploads,
+        || std::future::ready(false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(executed.filled, 1, "unresolved: {:?}", executed.unresolved);
+    assert!(executed.unresolved.is_empty());
+    assert_eq!(
+        eval_in_apply_page(
+            &browser,
+            &fixture.settings,
+            "document.querySelector('input[type=file]').files.length"
+        )
+        .await,
+        1
+    );
+    let _ = std::fs::remove_file(path);
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn execute_plan_relocates_after_fill_reports_a_detached_node(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+    use app::services::application::browser::ApplyBrowser;
+    use app::services::application::documents::DocKind;
+    use app::services::application::form::{PlannedWrite, ValidatedPlan, execute_plan};
+    use std::collections::HashMap;
+
+    const PAGE: &str = r#"<!doctype html><html><body><form>
+        <input name="first_name" aria-label="First name">
+    </form></body></html>"#;
+
+    let fixture = LocalFixture::start("exec-text-detach", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let snapshot = browser.snapshot().await.unwrap();
+    let field = snapshot
+        .elements
+        .iter()
+        .find(|e| e.name.as_deref() == Some("first_name"))
+        .unwrap();
+    eval_in_apply_page(
+        &browser,
+        &fixture.settings,
+        r#"(() => {
+            const base = window.__applyResolve;
+            let calls = 0;
+            window.__applyResolve = (ref) => {
+                calls += 1;
+                if (calls === 2) {
+                    const old = base(ref);
+                    if (old) old.replaceWith(old.cloneNode(true));
+                    return null;
+                }
+                return base(ref);
+            };
+        })()"#,
+    )
+    .await;
+    let executed = execute_plan(
+        &mut browser,
+        &snapshot,
+        ValidatedPlan {
+            writes: vec![PlannedWrite::Text {
+                reference: field.reference,
+                value: "Ana".into(),
+            }],
+            unresolved: vec![],
+        },
+        &HashMap::<DocKind, std::path::PathBuf>::new(),
+        || std::future::ready(false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(executed.filled, 1, "unresolved: {:?}", executed.unresolved);
+    let value = executed
+        .snapshot
+        .elements
+        .iter()
+        .find(|e| e.name.as_deref() == Some("first_name"))
+        .unwrap()
+        .value
+        .clone();
+    assert_eq!(value.as_deref(), Some("Ana"));
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn execute_plan_stops_between_writes_when_cancelled(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+    use app::services::application::browser::ApplyBrowser;
+    use app::services::application::documents::DocKind;
+    use app::services::application::form::{PlannedWrite, ValidatedPlan, execute_plan};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const PAGE: &str = r#"<!doctype html><html><body><form>
+        <input name="first_name" aria-label="First name">
+        <input name="email" aria-label="Email">
+    </form></body></html>"#;
+
+    let fixture = LocalFixture::start("exec-cancel", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let snapshot = browser.snapshot().await.unwrap();
+    let reference = |name: &str| {
+        snapshot
+            .elements
+            .iter()
+            .find(|e| e.name.as_deref() == Some(name))
+            .unwrap()
+            .reference
+    };
+    let calls = AtomicUsize::new(0);
+    let executed = execute_plan(
+        &mut browser,
+        &snapshot,
+        ValidatedPlan {
+            writes: vec![
+                PlannedWrite::Text {
+                    reference: reference("first_name"),
+                    value: "Ana".into(),
+                },
+                PlannedWrite::Text {
+                    reference: reference("email"),
+                    value: "ana@example.com".into(),
+                },
+            ],
+            unresolved: vec![],
+        },
+        &HashMap::<DocKind, std::path::PathBuf>::new(),
+        || std::future::ready(calls.fetch_add(1, Ordering::SeqCst) >= 2),
+    )
+    .await
+    .unwrap();
+    assert!(executed.cancelled);
+    assert_eq!(executed.filled, 1, "only the first write runs");
+    let after = browser.snapshot().await.unwrap();
+    let value = |name: &str| {
+        after
+            .elements
+            .iter()
+            .find(|e| e.name.as_deref() == Some(name))
+            .unwrap()
+            .value
+            .clone()
+    };
+    assert_eq!(value("first_name").as_deref(), Some("Ana"));
+    assert_eq!(value("email"), None, "the second write is skipped");
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn fill_form_stops_before_writing_when_the_phase_stops_while_waiting(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+    use app::config::services::{Ai, AiProvider};
+    use app::services::application::browser::ApplyBrowser;
+    use app::services::application::files::ApplyFiles;
+    use app::services::application::tools::{PhaseGate, RunState, tools};
+    use app::services::job_scan::ai::AiClient;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Mutex;
+
+    const PAGE: &str = r#"<!doctype html><html><body><div id="root"></div><script>
+        setTimeout(() => {
+            document.getElementById('root').innerHTML =
+                '<form><label>First name <input name="first_name" required></label><label>Email <input type="email" name="email" required></label><button type="button">Next</button></form>';
+        }, 600);
+    </script></body></html>"#;
+
+    let fixture = LocalFixture::start("fill-form-cancel", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let snapshot = browser.snapshot().await.unwrap();
+    let plan = json!({"fields": [
+        {"ref": 1, "action": "fill", "value": "Ana Silva"},
+        {"ref": 2, "action": "fill", "value": "ana@example.com"}
+    ]})
+    .to_string();
+    let (base_url, request) = support::ai_http::serve_ok(support::ai_http::chat_completion_body(&plan));
+    let client = AiClient::new(&Ai {
+        provider: AiProvider::OpenCodeGo,
+        api_key: Some("oc_sk_test".into()),
+        model: "kimi-k3".into(),
+        base_url: Some(format!("{base_url}/v1")),
+        reasoning_effort: None,
+        session_id: None,
+    })
+    .unwrap();
+
+    let mut state = RunState::new(ApplyFiles {
+        cv: "/tmp/cv.pdf".into(),
+        cover_letter: None,
+    });
+    state.application_started = true;
+    state.posting_url = fixture.url("/apply").to_string();
+    state.current_url = Some("https://stale.example/".into());
+    state.system = "You fill job applications.".into();
+    state.ai = Some(Arc::new(client));
+    let state = Arc::new(Mutex::new(state));
+    let browser = Arc::new(Mutex::new(browser));
+    let gate = PhaseGate::new();
+    let tool = tools(browser.clone(), state.clone(), gate.clone())
+        .into_iter()
+        .find(|tool| tool.name == "fill_form")
+        .expect("fill_form tool");
+    let generation = snapshot.generation.clone();
+
+    let call = tokio::spawn(async move {
+        tool.execute
+            .call(
+                aisdk::core::tools::ToolContext::default(),
+                json!({"generation": generation}),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    gate.stop();
+    let output = call.await.unwrap().unwrap();
+    assert!(
+        output.contains("cancelled"),
+        "fill_form must re-check the gate after wait_for_form: {output}"
+    );
+    assert!(
+        request.recv_timeout(Duration::from_millis(200)).is_err(),
+        "no planner call after the phase stops"
+    );
+    {
+        let state = state.lock().await;
+        assert_eq!(state.current_url.as_deref(), Some(fixture.url("/apply").as_str()));
+        assert_eq!(state.required_gaps, vec!["First name".to_string(), "Email".to_string()]);
+    }
+    let snapshot = browser.lock().await.snapshot().await.unwrap();
+    let value = |name: &str| {
+        snapshot
+            .elements
+            .iter()
+            .find(|e| e.name.as_deref() == Some(name))
+            .unwrap()
+            .value
+            .clone()
+    };
+    assert_eq!(value("first_name"), None);
+    assert_eq!(value("email"), None);
     drop(browser);
     app::services::browser::BrowserHandle::shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);

@@ -139,6 +139,12 @@ pub struct FillReport {
     pub errors: Vec<FieldError>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadOutcome {
+    Uploaded,
+    Detached,
+}
+
 pub fn ensure_visible(settings: &BrowserSettings) -> Result<(), ApplyError> {
     if settings.window == BrowserWindow::Headless && settings.ws_url.is_none() {
         return Err(ApplyError::Headless);
@@ -373,7 +379,8 @@ impl ApplyBrowser {
     const option = el.options[el.selectedIndex];
     selected = option ? clean(option.textContent) || null : null;
   }} else if ((el.getAttribute('role') || '').toLowerCase() === 'combobox') {{
-    selected = (clean(el.getAttribute('aria-valuetext')) || clean(el.innerText)).slice(0, 200) || null;
+    const current = tag === 'input' ? clean(el.value) : clean(el.innerText);
+    selected = (clean(el.getAttribute('aria-valuetext')) || current).slice(0, 200) || null;
   }}
   const fileCount = isFile && el.files ? el.files.length : 0;
   return {{ connected: true, value, checked, selected_text: selected, file_count: fileCount }};
@@ -611,9 +618,9 @@ impl ApplyBrowser {
         Ok(FillReport { filled, errors })
     }
 
-    pub async fn upload(&mut self, reference: u32, path: &Path) -> Result<(), ApplyError> {
+    pub async fn upload(&mut self, reference: u32, path: &Path) -> Result<UploadOutcome, ApplyError> {
         let Some(element) = self.element(reference) else {
-            return Err(ApplyError::Browser("Unknown ref; take a snapshot again.".into()));
+            return Ok(UploadOutcome::Detached);
         };
 
         if element.kind != "file" {
@@ -636,18 +643,15 @@ impl ApplyBrowser {
             ))
             .await?;
 
-        if state != "file" {
-            return Err(ApplyError::Browser(
-                if state == "missing" {
-                    "The file input is no longer on the page; take a snapshot again."
-                } else {
-                    "That element is not a file input."
-                }
-                .into(),
-            ));
+        if state == "missing" {
+            return Ok(UploadOutcome::Detached);
         }
 
-        let evaluated = self
+        if state != "file" {
+            return Err(ApplyError::Browser("That element is not a file input.".into()));
+        }
+
+        let evaluated = match self
             .page
             .execute(
                 EvaluateParams::builder()
@@ -657,12 +661,14 @@ impl ApplyBrowser {
                     .map_err(ApplyError::Browser)?,
             )
             .await
-            .map_err(|error| ApplyError::Browser(error.to_string()))?;
+        {
+            Ok(evaluated) => evaluated,
+            Err(error) if is_detached_node_error(&error.to_string()) => return Ok(UploadOutcome::Detached),
+            Err(error) => return Err(ApplyError::Browser(error.to_string())),
+        };
 
         let Some(object_id) = evaluated.result.result.object_id else {
-            return Err(ApplyError::Browser(
-                "The file input is no longer on the page; take a snapshot again.".into(),
-            ));
+            return Ok(UploadOutcome::Detached);
         };
 
         let params = SetFileInputFilesParams::builder()
@@ -671,11 +677,11 @@ impl ApplyBrowser {
             .build()
             .map_err(ApplyError::Browser)?;
 
-        self.page
-            .execute(params)
-            .await
-            .map(|_| ())
-            .map_err(|error| ApplyError::Browser(error.to_string()))
+        match self.page.execute(params).await {
+            Ok(_) => Ok(UploadOutcome::Uploaded),
+            Err(error) if is_detached_node_error(&error.to_string()) => Ok(UploadOutcome::Detached),
+            Err(error) => Err(ApplyError::Browser(error.to_string())),
+        }
     }
 
     pub fn element(&self, reference: u32) -> Option<&Element> {
@@ -717,7 +723,11 @@ impl ApplyBrowser {
   const el = resolve({reference});
   if (!el || el.tagName.toLowerCase() !== 'select') return false;
   const value = {value};
-  const option = Array.from(el.options).find((item) => item.value === value || (item.textContent || '').trim() === value);
+  const normalize = (text) => (text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const wanted = normalize(value);
+  const option = Array.from(el.options).find(
+    (item) => item.value === value || normalize(item.textContent) === wanted,
+  );
   if (!option) return false;
   el.value = option.value;
   const win = el.ownerDocument.defaultView;
@@ -840,6 +850,13 @@ impl BrowserHandle {
 
         Ok(tabs)
     }
+}
+
+fn is_detached_node_error(message: &str) -> bool {
+    let message = message.to_lowercase();
+    ["detached", "no node", "not connected"]
+        .iter()
+        .any(|marker| message.contains(marker))
 }
 
 /// CDP errors that only mean the page's execution context was replaced by a navigation.

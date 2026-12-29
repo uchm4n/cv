@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::services::application::ApplyError;
 use crate::services::application::browser::{
-    ApplyBrowser, Element, FieldState, FieldValue, PageSnapshot, is_consent_element, normalize_option,
+    ApplyBrowser, Element, FieldState, FieldValue, PageSnapshot, UploadOutcome, is_consent_element, normalize_option,
 };
 use crate::services::application::documents::DocKind;
 use crate::services::job_scan::ai::{AiClient, AiError};
@@ -72,6 +72,7 @@ pub struct ExecutedPlan {
     pub filled: usize,
     pub unresolved: Vec<UnresolvedField>,
     pub snapshot: PageSnapshot,
+    pub cancelled: bool,
 }
 
 #[derive(Serialize)]
@@ -317,7 +318,21 @@ pub fn validate_plan(snapshot: &PageSnapshot, plan: FormPlan) -> ValidatedPlan {
                     .push(unresolved("The plan action does not apply to this field.")),
             },
             PlanAction::Check => match element.kind.as_str() {
-                "checkbox" | "radio" => match entry.checked {
+                "checkbox" => match entry.checked {
+                    Some(true) => validated.writes.push(PlannedWrite::Check {
+                        reference,
+                        checked: true,
+                    }),
+                    Some(false) if element.checked => validated.writes.push(PlannedWrite::Check {
+                        reference,
+                        checked: false,
+                    }),
+                    Some(false) => {}
+                    None => validated
+                        .unresolved
+                        .push(unresolved("The plan did not say whether to check this field.")),
+                },
+                "radio" => match entry.checked {
                     Some(true) => validated.writes.push(PlannedWrite::Check {
                         reference,
                         checked: true,
@@ -447,18 +462,29 @@ pub fn relocate_reference(original: &PageSnapshot, fresh: &PageSnapshot, referen
         .map(|element| element.reference)
 }
 
-pub async fn execute_plan(
+pub async fn execute_plan<C, Fut>(
     browser: &mut ApplyBrowser,
     original: &PageSnapshot,
     plan: ValidatedPlan,
     uploads: &HashMap<DocKind, PathBuf>,
-) -> Result<ExecutedPlan, ApplyError> {
+    mut cancelled: C,
+) -> Result<ExecutedPlan, ApplyError>
+where
+    C: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = bool> + Send,
+{
     let mut current = original.clone();
     let mut unresolved = plan.unresolved;
     let mut pending: VecDeque<PlannedWrite> = plan.writes.into();
     let mut filled = 0usize;
+    let mut stopped = false;
 
     'writes: while let Some(mut write) = pending.pop_front() {
+        if cancelled().await {
+            stopped = true;
+            break;
+        }
+
         if !browser.element_is_connected(write.reference()).await? {
             let fresh = browser.snapshot().await?;
             match relocate_after_snapshot(&mut current, fresh, &mut write, &mut pending, &mut unresolved) {
@@ -470,6 +496,11 @@ pub async fn execute_plan(
 
         let mut attempt = 0;
         loop {
+            if cancelled().await {
+                stopped = true;
+                break 'writes;
+            }
+
             attempt += 1;
 
             match perform_write(browser, &current, &write, uploads).await? {
@@ -488,6 +519,24 @@ pub async fn execute_plan(
                         "No matching option on the page.",
                     ));
                     break;
+                }
+                WriteOutcome::Detached => {
+                    if attempt >= 2 {
+                        let reason = if matches!(write, PlannedWrite::Upload { .. }) {
+                            "The file was not attached."
+                        } else {
+                            "The field could not be filled."
+                        };
+                        unresolved.push(unresolved_field(&current, write.reference(), reason));
+                        break;
+                    }
+
+                    let fresh = browser.snapshot().await?;
+                    match relocate_after_snapshot(&mut current, fresh, &mut write, &mut pending, &mut unresolved) {
+                        SnapshotOutcome::Relocated => continue,
+                        SnapshotOutcome::Lost => break,
+                        SnapshotOutcome::PageChanged => break 'writes,
+                    }
                 }
                 WriteOutcome::Performed => {}
             }
@@ -532,11 +581,12 @@ pub async fn execute_plan(
         }
     }
 
-    let snapshot = browser.snapshot().await?;
+    let snapshot = if stopped { current } else { browser.snapshot().await? };
     Ok(ExecutedPlan {
         filled,
         unresolved,
         snapshot,
+        cancelled: stopped,
     })
 }
 
@@ -628,6 +678,15 @@ enum WriteOutcome {
     Performed,
     MissingUpload,
     UnmatchedOption,
+    Detached,
+}
+
+fn fill_outcome(report: crate::services::application::browser::FillReport) -> WriteOutcome {
+    if report.filled > 0 && report.errors.is_empty() {
+        WriteOutcome::Performed
+    } else {
+        WriteOutcome::Detached
+    }
 }
 
 async fn perform_write(
@@ -638,13 +697,14 @@ async fn perform_write(
 ) -> Result<WriteOutcome, ApplyError> {
     match write {
         PlannedWrite::Text { reference, value } => {
-            browser
+            let report = browser
                 .fill_fields(&[FieldValue {
                     reference: *reference,
                     value: Some(value.clone()),
                     checked: None,
                 }])
                 .await?;
+            return Ok(fill_outcome(report));
         }
         PlannedWrite::Select { reference, value } => {
             let aria_combobox = current
@@ -655,30 +715,36 @@ async fn perform_write(
                 if !browser.choose_option(*reference, value).await? {
                     return Ok(WriteOutcome::UnmatchedOption);
                 }
-            } else {
-                browser
-                    .fill_fields(&[FieldValue {
-                        reference: *reference,
-                        value: Some(value.clone()),
-                        checked: None,
-                    }])
-                    .await?;
+                return Ok(WriteOutcome::Performed);
             }
+
+            let report = browser
+                .fill_fields(&[FieldValue {
+                    reference: *reference,
+                    value: Some(value.clone()),
+                    checked: None,
+                }])
+                .await?;
+            return Ok(fill_outcome(report));
         }
         PlannedWrite::Check { reference, checked } => {
-            browser
+            let report = browser
                 .fill_fields(&[FieldValue {
                     reference: *reference,
                     value: None,
                     checked: Some(*checked),
                 }])
                 .await?;
+            return Ok(fill_outcome(report));
         }
         PlannedWrite::Upload { reference, kind } => {
             let Some(path) = uploads.get(kind) else {
                 return Ok(WriteOutcome::MissingUpload);
             };
-            browser.upload(*reference, path).await?;
+            match browser.upload(*reference, path).await? {
+                UploadOutcome::Uploaded => {}
+                UploadOutcome::Detached => return Ok(WriteOutcome::Detached),
+            }
         }
     }
 
@@ -700,7 +766,12 @@ fn write_verified(snapshot: &PageSnapshot, write: &PlannedWrite, state: &FieldSt
             if native {
                 selected == value
             } else {
-                normalize_option(selected).contains(&normalize_option(value))
+                let wanted = normalize_option(value);
+                normalize_option(selected).contains(&wanted)
+                    || state
+                        .value
+                        .as_deref()
+                        .is_some_and(|current| normalize_option(current).contains(&wanted))
             }
         }
         PlannedWrite::Check { checked, .. } => state.checked == Some(*checked),

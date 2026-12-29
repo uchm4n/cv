@@ -83,6 +83,21 @@
         return root && root.host ? root.host : null;
     };
 
+    const owningRoot = (el) =>
+        typeof el.getRootNode === 'function' ? el.getRootNode() : el.ownerDocument || document;
+    const findById = (el, id) => {
+        if (!id) return null;
+        const root = owningRoot(el);
+        if (root && typeof root.getElementById === 'function') {
+            const found = root.getElementById(id);
+            if (found) return found;
+        }
+        if (root && typeof root.querySelectorAll === 'function') {
+            return Array.from(root.querySelectorAll('[id]')).find((node) => node.id === id) || null;
+        }
+        return null;
+    };
+
     const rendered = (el) => {
         if (!el.isConnected) return false;
         const win = el.ownerDocument.defaultView || window;
@@ -257,6 +272,7 @@
         // ARIA checkable roles win over the host tag, so shadcn/Radix buttons and divs count as checkables.
         if (role === 'checkbox') return 'checkbox';
         if (role === 'radio') return 'radio';
+        if (role === 'combobox') return 'select';
 
         if (tag === 'textarea') return 'textarea';
         if (tag === 'select') return 'select';
@@ -269,7 +285,6 @@
         }
         if (tag === 'button') return 'button';
         if (tag === 'a' || role === 'link') return 'link';
-        if (role === 'combobox') return 'select';
         if (role === 'button' || role === 'menuitem' || role === 'option') return 'button';
         return 'other';
     };
@@ -286,7 +301,7 @@
         const labelledBy = el.getAttribute('aria-labelledby');
         if (labelledBy) {
             labelledBy.split(/\s+/).forEach((id) => {
-                const target = document.getElementById(id);
+                const target = findById(el, id);
                 if (target) add(target.innerText);
             });
         }
@@ -315,7 +330,7 @@
         if (group) {
             const labelledBy = (group.getAttribute('aria-labelledby') || '')
                 .split(/\s+/)
-                .map((id) => document.getElementById(id))
+                .map((id) => findById(group, id))
                 .filter(Boolean)
                 .map((node) => node.innerText)
                 .join(' ');
@@ -400,7 +415,7 @@
                 if (text) options.push(text);
             });
         } else if (tag === 'input' && el.type === 'radio' && el.name) {
-            Array.from(document.querySelectorAll('input[type=radio]'))
+            Array.from(owningRoot(el).querySelectorAll('input[type=radio]'))
                 .filter((radio) => radio.name === el.name)
                 .forEach((radio) => {
                     const text = clean(radio.labels && radio.labels[0] ? radio.labels[0].innerText : radio.value);
@@ -438,9 +453,10 @@
         let value = null;
 
         if (kind === 'select' && tag !== 'select') {
+            const current = tag === 'input' ? clean(el.value) : clean(el.innerText);
             value =
                 clean(el.getAttribute('aria-valuetext')).slice(0, 120) ||
-                clean(el.innerText).slice(0, 120) ||
+                current.slice(0, 120) ||
                 null;
         } else if (!['checkbox', 'radio', 'file', 'button', 'link'].includes(kind)) {
             value = clean(el.value) || null;
@@ -482,14 +498,19 @@
     });
 
     const fillable = elements.filter((element) => FILLABLE.includes(element.kind)).length;
-    const fileInputs = document.querySelectorAll('input[type=file]').length;
+    const fileInputs = roots.reduce(
+        (count, root) => count + root.querySelectorAll('input[type=file]').length,
+        0,
+    );
     const labeled = elements.some(
         (element) =>
             !['button', 'link', 'other'].includes(element.kind) &&
             /(name|email|phone|resume|cv)/i.test(`${element.label} ${element.name || ''}`),
     );
 
-    const hasPassword = Array.from(document.querySelectorAll('input[type=password]')).some(isVisible);
+    const hasPassword = roots.some((root) =>
+        Array.from(root.querySelectorAll('input[type=password]')).some(isVisible),
+    );
 
     // A challenge is only a visible widget or frame whose id/class/src names a CAPTCHA.
     // Footer text ("protected by reCAPTCHA"), hidden widgets, passive badges, and tiny
@@ -503,7 +524,10 @@
         if (!src) return false;
 
         try {
-            return new URL(src, location.href).searchParams.get('size') === 'invisible';
+            const base = (node.ownerDocument && node.ownerDocument.location
+                ? node.ownerDocument.location.href
+                : location.href);
+            return new URL(src, base).searchParams.get('size') === 'invisible';
         } catch {
             return false;
         }
@@ -512,12 +536,14 @@
         const rect = node.getBoundingClientRect();
         return rect.width > 20 || rect.height > 20;
     };
-    const hasCaptcha = Array.from(document.querySelectorAll('[id], [class], [src]')).some(
-        (node) =>
-            isVisible(node) &&
-            isMeaningful(node) &&
-            !isPassiveBadge(node) &&
-            (hasMarker(node.id) || hasMarker(node.getAttribute('class')) || hasMarker(node.getAttribute('src'))),
+    const hasCaptcha = roots.some((root) =>
+        Array.from(root.querySelectorAll('[id], [class], [src]')).some(
+            (node) =>
+                isVisible(node) &&
+                isMeaningful(node) &&
+                !isPassiveBadge(node) &&
+                (hasMarker(node.id) || hasMarker(node.getAttribute('class')) || hasMarker(node.getAttribute('src'))),
+        ),
     );
 
     const activeDialog = Array.from(document.querySelectorAll('[role=dialog][aria-modal=true]')).find(isVisible);

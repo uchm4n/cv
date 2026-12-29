@@ -13,7 +13,8 @@ use tokio::sync::Mutex;
 use crate::models::{ApplyRun, ApplyRunStatus, Pipeline};
 use crate::services::application::Documents;
 use crate::services::application::browser::{
-    ApplyBrowser, ClickIntent, ClickVerdict, FORM_WAIT, FieldValue, blocked_reason, click_verdict, is_consent_element,
+    ApplyBrowser, ClickIntent, ClickVerdict, FORM_WAIT, FieldValue, UploadOutcome, blocked_reason, click_verdict,
+    is_consent_element,
 };
 use crate::services::application::documents::{self, DocKind};
 use crate::services::application::files::ApplyFiles;
@@ -560,6 +561,17 @@ pub fn tools(browser: Browser, state: State, gate: PhaseGate) -> Vec<Tool> {
                                     }
                                 };
 
+                                {
+                                    let mut state = state.lock().await;
+                                    state.current_url = Some(snapshot.url.clone());
+                                    state.saw_form |= snapshot.has_form;
+                                    state.required_gaps = form::required_gaps(&snapshot);
+                                }
+
+                                if let Some(error) = inactive_error(&state, &gate).await {
+                                    return Ok(error);
+                                }
+
                                 if let Some(reason) = blocked_reason(&snapshot) {
                                     state.lock().await.set_outcome(ApplyOutcome {
                                         status: ApplyStatus::NeedsHuman,
@@ -609,12 +621,19 @@ pub fn tools(browser: Browser, state: State, gate: PhaseGate) -> Vec<Tool> {
                                 let plan = match form::plan_form(&ai, &planner_system, &snapshot).await {
                                     Ok(plan) => plan,
                                     Err(error) => {
+                                        if let Some(error) = inactive_error(&state, &gate).await {
+                                            return Ok(error);
+                                        }
                                         record(&state, "Form plan failed", Some(snapshot.url.clone())).await;
                                         return Ok(error_json(format!(
                                             "The form plan could not be prepared: {error}"
                                         )));
                                     }
                                 };
+
+                                if let Some(error) = inactive_error(&state, &gate).await {
+                                    return Ok(error);
+                                }
 
                                 let validated = form::validate_plan(&snapshot, plan);
                                 let needed: HashSet<DocKind> = validated
@@ -633,12 +652,24 @@ pub fn tools(browser: Browser, state: State, gate: PhaseGate) -> Vec<Tool> {
                                     }
                                 }
 
+                                if let Some(error) = inactive_error(&state, &gate).await {
+                                    return Ok(error);
+                                }
+
                                 let executed = {
                                     let mut browser = browser.lock().await;
-                                    form::execute_plan(&mut browser, &snapshot, validated, &uploads).await
+                                    let check_state = state.clone();
+                                    let check_gate = gate.clone();
+                                    form::execute_plan(&mut browser, &snapshot, validated, &uploads, move || {
+                                        let state = check_state.clone();
+                                        let gate = check_gate.clone();
+                                        async move { inactive_error(&state, &gate).await.is_some() }
+                                    })
+                                    .await
                                 };
 
                                 match executed {
+                                    Ok(result) if result.cancelled => Ok(error_json(CANCELLED)),
                                     Ok(result) => {
                                         {
                                             let mut state = state.lock().await;
@@ -742,7 +773,7 @@ pub fn tools(browser: Browser, state: State, gate: PhaseGate) -> Vec<Tool> {
                                 };
 
                                 match uploaded {
-                                    Ok(()) => {
+                                    Ok(UploadOutcome::Uploaded) => {
                                         let current_url = state.lock().await.current_url.clone();
                                         let step = match kind {
                                             DocKind::Cv => "Uploaded the CV",
@@ -752,6 +783,9 @@ pub fn tools(browser: Browser, state: State, gate: PhaseGate) -> Vec<Tool> {
 
                                         Ok(serde_json::json!({ "ok": true }).to_string())
                                     }
+                                    Ok(UploadOutcome::Detached) => Ok(error_json(
+                                        "The file input is no longer on the page; take a snapshot again.",
+                                    )),
                                     Err(error) => {
                                         record_fatal(&state, &error).await;
                                         Ok(error_json(error))

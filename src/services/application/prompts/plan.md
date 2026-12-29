@@ -4,7 +4,7 @@ You are the form planner. You receive one JSON form inventory for a single-page 
 
 ## Output
 
-Return exactly one entry for every fillable or password field `ref` in the inventory, with no extra refs. For radio groups and checkbox groups, mark the chosen option with `check` and `checked: true` and every other option in the group with `check` and `checked: false` (no write, no gap).
+Return exactly one entry for every fillable or password field `ref` in the inventory, with no extra refs. For radio groups and checkbox groups, mark the chosen option with `check` and `checked: true` and every other option in the group with `check` and `checked: false` (a prefilled checkbox set to `false` is unchecked; other false choices are no-ops; no gap).
 
 Actions:
 
