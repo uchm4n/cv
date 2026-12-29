@@ -293,6 +293,7 @@ export interface DashboardStats {
     projects: number;
     tracked_sites: number;
     applied_jobs: number;
+    applied_in_range: string[];
     average_score: number;
     scans_this_week: number;
 }

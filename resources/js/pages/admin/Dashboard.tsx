@@ -1,7 +1,8 @@
 import { Head, Link, router, usePage } from '@inertiajs/react';
-import { Activity, CalendarRange, ExternalLink, FileText, Gauge, Send } from 'lucide-react';
+import { ExternalLink, Send } from 'lucide-react';
 
 import AssistantPanel from '@/components/admin/assistant/AssistantPanel';
+import AppliedJobsActivity from '@/components/admin/dashboard/AppliedJobsActivity';
 import { setupIncomplete, type OnboardingStep } from '@/components/admin/onboarding';
 import ScanMap from '@/components/admin/scan-map/ScanMap';
 import { Button } from '@/components/ui/button';
@@ -42,16 +43,11 @@ export default function Dashboard({
     const scanBlocked = pending ? 'setup' : local_standalone && !ai_configured ? 'ai' : null;
     const publicLinksBlocked = pending || active_cv_id === null;
 
-    const kpis = [
-        { label: 'Base CV profiles', value: String(stats.cv_profiles), icon: FileText },
-        { label: 'Tracked Sites', value: String(stats.tracked_sites), icon: Activity },
-        { label: 'Applied Jobs', value: String(stats.applied_jobs), icon: Send },
-        {
-            label: 'Average Score',
-            value: stats.average_score > 0 ? stats.average_score.toFixed(1) : '—',
-            icon: Gauge,
-        },
-        { label: 'Scans This Week', value: String(stats.scans_this_week), icon: CalendarRange },
+    const overviewStats = [
+        { label: 'Base CV profiles', value: String(stats.cv_profiles) },
+        { label: 'Tracked Sites', value: String(stats.tracked_sites) },
+        { label: 'Average Score', value: stats.average_score > 0 ? stats.average_score.toFixed(1) : '—' },
+        { label: 'Scans This Week', value: String(stats.scans_this_week) },
     ];
 
     return (
@@ -65,20 +61,38 @@ export default function Dashboard({
                 </p>
             </header>
 
-            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
-                {kpis.map(({ label, value, icon: Icon }) => (
-                    <Card key={label}>
-                        <CardContent className="flex items-start justify-between p-5">
-                            <div>
-                                <p className="text-sm text-muted-foreground">{label}</p>
-                                <p className="mt-1 text-3xl font-semibold tracking-tight">{value}</p>
+            <div className="grid gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+                <Card>
+                    <CardContent className="p-5">
+                        <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0">
+                                <p className="text-sm text-muted-foreground">Applied Jobs</p>
+                                <p className="mt-1 text-3xl font-semibold tracking-tight">{stats.applied_jobs}</p>
                             </div>
-                            <div className="flex size-10 items-center justify-center rounded-lg bg-primary/10 text-primary">
-                                <Icon className="size-5" />
+                            <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                                <Send className="size-5" />
                             </div>
-                        </CardContent>
-                    </Card>
-                ))}
+                        </div>
+                        <AppliedJobsActivity
+                            view={scan_map.view}
+                            date={scan_map.date}
+                            appliedInRange={stats.applied_in_range}
+                        />
+                    </CardContent>
+                </Card>
+                <Card>
+                    <CardContent className="p-5">
+                        <p className="text-sm text-muted-foreground">Overview</p>
+                        <dl className="mt-4 grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4 lg:grid-cols-2">
+                            {overviewStats.map(({ label, value }) => (
+                                <div key={label} className="min-w-0">
+                                    <dt className="text-xs text-muted-foreground">{label}</dt>
+                                    <dd className="mt-0.5 text-2xl font-semibold tracking-tight">{value}</dd>
+                                </div>
+                            ))}
+                        </dl>
+                    </CardContent>
+                </Card>
             </div>
 
             {onboarding_step !== null && stats.cv_profiles === 0 && (

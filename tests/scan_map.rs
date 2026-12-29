@@ -291,6 +291,43 @@ async fn dashboard_applied_count_is_all_time(app: Application) -> laravel::Resul
 }
 
 #[laravel::test]
+async fn dashboard_lists_applied_timestamps_inside_the_requested_range(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    pipeline_with_payload("https://example.com/jobs/applied-inside").await?;
+
+    for (slug, applied_at) in [
+        ("applied-before", "2026-12-06T08:59:59Z"),
+        ("applied-at-end", "2026-12-06T11:00:00Z"),
+        ("applied-outside", "2026-11-01T10:00:00Z"),
+    ] {
+        create!(Pipeline {
+            url: format!("https://example.com/jobs/{slug}"),
+            original_url: format!("https://example.com/jobs/{slug}"),
+            source_url: None::<String>,
+            status: PipelineStatus::Evaluated,
+            payload: None::<serde_json::Value>,
+            error: None::<String>,
+            applied_at: Some(ts(applied_at)),
+            fetched_at: None::<Timestamp>,
+            created_at: ts(applied_at),
+            updated_at: ts(applied_at),
+        })
+        .await?;
+    }
+
+    app.get(dashboard_url("2026-12-06T09:00:00Z", "2026-12-06T11:00:00Z"))
+        .acting_as(&user)
+        .await
+        .assert_inertia()
+        .equals("stats.applied_jobs", 4)
+        .satisfies("stats.applied_in_range", |values: Vec<String>| {
+            values.len() == 1 && values[0].starts_with("2026-12-06T10:30:00")
+        });
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn dashboard_uses_the_client_range_verbatim(app: Application) -> laravel::Result<()> {
     let user = User::factory().create().await?;
     let pipeline = create!(Pipeline {
