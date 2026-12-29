@@ -1,10 +1,16 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
+import { useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 
 import { parseDateParam } from '@/components/admin/scan-map/helpers';
 import { cn } from '@/lib/utils';
 import type { ScanView } from '@/types';
 
-import { bucketIndexAt, buildAppliedActivity, nextActiveBucket, type ActivityKey } from './applied-activity';
+import {
+    bucketIndexAt,
+    buildAppliedActivity,
+    nextActiveBucket,
+    validActiveIndex,
+    type ActivityKey,
+} from './applied-activity';
 
 interface AppliedJobsActivityProps {
     view: ScanView;
@@ -39,16 +45,16 @@ function tooltipJustify(index: number, count: number): string {
     return 'justify-center';
 }
 
-export default function AppliedJobsActivity({ view, date, appliedInRange }: AppliedJobsActivityProps) {
+export default function AppliedJobsActivity(props: AppliedJobsActivityProps) {
+    return <AppliedJobsActivityChart key={`${props.view}:${props.date}`} {...props} />;
+}
+
+function AppliedJobsActivityChart({ view, date, appliedInRange }: AppliedJobsActivityProps) {
     const activity = buildAppliedActivity(view, parseDateParam(date), appliedInRange);
-    const [activeIndex, setActiveIndex] = useState<number | null>(null);
+    const [rawActiveIndex, setActiveIndex] = useState<number | null>(null);
     const barAreaRef = useRef<HTMLDivElement>(null);
-
-    useEffect(() => {
-        setActiveIndex(null);
-    }, [view, date]);
-
     const count = activity.buckets.length;
+    const activeIndex = validActiveIndex(rawActiveIndex, count);
     const maxCount = Math.max(1, ...activity.buckets.map((bucket) => bucket.count));
     const activeTooltip = activeIndex === null ? '' : activity.buckets[activeIndex].tooltip;
 
@@ -65,7 +71,7 @@ export default function AppliedJobsActivity({ view, date, appliedInRange }: Appl
 
         event.preventDefault();
         const key = event.key;
-        setActiveIndex((current) => nextActiveBucket(current, key, count));
+        setActiveIndex((current) => nextActiveBucket(validActiveIndex(current, count), key, count));
     }
 
     function handlePointerDown(event: PointerEvent<HTMLDivElement>) {
@@ -109,7 +115,7 @@ export default function AppliedJobsActivity({ view, date, appliedInRange }: Appl
                 aria-label={`${activity.summary}. Use left and right arrow keys to inspect bars.`}
                 className="relative mt-2 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 onBlur={() => setActiveIndex(null)}
-                onFocus={() => setActiveIndex((current) => current ?? 0)}
+                onFocus={() => setActiveIndex((current) => validActiveIndex(current, count) ?? 0)}
                 onKeyDown={handleKeyDown}
             >
                 {activeIndex !== null && (

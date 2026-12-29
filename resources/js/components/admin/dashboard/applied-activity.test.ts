@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vite-plus/test';
 
-import { bucketIndexAt, buildAppliedActivity, nextActiveBucket } from './applied-activity';
+import { bucketIndexAt, buildAppliedActivity, nextActiveBucket, validActiveIndex } from './applied-activity';
 
 function at(year: number, month: number, day: number, hour = 12, minute = 0): string {
     return new Date(year, month, day, hour, minute).toISOString();
@@ -74,16 +74,10 @@ describe('buildAppliedActivity month view', () => {
         expect(activity.buckets).toHaveLength(31);
         expect(activity.total).toBe(3);
         expect(activity.buckets[16].count).toBe(2);
-        expect(activity.buckets[16].tooltip).toBe(
-            `${shortDate.format(new Date(2026, 11, 17))} · 2 applications`,
-        );
-        expect(activity.buckets.filter((bucket) => bucket.shortLabel !== '').map((bucket) => bucket.shortLabel)).toEqual([
-            '1',
-            '8',
-            '15',
-            '22',
-            '29',
-        ]);
+        expect(activity.buckets[16].tooltip).toBe(`${shortDate.format(new Date(2026, 11, 17))} · 2 applications`);
+        expect(
+            activity.buckets.filter((bucket) => bucket.shortLabel !== '').map((bucket) => bucket.shortLabel),
+        ).toEqual(['1', '8', '15', '22', '29']);
         expect(activity.caption).toBe('3 this month');
         expect(activity.summary).toBe(
             `3 applications this month, highest 2 on ${shortDate.format(new Date(2026, 11, 17))}`,
@@ -157,5 +151,18 @@ describe('bucketIndexAt', () => {
     it('clamps positions outside the strip', () => {
         expect(bucketIndexAt(50, 100, 310, 24)).toBe(0);
         expect(bucketIndexAt(500, 100, 310, 24)).toBe(23);
+    });
+});
+
+describe('validActiveIndex', () => {
+    it('rejects an index that no longer exists in the current bucket list', () => {
+        expect(validActiveIndex(30, 7)).toBeNull();
+        expect(validActiveIndex(-1, 7)).toBeNull();
+        expect(validActiveIndex(null, 7)).toBeNull();
+    });
+
+    it('keeps an index inside the current bucket list', () => {
+        expect(validActiveIndex(0, 7)).toBe(0);
+        expect(validActiveIndex(6, 7)).toBe(6);
     });
 });

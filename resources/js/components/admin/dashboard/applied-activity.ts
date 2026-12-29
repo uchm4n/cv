@@ -209,6 +209,14 @@ export function nextActiveBucket(current: number | null, key: ActivityKey, count
     }
 }
 
+export function validActiveIndex(index: number | null, count: number): number | null {
+    if (index === null || index < 0 || index >= count) {
+        return null;
+    }
+
+    return index;
+}
+
 export function bucketIndexAt(clientX: number, left: number, width: number, count: number): number {
     if (count <= 0 || width <= 0) {
         return 0;
