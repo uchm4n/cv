@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use laravel::inertia::{self, Page};
 use laravel::prelude::*;
-use laravel::time::ToSpan;
+use laravel::time::{Timestamp, ToSpan};
 use serde::Serialize;
 
 use crate::http::handlers::admin::requests::dashboard::DashboardQuery;
@@ -27,6 +27,7 @@ pub struct DashboardStats {
     pub projects: usize,
     pub tracked_sites: u64,
     pub applied_jobs: u64,
+    pub applied_in_range: Vec<Timestamp>,
     pub average_score: f64,
     pub scans_this_week: u64,
 }
@@ -119,6 +120,13 @@ pub async fn index(
             .filter(Pipeline::applied_at.is_not_null())
             .count()
             .await?,
+        applied_in_range: Pipeline::query()
+            .filter(Pipeline::applied_at.ge(from) & Pipeline::applied_at.lt(to))
+            .pluck(Pipeline::applied_at)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect(),
         average_score: Scan::query().avg(Scan::score).await?.unwrap_or(0.0),
         scans_this_week: Scan::query()
             .filter(Scan::evaluated_at.ge(laravel::now().minus(7.days()).timestamp()))
