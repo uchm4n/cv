@@ -83,8 +83,7 @@
         return root && root.host ? root.host : null;
     };
 
-    const owningRoot = (el) =>
-        typeof el.getRootNode === 'function' ? el.getRootNode() : el.ownerDocument || document;
+    const owningRoot = (el) => (typeof el.getRootNode === 'function' ? el.getRootNode() : el.ownerDocument || document);
     const findById = (el, id) => {
         if (!id) return null;
         const root = owningRoot(el);
@@ -454,10 +453,7 @@
 
         if (kind === 'select' && tag !== 'select') {
             const current = tag === 'input' ? clean(el.value) : clean(el.innerText);
-            value =
-                clean(el.getAttribute('aria-valuetext')).slice(0, 120) ||
-                current.slice(0, 120) ||
-                null;
+            value = clean(el.getAttribute('aria-valuetext')).slice(0, 120) || current.slice(0, 120) || null;
         } else if (!['checkbox', 'radio', 'file', 'button', 'link'].includes(kind)) {
             value = clean(el.value) || null;
         }
@@ -498,19 +494,14 @@
     });
 
     const fillable = elements.filter((element) => FILLABLE.includes(element.kind)).length;
-    const fileInputs = roots.reduce(
-        (count, root) => count + root.querySelectorAll('input[type=file]').length,
-        0,
-    );
+    const fileInputs = roots.reduce((count, root) => count + root.querySelectorAll('input[type=file]').length, 0);
     const labeled = elements.some(
         (element) =>
             !['button', 'link', 'other'].includes(element.kind) &&
             /(name|email|phone|resume|cv)/i.test(`${element.label} ${element.name || ''}`),
     );
 
-    const hasPassword = roots.some((root) =>
-        Array.from(root.querySelectorAll('input[type=password]')).some(isVisible),
-    );
+    const hasPassword = roots.some((root) => Array.from(root.querySelectorAll('input[type=password]')).some(isVisible));
 
     // A challenge is only a visible widget or frame whose id/class/src names a CAPTCHA.
     // Footer text ("protected by reCAPTCHA"), hidden widgets, passive badges, and tiny
@@ -524,9 +515,8 @@
         if (!src) return false;
 
         try {
-            const base = (node.ownerDocument && node.ownerDocument.location
-                ? node.ownerDocument.location.href
-                : location.href);
+            const base =
+                node.ownerDocument && node.ownerDocument.location ? node.ownerDocument.location.href : location.href;
             return new URL(src, base).searchParams.get('size') === 'invisible';
         } catch {
             return false;
