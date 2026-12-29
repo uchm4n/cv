@@ -69,6 +69,7 @@ impl From<&ScanSourceSettings> for SourceGroupSettings {
 pub struct ScanSourceCard {
     pub id: i64,
     pub url: String,
+    pub name: Option<String>,
     pub enabled: bool,
     pub kind: Option<SourceKind>,
     pub needs_browser: bool,
@@ -311,6 +312,7 @@ pub async fn cards_for_user(user_id: u64) -> laravel::Result<Vec<ScanSourceCard>
         cards.push(ScanSourceCard {
             id: source.id,
             url: source.url.clone(),
+            name: source.name.clone(),
             enabled: source.enabled,
             kind: source.kind,
             needs_browser: source.needs_browser,

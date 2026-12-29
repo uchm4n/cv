@@ -2805,6 +2805,91 @@ async fn items_tabs_separate_fetched_and_evaluated_desc_with_search(app: Applica
 }
 
 #[laravel::test]
+async fn source_name_renames_trims_clears_and_validates(app: Application) -> laravel::Result<()> {
+    let user = User::factory().create().await?;
+    let source = insert_http_source(&user, "https://example.com/feed").await?;
+    let max_name = "n".repeat(80);
+
+    app.get("/admin/scheduled-scans")
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("sources.0.name", serde_json::Value::Null);
+
+    let response = app
+        .patch(format!("/admin/scheduled-scans/{}/name", source.id))
+        .acting_as(&user)
+        .json(serde_json::json!({ "name": "  Rust jobs  " }))
+        .await;
+    response.assert_ok();
+    assert_eq!(response.json()["name"], "Rust jobs");
+
+    app.patch(format!("/admin/scheduled-scans/{}/name", source.id))
+        .acting_as(&user)
+        .json(serde_json::json!({ "name": "n".repeat(81) }))
+        .await
+        .assert_status(422);
+
+    let response = app
+        .patch(format!("/admin/scheduled-scans/{}/name", source.id))
+        .acting_as(&user)
+        .json(serde_json::json!({ "name": max_name.clone() }))
+        .await;
+    response.assert_ok();
+    assert_eq!(response.json()["name"], max_name);
+
+    app.get("/admin/scheduled-scans")
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("sources.0.name", max_name);
+
+    for empty in [serde_json::json!("   "), serde_json::json!(null)] {
+        let response = app
+            .patch(format!("/admin/scheduled-scans/{}/name", source.id))
+            .acting_as(&user)
+            .json(serde_json::json!({ "name": empty }))
+            .await;
+        response.assert_ok();
+        assert!(response.json()["name"].is_null());
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn source_name_survives_settings_reset_and_url_edit(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let user = User::factory().create().await?;
+    let source = insert_http_source(&user, "https://example.com/feed").await?;
+
+    app.patch(format!("/admin/scheduled-scans/{}/name", source.id))
+        .acting_as(&user)
+        .json(serde_json::json!({ "name": "Rust jobs" }))
+        .await
+        .assert_ok();
+
+    app.delete(format!("/admin/scheduled-scans/{}/settings", source.id))
+        .acting_as(&user)
+        .await
+        .assert_ok();
+
+    let mut current = ScanSource::find_or_fail(source.id).await?;
+    update_source_url(&user, &mut current, "https://example.com/other-feed").await?;
+
+    app.get("/admin/scheduled-scans")
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("sources.0.name", "Rust jobs");
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn source_settings_patch_upserts_and_delete_resets(app: Application) -> laravel::Result<()> {
     let user = User::factory().create().await?;
     let source = insert_http_source(&user, "https://example.com/feed").await?;
@@ -3102,6 +3187,19 @@ async fn cross_user_source_routes_404(app: Application) -> laravel::Result<()> {
         .acting_as(&other)
         .await
         .assert_status(404);
+
+    app.patch(format!("/admin/scheduled-scans/{}/name", source.id))
+        .acting_as(&other)
+        .json(serde_json::json!({ "name": "Stolen" }))
+        .await
+        .assert_status(404);
+
+    app.get("/admin/scheduled-scans")
+        .acting_as(&owner)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .equals("sources.0.name", serde_json::Value::Null);
 
     Ok(())
 }

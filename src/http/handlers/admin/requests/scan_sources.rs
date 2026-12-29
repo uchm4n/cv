@@ -14,6 +14,13 @@ pub struct UpdateScanSource {
 
 #[laravel::input]
 #[validate(authenticated)]
+pub struct UpdateScanSourceName {
+    #[validate(max_length(80))]
+    pub name: Option<String>,
+}
+
+#[laravel::input]
+#[validate(authenticated)]
 pub struct UpdateSourceSettings {
     pub settings: crate::support::scan_sources::SourceGroupSettingsInput,
 }

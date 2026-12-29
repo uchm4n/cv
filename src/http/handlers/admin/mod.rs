@@ -36,6 +36,7 @@ pub mod pipeline_tailored_cvs;
 pub mod pipelines;
 pub mod requests;
 pub mod scan_runs;
+pub mod scan_source_names;
 pub mod scan_sources;
 pub mod scans;
 #[cfg(feature = "standalone")]

@@ -233,6 +233,7 @@ pub fn routes(route: &mut Router, server: bool) {
             route.post("/scheduled-scans", admin::scan_sources::store);
             route.delete("/scheduled-scans/{scan_source}", admin::scan_sources::destroy);
             route.patch("/scheduled-scans/{scan_source}", admin::scan_sources::toggle);
+            route.patch("/scheduled-scans/{scan_source}/name", admin::scan_source_names::update);
             route.patch(
                 "/scheduled-scans/{scan_source}/settings",
                 admin::scan_sources::update_settings,

@@ -14,6 +14,7 @@ pub struct ScanSource {
     pub id: i64,
     pub user_id: u64,
     pub url: String,
+    pub name: Option<String>,
     #[default]
     pub enabled: bool,
     #[default]
