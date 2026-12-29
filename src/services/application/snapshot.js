@@ -47,22 +47,22 @@
         'закончить',
     ];
 
-    const roots = [];
-    const collectRoots = (root) => {
-        roots.push(root);
+    const collectRoots = (root, into) => {
+        into.push(root);
         root.querySelectorAll('*').forEach((el) => {
-            if (el.shadowRoot) collectRoots(el.shadowRoot);
+            if (el.shadowRoot) collectRoots(el.shadowRoot, into);
             if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
                 try {
                     const child = el.contentDocument;
-                    if (child) collectRoots(child);
+                    if (child) collectRoots(child, into);
                 } catch {
                     // Cross-origin frame documents are inaccessible; skip them.
                 }
             }
         });
+        return into;
     };
-    collectRoots(document);
+    const roots = collectRoots(document, []);
 
     roots.forEach((root) => {
         root.querySelectorAll('[data-apply-ref]').forEach((el) => el.removeAttribute('data-apply-ref'));
@@ -554,6 +554,29 @@
     window.__applyResolve = (ref) => {
         const el = window.__applyRefs.get(ref);
         return el && el.isConnected ? el : null;
+    };
+
+    const normalizeOption = (text) => (text || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const optionText = (el) => clean(el.innerText || el.textContent);
+    const visibleOptions = () => {
+        const seen = new Set();
+        const options = [];
+        collectRoots(document, []).forEach((root) => {
+            root.querySelectorAll('[role=option]').forEach((el) => {
+                if (seen.has(el) || !isVisible(el)) return;
+                seen.add(el);
+                options.push(el);
+            });
+        });
+        return options;
+    };
+    window.__applyOptions = () => visibleOptions().map(optionText).filter(Boolean);
+    window.__applyPickOption = (text) => {
+        const wanted = normalizeOption(text);
+        const option = visibleOptions().find((el) => normalizeOption(optionText(el)) === wanted);
+        if (!option) return false;
+        option.click();
+        return true;
     };
 
     const documents = new Set();

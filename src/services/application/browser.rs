@@ -383,6 +383,48 @@ impl ApplyBrowser {
         self.evaluate(&script).await
     }
 
+    pub async fn choose_option(&mut self, reference: u32, value: &str) -> Result<bool, ApplyError> {
+        if !self.click_resolved(reference).await? {
+            return Ok(false);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let options: Vec<String> = loop {
+            let options: Vec<String> = self
+                .evaluate("window.__applyOptions ? window.__applyOptions() : []")
+                .await?;
+            if !options.is_empty() || Instant::now() >= deadline {
+                break options;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+
+        let wanted = normalize_option(value);
+        let Some(matched) = options.into_iter().find(|option| normalize_option(option) == wanted) else {
+            self.click_resolved(reference).await?;
+            return Ok(false);
+        };
+
+        let matched = serde_json::to_string(&matched).map_err(|error| ApplyError::Browser(error.to_string()))?;
+        self.evaluate_bool(&format!(
+            "!!(window.__applyPickOption && window.__applyPickOption({matched}))"
+        ))
+        .await
+    }
+
+    async fn click_resolved(&self, reference: u32) -> Result<bool, ApplyError> {
+        self.evaluate_bool(&format!(
+            r#"(() => {{
+  const el = window.__applyResolve ? window.__applyResolve({reference}) : null;
+  if (!el) return false;
+  el.scrollIntoView({{ block: 'center' }});
+  el.click();
+  return true;
+}})()"#
+        ))
+        .await
+    }
+
     pub async fn click(&mut self, reference: u32) -> Result<PageSnapshot, ApplyError> {
         let Some(element) = self.element(reference) else {
             return Err(ApplyError::Browser("Unknown ref; take a snapshot again.".into()));
@@ -783,6 +825,10 @@ fn field_error(reference: u32, error: impl Into<String>) -> FieldError {
         reference,
         error: error.into(),
     }
+}
+
+pub(crate) fn normalize_option(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
 pub const APPLY_MARKERS: [&str; 14] = [

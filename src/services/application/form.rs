@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::services::application::ApplyError;
 use crate::services::application::browser::{
-    ApplyBrowser, Element, FieldState, FieldValue, PageSnapshot, is_consent_element,
+    ApplyBrowser, Element, FieldState, FieldValue, PageSnapshot, is_consent_element, normalize_option,
 };
 use crate::services::application::documents::DocKind;
 use crate::services::job_scan::ai::{AiClient, AiError};
@@ -377,16 +377,24 @@ pub async fn execute_plan(
         loop {
             attempt += 1;
 
-            if matches!(
-                perform_write(browser, &write, uploads).await?,
-                WriteOutcome::MissingUpload
-            ) {
-                unresolved.push(unresolved_field(
-                    &current,
-                    write.reference(),
-                    "Prepare the document first.",
-                ));
-                break;
+            match perform_write(browser, &current, &write, uploads).await? {
+                WriteOutcome::MissingUpload => {
+                    unresolved.push(unresolved_field(
+                        &current,
+                        write.reference(),
+                        "Prepare the document first.",
+                    ));
+                    break;
+                }
+                WriteOutcome::UnmatchedOption => {
+                    unresolved.push(unresolved_field(
+                        &current,
+                        write.reference(),
+                        "No matching option on the page.",
+                    ));
+                    break;
+                }
+                WriteOutcome::Performed => {}
             }
 
             browser
@@ -524,15 +532,17 @@ fn unresolved_field(snapshot: &PageSnapshot, reference: u32, reason: &str) -> Un
 enum WriteOutcome {
     Performed,
     MissingUpload,
+    UnmatchedOption,
 }
 
 async fn perform_write(
     browser: &mut ApplyBrowser,
+    current: &PageSnapshot,
     write: &PlannedWrite,
     uploads: &HashMap<DocKind, PathBuf>,
 ) -> Result<WriteOutcome, ApplyError> {
     match write {
-        PlannedWrite::Text { reference, value } | PlannedWrite::Select { reference, value } => {
+        PlannedWrite::Text { reference, value } => {
             browser
                 .fill_fields(&[FieldValue {
                     reference: *reference,
@@ -540,6 +550,25 @@ async fn perform_write(
                     checked: None,
                 }])
                 .await?;
+        }
+        PlannedWrite::Select { reference, value } => {
+            let aria_combobox = current
+                .elements
+                .iter()
+                .any(|element| element.reference == *reference && element.kind == "select" && element.tag != "select");
+            if aria_combobox {
+                if !browser.choose_option(*reference, value).await? {
+                    return Ok(WriteOutcome::UnmatchedOption);
+                }
+            } else {
+                browser
+                    .fill_fields(&[FieldValue {
+                        reference: *reference,
+                        value: Some(value.clone()),
+                        checked: None,
+                    }])
+                    .await?;
+            }
         }
         PlannedWrite::Check { reference, checked } => {
             browser
@@ -576,7 +605,7 @@ fn write_verified(snapshot: &PageSnapshot, write: &PlannedWrite, state: &FieldSt
             if native {
                 selected == value
             } else {
-                selected.contains(value)
+                normalize_option(selected).contains(&normalize_option(value))
             }
         }
         PlannedWrite::Check { checked, .. } => state.checked == Some(*checked),
@@ -586,8 +615,4 @@ fn write_verified(snapshot: &PageSnapshot, write: &PlannedWrite, state: &FieldSt
 
 fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
-}
-
-fn normalize_option(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }

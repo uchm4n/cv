@@ -4821,3 +4821,87 @@ async fn execute_plan_reports_fields_that_do_not_keep_their_value(_app: Applicat
     app::services::browser::BrowserHandle::shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
 }
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn execute_plan_picks_an_aria_combobox_option_and_reports_unknown_ones(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+    use app::services::application::browser::ApplyBrowser;
+    use app::services::application::documents::DocKind;
+    use app::services::application::form::{PlannedWrite, ValidatedPlan, execute_plan};
+    use std::collections::HashMap;
+
+    const PAGE: &str = r#"<!doctype html><html><body><form>
+        <div role="combobox" aria-label="Country" tabindex="0" aria-expanded="false">Choose</div>
+        <ul id="menu" role="listbox" hidden>
+            <li role="option">Ukraine</li><li role="option">Poland</li>
+        </ul>
+    </form><script>
+        const combo = document.querySelector('[role=combobox]');
+        const menu = document.getElementById('menu');
+        combo.addEventListener('click', () => {
+            menu.hidden = !menu.hidden;
+            combo.setAttribute('aria-expanded', String(!menu.hidden));
+        });
+        menu.addEventListener('click', (event) => {
+            if (!event.target.matches('[role=option]')) return;
+            combo.textContent = event.target.textContent;
+            combo.setAttribute('aria-expanded', 'false');
+            menu.hidden = true;
+        });
+    </script></body></html>"#;
+
+    let fixture = LocalFixture::start("aria-combo", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let snapshot = browser.snapshot().await.unwrap();
+    let combo = snapshot.elements.iter().find(|e| e.kind == "select").expect("combobox");
+    assert_eq!(combo.tag, "div");
+    let empty = HashMap::<DocKind, std::path::PathBuf>::new();
+
+    let ok = execute_plan(
+        &mut browser,
+        &snapshot,
+        ValidatedPlan {
+            writes: vec![PlannedWrite::Select {
+                reference: combo.reference,
+                value: "Ukraine".into(),
+            }],
+            unresolved: vec![],
+        },
+        &empty,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok.filled, 1, "unresolved: {:?}", ok.unresolved);
+    let state = browser.read_field(combo.reference).await.unwrap();
+    assert_eq!(state.selected_text.as_deref(), Some("Ukraine"));
+
+    // The page was re-snapshotted; use the fresh ref for the unmatched attempt.
+    let fresh = ok.snapshot.clone();
+    let combo = fresh.elements.iter().find(|e| e.kind == "select").expect("combobox");
+    let miss = execute_plan(
+        &mut browser,
+        &fresh,
+        ValidatedPlan {
+            writes: vec![PlannedWrite::Select {
+                reference: combo.reference,
+                value: "Mars".into(),
+            }],
+            unresolved: vec![],
+        },
+        &empty,
+    )
+    .await
+    .unwrap();
+    assert_eq!(miss.filled, 0);
+    assert!(
+        miss.unresolved[0].reason.contains("No matching option"),
+        "{:?}",
+        miss.unresolved
+    );
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
