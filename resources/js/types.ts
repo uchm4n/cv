@@ -65,6 +65,7 @@ export interface SourceGroupSettings {
 export interface ScanSourceCard {
     id: number;
     url: string;
+    name: string | null;
     enabled: boolean;
     kind: SourceKind | null;
     needs_browser: boolean;
