@@ -62,6 +62,16 @@ pub struct Element {
     pub form_field_count: u32,
     #[serde(default)]
     pub target: Option<String>,
+    #[serde(default)]
+    pub html: String,
+    #[serde(default)]
+    pub section: Option<String>,
+    #[serde(default)]
+    pub dom_id: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub form_index: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]

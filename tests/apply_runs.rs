@@ -703,6 +703,11 @@ async fn apply_tools_never_solve_captchas_or_click_final_submit(_app: Applicatio
         form_method: None,
         form_field_count: 4,
         target: None,
+        html: String::new(),
+        section: None,
+        dom_id: None,
+        hidden: false,
+        form_index: 0,
     };
 
     assert!(matches!(

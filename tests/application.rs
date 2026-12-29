@@ -213,6 +213,11 @@ fn el(
         form_method: None,
         form_field_count: form_fields,
         target: None,
+        html: String::new(),
+        section: None,
+        dom_id: None,
+        hidden: false,
+        form_index: 0,
     }
 }
 
@@ -724,6 +729,11 @@ async fn old_snapshots_deserialize_with_empty_context(_app: Application) {
     assert!(element.form_method.is_none());
     assert_eq!(element.form_field_count, 0);
     assert!(element.target.is_none());
+    assert_eq!(element.html, "");
+    assert!(element.section.is_none());
+    assert!(element.dom_id.is_none());
+    assert!(!element.hidden);
+    assert_eq!(element.form_index, 0);
 }
 
 #[laravel::test]
@@ -1493,6 +1503,87 @@ async fn captcha_markers_count_visible_iframes(_app: Application) {
     drop(browser);
     app::services::browser::BrowserHandle::shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(profile_dir);
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn snapshot_describes_form_controls_for_planning(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+
+    use app::services::application::browser::ApplyBrowser;
+
+    const PAGE: &str = r#"<!doctype html><html><body><form id="application">
+        <h2>Contact details</h2>
+        <fieldset><legend>Identity</legend>
+            <label>First name <input id="first_name" name="first_name" autocomplete="given-name" placeholder="First name" required></label>
+        </fieldset>
+        <div><input type="checkbox" id="news" name="news" style="position:absolute;opacity:0;width:1px;height:1px"><label for="news">Send me updates</label></div>
+        <div role="combobox" aria-label="Country" aria-expanded="false">Ukraine</div>
+        <select name="country" required><option value="">Choose</option><option value="UA">Ukraine</option></select>
+        <div style="display:none"><input name="hidden_subtree" aria-label="Hidden"></div>
+        <button type="button">Next</button>
+    </form></body></html>"#;
+
+    let fixture = LocalFixture::start("snapshot-describe", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let snapshot = browser.snapshot().await.unwrap();
+
+    let first = snapshot
+        .elements
+        .iter()
+        .find(|e| e.name.as_deref() == Some("first_name"))
+        .unwrap();
+    assert!(first.html.starts_with("<input"), "descriptor: {}", first.html);
+    assert!(first.html.contains("name=\"first_name\""));
+    assert!(first.html.contains("autocomplete=\"given-name\""));
+    assert!(first.html.contains("required"));
+    assert_eq!(first.section.as_deref(), Some("Contact details"));
+    assert_eq!(first.group_label.as_deref(), Some("Identity"));
+    assert_eq!(first.dom_id.as_deref(), Some("first_name"));
+    assert!(!first.hidden);
+    assert_ne!(first.form_index, 0);
+
+    let news = snapshot
+        .elements
+        .iter()
+        .find(|e| e.name.as_deref() == Some("news"))
+        .unwrap();
+    assert!(news.hidden, "opacity-0 control is reported hidden, not dropped");
+    assert_eq!(news.kind, "checkbox");
+    assert!(news.label.contains("Send me updates"));
+    assert_eq!(news.dom_id.as_deref(), Some("news"));
+    assert_eq!(news.form_index, first.form_index);
+
+    let combo = snapshot
+        .elements
+        .iter()
+        .find(|e| e.kind == "select" && e.tag != "select")
+        .unwrap();
+    assert_eq!(combo.label, "Country");
+    assert_eq!(combo.value.as_deref(), Some("Ukraine"));
+
+    let country = snapshot
+        .elements
+        .iter()
+        .find(|e| e.name.as_deref() == Some("country"))
+        .unwrap();
+    assert!(country.html.contains("<select"));
+    assert!(country.html.contains("name=\"country\""));
+    assert!(country.html.contains("required"));
+    assert_eq!(country.options, vec!["Choose", "Ukraine"]);
+
+    assert!(
+        snapshot
+            .elements
+            .iter()
+            .all(|e| e.name.as_deref() != Some("hidden_subtree")),
+        "controls in a display:none subtree are excluded"
+    );
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
 }
 
 /// Serves a fixed set of local pages; each fixture gets its own port and temp profile.

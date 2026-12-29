@@ -76,6 +76,144 @@
         return rect.width > 0 && rect.height > 0;
     };
 
+    const composedParent = (node) => {
+        if (!node) return null;
+        if (node.parentElement) return node.parentElement;
+        const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
+        return root && root.host ? root.host : null;
+    };
+
+    const rendered = (el) => {
+        if (!el.isConnected) return false;
+        const win = el.ownerDocument.defaultView || window;
+        let node = el;
+        while (node) {
+            if (node.nodeType === 1) {
+                if (node.hasAttribute('hidden') || node.hasAttribute('inert') || node.inert === true) return false;
+                const style = win.getComputedStyle(node);
+                if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+                    return false;
+                }
+            }
+            node = composedParent(node);
+        }
+        return true;
+    };
+
+    const visuallyHidden = (el) => {
+        const win = el.ownerDocument.defaultView || window;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 1 || rect.height <= 1) return true;
+
+        let node = el;
+        while (node) {
+            if (node.nodeType === 1) {
+                const style = win.getComputedStyle(node);
+                if (parseFloat(style.opacity) === 0) return true;
+
+                const clip = (style.clip || '').replace(/\s+/g, '');
+                if (clip.startsWith('rect(')) {
+                    const parts = clip
+                        .slice(5, -1)
+                        .split(',')
+                        .map((part) => parseFloat(part));
+                    if (
+                        parts.length === 4 &&
+                        parts.every(Number.isFinite) &&
+                        (parts[1] - parts[3] <= 1 || parts[2] - parts[0] <= 1)
+                    ) {
+                        return true;
+                    }
+                }
+
+                if ((style.clipPath || '').replace(/\s+/g, '').includes('inset(50%)')) return true;
+            }
+            node = composedParent(node);
+        }
+        return false;
+    };
+
+    const headingOf = (node) => {
+        if (!node || node.nodeType !== 1) return '';
+        const tag = node.tagName.toLowerCase();
+        const role = (node.getAttribute('role') || '').toLowerCase();
+        if (!/^h[1-6]$/.test(tag) && role !== 'heading') return '';
+        return clean(node.innerText).slice(0, 160);
+    };
+
+    const sectionOf = (el) => {
+        const form = el.form || el.closest('form');
+        const scan = (node) => {
+            const own = headingOf(node);
+            if (own) return own;
+            for (let sibling = node.previousElementSibling; sibling; sibling = sibling.previousElementSibling) {
+                const text = headingOf(sibling);
+                if (text) return text;
+            }
+            for (const child of node.children) {
+                const text = headingOf(child);
+                if (text) return text;
+            }
+            return '';
+        };
+
+        let found = scan(el);
+        if (found) return found;
+
+        let node = el.parentElement;
+        let depth = 0;
+        const limit = form ? Infinity : 4;
+        while (node && depth < limit) {
+            found = scan(node);
+            if (found) return found;
+            if (node === form) break;
+            node = node.parentElement;
+            depth += 1;
+        }
+        return '';
+    };
+
+    const ATTRIBUTES = [
+        'name',
+        'id',
+        'autocomplete',
+        'placeholder',
+        'inputmode',
+        'pattern',
+        'minlength',
+        'maxlength',
+        'min',
+        'max',
+        'step',
+        'accept',
+    ];
+    const BOOLEAN_ATTRIBUTES = ['multiple', 'required', 'readonly', 'disabled'];
+
+    const descriptorOf = (el, tag) => {
+        const escape = (value) => String(value).slice(0, 80).replace(/"/g, '&quot;');
+        let html = `<${tag}`;
+        if (tag === 'input') html += ` type="${escape(el.type || 'text')}"`;
+        ATTRIBUTES.forEach((name) => {
+            const value = el.getAttribute(name);
+            if (value !== null) html += ` ${name}="${escape(value)}"`;
+        });
+        BOOLEAN_ATTRIBUTES.forEach((name) => {
+            if (el.hasAttribute(name)) html += ` ${name}`;
+        });
+        const role = el.getAttribute('role');
+        if (role !== null) html += ` role="${escape(role)}"`;
+        html += '>';
+        return html.slice(0, 240);
+    };
+
+    const formIndexes = new Map();
+    const formIndexOf = (el) => {
+        const form = el.form || el.closest('form');
+        if (!form) return 0;
+        if (!formIndexes.has(form)) formIndexes.set(form, formIndexes.size + 1);
+        return formIndexes.get(form);
+    };
+
     const formOf = (el) => {
         // `el.form` honors the HTML form="id" association for controls rendered
         // outside their <form> (sticky footers, portals); `closest` covers the rest.
@@ -286,7 +424,7 @@
 
             const tag = el.tagName.toLowerCase();
             const isFile = tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'file';
-            if (!isFile && !isVisible(el)) return;
+            if (!isFile && !rendered(el)) return;
 
             candidates.push(el);
         });
@@ -299,7 +437,12 @@
         const name = clean(el.getAttribute('name')) || null;
         let value = null;
 
-        if (!['checkbox', 'radio', 'file', 'button', 'link'].includes(kind)) {
+        if (kind === 'select' && tag !== 'select') {
+            value =
+                clean(el.getAttribute('aria-valuetext')).slice(0, 120) ||
+                clean(el.innerText).slice(0, 120) ||
+                null;
+        } else if (!['checkbox', 'radio', 'file', 'button', 'link'].includes(kind)) {
             value = clean(el.value) || null;
         }
 
@@ -307,6 +450,7 @@
         el.setAttribute('data-apply-ref', String(reference));
 
         const label = labelOf(el, tag, kind);
+        const isRendered = rendered(el);
 
         return {
             ref: reference,
@@ -329,6 +473,11 @@
                 kind === 'button' &&
                 ((tag === 'button' && el.type === 'submit' && el.form !== null) ||
                     (tag === 'input' && (el.type === 'submit' || el.type === 'image'))),
+            html: descriptorOf(el, tag),
+            section: sectionOf(el) || null,
+            dom_id: clean(el.id) || null,
+            hidden: isRendered && visuallyHidden(el),
+            form_index: formIndexOf(el),
         };
     });
 
