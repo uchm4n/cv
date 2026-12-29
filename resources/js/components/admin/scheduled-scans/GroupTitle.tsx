@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 
 import { xsrfToken } from '@/lib/utils';
 
-import { clampGroupName, groupDisplayName, groupNameChange } from './group-name';
+import { clampGroupNameDraft, groupDisplayName, groupNameChange } from './group-name';
 
 interface GroupTitleProps {
     sourceId: number;
@@ -154,7 +154,7 @@ export default function GroupTitle({
                     <input
                         ref={inputRef}
                         value={draft}
-                        onChange={(event) => setDraft(clampGroupName(event.target.value))}
+                        onChange={(event) => setDraft(clampGroupNameDraft(event.target.value))}
                         onKeyDown={handleKeyDown}
                         onBlur={() => {
                             if (editingRef.current) {

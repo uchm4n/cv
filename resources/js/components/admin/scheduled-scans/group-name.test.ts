@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vite-plus/test';
 
-import { GROUP_NAME_MAX_LENGTH, clampGroupName, groupDisplayName, groupNameChange } from './group-name';
+import {
+    GROUP_NAME_MAX_LENGTH,
+    clampGroupName,
+    clampGroupNameDraft,
+    groupDisplayName,
+    groupNameChange,
+} from './group-name';
 
 describe('group name helpers', () => {
     it('falls back to the domain when no custom name is set', () => {
@@ -15,6 +21,13 @@ describe('group name helpers', () => {
         expect(clampGroupName('Rust jobs')).toBe('Rust jobs');
     });
 
+    it('keeps padding on a valid draft and clamps only overlong content', () => {
+        const paddedMax = `  ${'n'.repeat(80)}  `;
+
+        expect(clampGroupNameDraft(paddedMax)).toBe(paddedMax);
+        expect(clampGroupNameDraft(`  ${'n'.repeat(81)}  `)).toBe('n'.repeat(80));
+    });
+
     it('trims, clamps, clears, and detects changed names', () => {
         expect(groupNameChange('Rust jobs', '  Rust jobs  ')).toEqual({ name: 'Rust jobs', changed: false });
         expect(groupNameChange('Rust jobs', '   ')).toEqual({ name: null, changed: true });
@@ -26,5 +39,7 @@ describe('group name helpers', () => {
             name: 'example.com',
             changed: true,
         });
+        const longDomain = 'a'.repeat(90);
+        expect(groupNameChange(null, ` ${longDomain} `, longDomain)).toEqual({ name: null, changed: false });
     });
 });
