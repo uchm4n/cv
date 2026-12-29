@@ -15,6 +15,7 @@ use crate::services::browser::{BrowserHandle, BrowserSettings, BrowserWindow, pu
 const SNAPSHOT_JS: &str = include_str!("snapshot.js");
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 const READY_POLL: Duration = Duration::from_millis(100);
+pub const FORM_WAIT: Duration = Duration::from_secs(8);
 const CONTEXT_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTEXT_RETRY_DELAY: Duration = Duration::from_millis(250);
 const CONTEXT_LOST: &str = "The page changed while Apply was reading it; click Resume to continue.";
@@ -33,6 +34,40 @@ pub struct PageSnapshot {
     pub generation: String,
     pub dialog: Option<String>,
     pub elements: Vec<Element>,
+}
+
+impl PageSnapshot {
+    fn form_signature(&self) -> String {
+        let elements: Vec<String> = self
+            .elements
+            .iter()
+            .map(|element| {
+                format!(
+                    "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}|{}|{}",
+                    element.kind,
+                    element.tag,
+                    element.name,
+                    element.label,
+                    element.html,
+                    element.hidden,
+                    element.form_index,
+                    element.required,
+                    element.value,
+                    element.checked,
+                    element.options.len(),
+                )
+            })
+            .collect();
+
+        format!(
+            "{}|{}|{}|{}|{}",
+            self.url,
+            self.has_form,
+            self.has_password,
+            self.has_captcha,
+            elements.join("\n")
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -242,6 +277,67 @@ impl ApplyBrowser {
 
         self.last = Some(snapshot.clone());
         Ok(snapshot)
+    }
+
+    pub async fn wait_for_form(&mut self, max_wait: Duration) -> Result<PageSnapshot, ApplyError> {
+        const FIELD_KINDS: [&str; 10] = [
+            "text", "email", "tel", "url", "textarea", "select", "checkbox", "radio", "file", "password",
+        ];
+        const POLL: Duration = Duration::from_millis(150);
+
+        let deadline = Instant::now() + max_wait;
+        let mut previous: Option<String> = None;
+
+        loop {
+            let snapshot = self.snapshot().await?;
+
+            if snapshot.has_password || snapshot.has_captcha {
+                return Ok(snapshot);
+            }
+
+            let signature = snapshot.form_signature();
+            let has_field = snapshot
+                .elements
+                .iter()
+                .any(|element| FIELD_KINDS.contains(&element.kind.as_str()));
+
+            if has_field && previous.as_deref() == Some(signature.as_str()) {
+                return Ok(snapshot);
+            }
+
+            if Instant::now() >= deadline {
+                return Ok(snapshot);
+            }
+
+            previous = Some(signature);
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    pub async fn wait_until_quiet(&self, idle: Duration, max_wait: Duration) -> Result<(), ApplyError> {
+        const POLL: Duration = Duration::from_millis(50);
+
+        let deadline = Instant::now() + max_wait;
+        let mut last_seq: Option<u64> = None;
+        let mut since = Instant::now();
+
+        loop {
+            let seq: u64 = self.evaluate("window.__applySeq || 0").await?;
+            let now = Instant::now();
+
+            if last_seq != Some(seq) {
+                last_seq = Some(seq);
+                since = now;
+            } else if now.duration_since(since) >= idle {
+                return Ok(());
+            }
+
+            if now >= deadline {
+                return Ok(());
+            }
+
+            tokio::time::sleep(POLL).await;
+        }
     }
 
     pub async fn click(&mut self, reference: u32) -> Result<PageSnapshot, ApplyError> {

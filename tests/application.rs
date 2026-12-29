@@ -2353,6 +2353,93 @@ async fn navigation_races_recover_when_the_next_document_is_delayed(_app: Applic
 }
 
 #[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn wait_for_form_waits_for_a_deferred_render(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+    use app::services::application::browser::ApplyBrowser;
+    use std::time::Duration;
+
+    const PAGE: &str = r#"<!doctype html><html><body><div id="root"></div><script>
+        setTimeout(() => {
+            document.getElementById('root').innerHTML =
+                '<form><input name="email" aria-label="Email" required><button type="button">Next</button></form>';
+        }, 1200);
+    </script></body></html>"#;
+
+    let fixture = LocalFixture::start("wait-form", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let snapshot = browser.wait_for_form(Duration::from_secs(4)).await.unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "wait_for_form returned before the deferred form rendered"
+    );
+    assert!(snapshot.has_form);
+    assert!(snapshot.elements.iter().any(|e| e.name.as_deref() == Some("email")));
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn wait_for_form_is_bounded_without_a_form(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+    use app::services::application::browser::ApplyBrowser;
+    use std::time::{Duration, Instant};
+
+    let fixture = LocalFixture::start("wait-none", vec![("/apply", "<p>Nothing here</p>")]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let snapshot = browser.wait_for_form(Duration::from_millis(250)).await.unwrap();
+    assert!(!snapshot.has_form);
+    assert!(started.elapsed() < Duration::from_secs(2), "wait is bounded");
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn wait_until_quiet_waits_for_a_delayed_dom_mutation(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+    use app::services::application::browser::ApplyBrowser;
+    use std::time::Duration;
+
+    const PAGE: &str = r#"<!doctype html><html><body><form>
+        <input name="first" aria-label="First">
+    </form></body></html>"#;
+
+    let fixture = LocalFixture::start("wait-quiet", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    browser.snapshot().await.unwrap();
+    eval_in_apply_page(
+        &browser,
+        &fixture.settings,
+        "setTimeout(() => document.body.insertAdjacentHTML('beforeend', '<input name=\"late\" aria-label=\"Late\">'), 80)",
+    )
+    .await;
+    browser
+        .wait_until_quiet(Duration::from_millis(100), Duration::from_secs(1))
+        .await
+        .unwrap();
+    let snapshot = browser.snapshot().await.unwrap();
+    assert!(
+        snapshot.elements.iter().any(|e| e.name.as_deref() == Some("late")),
+        "quiet wait did not return before the delayed mutation: {snapshot:?}"
+    );
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
+
+#[laravel::test]
 async fn outcomes_serialize_with_snake_case_status(_app: Application) -> laravel::Result<()> {
     use app::services::application::{ApplyOutcome, ApplyStatus};
 

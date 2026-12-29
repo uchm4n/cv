@@ -556,6 +556,20 @@
         return el && el.isConnected ? el : null;
     };
 
+    const documents = new Set();
+    roots.forEach((root) => {
+        const doc = root.ownerDocument || root;
+        if (doc.documentElement) documents.add(doc);
+    });
+    if (window.__applyObserver) window.__applyObserver.disconnect();
+    window.__applySeq = window.__applySeq || 0;
+    window.__applyObserver = new MutationObserver(() => {
+        window.__applySeq += 1;
+    });
+    documents.forEach((doc) => {
+        window.__applyObserver.observe(doc.documentElement, { childList: true, subtree: true });
+    });
+
     return JSON.stringify({
         url: location.href,
         title: document.title,
