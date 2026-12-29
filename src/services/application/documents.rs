@@ -6,7 +6,7 @@ use crate::services::application::Documents;
 use crate::services::application::files::{self, ApplyFiles};
 use crate::services::application::prompt;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DocKind {
     Cv,

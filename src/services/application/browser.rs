@@ -109,6 +109,15 @@ pub struct Element {
     pub form_index: u32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FieldState {
+    pub connected: bool,
+    pub value: Option<String>,
+    pub checked: Option<bool>,
+    pub selected_text: Option<String>,
+    pub file_count: u32,
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct FieldValue {
     #[serde(rename = "ref")]
@@ -338,6 +347,40 @@ impl ApplyBrowser {
 
             tokio::time::sleep(POLL).await;
         }
+    }
+
+    pub async fn element_is_connected(&self, reference: u32) -> Result<bool, ApplyError> {
+        self.evaluate_bool(&format!(
+            "!!(window.__applyResolve && window.__applyResolve({reference}))"
+        ))
+        .await
+    }
+
+    pub async fn read_field(&self, reference: u32) -> Result<FieldState, ApplyError> {
+        let script = format!(
+            r#"(() => {{
+  const el = window.__applyResolve ? window.__applyResolve({reference}) : null;
+  if (!el) return {{ connected: false, value: null, checked: null, selected_text: null, file_count: 0 }};
+  const tag = el.tagName.toLowerCase();
+  const type = tag === 'input' ? (el.type || '').toLowerCase() : '';
+  const isFile = tag === 'input' && type === 'file';
+  const isCheckable = tag === 'input' && (type === 'checkbox' || type === 'radio');
+  const clean = (value) => (value || '').replace(/\s+/g, ' ').trim();
+  const value = !isFile && typeof el.value === 'string' ? el.value : null;
+  const checked = isCheckable ? el.checked === true : null;
+  let selected = null;
+  if (tag === 'select') {{
+    const option = el.options[el.selectedIndex];
+    selected = option ? clean(option.textContent) || null : null;
+  }} else if ((el.getAttribute('role') || '').toLowerCase() === 'combobox') {{
+    selected = (clean(el.getAttribute('aria-valuetext')) || clean(el.innerText)).slice(0, 200) || null;
+  }}
+  const fileCount = isFile && el.files ? el.files.length : 0;
+  return {{ connected: true, value, checked, selected_text: selected, file_count: fileCount }};
+}})()"#
+        );
+
+        self.evaluate(&script).await
     }
 
     pub async fn click(&mut self, reference: u32) -> Result<PageSnapshot, ApplyError> {

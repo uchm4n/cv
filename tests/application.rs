@@ -4624,3 +4624,200 @@ async fn form_planner_sends_the_inventory_and_parses_a_structured_plan(_app: App
     assert!(body.contains("first_name"), "{body}");
     Ok(())
 }
+
+#[laravel::test]
+async fn relocate_reference_matches_identity_and_rejects_changed_controls(_app: Application) {
+    use app::services::application::browser::Element;
+    use app::services::application::form::relocate_reference;
+
+    fn field(reference: u32, kind: &str, name: &str, label: &str) -> Element {
+        let mut e = el(label, "input", false, 1, false);
+        e.reference = reference;
+        e.kind = kind.into();
+        e.name = Some(name.into());
+        e
+    }
+    let mut original = snap(true);
+    original.elements = vec![
+        field(1, "text", "first_name", "First name"),
+        field(2, "email", "email", "Email"),
+    ];
+    let mut fresh = snap(true);
+    fresh.elements = vec![
+        field(1, "text", "middle_name", "Middle name"),
+        field(2, "text", "first_name", "First name"),
+        field(3, "email", "email", "Email"),
+    ];
+    assert_eq!(relocate_reference(&original, &fresh, 1), Some(2));
+    assert_eq!(relocate_reference(&original, &fresh, 2), Some(3));
+
+    let mut changed = fresh.clone();
+    changed.elements[2].kind = "tel".into();
+    changed.elements[2].label = "Phone".into();
+    assert_eq!(relocate_reference(&original, &changed, 2), None);
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn execute_plan_relocates_fields_after_a_virtual_dom_rerender(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+    use app::services::application::browser::ApplyBrowser;
+    use app::services::application::documents::DocKind;
+    use app::services::application::form::{PlannedWrite, ValidatedPlan, execute_plan};
+    use std::collections::HashMap;
+
+    const PAGE: &str = r#"<!doctype html><html><body><form id="f"></form><script>
+        const state = { first: '', second: '', country: '', news: false };
+        const root = document.getElementById('f');
+        function render() {
+            root.innerHTML = `
+                <input name="first" aria-label="First name" value="${state.first}">
+                <input name="second" aria-label="Last name" value="${state.second}">
+                <select name="country" aria-label="Country"><option value="">Choose</option><option value="UA">Ukraine</option></select>
+                <input type="checkbox" name="news" aria-label="News" ${state.news ? 'checked' : ''}>`;
+            root.querySelector('[name=first]').addEventListener('input', e => { state.first = e.target.value; render(); });
+            root.querySelector('[name=second]').addEventListener('input', e => { state.second = e.target.value; });
+            root.querySelector('[name=country]').addEventListener('change', e => { state.country = e.target.value; });
+            root.querySelector('[name=news]').addEventListener('change', e => { state.news = e.target.checked; });
+        }
+        render();
+    </script></body></html>"#;
+
+    let fixture = LocalFixture::start("exec-relocate", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let snapshot = browser.snapshot().await.unwrap();
+    let reference = |name: &str| {
+        snapshot
+            .elements
+            .iter()
+            .find(|e| e.name.as_deref() == Some(name))
+            .unwrap()
+            .reference
+    };
+    let plan = ValidatedPlan {
+        writes: vec![
+            PlannedWrite::Text {
+                reference: reference("first"),
+                value: "Ana".into(),
+            },
+            PlannedWrite::Text {
+                reference: reference("second"),
+                value: "Silva".into(),
+            },
+            PlannedWrite::Select {
+                reference: reference("country"),
+                value: "Ukraine".into(),
+            },
+            PlannedWrite::Check {
+                reference: reference("news"),
+                checked: true,
+            },
+        ],
+        unresolved: vec![],
+    };
+    let executed = execute_plan(
+        &mut browser,
+        &snapshot,
+        plan,
+        &HashMap::<DocKind, std::path::PathBuf>::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(executed.filled, 4, "unresolved: {:?}", executed.unresolved);
+    assert!(executed.unresolved.is_empty());
+    let value = |name: &str| {
+        executed
+            .snapshot
+            .elements
+            .iter()
+            .find(|e| e.name.as_deref() == Some(name))
+            .unwrap()
+            .value
+            .clone()
+    };
+    assert_eq!(value("first").as_deref(), Some("Ana"));
+    assert_eq!(value("second").as_deref(), Some("Silva"));
+    assert_eq!(value("country").as_deref(), Some("UA"));
+    let news = executed
+        .snapshot
+        .elements
+        .iter()
+        .find(|e| e.name.as_deref() == Some("news"))
+        .unwrap();
+    assert!(news.checked);
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}
+
+#[laravel::test]
+#[ignore = "requires Chrome and DNS for nip.io"]
+async fn execute_plan_reports_fields_that_do_not_keep_their_value(_app: Application) {
+    let _serial = BROWSER_TESTS.lock().await;
+    use app::services::application::browser::ApplyBrowser;
+    use app::services::application::documents::DocKind;
+    use app::services::application::form::{PlannedWrite, ValidatedPlan, execute_plan};
+    use std::collections::HashMap;
+
+    const PAGE: &str = r#"<!doctype html><html><body><form>
+        <input name="sticky" aria-label="Sticky" oninput="this.value=''">
+        <input type="file" name="resume" aria-label="Resume">
+    </form></body></html>"#;
+
+    let fixture = LocalFixture::start("exec-verify", vec![("/apply", PAGE)]);
+    let mut browser = ApplyBrowser::open(&fixture.settings, &fixture.url("/apply"))
+        .await
+        .unwrap();
+    let snapshot = browser.snapshot().await.unwrap();
+    let reference = |name: &str| {
+        snapshot
+            .elements
+            .iter()
+            .find(|e| e.name.as_deref() == Some(name))
+            .unwrap()
+            .reference
+    };
+    let plan = ValidatedPlan {
+        writes: vec![
+            PlannedWrite::Text {
+                reference: reference("sticky"),
+                value: "Ana".into(),
+            },
+            PlannedWrite::Upload {
+                reference: reference("resume"),
+                kind: DocKind::Cv,
+            },
+        ],
+        unresolved: vec![],
+    };
+    let executed = execute_plan(
+        &mut browser,
+        &snapshot,
+        plan,
+        &HashMap::<DocKind, std::path::PathBuf>::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(executed.filled, 0);
+    let reason = |name: &str| {
+        let element = snapshot
+            .elements
+            .iter()
+            .find(|e| e.name.as_deref() == Some(name))
+            .unwrap();
+        executed
+            .unresolved
+            .iter()
+            .find(|u| u.reference == element.reference)
+            .unwrap()
+            .reason
+            .clone()
+    };
+    assert!(reason("sticky").contains("did not keep"), "{:?}", executed.unresolved);
+    assert_eq!(reason("resume"), "Prepare the document first.");
+    drop(browser);
+    app::services::browser::BrowserHandle::shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.settings.profile_dir);
+}

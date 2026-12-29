@@ -1,9 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::time::Duration;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::services::application::browser::{PageSnapshot, is_consent_element};
+use crate::services::application::ApplyError;
+use crate::services::application::browser::{
+    ApplyBrowser, Element, FieldState, FieldValue, PageSnapshot, is_consent_element,
+};
 use crate::services::application::documents::DocKind;
 use crate::services::job_scan::ai::{AiClient, AiError};
 
@@ -60,6 +65,13 @@ pub struct UnresolvedField {
 pub struct ValidatedPlan {
     pub writes: Vec<PlannedWrite>,
     pub unresolved: Vec<UnresolvedField>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExecutedPlan {
+    pub filled: usize,
+    pub unresolved: Vec<UnresolvedField>,
+    pub snapshot: PageSnapshot,
 }
 
 #[derive(Serialize)]
@@ -275,6 +287,301 @@ pub fn validate_plan(snapshot: &PageSnapshot, plan: FormPlan) -> ValidatedPlan {
     }
 
     validated
+}
+
+impl PlannedWrite {
+    fn reference(&self) -> u32 {
+        match self {
+            Self::Text { reference, .. }
+            | Self::Select { reference, .. }
+            | Self::Check { reference, .. }
+            | Self::Upload { reference, .. } => *reference,
+        }
+    }
+
+    fn set_reference(&mut self, new_reference: u32) {
+        match self {
+            Self::Text { reference, .. }
+            | Self::Select { reference, .. }
+            | Self::Check { reference, .. }
+            | Self::Upload { reference, .. } => *reference = new_reference,
+        }
+    }
+}
+
+type IdentityKey<'a> = (
+    u32,
+    &'a str,
+    &'a str,
+    Option<&'a str>,
+    Option<&'a str>,
+    &'a str,
+    Option<&'a str>,
+    Option<&'a str>,
+);
+
+fn identity_key(element: &Element) -> IdentityKey<'_> {
+    (
+        element.form_index,
+        element.kind.as_str(),
+        element.tag.as_str(),
+        element.name.as_deref(),
+        element.dom_id.as_deref(),
+        element.label.as_str(),
+        element.group_label.as_deref(),
+        element.section.as_deref(),
+    )
+}
+
+pub fn relocate_reference(original: &PageSnapshot, fresh: &PageSnapshot, reference: u32) -> Option<u32> {
+    let index = original
+        .elements
+        .iter()
+        .position(|element| element.reference == reference)?;
+    let key = identity_key(&original.elements[index]);
+    let occurrence = original.elements[..index]
+        .iter()
+        .filter(|element| identity_key(element) == key)
+        .count();
+
+    fresh
+        .elements
+        .iter()
+        .filter(|element| identity_key(element) == key)
+        .nth(occurrence)
+        .map(|element| element.reference)
+}
+
+pub async fn execute_plan(
+    browser: &mut ApplyBrowser,
+    original: &PageSnapshot,
+    plan: ValidatedPlan,
+    uploads: &HashMap<DocKind, PathBuf>,
+) -> Result<ExecutedPlan, ApplyError> {
+    let mut current = original.clone();
+    let mut unresolved = plan.unresolved;
+    let mut pending: VecDeque<PlannedWrite> = plan.writes.into();
+    let mut filled = 0usize;
+
+    'writes: while let Some(mut write) = pending.pop_front() {
+        if !browser.element_is_connected(write.reference()).await? {
+            let fresh = browser.snapshot().await?;
+            match relocate_after_snapshot(&mut current, fresh, &mut write, &mut pending, &mut unresolved) {
+                SnapshotOutcome::Relocated => {}
+                SnapshotOutcome::Lost => continue,
+                SnapshotOutcome::PageChanged => break,
+            }
+        }
+
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+
+            if matches!(
+                perform_write(browser, &write, uploads).await?,
+                WriteOutcome::MissingUpload
+            ) {
+                unresolved.push(unresolved_field(
+                    &current,
+                    write.reference(),
+                    "Prepare the document first.",
+                ));
+                break;
+            }
+
+            browser
+                .wait_until_quiet(Duration::from_millis(120), Duration::from_millis(1000))
+                .await?;
+
+            let mut state = browser.read_field(write.reference()).await?;
+            if !state.connected {
+                let fresh = browser.snapshot().await?;
+                match relocate_after_snapshot(&mut current, fresh, &mut write, &mut pending, &mut unresolved) {
+                    SnapshotOutcome::Relocated => {
+                        state = browser.read_field(write.reference()).await?;
+                    }
+                    SnapshotOutcome::Lost => break,
+                    SnapshotOutcome::PageChanged => break 'writes,
+                }
+            }
+
+            if write_verified(&current, &write, &state) {
+                filled += 1;
+                break;
+            }
+
+            if attempt >= 2 {
+                let reason = if matches!(write, PlannedWrite::Upload { .. }) {
+                    "The file was not attached."
+                } else {
+                    "The field did not keep the value."
+                };
+                unresolved.push(unresolved_field(&current, write.reference(), reason));
+                break;
+            }
+
+            let fresh = browser.snapshot().await?;
+            match relocate_after_snapshot(&mut current, fresh, &mut write, &mut pending, &mut unresolved) {
+                SnapshotOutcome::Relocated => {}
+                SnapshotOutcome::Lost => break,
+                SnapshotOutcome::PageChanged => break 'writes,
+            }
+        }
+    }
+
+    let snapshot = browser.snapshot().await?;
+    Ok(ExecutedPlan {
+        filled,
+        unresolved,
+        snapshot,
+    })
+}
+
+enum SnapshotOutcome {
+    Relocated,
+    Lost,
+    PageChanged,
+}
+
+fn relocate_after_snapshot(
+    current: &mut PageSnapshot,
+    fresh: PageSnapshot,
+    write: &mut PlannedWrite,
+    remaining: &mut VecDeque<PlannedWrite>,
+    unresolved: &mut Vec<UnresolvedField>,
+) -> SnapshotOutcome {
+    if fresh.url != current.url {
+        unresolved.push(unresolved_field(
+            current,
+            write.reference(),
+            "The page changed while filling the form.",
+        ));
+        while let Some(item) = remaining.pop_front() {
+            unresolved.push(unresolved_field(
+                current,
+                item.reference(),
+                "The page changed while filling the form.",
+            ));
+        }
+        *current = fresh;
+        return SnapshotOutcome::PageChanged;
+    }
+
+    let mut lost = false;
+    match relocate_reference(current, &fresh, write.reference()) {
+        Some(reference) => write.set_reference(reference),
+        None => {
+            unresolved.push(unresolved_field(
+                current,
+                write.reference(),
+                "The field changed on the page and could not be found again.",
+            ));
+            lost = true;
+        }
+    }
+
+    let mut kept = VecDeque::with_capacity(remaining.len());
+    while let Some(mut item) = remaining.pop_front() {
+        match relocate_reference(current, &fresh, item.reference()) {
+            Some(reference) => {
+                item.set_reference(reference);
+                kept.push_back(item);
+            }
+            None => unresolved.push(unresolved_field(
+                current,
+                item.reference(),
+                "The field changed on the page and could not be found again.",
+            )),
+        }
+    }
+    *remaining = kept;
+    *current = fresh;
+
+    if lost {
+        SnapshotOutcome::Lost
+    } else {
+        SnapshotOutcome::Relocated
+    }
+}
+
+fn unresolved_field(snapshot: &PageSnapshot, reference: u32, reason: &str) -> UnresolvedField {
+    let label = snapshot
+        .elements
+        .iter()
+        .find(|element| element.reference == reference)
+        .map(|element| element.label.trim())
+        .filter(|label| !label.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Field {reference}"));
+
+    UnresolvedField {
+        reference,
+        label,
+        reason: reason.into(),
+    }
+}
+
+enum WriteOutcome {
+    Performed,
+    MissingUpload,
+}
+
+async fn perform_write(
+    browser: &mut ApplyBrowser,
+    write: &PlannedWrite,
+    uploads: &HashMap<DocKind, PathBuf>,
+) -> Result<WriteOutcome, ApplyError> {
+    match write {
+        PlannedWrite::Text { reference, value } | PlannedWrite::Select { reference, value } => {
+            browser
+                .fill_fields(&[FieldValue {
+                    reference: *reference,
+                    value: Some(value.clone()),
+                    checked: None,
+                }])
+                .await?;
+        }
+        PlannedWrite::Check { reference, checked } => {
+            browser
+                .fill_fields(&[FieldValue {
+                    reference: *reference,
+                    value: None,
+                    checked: Some(*checked),
+                }])
+                .await?;
+        }
+        PlannedWrite::Upload { reference, kind } => {
+            let Some(path) = uploads.get(kind) else {
+                return Ok(WriteOutcome::MissingUpload);
+            };
+            browser.upload(*reference, path).await?;
+        }
+    }
+
+    Ok(WriteOutcome::Performed)
+}
+
+fn write_verified(snapshot: &PageSnapshot, write: &PlannedWrite, state: &FieldState) -> bool {
+    match write {
+        PlannedWrite::Text { value, .. } => state.value.as_deref() == Some(value.as_str()),
+        PlannedWrite::Select { reference, value } => {
+            let Some(selected) = state.selected_text.as_deref() else {
+                return false;
+            };
+            let selected = selected.trim();
+            let native = snapshot
+                .elements
+                .iter()
+                .any(|element| element.reference == *reference && element.tag == "select");
+            if native {
+                selected == value
+            } else {
+                selected.contains(value)
+            }
+        }
+        PlannedWrite::Check { checked, .. } => state.checked == Some(*checked),
+        PlannedWrite::Upload { .. } => state.file_count >= 1,
+    }
 }
 
 fn non_empty(value: Option<&str>) -> Option<&str> {
