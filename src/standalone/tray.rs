@@ -247,15 +247,12 @@ pub struct LockState {
     pub valid_owner_sessions: usize,
 }
 
-/// Ambient session lifetime in seconds: `SESSION_LIFETIME` (minutes)
-/// when the environment provides it, else the framework default of 120
-/// minutes. Server mode pins its canonical lifetime instead.
+/// Ambient session lifetime in seconds from `SESSION_LIFETIME` (minutes),
+/// defaulting to the shared 1440-minute value when unset.
 pub(crate) fn session_lifetime_secs() -> i64 {
-    std::env::var("SESSION_LIFETIME")
-        .ok()
-        .and_then(|value| value.trim().parse::<i64>().ok())
-        .filter(|minutes| *minutes > 0)
-        .map_or(120 * 60, |minutes| minutes * 60)
+    let minutes = crate::config::session::session_lifetime_minutes_from_process()
+        .unwrap_or(crate::config::session::DEFAULT_SESSION_LIFETIME_MINUTES);
+    i64::try_from(minutes.saturating_mul(60)).unwrap_or(i64::MAX)
 }
 
 pub fn read_lock_state(database: &Path) -> Option<LockState> {

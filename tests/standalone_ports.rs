@@ -237,8 +237,8 @@ fn child_server_overrides_apply_after_ports_without_duplicates() {
     assert_eq!(env["SESSION_HTTP_ONLY"], "true");
     assert_eq!(env["SESSION_PATH"], "/");
     assert_eq!(env["SESSION_SAME_SITE"], "strict");
-    assert_eq!(env["SESSION_EXPIRE_ON_CLOSE"], "true");
-    assert_eq!(env["SESSION_LIFETIME"], "120");
+    assert_eq!(env["SESSION_EXPIRE_ON_CLOSE"], "false");
+    assert_eq!(env["SESSION_LIFETIME"], "1440");
     assert_eq!(env["SESSION_DRIVER"], "database");
     assert_eq!(env["CACHE_STORE"], "database");
     assert_eq!(env["QUEUE_CONNECTION"], "database");
@@ -249,7 +249,9 @@ fn child_server_overrides_apply_after_ports_without_duplicates() {
     assert!(!env.contains_key("SESSION_DOMAIN"), "server cookie is host-only");
     assert_eq!(env["AI_API_KEY"], "secret-canary");
 
-    let no_browser = ServerConfig::parse("https://cv.example.com", None, None).unwrap();
+    let no_browser = ServerConfig::parse("https://cv.example.com", None, None)
+        .unwrap()
+        .with_session_lifetime(45);
     let config = ChildConfig {
         executable: PathBuf::from("cv-rust"),
         runtime: PathBuf::from("/runtime"),
@@ -273,6 +275,7 @@ fn child_server_overrides_apply_after_ports_without_duplicates() {
     assert!(!env.contains_key("STANDALONE_REMOTE_BROWSER_URL"));
     assert!(!env.contains_key("SESSION_DOMAIN"));
     assert_eq!(env["SESSION_COOKIE"], "__Host-cv_short-id");
+    assert_eq!(env["SESSION_LIFETIME"], "45");
 }
 
 #[test]

@@ -1348,8 +1348,8 @@ impl Supervisor {
     }
 
     fn session_lifetime_secs(&self) -> i64 {
-        match self.opts.server {
-            Some(_) => server::SESSION_LIFETIME_SECS,
+        match &self.opts.server {
+            Some(cfg) => cfg.session_lifetime_secs(),
             None => tray::session_lifetime_secs(),
         }
     }
@@ -5571,7 +5571,6 @@ fn bootstrap_and_set_password(
     let executable = std::env::current_exe().map_err(StandaloneError::Io)?;
     let settings = load_settings(&roots.config)?;
     let paths = Paths::resolve(roots, &settings).map_err(StandaloneError::Io)?;
-    let session_lifetime = server::SESSION_LIFETIME_MINUTES.to_string();
     let base_child = ChildConfig {
         executable,
         runtime,
@@ -5583,8 +5582,7 @@ fn bootstrap_and_set_password(
             &marker.installation_id,
             &settings,
         ),
-    }
-    .with_env("SESSION_LIFETIME", &session_lifetime);
+    };
     database::initialize(&paths, &base_child)?;
     drop(guard);
 
@@ -5978,11 +5976,16 @@ fn base_overrides(
     // The session cookie is unique to this installation and dies with
     // the browser session; it is never shared with a hosted deployment.
     let session_cookie = format!("cv_local_{}", &installation_id[..installation_id.len().min(16)]);
+    let session_lifetime = std::env::var("SESSION_LIFETIME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| crate::config::session::DEFAULT_SESSION_LIFETIME_MINUTES.to_string());
     vec![
         pair("APP_KEY", &secrets.app_key),
         pair("SESSION_COOKIE", &session_cookie),
         pair("SESSION_SAME_SITE", "strict"),
         pair("SESSION_EXPIRE_ON_CLOSE", "true"),
+        pair("SESSION_LIFETIME", &session_lifetime),
         pair("SESSION_SECURE_COOKIE", "false"),
         pair("STANDALONE_CONFIG_DIR", &paths.config.to_string_lossy()),
         pair("REVERB_APP_ID", &secrets.reverb_app_id),
@@ -7315,7 +7318,10 @@ fn server_config_from_env() -> Result<ServerConfig, StandaloneError> {
         Some(value) => Some(value.to_str().ok_or(StandaloneError::InvalidServerConfig)?.to_owned()),
         None => None,
     };
+    let session_lifetime = crate::config::session::session_lifetime_minutes_from_process()
+        .map_err(|_| StandaloneError::InvalidServerConfig)?;
     ServerConfig::parse(public, browser.as_deref(), credentials.as_deref())
+        .map(|cfg| cfg.with_session_lifetime(session_lifetime))
 }
 
 pub fn run() -> ExitCode {
@@ -10884,8 +10890,8 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         assert_eq!(env["SESSION_HTTP_ONLY"], "true", "{subject}");
         assert_eq!(env["SESSION_PATH"], "/", "{subject}");
         assert_eq!(env["SESSION_SAME_SITE"], "strict", "{subject}");
-        assert_eq!(env["SESSION_EXPIRE_ON_CLOSE"], "true", "{subject}");
-        assert_eq!(env["SESSION_LIFETIME"], "120", "{subject}");
+        assert_eq!(env["SESSION_EXPIRE_ON_CLOSE"], "false", "{subject}");
+        assert_eq!(env["SESSION_LIFETIME"], "1440", "{subject}");
         assert_eq!(env["SESSION_DRIVER"], "database", "{subject}");
         assert_eq!(env["CACHE_STORE"], "database", "{subject}");
         assert_eq!(env["QUEUE_CONNECTION"], "database", "{subject}");
@@ -11863,7 +11869,7 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
     }
 
     #[test]
-    fn server_lock_checks_use_canonical_session_lifetime() {
+    fn server_lock_checks_use_configured_session_lifetime() {
         let _guard = unit_guard();
         let (_dir, roots) = temp_roots();
         prepare_server_owner(&roots);
@@ -11880,24 +11886,23 @@ printf '{"schema":1,"source":"%s","output":"%s","digest":"__DIGEST__","archive_v
         )
         .expect("fresh session");
         let mut opts = fast_opts();
-        opts.server = Some(server_config());
+        opts.server = Some(server_config().with_session_lifetime(45));
         let mut supervisor = start_fake_opts(roots, FakeLauncher::new(), opts).expect("server fake start");
-        assert_eq!(supervisor.session_lifetime_secs(), server::SESSION_LIFETIME_SECS);
-        assert_eq!(supervisor.session_lifetime_secs(), 120 * 60);
-        assert!(!supervisor.locked, "5-minute-old session is valid at 120 minutes");
+        assert_eq!(supervisor.session_lifetime_secs(), 45 * 60);
+        assert!(!supervisor.locked, "5-minute-old session is valid at 45 minutes");
         assert!(supervisor.workspace_unlocked(&supervisor.paths.database));
 
         db.execute("DELETE FROM sessions", []).expect("clear sessions");
         db.execute(
             "INSERT INTO sessions (id, user_id, last_activity, payload) \
              VALUES ('expired', 1, ?1, '{\"local_session_epoch\":0}')",
-            [now - 121 * 60],
+            [now - 46 * 60],
         )
         .expect("expired session");
         supervisor.poll_lock_state();
         assert!(
             supervisor.locked,
-            "session older than the canonical 120 minutes is expired"
+            "session older than the configured 45 minutes is expired"
         );
         assert!(!supervisor.workspace_unlocked(&supervisor.paths.database));
         supervisor.shutdown().expect("shutdown");

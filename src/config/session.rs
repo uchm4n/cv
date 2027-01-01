@@ -14,6 +14,7 @@ fn session(env: &Env) -> Session {
     session
 }
 
+#[cfg(any(feature = "standalone", test))]
 pub(crate) fn parse_session_lifetime_minutes(value: Option<&str>) -> Result<u64, String> {
     let raw = value.map(str::trim).filter(|value| !value.is_empty());
     let Some(raw) = raw else {
@@ -28,6 +29,7 @@ pub(crate) fn parse_session_lifetime_minutes(value: Option<&str>) -> Result<u64,
     Ok(minutes)
 }
 
+#[cfg(feature = "standalone")]
 pub(crate) fn session_lifetime_minutes_from_process() -> Result<u64, String> {
     let raw = std::env::var("SESSION_LIFETIME").ok();
     parse_session_lifetime_minutes(raw.as_deref())

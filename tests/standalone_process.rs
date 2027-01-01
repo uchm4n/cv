@@ -1510,9 +1510,8 @@ mod server_password_flow {
         ("CV_SERVER_URL", "https://cv.example.com"),
         ("CV_REMOTE_BROWSER_URL", "https://browser.example.com"),
         ("CV_SERVER_CREDENTIALS", "file"),
-        // Ambient launcher value must not override the pinned 120-minute
-        // server session lifetime in supervisor lock checks or children.
-        ("SESSION_LIFETIME", "1"),
+        // Ambient launcher SESSION_LIFETIME is read by the server config.
+        ("SESSION_LIFETIME", "45"),
     ];
     const ROLE_NAMES: [&str; 4] = ["reverb", "http", "queue", "scheduler"];
 

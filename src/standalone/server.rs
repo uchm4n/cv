@@ -262,11 +262,6 @@ pub(super) const OWNER_FILE: &str = "server-owner.json";
 const SERVER_MARKER_VERSION: u32 = 1;
 const MAX_MARKER_BYTES: u64 = 4096;
 
-/// Canonical standalone server-mode database session idle lifetime.
-pub(crate) const SESSION_LIFETIME_MINUTES: i64 = 120;
-/// Same lifetime in seconds for supervisor lock/session checks.
-pub(crate) const SESSION_LIFETIME_SECS: i64 = SESSION_LIFETIME_MINUTES * 60;
-
 /// Server-mode password policy: 6 Unicode characters minimum, bcrypt's
 /// 72-byte ceiling, no NUL/newline, and no leading/trailing whitespace or
 /// NUL that framework input normalization would silently change.
@@ -551,6 +546,7 @@ pub struct ServerConfig {
     pub origin: Url,
     pub remote_browser: Option<Url>,
     pub credentials: Backend,
+    pub session_lifetime_minutes: u64,
 }
 
 impl ServerConfig {
@@ -575,7 +571,17 @@ impl ServerConfig {
             origin,
             remote_browser,
             credentials,
+            session_lifetime_minutes: crate::config::session::DEFAULT_SESSION_LIFETIME_MINUTES,
         })
+    }
+
+    pub fn with_session_lifetime(mut self, minutes: u64) -> Self {
+        self.session_lifetime_minutes = minutes;
+        self
+    }
+
+    pub(crate) fn session_lifetime_secs(&self) -> i64 {
+        i64::try_from(self.session_lifetime_minutes.saturating_mul(60)).unwrap_or(i64::MAX)
     }
 }
 
@@ -864,6 +870,14 @@ mod tests {
                 "origin must be rejected: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn server_config_defaults_session_lifetime_and_accepts_override() {
+        let cfg = ServerConfig::parse("https://cv.example.com", None, None).unwrap();
+        assert_eq!(cfg.session_lifetime_minutes, 1440);
+        assert_eq!(cfg.session_lifetime_secs(), 1440 * 60);
+        assert_eq!(cfg.with_session_lifetime(45).session_lifetime_secs(), 45 * 60);
     }
 
     #[test]

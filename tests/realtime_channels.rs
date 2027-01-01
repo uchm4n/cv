@@ -372,7 +372,6 @@ fn race_server_app() -> Application {
         .with_env("STANDALONE_GENERATION", RACE_GENERATION)
         .with_env("STANDALONE_ATTEMPT", "1")
         .with_env("SESSION_DRIVER", "database")
-        .with_env("SESSION_LIFETIME", "120")
         .with_env("SESSION_COOKIE", RACE_COOKIE)
         .with_env("SESSION_SECURE_COOKIE", "true")
         .with_env("SESSION_HTTP_ONLY", "true")

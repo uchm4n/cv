@@ -545,7 +545,6 @@ mod server_realtime {
             .with_env("STANDALONE_GENERATION", GENERATION)
             .with_env("STANDALONE_ATTEMPT", "1")
             .with_env("SESSION_DRIVER", "database")
-            .with_env("SESSION_LIFETIME", "120")
             .with_env("SESSION_COOKIE", SESSION_COOKIE)
             .with_env("SESSION_SECURE_COOKIE", "true")
             .with_env("SESSION_HTTP_ONLY", "true")
