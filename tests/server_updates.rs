@@ -406,6 +406,7 @@ mod process {
                 .env("CV_SERVER_URL", SERVER_URL)
                 .env("CV_REMOTE_BROWSER_URL", "https://browser.example.com")
                 .env("CV_SERVER_CREDENTIALS", "file")
+                .env("SESSION_LIFETIME", "45")
                 .env("CV_RELEASE_REPOSITORY", SLUG)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -789,6 +790,10 @@ mod process {
             );
         }
         assert!(marker_text.contains("CV_SERVER_URL=https://cv.example.com"));
+        assert!(
+            marker_text.contains("SESSION_LIFETIME=45"),
+            "configured session lifetime survives server update exec: {marker_text}"
+        );
         assert!(marker_text.contains("HOME="));
         assert!(marker_text.contains("PATH="));
         assert!(

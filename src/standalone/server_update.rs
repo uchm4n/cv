@@ -36,7 +36,12 @@ const WAL_SUFFIX: &str = "-wal";
 const SHM_SUFFIX: &str = "-shm";
 const JOURNAL_SUFFIX: &str = "-journal";
 const ATTEMPT_ENV: &str = update_install::UPDATE_ATTEMPT_ENV;
-const SERVER_SETTINGS_ENV: [&str; 3] = ["CV_SERVER_URL", "CV_REMOTE_BROWSER_URL", "CV_SERVER_CREDENTIALS"];
+const SERVER_SETTINGS_ENV: [&str; 4] = [
+    "CV_SERVER_URL",
+    "CV_REMOTE_BROWSER_URL",
+    "CV_SERVER_CREDENTIALS",
+    "SESSION_LIFETIME",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3078,6 +3083,11 @@ mod tests {
 
     fn bytes_digest_hex(bytes: &[u8]) -> String {
         Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn server_update_env_allowlist_keeps_configured_session_lifetime() {
+        assert!(SERVER_SETTINGS_ENV.contains(&"SESSION_LIFETIME"));
     }
 
     #[test]
