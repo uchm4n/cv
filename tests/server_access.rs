@@ -212,8 +212,8 @@ async fn only_nginx_canonical_https_reaches_server(app: Application) -> laravel:
         "session cookie must be host-only: {session}"
     );
     assert!(
-        !session.contains("Max-Age=") && !session.contains("Expires="),
-        "session cookie must expire with the browser: {session}"
+        session.contains("Max-Age=86400"),
+        "session cookie must persist for 24 hours: {session}"
     );
     assert!(!session.contains("198.51.100.9"), "{session}");
 

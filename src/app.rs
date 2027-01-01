@@ -28,8 +28,7 @@ pub fn configure() -> ApplicationBuilder {
         {
             config.app.debug = false;
             config.session.driver = laravel::config::session::Driver::Database;
-            config.session.lifetime = std::time::Duration::from_secs(120 * 60).into();
-            config.session.expire_on_close = true;
+            config.session.expire_on_close = false;
             config.session.path = "/".to_owned();
             config.session.domain = None;
             config.session.secure = Some(true);

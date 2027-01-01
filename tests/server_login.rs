@@ -52,7 +52,6 @@ fn server_app() -> Application {
         .with_env("STANDALONE_GENERATION", GENERATION)
         .with_env("STANDALONE_ATTEMPT", "1")
         .with_env("SESSION_DRIVER", "database")
-        .with_env("SESSION_LIFETIME", "120")
         .with_env("SESSION_COOKIE", SESSION_COOKIE)
         .with_env("SESSION_SECURE_COOKIE", "true")
         .with_env("SESSION_HTTP_ONLY", "true")
@@ -407,15 +406,15 @@ async fn server_login_csrf_origin_and_cookie_policy(app: Application) -> laravel
     }
     assert!(!cookie.contains("Domain="), "cookie must be host-only: {cookie}");
     assert!(
-        !cookie.contains("Max-Age=") && !cookie.contains("Expires="),
-        "cookie must expire with the browser: {cookie}"
+        cookie.contains("Max-Age=86400"),
+        "cookie must persist for 24 hours: {cookie}"
     );
     assert!(!cookie.contains(PASSWORD), "{cookie}");
 
     let session_config = laravel::config().session.clone();
     assert_eq!(session_config.driver, Driver::Database);
-    assert_eq!(session_config.lifetime, 120.minutes());
-    assert!(session_config.expire_on_close);
+    assert_eq!(session_config.lifetime, 1440.minutes());
+    assert!(!session_config.expire_on_close);
     assert_eq!(session_config.cookie, SESSION_COOKIE);
     assert!(session_config.cookie.starts_with("__Host-"));
     assert_eq!(session_config.path, "/");
@@ -457,6 +456,27 @@ async fn server_login_csrf_origin_and_cookie_policy(app: Application) -> laravel
         .with_cookies_from(&logout)
         .await
         .assert_redirect_to("/admin/login");
+    Ok(())
+}
+
+#[laravel::test(app = server_app)]
+async fn session_idle_timeout_is_24_hours_and_refreshes_on_activity(app: Application) -> laravel::Result<()> {
+    let _owner = owner().await?;
+    let session = login(&app, PASSWORD).await;
+    session.assert_redirect_to("/admin");
+
+    app.travel(1439.minutes());
+    let refreshed = ingress(app.get("/admin")).with_cookies_from(&session).await;
+    refreshed.assert_ok();
+    app.travel(1439.minutes());
+    let refreshed = ingress(app.get("/admin")).with_cookies_from(&refreshed).await;
+    refreshed.assert_ok();
+    app.travel(1441.minutes());
+    ingress(app.get("/admin"))
+        .with_cookies_from(&refreshed)
+        .await
+        .assert_redirect_to("/admin/login");
+
     Ok(())
 }
 
@@ -859,7 +879,7 @@ async fn audience_query_fails_closed(app: Application) -> laravel::Result<()> {
     let epoch = current_epoch().await;
     let now = laravel::now().timestamp();
     let expired_at = laravel::now()
-        .checked_sub(121.minutes())
+        .checked_sub(1441.minutes())
         .expect("expired time")
         .timestamp();
     let missing_audience = format!(r#"{{"{SESSION_EPOCH_KEY}":{epoch}}}"#);
@@ -894,8 +914,8 @@ async fn audience_query_fails_closed(app: Application) -> laravel::Result<()> {
     );
     assert!(LocalSession::active_audiences(foreign.id).await?.is_empty());
 
-    // App time drives the configured 120-minute lifetime.
-    app.travel(121.minutes());
+    // App time drives the configured 24-hour lifetime.
+    app.travel(1441.minutes());
     assert!(LocalSession::active_audiences(owner.id).await?.is_empty());
     app.travel_back();
 
